@@ -1,0 +1,6 @@
+{
+  "name": "Manga Atlas",
+  "description": "Plataforma pessoal para rastreamento, estatísticas e dossiês críticos de mangás e animes integrada ao AniList, Crunchyroll e Supabase.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}

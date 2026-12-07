@@ -1,0 +1,904 @@
+import { useEffect, useMemo, useState } from 'react';
+import { ArrowLeft, ExternalLink, Search } from 'lucide-react';
+import { MediaImage } from '@/src/components/MediaImage';
+import type { ModalTarget } from '@/src/components/MediaModal';
+import { ProgressBar } from '@/src/components/ProgressBar';
+import { fetchMediaDossierDetails, searchAnimeOnAniList } from '@/src/lib/anilist';
+import {
+  ANIME_STATUS_LABELS,
+  classifyMangaOrigin,
+  CRITICAL_DIMENSIONS,
+  formatFuzzyDate,
+  formatIsoDate,
+  getCriticalMean,
+  isSafeHttpUrl,
+  MANGA_STATUS_LABELS,
+  normalizeCriticalDimensions,
+  publicationLabel,
+  RELATION_LABELS,
+  resolveCoverUrl,
+  resolveCreators,
+  resolveMediaTitle,
+  stripHtml,
+} from '@/src/lib/mediaHelpers';
+import {
+  computeAnimeWatchProgress,
+  computeMangaProgress,
+  computeProgress,
+  publishedAnimeCount,
+} from '@/src/lib/progress';
+import type {
+  AniListMedia,
+  AnimeSeriesMetadata,
+  ChapterReference,
+  LibraryEntry,
+} from '@/src/types/atlas';
+
+interface MediaDossierProps {
+  target: ModalTarget;
+  allMangaEntries: LibraryEntry[];
+  allAnimeEntries: LibraryEntry[];
+  aliases: Record<string, string>;
+  chapterRefs: Record<string, number>;
+  chapterSources: Record<string, ChapterReference>;
+  animeMetadata: Record<string, AnimeSeriesMetadata>;
+  mangaRatings: Record<string, Record<string, number>>;
+  animeRatings: Record<string, Record<string, number>>;
+  onBack: () => void;
+  onEditModal: (target: ModalTarget) => void;
+  onSaveCrunchyMetadata: (seriesId: string, patch: AnimeSeriesMetadata) => Promise<void>;
+  onRemoveFromLibrary?: (mediaType: 'MANGA' | 'ANIME', anilistId: number) => Promise<void>;
+  onOpenManga: (id: number) => void;
+  onOpenAnimeAniList: (id: number) => void;
+}
+
+export function MediaDossier({
+  target,
+  allMangaEntries,
+  allAnimeEntries,
+  aliases,
+  chapterRefs,
+  chapterSources,
+  animeMetadata,
+  mangaRatings,
+  animeRatings,
+  onBack,
+  onEditModal,
+  onSaveCrunchyMetadata,
+  onRemoveFromLibrary,
+  onOpenManga,
+  onOpenAnimeAniList,
+}: MediaDossierProps) {
+  const [details, setDetails] = useState<AniListMedia | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+
+  // Crunchyroll AniList matching
+  const [candidates, setCandidates] = useState<AniListMedia[]>([]);
+  const [searchingMatch, setSearchingMatch] = useState(false);
+  const [confirmSeason, setConfirmSeason] = useState('1');
+  const [statusMsg, setStatusMsg] = useState('');
+  const [confirmRemove, setConfirmRemove] = useState(false);
+  const [removing, setRemoving] = useState(false);
+
+  useEffect(() => {
+    window.scrollTo(0, 0);
+    setDetails(null);
+    setError('');
+    setCandidates([]);
+    setStatusMsg('');
+
+    if (target.kind === 'anilist') {
+      let cancelled = false;
+      setLoading(true);
+      fetchMediaDossierDetails(target.entry.media.id, target.mediaType)
+        .then((res) => {
+          if (!cancelled) setDetails(res);
+        })
+        .catch((err) => {
+          if (!cancelled) setError(err instanceof Error ? err.message : 'Falha ao consultar AniList.');
+        })
+        .finally(() => {
+          if (!cancelled) setLoading(false);
+        });
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    const linkedId = animeMetadata[target.group.id]?.anilistId;
+    if (linkedId) {
+      let cancelled = false;
+      setLoading(true);
+      fetchMediaDossierDetails(linkedId, 'ANIME')
+        .then((res) => {
+          if (!cancelled) setDetails(res);
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (!cancelled) setLoading(false);
+        });
+      return () => {
+        cancelled = true;
+      };
+    }
+  }, [target, animeMetadata]);
+
+  const similarLocal = useMemo(() => {
+    if (target.kind !== 'anilist') return [];
+    const baseGenres = target.entry.media.genres || [];
+    const pool = target.mediaType === 'MANGA' ? allMangaEntries : allAnimeEntries;
+    return pool
+      .filter((e) => e.media.id !== target.entry.media.id)
+      .map((e) => {
+        const common = (e.media.genres || []).filter((g) => baseGenres.includes(g)).length;
+        return { entry: e, common, rank: common * 15 + (e.media.averageScore || 0) * 0.15 };
+      })
+      .filter((x) => x.common >= 1)
+      .sort((a, b) => b.rank - a.rank)
+      .slice(0, 12);
+  }, [target, allMangaEntries, allAnimeEntries]);
+
+  async function handleSearchMatch(queryTitle: string) {
+    setSearchingMatch(true);
+    setError('');
+    try {
+      const res = await searchAnimeOnAniList(queryTitle);
+      setCandidates(res);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erro ao buscar no AniList.');
+    } finally {
+      setSearchingMatch(false);
+    }
+  }
+
+  async function handleLinkCandidate(m: AniListMedia) {
+    if (target.kind !== 'crunchyroll') return;
+    setLoading(true);
+    try {
+      const full = await fetchMediaDossierDetails(m.id, 'ANIME');
+      if (full) setDetails(full);
+      const published = publishedAnimeCount(full || m);
+      const seasonNum = Number(confirmSeason) || 1;
+      if (published && published > 0) {
+        await onSaveCrunchyMetadata(target.group.id, {
+          userStatus: animeMetadata[target.group.id]?.userStatus ?? null,
+          confirmed: true,
+          season: seasonNum,
+          episodes: published,
+          anilistId: m.id,
+        });
+        setStatusMsg(`Associado à temporada ${seasonNum} (${published} episódios no AniList).`);
+      } else {
+        await onSaveCrunchyMetadata(target.group.id, {
+          userStatus: animeMetadata[target.group.id]?.userStatus ?? null,
+          anilistId: m.id,
+        });
+        setStatusMsg('Vínculo salvo (total de episódios ainda não confirmado no AniList).');
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erro ao carregar detalhes.');
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  const primaryMedia: AniListMedia | null =
+    target.kind === 'anilist'
+      ? details
+        ? { ...target.entry.media, ...details }
+        : target.entry.media
+      : details;
+
+  const pageTitle =
+    target.kind === 'anilist'
+      ? resolveMediaTitle(primaryMedia, aliases)
+      : target.group.title;
+
+  const synopsis = stripHtml(primaryMedia?.description).slice(0, 2400);
+  const trailer = details?.trailer;
+  const trailerUrl =
+    trailer?.site === 'youtube' && /^[a-zA-Z0-9_-]+$/.test(trailer.id || '')
+      ? `https://www.youtube.com/watch?v=${trailer.id}`
+      : trailer?.site === 'dailymotion' && /^[a-zA-Z0-9_-]+$/.test(trailer.id || '')
+        ? `https://www.dailymotion.com/video/${trailer.id}`
+        : null;
+
+  const scoreDist = details?.stats?.scoreDistribution || [];
+  const maxDist = Math.max(1, ...scoreDist.map((d) => d.amount));
+
+  const altTitles = [
+    primaryMedia?.title?.english,
+    primaryMedia?.title?.romaji,
+    primaryMedia?.title?.native,
+    ...(primaryMedia?.synonyms || []),
+  ]
+    .filter((t): t is string => Boolean(t && t !== pageTitle))
+    .filter((t, i, arr) => arr.indexOf(t) === i)
+    .slice(0, 5);
+
+  const personalRatingsMap =
+    target.kind === 'anilist'
+      ? target.mediaType === 'ANIME'
+        ? animeRatings[String(target.entry.anilist_id)]
+        : mangaRatings[String(target.entry.anilist_id)]
+      : undefined;
+  const normalizedDims = normalizeCriticalDimensions(personalRatingsMap);
+  const criticalAvg = getCriticalMean(personalRatingsMap);
+
+  const chapterRefSource =
+    target.kind === 'anilist' && target.mediaType === 'MANGA'
+      ? chapterSources[String(target.entry.media.id)]
+      : undefined;
+
+  const safeBanner = isSafeHttpUrl(primaryMedia?.bannerImage) ? primaryMedia!.bannerImage! : '';
+
+  return (
+    <div className="space-y-8">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <button
+          type="button"
+          onClick={onBack}
+          className="inline-flex items-center gap-2 rounded-lg border border-white/10 bg-[#111824] px-3.5 py-2 text-xs font-semibold text-[#e2e8f0] transition hover:border-[#eab56b]/50"
+        >
+          <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+          Voltar para a biblioteca
+        </button>
+
+        <span className="text-xs font-semibold tracking-[0.18em] text-[#eab56b]">
+          DOSSIÊ COMPLETO
+        </span>
+      </div>
+
+      {/* Hero header with optional banner */}
+      <section className="relative overflow-hidden rounded-2xl border border-white/[0.08] bg-[#111824]">
+        {safeBanner && (
+          <>
+            <div
+              aria-hidden="true"
+              className="absolute inset-x-0 top-0 h-52 bg-cover bg-center opacity-40"
+              style={{ backgroundImage: `url(${JSON.stringify(safeBanner)})` }}
+            />
+            <div
+              aria-hidden="true"
+              className="absolute inset-x-0 top-0 h-52 bg-gradient-to-b from-[#111824]/30 via-[#111824]/80 to-[#111824]"
+            />
+          </>
+        )}
+
+        <div className="relative z-10 grid grid-cols-1 gap-6 p-6 sm:p-8 lg:grid-cols-[220px_1fr]">
+          <div className="aspect-[2/3] w-44 overflow-hidden rounded-xl border border-white/15 bg-[#0b1019] shadow-xl lg:w-full">
+            <MediaImage
+              src={resolveCoverUrl(primaryMedia)}
+              alt={pageTitle}
+              title={pageTitle}
+              kind={target.kind === 'crunchyroll' || target.mediaType === 'ANIME' ? 'anime' : 'manga'}
+            />
+          </div>
+
+          <div className="min-w-0 space-y-4">
+            <div>
+              <p className="text-xs font-medium text-[#eab56b]">
+                {target.kind === 'crunchyroll'
+                  ? 'ANIME · CRUNCHYROLL'
+                  : `${primaryMedia?.format || target.mediaType} · ${
+                      (target.mediaType === 'MANGA'
+                        ? MANGA_STATUS_LABELS[target.entry.status || '']
+                        : ANIME_STATUS_LABELS[target.entry.status || '']) || target.entry.status
+                    }`}
+              </p>
+              <h1 className="mt-1 font-display text-2xl font-bold tracking-tight text-white sm:text-4xl">
+                {pageTitle}
+              </h1>
+              {altTitles.length > 0 && (
+                <p className="mt-1 text-xs text-[#8d9fb6]">
+                  Títulos alternativos: {altTitles.join(' · ')}
+                </p>
+              )}
+              {primaryMedia && (
+                <p className="mt-1 text-xs font-medium text-[#cbd5e1]">
+                  {resolveCreators(primaryMedia).summary}
+                </p>
+              )}
+            </div>
+
+            {primaryMedia?.genres?.length ? (
+              <p className="text-xs font-medium text-[#a8b8cd]">
+                {primaryMedia.genres.join(' · ')}
+              </p>
+            ) : null}
+
+            <p className="max-w-3xl text-sm leading-relaxed text-[#cbd5e1]">
+              {synopsis || 'Sinopse ainda não carregada.'}
+            </p>
+
+            {/* Editorial Metadata Grid */}
+            {primaryMedia && (
+              <div className="grid grid-cols-2 gap-3 rounded-xl border border-white/[0.07] bg-[#0b1019]/80 p-3.5 text-xs sm:grid-cols-4">
+                <div>
+                  <span className="block text-[10px] text-[#7c8da5]">Situação editorial</span>
+                  <strong className="text-white">{publicationLabel(primaryMedia.status)}</strong>
+                </div>
+                <div>
+                  <span className="block text-[10px] text-[#7c8da5]">Origem / Formato</span>
+                  <strong className="text-white">
+                    {target.kind === 'anilist' && target.mediaType === 'MANGA'
+                      ? classifyMangaOrigin(primaryMedia)
+                      : primaryMedia.format || 'Anime'}
+                  </strong>
+                </div>
+                <div>
+                  <span className="block text-[10px] text-[#7c8da5]">Lançamento</span>
+                  <strong className="tabular-nums text-white">
+                    {formatFuzzyDate(primaryMedia.startDate)}
+                    {primaryMedia.endDate?.year ? ` → ${formatFuzzyDate(primaryMedia.endDate)}` : ''}
+                  </strong>
+                </div>
+                <div>
+                  <span className="block text-[10px] text-[#7c8da5]">Nota comunidade / Pop.</span>
+                  <strong className="tabular-nums text-[#eab56b]">
+                    {primaryMedia.averageScore != null ? `${primaryMedia.averageScore}/100` : '—'}
+                    {primaryMedia.popularity ? ` · #${primaryMedia.popularity.toLocaleString('pt-BR')}` : ''}
+                  </strong>
+                </div>
+                {target.kind === 'anilist' && (
+                  <>
+                    <div>
+                      <span className="block text-[10px] text-[#7c8da5]">Nota AniList pessoal</span>
+                      <strong className="tabular-nums text-white">
+                        {target.entry.score > 0 ? `${target.entry.score.toFixed(1)} / 10` : '—'}
+                      </strong>
+                    </div>
+                    <div>
+                      <span className="block text-[10px] text-[#7c8da5]">Crítica Atlas (9 dim.)</span>
+                      <strong className="tabular-nums text-[#43c9bf]">
+                        {criticalAvg !== null ? `${criticalAvg.toFixed(2)} / 10` : 'Não avaliada'}
+                      </strong>
+                    </div>
+                    <div>
+                      <span className="block text-[10px] text-[#7c8da5]">Início / Conclusão pessoal</span>
+                      <strong className="tabular-nums text-white">
+                        {formatFuzzyDate(target.entry.startedAt)} → {formatFuzzyDate(target.entry.completedAt)}
+                      </strong>
+                    </div>
+                    <div>
+                      <span className="block text-[10px] text-[#7c8da5]">
+                        {target.mediaType === 'MANGA' ? 'Volumes' : 'Duração / Estúdio'}
+                      </span>
+                      <strong className="tabular-nums text-white">
+                        {target.mediaType === 'MANGA'
+                          ? `${target.entry.progressVolumes || 0} / ${primaryMedia.volumes ?? '?'}`
+                          : `${primaryMedia.duration ? `${primaryMedia.duration} min` : '—'} · ${
+                              (primaryMedia.studios?.nodes || []).map((s) => s.name).slice(0, 2).join(', ') || '—'
+                            }`}
+                      </strong>
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
+
+            <div className="max-w-xl space-y-2">
+              {target.kind === 'crunchyroll' ? (
+                <ProgressBar
+                  model={computeAnimeWatchProgress(
+                    target.group.rows,
+                    animeMetadata[target.group.id],
+                  )}
+                  unit="episódios assistidos"
+                />
+              ) : target.mediaType === 'MANGA' ? (
+                <>
+                  <ProgressBar
+                    model={computeMangaProgress(
+                      target.entry,
+                      chapterRefs[String(target.entry.media.id)],
+                      chapterSources[String(target.entry.media.id)],
+                    )}
+                    unit="capítulos lidos"
+                  />
+                  {chapterRefSource && (
+                    <p className="tabular-nums text-[11px] text-[#8d9fb6]">
+                      Original: {chapterRefSource.original_chapters ?? '—'} ({chapterRefSource.original_source || 'sem fonte'}) ·{' '}
+                      Tradução: {chapterRefSource.translated_chapters ?? '—'} ({chapterRefSource.translation_source || 'sem fonte'}) ·{' '}
+                      Verificado em {formatIsoDate(chapterRefSource.checkedAt)}
+                    </p>
+                  )}
+                </>
+              ) : (
+                <ProgressBar
+                  model={computeProgress(
+                    target.entry.progress,
+                    publishedAnimeCount(primaryMedia),
+                    target.entry.status === 'COMPLETED',
+                  )}
+                  unit="episódios assistidos"
+                />
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3 pt-2">
+              {target.kind === 'anilist' && (
+                <button
+                  type="button"
+                  onClick={() => onEditModal(target)}
+                  className="rounded-lg bg-[#eab56b] px-4 py-2 text-xs font-bold text-[#140e06] transition hover:brightness-105"
+                >
+                  Editar avaliação crítica e título
+                </button>
+              )}
+
+              {target.kind === 'crunchyroll' && (
+                <button
+                  type="button"
+                  disabled={searchingMatch}
+                  onClick={() => handleSearchMatch(target.group.title)}
+                  className="inline-flex items-center gap-2 rounded-lg bg-[#43c9bf] px-4 py-2 text-xs font-bold text-[#081314] transition hover:brightness-105"
+                >
+                  <Search className="h-3.5 w-3.5" aria-hidden="true" />
+                  {searchingMatch ? 'Buscando no AniList…' : 'Associar obra no AniList'}
+                </button>
+              )}
+
+              {primaryMedia?.id && (
+                <a
+                  href={
+                    isSafeHttpUrl(primaryMedia.siteUrl)
+                      ? primaryMedia.siteUrl!
+                      : `https://anilist.co/${
+                          target.kind === 'crunchyroll' || target.mediaType === 'ANIME'
+                            ? 'anime'
+                            : 'manga'
+                        }/${primaryMedia.id}`
+                  }
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 px-4 py-2 text-xs font-medium text-[#d7e0ec] hover:border-white/30"
+                >
+                  Ver no AniList <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                </a>
+              )}
+
+              {target.kind === 'anilist' &&
+                target.entry.status !== 'DISCOVER' &&
+                onRemoveFromLibrary &&
+                (confirmRemove ? (
+                  <div className="inline-flex items-center gap-2 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-1.5">
+                    <span className="text-xs text-rose-200">Remover da lista local?</span>
+                    <button
+                      type="button"
+                      disabled={removing}
+                      onClick={async () => {
+                        setRemoving(true);
+                        try {
+                          await onRemoveFromLibrary(target.mediaType, target.entry.media.id);
+                        } finally {
+                          setRemoving(false);
+                          setConfirmRemove(false);
+                        }
+                      }}
+                      className="rounded bg-rose-500 px-2.5 py-1 text-[11px] font-bold text-white disabled:opacity-50"
+                    >
+                      {removing ? 'Removendo…' : 'Confirmar'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmRemove(false)}
+                      className="text-[11px] text-[#cbd5e1] hover:text-white"
+                    >
+                      Cancelar
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmRemove(true)}
+                    className="rounded-lg border border-white/10 px-3 py-2 text-xs text-[#9eb0c7] transition hover:border-rose-500/40 hover:text-rose-200"
+                  >
+                    Remover da lista
+                  </button>
+                ))}
+            </div>
+
+            {statusMsg && (
+              <p role="status" className="text-xs text-[#43c9bf]">
+                {statusMsg}
+              </p>
+            )}
+          </div>
+        </div>
+      </section>
+
+      {/* Personal 9-dimension Breakdown if rated */}
+      {Object.keys(normalizedDims).length > 0 && (
+        <section className="rounded-2xl border border-white/[0.07] bg-[#111824] p-6">
+          <div className="flex items-baseline justify-between gap-2">
+            <h2 className="font-display text-lg font-semibold text-white">
+              Avaliação crítica pessoal (9 dimensões)
+            </h2>
+            <span className="tabular-nums text-sm font-bold text-[#eab56b]">
+              Média {criticalAvg?.toFixed(2)} / 10
+            </span>
+          </div>
+          <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-3">
+            {CRITICAL_DIMENSIONS.map((dim) => {
+              const val = normalizedDims[dim];
+              return (
+                <div key={dim} className="rounded-xl border border-white/[0.06] bg-[#0b1019] p-3">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="text-[#cbd5e1]">{dim}</span>
+                    <strong className="tabular-nums text-[#eab56b]">
+                      {val !== undefined ? val.toFixed(1) : '—'}
+                    </strong>
+                  </div>
+                  <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-[#182233]">
+                    <div
+                      className="h-full rounded-full bg-[#eab56b]"
+                      style={{ width: `${val !== undefined ? (val / 10) * 100 : 0}%` }}
+                    />
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
+      {/* Crunchyroll AniList Match Picker */}
+      {target.kind === 'crunchyroll' && candidates.length > 0 && (
+        <section className="space-y-4 rounded-2xl border border-[#43c9bf]/30 bg-[#111824] p-6">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="font-display text-base font-semibold text-white">
+                Selecione a correspondência no AniList
+              </h2>
+              <p className="text-xs text-[#8d9fb6]">
+                Confirme a temporada correspondente para calcular o percentual exato de episódios.
+              </p>
+            </div>
+            <label className="flex items-center gap-2 text-xs text-[#cbd5e1]">
+              Temporada no Crunchyroll:
+              <input
+                type="number"
+                min={0}
+                max={50}
+                value={confirmSeason}
+                onChange={(e) => setConfirmSeason(e.target.value)}
+                className="tabular-nums w-16 rounded-lg border border-white/15 bg-[#090d14] px-2 py-1 text-xs text-white"
+              />
+            </label>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 md:grid-cols-6">
+            {candidates.map((cand) => (
+              <button
+                key={cand.id}
+                type="button"
+                onClick={() => handleLinkCandidate(cand)}
+                className="flex flex-col overflow-hidden rounded-xl border border-white/10 bg-[#0b1019] text-left transition hover:border-[#43c9bf]"
+              >
+                <div className="aspect-[2/3] w-full">
+                  <MediaImage src={resolveCoverUrl(cand)} alt={resolveMediaTitle(cand)} kind="anime" />
+                </div>
+                <div className="p-2.5">
+                  <p className="line-clamp-2 text-xs font-semibold text-white">
+                    {resolveMediaTitle(cand)}
+                  </p>
+                  <p className="mt-1 text-[11px] text-[#8d9fb6]">
+                    {cand.seasonYear || '—'} · {cand.format || 'Anime'}
+                  </p>
+                </div>
+              </button>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {loading && <p className="text-sm text-[#9eb0c7]">Carregando universo, equipe e notas da comunidade…</p>}
+      {error && <p className="text-sm text-rose-300">{error}</p>}
+
+      {details && (
+        <div className="space-y-8">
+          {/* Official Relations (strictly separated from recommendations) */}
+          <section className="rounded-2xl border border-white/[0.07] bg-[#111824] p-6">
+            <h2 className="font-display text-lg font-semibold text-white">
+              Relações oficiais (prequelas, continuações e adaptações)
+            </h2>
+            <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4 md:grid-cols-6">
+              {(details.relations?.edges || []).filter((r) => r.node).slice(0, 18).map((rel, idx) => {
+                const node = rel.node!;
+                const inManga = node.type === 'MANGA' && allMangaEntries.some((x) => x.media.id === node.id);
+                const inAnime = node.type === 'ANIME' && allAnimeEntries.some((x) => x.media.id === node.id);
+                return (
+                  <div
+                    key={`${node.id}-${idx}`}
+                    className="flex flex-col overflow-hidden rounded-xl border border-white/[0.08] bg-[#0b1019]"
+                  >
+                    <a
+                      href={
+                        isSafeHttpUrl(node.siteUrl)
+                          ? node.siteUrl!
+                          : `https://anilist.co/${node.type === 'ANIME' ? 'anime' : 'manga'}/${node.id}`
+                      }
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="aspect-[2/3] w-full overflow-hidden"
+                    >
+                      <MediaImage
+                        src={resolveCoverUrl(node)}
+                        alt={resolveMediaTitle(node, aliases)}
+                        kind={node.type === 'ANIME' ? 'anime' : 'manga'}
+                      />
+                    </a>
+                    <div className="flex flex-1 flex-col justify-between gap-2 p-2.5">
+                      <div>
+                        <p className="text-[10px] font-medium text-[#eab56b]">
+                          {RELATION_LABELS[rel.relationType || ''] || rel.relationType}
+                        </p>
+                        <p className="mt-0.5 line-clamp-2 text-xs font-semibold text-white">
+                          {resolveMediaTitle(node, aliases)}
+                        </p>
+                      </div>
+                      {(inManga || inAnime) && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            inManga ? onOpenManga(node.id) : onOpenAnimeAniList(node.id)
+                          }
+                          className="rounded border border-[#eab56b]/40 px-2 py-1 text-[11px] font-medium text-[#eab56b] hover:bg-[#eab56b]/10"
+                        >
+                          Ver no Atlas
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+              {!(details.relations?.edges || []).length && (
+                <p className="col-span-full text-xs text-[#7c8da5]">
+                  Nenhuma relação oficial informada pelo AniList.
+                </p>
+              )}
+            </div>
+          </section>
+
+          {/* Community Recommendations from AniList (separated from Official Relations) */}
+          <section className="rounded-2xl border border-white/[0.07] bg-[#111824] p-6">
+            <h2 className="font-display text-lg font-semibold text-white">
+              Recomendações da comunidade AniList
+            </h2>
+            <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4 md:grid-cols-6">
+              {(details.recommendations?.nodes || [])
+                .filter((n) => n.mediaRecommendation)
+                .slice(0, 12)
+                .map((rec, idx) => {
+                  const node = rec.mediaRecommendation!;
+                  const inManga = node.type === 'MANGA' && allMangaEntries.some((x) => x.media.id === node.id);
+                  const inAnime = node.type === 'ANIME' && allAnimeEntries.some((x) => x.media.id === node.id);
+                  return (
+                    <div
+                      key={`${node.id}-${idx}`}
+                      className="flex flex-col overflow-hidden rounded-xl border border-white/[0.08] bg-[#0b1019]"
+                    >
+                      <a
+                        href={
+                          isSafeHttpUrl(node.siteUrl)
+                            ? node.siteUrl!
+                            : `https://anilist.co/${node.type === 'ANIME' ? 'anime' : 'manga'}/${node.id}`
+                        }
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="aspect-[2/3] w-full overflow-hidden"
+                      >
+                        <MediaImage
+                          src={resolveCoverUrl(node)}
+                          alt={resolveMediaTitle(node, aliases)}
+                          kind={node.type === 'ANIME' ? 'anime' : 'manga'}
+                        />
+                      </a>
+                      <div className="flex flex-1 flex-col justify-between gap-2 p-2.5">
+                        <div>
+                          <p className="tabular-nums text-[10px] font-medium text-[#43c9bf]">
+                            {rec.rating != null ? `Votos: ${rec.rating}` : 'Recomendado'}
+                          </p>
+                          <p className="mt-0.5 line-clamp-2 text-xs font-semibold text-white">
+                            {resolveMediaTitle(node, aliases)}
+                          </p>
+                        </div>
+                        {(inManga || inAnime) && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              inManga ? onOpenManga(node.id) : onOpenAnimeAniList(node.id)
+                            }
+                            className="rounded border border-[#43c9bf]/40 px-2 py-1 text-[11px] font-medium text-[#43c9bf] hover:bg-[#43c9bf]/10"
+                          >
+                            Ver no Atlas
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              {!(details.recommendations?.nodes || []).filter((n) => n.mediaRecommendation).length && (
+                <p className="col-span-full text-xs text-[#7c8da5]">
+                  Nenhuma recomendação da comunidade retornada pelo AniList.
+                </p>
+              )}
+            </div>
+          </section>
+
+          {/* Characters & Staff */}
+          <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+            <section className="rounded-2xl border border-white/[0.07] bg-[#111824] p-6">
+              <h2 className="font-display text-lg font-semibold text-white">Personagens</h2>
+              <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
+                {(details.characters?.edges || []).slice(0, 12).map((c, idx) => (
+                  <div
+                    key={idx}
+                    className="flex items-center gap-3 rounded-xl border border-white/[0.06] bg-[#0b1019] p-2.5"
+                  >
+                    <div className="h-12 w-10 shrink-0 overflow-hidden rounded-md">
+                      <MediaImage
+                        src={c.node?.image?.medium}
+                        alt={c.node?.name?.full || 'Personagem'}
+                      />
+                    </div>
+                    <div className="min-w-0">
+                      <p className="truncate text-xs font-semibold text-white">
+                        {c.node?.name?.full || '—'}
+                      </p>
+                      <p className="truncate text-[11px] text-[#8d9fb6]">{c.role || ''}</p>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </section>
+
+            <section className="rounded-2xl border border-white/[0.07] bg-[#111824] p-6">
+              <h2 className="font-display text-lg font-semibold text-white">Equipe criativa</h2>
+              <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
+                {(details.staff?.edges || []).slice(0, 12).map((s, idx) => (
+                  <div
+                    key={idx}
+                    className="flex items-center gap-3 rounded-xl border border-white/[0.06] bg-[#0b1019] p-2.5"
+                  >
+                    <div className="h-12 w-10 shrink-0 overflow-hidden rounded-md">
+                      <MediaImage src={s.node?.image?.medium} alt={s.node?.name?.full || 'Equipe'} />
+                    </div>
+                    <div className="min-w-0">
+                      <p className="truncate text-xs font-semibold text-white">
+                        {s.node?.name?.full || '—'}
+                      </p>
+                      <p className="truncate text-[11px] text-[#8d9fb6]">{s.role || ''}</p>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </section>
+          </div>
+
+          {/* Community Score Distribution + Trailer */}
+          <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+            <section className="rounded-2xl border border-white/[0.07] bg-[#111824] p-6">
+              <h2 className="font-display text-lg font-semibold text-white">
+                Notas da comunidade AniList
+              </h2>
+              <div className="mt-4 space-y-2">
+                {scoreDist.length ? (
+                  scoreDist.map((d) => (
+                    <div key={d.score} className="grid grid-cols-[36px_1fr_64px] items-center gap-3 text-xs">
+                      <span className="tabular-nums font-medium text-[#cbd5e1]">{d.score}</span>
+                      <div className="h-2 overflow-hidden rounded-full bg-[#1a2436]">
+                        <div
+                          className="h-full rounded-full bg-[#eab56b]"
+                          style={{ width: `${(d.amount / maxDist) * 100}%` }}
+                        />
+                      </div>
+                      <span className="tabular-nums text-right text-[#8d9fb6]">
+                        {d.amount.toLocaleString('pt-BR')}
+                      </span>
+                    </div>
+                  ))
+                ) : (
+                  <p className="text-xs text-[#7c8da5]">Distribuição indisponível.</p>
+                )}
+              </div>
+            </section>
+
+            <section className="rounded-2xl border border-white/[0.07] bg-[#111824] p-6">
+              <h2 className="font-display text-lg font-semibold text-white">Trailer e Tags</h2>
+              {trailerUrl ? (
+                <a
+                  href={trailerUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="mt-4 inline-flex items-center gap-2 rounded-xl border border-[#eab56b]/30 bg-[#0b1019] px-4 py-3 text-xs font-semibold text-[#eab56b] hover:bg-[#eab56b]/10"
+                >
+                  Assistir trailer oficial <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                </a>
+              ) : (
+                <p className="mt-3 text-xs text-[#7c8da5]">Nenhum trailer informado pelo AniList.</p>
+              )}
+
+              {primaryMedia?.tags?.length ? (
+                <div className="mt-4 flex flex-wrap gap-2">
+                  {primaryMedia.tags.slice(0, 12).map((t) => (
+                    <span
+                      key={t.name}
+                      className="rounded border border-white/10 bg-[#0b1019] px-2.5 py-1 text-[11px] text-[#cbd5e1]"
+                    >
+                      {t.name}
+                      {t.rank != null ? ` (${t.rank}%)` : ''}
+                    </span>
+                  ))}
+                </div>
+              ) : null}
+            </section>
+          </div>
+        </div>
+      )}
+
+      {/* Crunchyroll Episodes History in Dossier */}
+      {target.kind === 'crunchyroll' && (
+        <section className="rounded-2xl border border-white/[0.07] bg-[#111824] p-6">
+          <h2 className="font-display text-lg font-semibold text-white">Histórico de episódios</h2>
+          <div className="mt-4 divide-y divide-white/[0.06]">
+            {target.group.rows
+              .slice()
+              .sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')))
+              .map((r) => (
+                <div key={r.id} className="grid grid-cols-[100px_1fr_auto] gap-4 py-2.5 text-xs">
+                  <span className="tabular-nums text-[#8d9fb6]">{formatIsoDate(r.date)}</span>
+                  <span className="text-white">
+                    {r.metadata ? `Temporada ${r.season ?? '?'} · Episódio ${r.episode ?? '?'}` : 'Sem metadados'}
+                    {r.title ? ` — ${r.title}` : ''}
+                  </span>
+                  <span className={r.completed ? 'text-emerald-400' : 'text-[#9eb0c7]'}>
+                    {r.completed ? 'Concluída' : 'Não concluída'}
+                  </span>
+                </div>
+              ))}
+          </div>
+        </section>
+      )}
+
+      {/* Local Similar Works */}
+      {similarLocal.length > 0 && (
+        <section className="rounded-2xl border border-white/[0.07] bg-[#111824] p-6">
+          <h2 className="font-display text-lg font-semibold text-white">
+            Semelhantes na sua biblioteca
+          </h2>
+          <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4 md:grid-cols-6">
+            {similarLocal.map(({ entry, common }) => (
+              <button
+                key={entry.media.id}
+                type="button"
+                onClick={() =>
+                  entry.media_type === 'ANIME'
+                    ? onOpenAnimeAniList(entry.media.id)
+                    : onOpenManga(entry.media.id)
+                }
+                className="flex flex-col overflow-hidden rounded-xl border border-white/[0.07] bg-[#0b1019] text-left transition hover:border-[#eab56b]/50"
+              >
+                <div className="aspect-[2/3] w-full">
+                  <MediaImage
+                    src={resolveCoverUrl(entry.media)}
+                    alt={resolveMediaTitle(entry.media, aliases)}
+                    kind={entry.media_type === 'ANIME' ? 'anime' : 'manga'}
+                  />
+                </div>
+                <div className="p-2.5">
+                  <p className="line-clamp-2 text-xs font-semibold text-white">
+                    {resolveMediaTitle(entry.media, aliases)}
+                  </p>
+                  <p className="mt-1 text-[11px] text-[#8d9fb6]">{common} gêneros em comum</p>
+                </div>
+              </button>
+            ))}
+          </div>
+        </section>
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,886 @@
+import { useEffect, useMemo, useState } from 'react';
+import { ChevronDown, ChevronUp, LayoutGrid, List, Rows3 } from 'lucide-react';
+import { BannerHeader, type BannerOption } from '@/src/components/BannerHeader';
+import { MediaImage } from '@/src/components/MediaImage';
+import { ProgressBar } from '@/src/components/ProgressBar';
+import { batchLookupAnimeCovers } from '@/src/lib/anilist';
+import {
+  ANIME_STATUS_LABELS,
+  computeWatchStatus,
+  formatIsoDate,
+  publicationLabel,
+  resolveCoverUrl,
+  resolveMediaTitle,
+} from '@/src/lib/mediaHelpers';
+import {
+  collator,
+  computeAnimeWatchProgress,
+  computeProgress,
+  matchesSearch,
+  normalizeSearchText,
+  publishedAnimeCount,
+} from '@/src/lib/progress';
+import type {
+  AnimeCoverCacheItem,
+  AnimeSeriesGroup,
+  AnimeSeriesMetadata,
+  BannerPreference,
+  LayoutMode,
+  LibraryEntry,
+  WatchEvent,
+} from '@/src/types/atlas';
+
+interface AnimeWorkspaceProps {
+  animeEntries: LibraryEntry[];
+  animeLastSync: string | null;
+  watchEvents: WatchEvent[];
+  animeGroups: AnimeSeriesGroup[];
+  animeMetadata: Record<string, AnimeSeriesMetadata>;
+  aliases: Record<string, string>;
+  bannerPref: BannerPreference;
+  onSaveBanner: (pref: BannerPreference) => Promise<void>;
+  onUploadBanner: (file: File) => Promise<void>;
+  onOpenAnimeSeries: (seriesId: string) => void;
+  onOpenAnimeAniList: (id: number) => void;
+}
+
+const COVER_CACHE_KEY = 'atlasAnimeCoversV20';
+
+function readCoverCache(): Record<string, AnimeCoverCacheItem> {
+  try {
+    const raw = JSON.parse(localStorage.getItem(COVER_CACHE_KEY) || '{}');
+    return raw && typeof raw === 'object' ? raw : {};
+  } catch {
+    return {};
+  }
+}
+
+export function AnimeWorkspace({
+  animeEntries,
+  animeLastSync,
+  watchEvents,
+  animeGroups,
+  animeMetadata,
+  aliases,
+  bannerPref,
+  onSaveBanner,
+  onUploadBanner,
+  onOpenAnimeSeries,
+  onOpenAnimeAniList,
+}: AnimeWorkspaceProps) {
+  const [sourceTab, setSourceTab] = useState<'anilist' | 'crunchyroll'>(() =>
+    animeEntries.length > 0 ? 'anilist' : 'crunchyroll',
+  );
+  const [layout, setLayout] = useState<LayoutMode>(() => {
+    try {
+      const saved = localStorage.getItem('atlas-anime-layout');
+      if (saved === 'compact' || saved === 'large' || saved === 'list') return saved;
+    } catch {
+      // ignore
+    }
+    return 'large';
+  });
+
+  const [query, setQuery] = useState('');
+  const [yearFilter, setYearFilter] = useState('all');
+  const [statusFilter, setStatusFilter] = useState('all');
+  const [genreFilter, setGenreFilter] = useState('');
+  const [formatFilter, setFormatFilter] = useState('');
+  const [publicationFilter, setPublicationFilter] = useState('');
+  const [tagFilter, setTagFilter] = useState('');
+  const [ratingFilter, setRatingFilter] = useState('');
+  const [sort, setSort] = useState('score');
+  const [visibleLimit, setVisibleLimit] = useState(48);
+  const [expandedSeries, setExpandedSeries] = useState<string | null>(null);
+
+  const [coverCache, setCoverCache] = useState<Record<string, AnimeCoverCacheItem>>(readCoverCache);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('atlas-anime-layout', layout);
+    } catch {
+      // ignore
+    }
+  }, [layout]);
+
+  // Enrich Crunchyroll series covers & metadata progressively via queued AniList batch lookup
+  useEffect(() => {
+    if (!animeGroups.length) return;
+    const missing = animeGroups.filter((g) => !coverCache[g.id]).slice(0, 12);
+    if (!missing.length) return;
+
+    let cancelled = false;
+    const titles = missing.map((g) => g.title);
+    batchLookupAnimeCovers(titles.slice(0, 4))
+      .then((res) => {
+        if (cancelled) return;
+        setCoverCache((prev) => {
+          const next = { ...prev };
+          for (const g of missing.slice(0, 4)) {
+            const candidates = res[g.title] || [];
+            const key = normalizeSearchText(g.title);
+            const match = candidates.find((m) =>
+              [m.title?.english, m.title?.romaji, m.title?.native, ...(m.synonyms || [])].some(
+                (t) => normalizeSearchText(t) === key,
+              ),
+            );
+            if (match) {
+              next[g.id] = {
+                url: match.coverImage?.large || null,
+                bannerImage: match.bannerImage || undefined,
+                id: match.id,
+                averageScore: match.averageScore ?? null,
+                genres: match.genres || undefined,
+                format: match.format || undefined,
+                seasonYear: match.seasonYear || undefined,
+                status: match.status || undefined,
+                episodes: match.episodes ?? null,
+                popularity: match.popularity || undefined,
+                siteUrl: match.siteUrl || undefined,
+              };
+            } else {
+              next[g.id] = { url: null, averageScore: null, unmatched: true };
+            }
+          }
+          try {
+            localStorage.setItem(COVER_CACHE_KEY, JSON.stringify(next));
+          } catch {
+            // ignore
+          }
+          return next;
+        });
+      })
+      .catch(() => {
+        // silent fallback to episode thumbnails
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [animeGroups, coverCache]);
+
+  const aniListFilterOptions = useMemo(() => {
+    const sortAlpha = (arr: string[]) =>
+      [...new Set(arr.filter(Boolean))].sort((a, b) => collator.compare(a, b));
+    return {
+      genres: sortAlpha(animeEntries.flatMap((e) => e.media.genres || [])),
+      formats: sortAlpha(animeEntries.map((e) => e.media.format || 'Não informado')),
+      publications: sortAlpha(animeEntries.map((e) => publicationLabel(e.media.status))),
+      tags: sortAlpha(animeEntries.flatMap((e) => (e.media.tags || []).map((t) => t.name))),
+      years: [
+        ...new Set(
+          animeEntries
+            .map((e) => String(e.media.seasonYear || e.media.startDate?.year || ''))
+            .filter(Boolean),
+        ),
+      ].sort((a, b) => b.localeCompare(a)),
+    };
+  }, [animeEntries]);
+
+  const crunchyYears = useMemo(
+    () =>
+      [...new Set(watchEvents.map((r) => (r.date || '').slice(0, 4)).filter(Boolean))].sort((a, b) =>
+        b.localeCompare(a),
+      ),
+    [watchEvents],
+  );
+
+  const filteredCrunchyGroups = useMemo(() => {
+    const scoreOf = (g: AnimeSeriesGroup) => Number(coverCache[g.id]?.averageScore) || 0;
+    return animeGroups
+      .filter((g) => {
+        const cached = coverCache[g.id];
+        const stateOk =
+          statusFilter === 'all' ||
+          (statusFilter === 'complete' && g.rows.every((r) => r.completed === true)) ||
+          (statusFilter === 'partial' && g.rows.some((r) => r.completed !== true)) ||
+          (statusFilter === 'unknown' && g.rows.some((r) => !r.metadata));
+        const yearOk = yearFilter === 'all' || g.years.has(yearFilter);
+        const genreOk = !genreFilter || (cached?.genres || []).includes(genreFilter);
+        const queryOk = matchesSearch(query, [g.title, ...(cached?.genres || [])]);
+        return stateOk && yearOk && genreOk && queryOk;
+      })
+      .sort((a, b) => {
+        if (sort === 'score') return scoreOf(b) - scoreOf(a) || collator.compare(a.title, b.title);
+        if (sort === 'recent') return b.latestDate.localeCompare(a.latestDate) || collator.compare(a.title, b.title);
+        if (sort === 'count') return b.rows.length - a.rows.length || collator.compare(a.title, b.title);
+        return collator.compare(a.title, b.title);
+      });
+  }, [animeGroups, coverCache, statusFilter, yearFilter, genreFilter, query, sort]);
+
+  const filteredAniListAnimes = useMemo(() => {
+    return animeEntries
+      .filter((e) => {
+        const m = e.media;
+        const title = resolveMediaTitle(m, aliases);
+        const haystack = [
+          title,
+          m.title?.english,
+          m.title?.romaji,
+          m.title?.native,
+          ...(m.synonyms || []),
+          m.description,
+          ...(m.genres || []),
+          ...(m.tags || []).map((t) => t.name),
+          ...(m.studios?.nodes || []).map((s) => s.name),
+          m.seasonYear || m.startDate?.year ? String(m.seasonYear || m.startDate?.year) : '',
+        ];
+        const statusOk = statusFilter === 'all' || e.status === statusFilter;
+        const genreOk = !genreFilter || (m.genres || []).includes(genreFilter);
+        const formatOk = !formatFilter || (m.format || 'Não informado') === formatFilter;
+        const pubOk = !publicationFilter || publicationLabel(m.status) === publicationFilter;
+        const tagOk = !tagFilter || (m.tags || []).some((t) => t.name === tagFilter);
+        const yearStr = String(m.seasonYear || m.startDate?.year || '');
+        const yearOk = yearFilter === 'all' || yearStr === yearFilter;
+        const ratingOk =
+          !ratingFilter ||
+          (ratingFilter === 'rated'
+            ? e.score > 0
+            : ratingFilter === 'unrated'
+              ? !(e.score > 0)
+              : e.score >= Number(ratingFilter));
+        return (
+          matchesSearch(query, haystack) &&
+          statusOk &&
+          genreOk &&
+          formatOk &&
+          pubOk &&
+          tagOk &&
+          yearOk &&
+          ratingOk
+        );
+      })
+      .sort((a, b) => {
+        if (sort === 'score') {
+          return (
+            (b.score || 0) - (a.score || 0) ||
+            collator.compare(resolveMediaTitle(a.media, aliases), resolveMediaTitle(b.media, aliases))
+          );
+        }
+        if (sort === 'public') return (b.media.averageScore || 0) - (a.media.averageScore || 0);
+        if (sort === 'popular') return (b.media.popularity || 0) - (a.media.popularity || 0);
+        if (sort === 'recent') return (b.updatedAt || 0) - (a.updatedAt || 0);
+        if (sort === 'count') return (b.progress || 0) - (a.progress || 0);
+        if (sort === 'year') {
+          return (
+            (b.media.seasonYear || b.media.startDate?.year || 0) -
+            (a.media.seasonYear || a.media.startDate?.year || 0)
+          );
+        }
+        return collator.compare(
+          resolveMediaTitle(a.media, aliases),
+          resolveMediaTitle(b.media, aliases),
+        );
+      });
+  }, [
+    animeEntries,
+    aliases,
+    query,
+    statusFilter,
+    genreFilter,
+    formatFilter,
+    publicationFilter,
+    tagFilter,
+    yearFilter,
+    ratingFilter,
+    sort,
+  ]);
+
+  const bannerOptions: BannerOption[] = useMemo(() => {
+    const fromAniList: BannerOption[] = animeEntries.slice(0, 25).map((e) => ({
+      id: `anilist-${e.anilist_id}`,
+      title: resolveMediaTitle(e.media, aliases),
+      image: e.media.bannerImage || resolveCoverUrl(e.media),
+      score: e.score || e.media.averageScore || 0,
+    }));
+    const fromCrunchy: BannerOption[] = animeGroups.slice(0, 25).map((g) => ({
+      id: g.id,
+      title: g.title,
+      image: coverCache[g.id]?.bannerImage || coverCache[g.id]?.url || g.rows[0]?.thumbnail || '',
+      score: Number(coverCache[g.id]?.averageScore) || 0,
+    }));
+    return [...fromAniList, ...fromCrunchy].sort((a, b) => b.score - a.score);
+  }, [animeEntries, animeGroups, coverCache, aliases]);
+
+  const totalWatchDone = useMemo(() => watchEvents.filter((r) => r.completed).length, [watchEvents]);
+
+  function resetFilters() {
+    setQuery('');
+    setYearFilter('all');
+    setStatusFilter('all');
+    setGenreFilter('');
+    setFormatFilter('');
+    setPublicationFilter('');
+    setTagFilter('');
+    setRatingFilter('');
+    setVisibleLimit(48);
+  }
+
+  return (
+    <div className="space-y-6">
+      {/* Sub-tabs + KPI summary strip */}
+      <div className="flex flex-wrap items-center justify-between gap-4 border-b border-white/[0.07] pb-4">
+        <div className="flex items-center gap-1 rounded-xl border border-white/[0.08] bg-[#111824] p-1">
+          <button
+            type="button"
+            onClick={() => {
+              setSourceTab('anilist');
+              setStatusFilter('all');
+              setVisibleLimit(48);
+            }}
+            className={`rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
+              sourceTab === 'anilist'
+                ? 'bg-[#43c9bf] text-[#081314]'
+                : 'text-[#9eb0c7] hover:text-white'
+            }`}
+          >
+            Coleção AniList ({animeEntries.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setSourceTab('crunchyroll');
+              setStatusFilter('all');
+              setVisibleLimit(48);
+            }}
+            className={`rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
+              sourceTab === 'crunchyroll'
+                ? 'bg-[#43c9bf] text-[#081314]'
+                : 'text-[#9eb0c7] hover:text-white'
+            }`}
+          >
+            Histórico Crunchyroll ({animeGroups.length})
+          </button>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-4 text-xs text-[#9eb0c7]">
+          <span className="tabular-nums">
+            <strong className="font-semibold text-white">{animeEntries.length}</strong> AniList
+          </span>
+          <span className="tabular-nums">
+            <strong className="font-semibold text-white">{animeGroups.length}</strong> séries Crunchyroll
+          </span>
+          <span className="tabular-nums">
+            <strong className="font-semibold text-white">
+              {totalWatchDone.toLocaleString('pt-BR')}
+            </strong>{' '}
+            reproduções concluídas
+          </span>
+          {animeLastSync && (
+            <span className="hidden tabular-nums text-[#7c8da5] xl:inline">
+              Sync {new Date(animeLastSync).toLocaleDateString('pt-BR')}
+            </span>
+          )}
+        </div>
+      </div>
+
+      {/* Standardized Filter Bar */}
+      <section className="space-y-3 rounded-2xl border border-white/[0.07] bg-[#111824] p-4 sm:p-5">
+        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-5">
+          <input
+            type="search"
+            aria-label="Buscar animes"
+            value={query}
+            onChange={(e) => {
+              setQuery(e.target.value);
+              setVisibleLimit(48);
+            }}
+            placeholder={
+              sourceTab === 'anilist'
+                ? 'Buscar título, estúdio, gênero, tag ou sinopse…'
+                : 'Buscar série Crunchyroll…'
+            }
+            className="rounded-lg border border-white/10 bg-[#090d14] px-3.5 py-2 text-xs text-white placeholder-[#687991] outline-none focus:border-[#43c9bf] sm:col-span-2"
+          />
+
+          {sourceTab === 'crunchyroll' ? (
+            <>
+              <select
+                aria-label="Filtrar por ano Crunchyroll"
+                value={yearFilter}
+                onChange={(e) => setYearFilter(e.target.value)}
+                className="rounded-lg border border-white/10 bg-[#090d14] px-3 py-2 text-xs text-white"
+              >
+                <option value="all">Todos os anos</option>
+                {crunchyYears.map((y) => (
+                  <option key={y} value={y}>
+                    {y}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                aria-label="Filtrar por estado dos registros"
+                value={statusFilter}
+                onChange={(e) => setStatusFilter(e.target.value)}
+                className="rounded-lg border border-white/10 bg-[#090d14] px-3 py-2 text-xs text-white"
+              >
+                <option value="all">Todos os registros</option>
+                <option value="complete">Episódios concluídos</option>
+                <option value="partial">Episódios pendentes</option>
+                <option value="unknown">Metadados ausentes</option>
+              </select>
+            </>
+          ) : (
+            <>
+              <select
+                aria-label="Filtrar por status do anime"
+                value={statusFilter}
+                onChange={(e) => setStatusFilter(e.target.value)}
+                className="rounded-lg border border-white/10 bg-[#090d14] px-3 py-2 text-xs text-white"
+              >
+                <option value="all">Todos os status</option>
+                {Object.entries(ANIME_STATUS_LABELS).map(([k, label]) => (
+                  <option key={k} value={k}>
+                    {label}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                aria-label="Filtrar por gênero"
+                value={genreFilter}
+                onChange={(e) => setGenreFilter(e.target.value)}
+                className="rounded-lg border border-white/10 bg-[#090d14] px-3 py-2 text-xs text-white"
+              >
+                <option value="">Todos os gêneros</option>
+                {aniListFilterOptions.genres.map((g) => (
+                  <option key={g} value={g}>
+                    {g}
+                  </option>
+                ))}
+              </select>
+            </>
+          )}
+
+          <select
+            aria-label="Ordenar animes"
+            value={sort}
+            onChange={(e) => setSort(e.target.value)}
+            className="rounded-lg border border-white/10 bg-[#090d14] px-3 py-2 text-xs text-white"
+          >
+            <option value="score">
+              {sourceTab === 'anilist' ? 'Minha maior nota' : 'Melhor nota AniList'}
+            </option>
+            {sourceTab === 'anilist' && <option value="public">Melhor nota AniList</option>}
+            {sourceTab === 'anilist' && <option value="popular">Mais populares</option>}
+            <option value="recent">Mais recentes</option>
+            <option value="count">
+              {sourceTab === 'crunchyroll' ? 'Mais reproduções' : 'Mais episódios'}
+            </option>
+            {sourceTab === 'anilist' && <option value="year">Ano mais recente</option>}
+            <option value="alpha">Nome A–Z</option>
+          </select>
+        </div>
+
+        {sourceTab === 'anilist' && (
+          <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-5">
+            <select
+              aria-label="Filtrar por formato"
+              value={formatFilter}
+              onChange={(e) => setFormatFilter(e.target.value)}
+              className="rounded-lg border border-white/10 bg-[#090d14] px-2.5 py-2 text-xs text-white"
+            >
+              <option value="">Todos os formatos</option>
+              {aniListFilterOptions.formats.map((v) => (
+                <option key={v} value={v}>
+                  {v}
+                </option>
+              ))}
+            </select>
+
+            <select
+              aria-label="Filtrar por situação da obra"
+              value={publicationFilter}
+              onChange={(e) => setPublicationFilter(e.target.value)}
+              className="rounded-lg border border-white/10 bg-[#090d14] px-2.5 py-2 text-xs text-white"
+            >
+              <option value="">Situação da obra</option>
+              {aniListFilterOptions.publications.map((v) => (
+                <option key={v} value={v}>
+                  {v}
+                </option>
+              ))}
+            </select>
+
+            <select
+              aria-label="Filtrar por ano"
+              value={yearFilter}
+              onChange={(e) => setYearFilter(e.target.value)}
+              className="rounded-lg border border-white/10 bg-[#090d14] px-2.5 py-2 text-xs text-white"
+            >
+              <option value="all">Todos os anos</option>
+              {aniListFilterOptions.years.map((v) => (
+                <option key={v} value={v}>
+                  {v}
+                </option>
+              ))}
+            </select>
+
+            <select
+              aria-label="Filtrar por tag"
+              value={tagFilter}
+              onChange={(e) => setTagFilter(e.target.value)}
+              className="rounded-lg border border-white/10 bg-[#090d14] px-2.5 py-2 text-xs text-white"
+            >
+              <option value="">Todas as tags</option>
+              {aniListFilterOptions.tags.map((v) => (
+                <option key={v} value={v}>
+                  {v}
+                </option>
+              ))}
+            </select>
+
+            <select
+              aria-label="Filtrar por nota"
+              value={ratingFilter}
+              onChange={(e) => setRatingFilter(e.target.value)}
+              className="rounded-lg border border-white/10 bg-[#090d14] px-2.5 py-2 text-xs text-white"
+            >
+              <option value="">Qualquer nota</option>
+              <option value="rated">Apenas avaliados</option>
+              <option value="unrated">Sem avaliação</option>
+              <option value="9">Nota ≥ 9</option>
+              <option value="8">Nota ≥ 8</option>
+              <option value="7">Nota ≥ 7</option>
+            </select>
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+          <div className="flex items-center gap-3">
+            <p role="status" className="tabular-nums text-xs text-[#9eb0c7]">
+              {sourceTab === 'crunchyroll'
+                ? `Mostrando ${Math.min(filteredCrunchyGroups.length, visibleLimit)} de ${filteredCrunchyGroups.length} séries`
+                : `Mostrando ${Math.min(filteredAniListAnimes.length, visibleLimit)} de ${filteredAniListAnimes.length} animes`}
+            </p>
+            <button
+              type="button"
+              onClick={resetFilters}
+              className="text-xs font-medium text-[#43c9bf] hover:underline"
+            >
+              Limpar filtros
+            </button>
+          </div>
+
+          <div
+            role="group"
+            aria-label="Modo de visualização"
+            className="flex items-center gap-1 rounded-lg border border-white/10 bg-[#0c121c] p-1"
+          >
+            {(
+              [
+                ['large', 'Grade ampla', LayoutGrid],
+                ['compact', 'Grade compacta', Rows3],
+                ['list', 'Lista', List],
+              ] as const
+            ).map(([mode, label, Icon]) => (
+              <button
+                key={mode}
+                type="button"
+                aria-label={label}
+                aria-pressed={layout === mode}
+                onClick={() => setLayout(mode)}
+                className={`rounded-md p-1.5 transition ${
+                  layout === mode
+                    ? 'bg-[#43c9bf] text-[#081314]'
+                    : 'text-[#8d9fb6] hover:text-white'
+                }`}
+              >
+                <Icon className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            ))}
+          </div>
+        </div>
+      </section>
+
+      {sourceTab === 'anilist' ? (
+        filteredAniListAnimes.length === 0 ? (
+          <div className="rounded-2xl border border-white/[0.07] bg-[#111824] p-12 text-center">
+            <h3 className="font-display text-lg font-semibold text-white">
+              {animeEntries.length ? 'Nenhum anime corresponde aos filtros' : 'Nenhum anime na coleção AniList'}
+            </h3>
+            <p className="mt-2 text-sm text-[#9eb0c7]">
+              {animeEntries.length
+                ? 'Limpe os filtros para visualizar todos os animes.'
+                : 'Use o botão Sincronizar ou vá em Importar para sincronizar sua lista de animes do AniList.'}
+            </p>
+          </div>
+        ) : (
+          <div
+            className={
+              layout === 'list'
+                ? 'grid grid-cols-1 gap-3'
+                : layout === 'compact'
+                  ? 'grid grid-cols-2 gap-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6'
+                  : 'grid grid-cols-1 gap-4 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4'
+            }
+          >
+            {filteredAniListAnimes.slice(0, visibleLimit).map((e) => {
+              const m = e.media;
+              const name = resolveMediaTitle(m, aliases);
+              const model = computeProgress(
+                e.progress,
+                publishedAnimeCount(m),
+                e.status === 'COMPLETED',
+              );
+              const studioLabel =
+                m.studios?.nodes?.find((s) => s.isAnimationStudio)?.name ||
+                m.studios?.nodes?.[0]?.name ||
+                '';
+
+              if (layout === 'list') {
+                return (
+                  <button
+                    key={e.anilist_id}
+                    type="button"
+                    onClick={() => onOpenAnimeAniList(e.anilist_id)}
+                    className="flex items-center gap-4 rounded-xl border border-white/[0.07] bg-[#111824] p-3.5 text-left transition hover:border-[#43c9bf]/50"
+                  >
+                    <div className="h-24 w-16 shrink-0 overflow-hidden rounded-lg border border-white/10">
+                      <MediaImage src={resolveCoverUrl(m)} alt={name} title={name} kind="anime" />
+                    </div>
+                    <div className="min-w-0 flex-1 space-y-1.5">
+                      <div className="flex items-baseline justify-between gap-2">
+                        <h3 className="truncate font-display text-sm font-semibold text-white">
+                          {name}
+                        </h3>
+                        <span className="tabular-nums text-xs font-semibold text-[#eab56b]">
+                          ★ {e.score > 0 ? e.score.toFixed(1) : '—'} · AniList {m.averageScore ?? '—'}
+                        </span>
+                      </div>
+                      <p className="truncate text-xs text-[#9eb0c7]">
+                        {studioLabel ? `${studioLabel} · ` : ''}
+                        {m.format || 'Anime'} · {m.seasonYear || m.startDate?.year || '—'} ·{' '}
+                        {publicationLabel(m.status)} · {(m.genres || []).slice(0, 3).join(' · ')}
+                      </p>
+                      <ProgressBar model={model} unit="episódios assistidos" />
+                    </div>
+                  </button>
+                );
+              }
+
+              return (
+                <button
+                  key={e.anilist_id}
+                  type="button"
+                  onClick={() => onOpenAnimeAniList(e.anilist_id)}
+                  className="group flex flex-col overflow-hidden rounded-xl border border-white/[0.07] bg-[#111824] text-left transition hover:border-[#43c9bf]/50"
+                >
+                  <div className="aspect-[2/3] w-full overflow-hidden bg-[#0c121c]">
+                    <MediaImage
+                      src={resolveCoverUrl(m)}
+                      alt={name}
+                      title={name}
+                      kind="anime"
+                      className="transition-transform duration-300 group-hover:scale-[1.03]"
+                    />
+                  </div>
+                  <div className="flex flex-1 flex-col justify-between gap-2.5 p-3.5">
+                    <div>
+                      <p className="text-[11px] font-medium text-[#43c9bf]">
+                        {ANIME_STATUS_LABELS[e.status || ''] || e.status}
+                      </p>
+                      <h3 className="mt-0.5 line-clamp-2 font-display text-sm font-semibold text-white">
+                        {name}
+                      </h3>
+                      {layout === 'large' && (
+                        <p className="mt-1 truncate text-[11px] text-[#8d9fb6]">
+                          {studioLabel || (m.genres || []).slice(0, 3).join(' · ') || m.format || 'Anime'}
+                        </p>
+                      )}
+                    </div>
+                    <div className="space-y-2">
+                      <ProgressBar
+                        model={model}
+                        unit="episódios"
+                        compact={layout === 'compact'}
+                      />
+                      <div className="tabular-nums flex items-center justify-between border-t border-white/[0.06] pt-2 text-xs">
+                        <span className="font-semibold text-[#eab56b]">
+                          ★ {e.score > 0 ? e.score.toFixed(1) : '—'}
+                        </span>
+                        <span className="text-[#9eb0c7]">{m.averageScore ?? '—'}/100</span>
+                      </div>
+                    </div>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        )
+      ) : filteredCrunchyGroups.length === 0 ? (
+        <div className="rounded-2xl border border-white/[0.07] bg-[#111824] p-12 text-center">
+          <h3 className="font-display text-lg font-semibold text-white">
+            {animeGroups.length
+              ? 'Nenhuma série corresponde aos filtros'
+              : 'Nenhum histórico Crunchyroll importado'}
+          </h3>
+          <p className="mt-2 text-sm text-[#9eb0c7]">
+            {animeGroups.length
+              ? 'Limpe os filtros para ver todas as séries.'
+              : 'Use a aba Importar para conectar sua conta Crunchyroll via Itamae ou enviar o JSON.'}
+          </p>
+        </div>
+      ) : (
+        <div
+          className={
+            layout === 'list'
+              ? 'grid grid-cols-1 gap-3'
+              : layout === 'compact'
+                ? 'grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5'
+                : 'grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3'
+          }
+        >
+          {filteredCrunchyGroups.slice(0, visibleLimit).map((g) => {
+            const latest = g.rows.reduce<WatchEvent | null>(
+              (best, cur) => (!best || (cur.date || '') > (best.date || '') ? cur : best),
+              null,
+            );
+            const coverUrl = coverCache[g.id]?.url || latest?.thumbnail || '';
+            const aniScore = coverCache[g.id]?.averageScore;
+            const model = computeAnimeWatchProgress(g.rows, animeMetadata[g.id]);
+            const isExpanded = expandedSeries === g.id;
+
+            return (
+              <article
+                key={g.id}
+                className="flex flex-col overflow-hidden rounded-xl border border-white/[0.07] bg-[#111824]"
+              >
+                <button
+                  type="button"
+                  onClick={() => onOpenAnimeSeries(g.id)}
+                  className="flex flex-1 gap-3.5 p-3.5 text-left transition hover:bg-white/[0.02]"
+                >
+                  <div className="aspect-[2/3] w-20 shrink-0 overflow-hidden rounded-lg border border-white/10 bg-[#0c121c]">
+                    <MediaImage src={coverUrl} alt={g.title} title={g.title} kind="anime" />
+                  </div>
+                  <div className="min-w-0 flex-1 space-y-2">
+                    <div>
+                      <p className="text-[10px] font-semibold tracking-wider text-[#43c9bf]">
+                        ANIME · CRUNCHYROLL
+                      </p>
+                      <h3 className="mt-0.5 line-clamp-2 font-display text-sm font-semibold text-white">
+                        {g.title}
+                      </h3>
+                    </div>
+
+                    <p className="tabular-nums text-[11px] text-[#9eb0c7]">
+                      {aniScore ? `★ ${(aniScore / 10).toFixed(1)} / 10 AniList · ` : ''}
+                      {g.rows.length} reproduções ({g.uniqueEpisodeCount} eps únicos)
+                    </p>
+
+                    <ProgressBar
+                      model={model}
+                      unit="episódios assistidos"
+                      compact={layout === 'compact'}
+                    />
+
+                    {latest && (
+                      <p className="tabular-nums truncate text-[11px] text-[#7c8da5]">
+                        Último:{' '}
+                        {latest.metadata
+                          ? `T${latest.season ?? '?'} · EP ${latest.episode ?? '?'}`
+                          : 'sem identificação'}{' '}
+                        · {formatIsoDate(latest.date)}
+                      </p>
+                    )}
+                  </div>
+                </button>
+
+                <div className="border-t border-white/[0.06] px-3.5 py-2">
+                  <button
+                    type="button"
+                    onClick={() => setExpandedSeries(isExpanded ? null : g.id)}
+                    className="flex w-full items-center justify-between text-xs font-medium text-[#43c9bf] hover:underline"
+                  >
+                    <span>{isExpanded ? 'Ocultar episódios' : `Ver episódios (${g.rows.length})`}</span>
+                    {isExpanded ? (
+                      <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
+                    ) : (
+                      <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+                    )}
+                  </button>
+                </div>
+
+                {isExpanded && (
+                  <div className="max-h-64 divide-y divide-white/[0.06] overflow-y-auto border-t border-white/[0.06] bg-[#0b1019] px-3.5 py-2">
+                    {g.rows
+                      .slice()
+                      .sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')))
+                      .map((r) => {
+                        const w = computeWatchStatus(r);
+                        return (
+                          <div key={r.id} className="flex items-center gap-3 py-2 text-xs">
+                            <div className="aspect-video w-20 shrink-0 overflow-hidden rounded border border-white/10 bg-[#121a28]">
+                              <MediaImage src={r.thumbnail} alt={r.title || g.title} kind="anime" />
+                            </div>
+                            <div className="min-w-0 flex-1">
+                              <p className="font-medium text-white">
+                                {r.metadata
+                                  ? `T${r.season ?? '?'} · EP ${r.episode ?? '?'}`
+                                  : 'Episódio não identificado'}
+                              </p>
+                              {r.title && (
+                                <p className="truncate text-[11px] text-[#9eb0c7]">{r.title}</p>
+                              )}
+                              <p className="tabular-nums text-[10px] text-[#7c8da5]">
+                                {formatIsoDate(r.date)} ·{' '}
+                                {w.complete ? 'Assistido' : w.label || 'Progresso indisponível'}
+                              </p>
+                            </div>
+                          </div>
+                        );
+                      })}
+                  </div>
+                )}
+              </article>
+            );
+          })}
+        </div>
+      )}
+
+      {((sourceTab === 'crunchyroll' && filteredCrunchyGroups.length > visibleLimit) ||
+        (sourceTab === 'anilist' && filteredAniListAnimes.length > visibleLimit)) && (
+        <div className="flex flex-wrap gap-3">
+          <button
+            type="button"
+            onClick={() => setVisibleLimit((n) => n + 48)}
+            className="flex-1 rounded-xl border border-white/10 bg-[#111824] py-3 text-xs font-semibold text-[#e2e8f0] transition hover:border-[#43c9bf]/50"
+          >
+            Mostrar mais 48 animes
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              setVisibleLimit(
+                sourceTab === 'crunchyroll'
+                  ? filteredCrunchyGroups.length
+                  : filteredAniListAnimes.length,
+              )
+            }
+            className="rounded-xl border border-[#43c9bf]/30 bg-[#43c9bf]/10 px-5 py-3 text-xs font-semibold text-[#43c9bf] transition hover:bg-[#43c9bf]/20"
+          >
+            Mostrar todos (
+            {sourceTab === 'crunchyroll'
+              ? filteredCrunchyGroups.length
+              : filteredAniListAnimes.length}
+            )
+          </button>
+        </div>
+      )}
+
+      {/* Footer category banner for Animes */}
+      <BannerHeader
+        scope="animes"
+        eyebrow="ANIME ATLAS"
+        title="Animes"
+        subtitle="Coleção AniList e histórico de reprodução Crunchyroll padronizados no mesmo sistema."
+        preference={bannerPref}
+        options={bannerOptions}
+        onSavePreference={onSaveBanner}
+        onUploadFile={onUploadBanner}
+      />
+    </div>
+  );
+}

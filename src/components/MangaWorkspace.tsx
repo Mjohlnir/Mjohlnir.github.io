@@ -1,0 +1,617 @@
+import { useEffect, useMemo, useState } from 'react';
+import { LayoutGrid, List, RefreshCw, Rows3 } from 'lucide-react';
+import { BannerHeader, type BannerOption } from '@/src/components/BannerHeader';
+import { MediaImage } from '@/src/components/MediaImage';
+import { ProgressBar } from '@/src/components/ProgressBar';
+import {
+  classifyMangaOrigin,
+  MANGA_STATUS_LABELS,
+  publicationLabel,
+  resolveCoverUrl,
+  resolveCreators,
+  resolveMediaTitle,
+} from '@/src/lib/mediaHelpers';
+import { collator, computeMangaProgress, matchesSearch } from '@/src/lib/progress';
+import type {
+  BannerPreference,
+  ChapterReference,
+  LayoutMode,
+  LibraryEntry,
+} from '@/src/types/atlas';
+
+interface MangaWorkspaceProps {
+  entries: LibraryEntry[];
+  aliases: Record<string, string>;
+  chapterRefs: Record<string, number>;
+  chapterSources: Record<string, ChapterReference>;
+  bannerPref: BannerPreference;
+  onSaveBanner: (pref: BannerPreference) => Promise<void>;
+  onUploadBanner: (file: File) => Promise<void>;
+  onRefreshChapterSources: () => Promise<void>;
+  onOpenManga: (id: number) => void;
+}
+
+export function MangaWorkspace({
+  entries,
+  aliases,
+  chapterRefs,
+  chapterSources,
+  bannerPref,
+  onSaveBanner,
+  onUploadBanner,
+  onRefreshChapterSources,
+  onOpenManga,
+}: MangaWorkspaceProps) {
+  const [layout, setLayout] = useState<LayoutMode>(() => {
+    try {
+      const saved = localStorage.getItem('manga-atlas-layout');
+      if (saved === 'compact' || saved === 'large' || saved === 'list') return saved;
+    } catch {
+      // ignore storage errors
+    }
+    return 'large';
+  });
+
+  const [query, setQuery] = useState('');
+  const [status, setStatus] = useState('');
+  const [genre, setGenre] = useState('');
+  const [format, setFormat] = useState('');
+  const [country, setCountry] = useState('');
+  const [publication, setPublication] = useState('');
+  const [tag, setTag] = useState('');
+  const [creator, setCreator] = useState('');
+  const [year, setYear] = useState('');
+  const [ratingFilter, setRatingFilter] = useState('');
+  const [sort, setSort] = useState('personal');
+  const [visibleLimit, setVisibleLimit] = useState(48);
+
+  const [refreshingChapters, setRefreshingChapters] = useState(false);
+  const [chapterStatusMsg, setChapterStatusMsg] = useState('');
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('manga-atlas-layout', layout);
+    } catch {
+      // ignore
+    }
+  }, [layout]);
+
+  const filterOptions = useMemo(() => {
+    const sortAlpha = (arr: string[]) =>
+      [...new Set(arr.filter(Boolean))].sort((a, b) => collator.compare(a, b));
+    return {
+      statuses: sortAlpha(entries.map((e) => MANGA_STATUS_LABELS[e.status || ''] || e.status || '')),
+      genres: sortAlpha(entries.flatMap((e) => e.media.genres || [])),
+      formats: sortAlpha(entries.map((e) => e.media.format || 'Não informado')),
+      countries: sortAlpha(entries.map((e) => classifyMangaOrigin(e.media))),
+      publications: sortAlpha(entries.map((e) => publicationLabel(e.media.status))),
+      tags: sortAlpha(entries.flatMap((e) => (e.media.tags || []).map((t) => t.name))),
+      creators: sortAlpha(entries.flatMap((e) => resolveCreators(e.media).names)),
+      years: [...new Set(entries.map((e) => String(e.media.startDate?.year || '')).filter(Boolean))].sort(
+        (a, b) => b.localeCompare(a),
+      ),
+    };
+  }, [entries]);
+
+  const filtered = useMemo(() => {
+    const out = entries.filter((e) => {
+      const m = e.media;
+      const name = resolveMediaTitle(m, aliases);
+      const creators = resolveCreators(m);
+      const allCreators = creators.names;
+      const haystack = [
+        name,
+        m.title?.english,
+        m.title?.romaji,
+        m.title?.native,
+        ...(m.synonyms || []),
+        m.description,
+        ...(m.genres || []),
+        ...(m.tags || []).map((t) => t.name),
+        ...allCreators,
+        m.startDate?.year ? String(m.startDate.year) : '',
+      ];
+      const statusLabel = MANGA_STATUS_LABELS[e.status || ''] || e.status || '';
+      const ratingOk =
+        !ratingFilter ||
+        (ratingFilter === 'rated'
+          ? e.score > 0
+          : ratingFilter === 'unrated'
+            ? !(e.score > 0)
+            : e.score >= Number(ratingFilter));
+
+      return (
+        matchesSearch(query, haystack) &&
+        (!status || statusLabel === status) &&
+        (!genre || (m.genres || []).includes(genre)) &&
+        (!format || (m.format || 'Não informado') === format) &&
+        (!country || classifyMangaOrigin(m) === country) &&
+        (!publication || publicationLabel(m.status) === publication) &&
+        (!tag || (m.tags || []).some((t) => t.name === tag)) &&
+        (!creator || allCreators.includes(creator)) &&
+        (!year || String(m.startDate?.year || '') === year) &&
+        ratingOk
+      );
+    });
+
+    out.sort((a, b) => {
+      if (sort === 'personal') {
+        return (
+          (b.score || 0) - (a.score || 0) ||
+          collator.compare(resolveMediaTitle(a.media, aliases), resolveMediaTitle(b.media, aliases))
+        );
+      }
+      if (sort === 'public') return (b.media.averageScore || 0) - (a.media.averageScore || 0);
+      if (sort === 'popular') return (b.media.popularity || 0) - (a.media.popularity || 0);
+      if (sort === 'year') return (b.media.startDate?.year || 0) - (a.media.startDate?.year || 0);
+      if (sort === 'progress') return (b.progress || 0) - (a.progress || 0);
+      if (sort === 'recent') return (b.updatedAt || 0) - (a.updatedAt || 0);
+      return collator.compare(
+        resolveMediaTitle(a.media, aliases),
+        resolveMediaTitle(b.media, aliases),
+      );
+    });
+    return out;
+  }, [
+    entries,
+    aliases,
+    query,
+    status,
+    genre,
+    format,
+    country,
+    publication,
+    tag,
+    creator,
+    year,
+    ratingFilter,
+    sort,
+  ]);
+
+  const bannerOptions: BannerOption[] = useMemo(
+    () =>
+      entries
+        .slice()
+        .sort((a, b) => (b.score || 0) - (a.score || 0))
+        .slice(0, 40)
+        .map((e) => ({
+          id: String(e.media.id),
+          title: resolveMediaTitle(e.media, aliases),
+          image: e.media.bannerImage || resolveCoverUrl(e.media),
+          score: e.score || 0,
+        })),
+    [entries, aliases],
+  );
+
+  const kpis = useMemo(
+    () => [
+      { label: 'Na biblioteca', value: entries.length },
+      { label: 'Lendo', value: entries.filter((x) => x.status === 'CURRENT').length },
+      { label: 'Concluídos', value: entries.filter((x) => x.status === 'COMPLETED').length },
+      { label: 'Planejados', value: entries.filter((x) => x.status === 'PLANNING').length },
+      { label: 'Avaliados', value: entries.filter((x) => x.score > 0).length },
+    ],
+    [entries],
+  );
+
+  function resetFilters() {
+    setQuery('');
+    setStatus('');
+    setGenre('');
+    setFormat('');
+    setCountry('');
+    setPublication('');
+    setTag('');
+    setCreator('');
+    setYear('');
+    setRatingFilter('');
+    setVisibleLimit(48);
+  }
+
+  return (
+    <div className="space-y-6">
+      {/* KPI strip */}
+      <div className="flex flex-wrap items-center justify-between gap-4 border-b border-white/[0.07] pb-4">
+        <div className="flex flex-wrap items-center gap-5 text-xs text-[#9eb0c7]">
+          {kpis.map((k) => (
+            <span key={k.label} className="tabular-nums">
+              <strong className="text-sm font-semibold text-white">{k.value}</strong>{' '}
+              {k.label.toLowerCase()}
+            </span>
+          ))}
+        </div>
+
+        <button
+          type="button"
+          disabled={refreshingChapters}
+          onClick={async () => {
+            setRefreshingChapters(true);
+            setChapterStatusMsg('Consultando referências…');
+            try {
+              await onRefreshChapterSources();
+              setChapterStatusMsg('Referências atualizadas.');
+            } catch (err) {
+              setChapterStatusMsg(err instanceof Error ? err.message : 'Erro ao atualizar.');
+            } finally {
+              setRefreshingChapters(false);
+            }
+          }}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#111824] px-3 py-1.5 text-xs font-medium text-[#d7e0ec] transition hover:border-[#eab56b]/50 disabled:opacity-50"
+        >
+          <RefreshCw
+            className={`h-3.5 w-3.5 ${refreshingChapters ? 'animate-spin' : ''}`}
+            aria-hidden="true"
+          />
+          Atualizar capítulos publicados
+        </button>
+      </div>
+
+      {/* Standardized Filter Bar */}
+      <section className="space-y-3 rounded-2xl border border-white/[0.07] bg-[#111824] p-4 sm:p-5">
+        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-5">
+          <input
+            type="search"
+            aria-label="Buscar mangás"
+            value={query}
+            onChange={(e) => {
+              setQuery(e.target.value);
+              setVisibleLimit(48);
+            }}
+            placeholder="Buscar título, sinônimo, autor, gênero ou tag…"
+            className="rounded-lg border border-white/10 bg-[#090d14] px-3.5 py-2 text-xs text-white placeholder-[#687991] outline-none focus:border-[#eab56b] sm:col-span-2"
+          />
+
+          <select
+            aria-label="Filtrar por status de leitura"
+            value={status}
+            onChange={(e) => setStatus(e.target.value)}
+            className="rounded-lg border border-white/10 bg-[#090d14] px-3 py-2 text-xs text-white"
+          >
+            <option value="">Todos os status</option>
+            {filterOptions.statuses.map((v) => (
+              <option key={v} value={v}>
+                {v}
+              </option>
+            ))}
+          </select>
+
+          <select
+            aria-label="Filtrar por gênero"
+            value={genre}
+            onChange={(e) => setGenre(e.target.value)}
+            className="rounded-lg border border-white/10 bg-[#090d14] px-3 py-2 text-xs text-white"
+          >
+            <option value="">Todos os gêneros</option>
+            {filterOptions.genres.map((v) => (
+              <option key={v} value={v}>
+                {v}
+              </option>
+            ))}
+          </select>
+
+          <select
+            aria-label="Ordenar mangás"
+            value={sort}
+            onChange={(e) => setSort(e.target.value)}
+            className="rounded-lg border border-white/10 bg-[#090d14] px-3 py-2 text-xs text-white"
+          >
+            <option value="personal">Minha maior nota</option>
+            <option value="public">Melhor nota AniList</option>
+            <option value="recent">Atualizados recentemente</option>
+            <option value="popular">Mais populares</option>
+            <option value="progress">Mais capítulos lidos</option>
+            <option value="year">Ano mais recente</option>
+            <option value="title">Nome A–Z</option>
+          </select>
+        </div>
+
+        <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-7">
+          <select
+            aria-label="Filtrar por origem"
+            value={country}
+            onChange={(e) => setCountry(e.target.value)}
+            className="rounded-lg border border-white/10 bg-[#090d14] px-2.5 py-2 text-xs text-white"
+          >
+            <option value="">Todas as origens</option>
+            {filterOptions.countries.map((v) => (
+              <option key={v} value={v}>
+                {v}
+              </option>
+            ))}
+          </select>
+
+          <select
+            aria-label="Filtrar por formato"
+            value={format}
+            onChange={(e) => setFormat(e.target.value)}
+            className="rounded-lg border border-white/10 bg-[#090d14] px-2.5 py-2 text-xs text-white"
+          >
+            <option value="">Todos os formatos</option>
+            {filterOptions.formats.map((v) => (
+              <option key={v} value={v}>
+                {v}
+              </option>
+            ))}
+          </select>
+
+          <select
+            aria-label="Filtrar por situação da obra"
+            value={publication}
+            onChange={(e) => setPublication(e.target.value)}
+            className="rounded-lg border border-white/10 bg-[#090d14] px-2.5 py-2 text-xs text-white"
+          >
+            <option value="">Situação da obra</option>
+            {filterOptions.publications.map((v) => (
+              <option key={v} value={v}>
+                {v}
+              </option>
+            ))}
+          </select>
+
+          <select
+            aria-label="Filtrar por autor"
+            value={creator}
+            onChange={(e) => setCreator(e.target.value)}
+            className="rounded-lg border border-white/10 bg-[#090d14] px-2.5 py-2 text-xs text-white"
+          >
+            <option value="">Todos os autores</option>
+            {filterOptions.creators.map((v) => (
+              <option key={v} value={v}>
+                {v}
+              </option>
+            ))}
+          </select>
+
+          <select
+            aria-label="Filtrar por ano"
+            value={year}
+            onChange={(e) => setYear(e.target.value)}
+            className="rounded-lg border border-white/10 bg-[#090d14] px-2.5 py-2 text-xs text-white"
+          >
+            <option value="">Todos os anos</option>
+            {filterOptions.years.map((v) => (
+              <option key={v} value={v}>
+                {v}
+              </option>
+            ))}
+          </select>
+
+          <select
+            aria-label="Filtrar por tag"
+            value={tag}
+            onChange={(e) => setTag(e.target.value)}
+            className="rounded-lg border border-white/10 bg-[#090d14] px-2.5 py-2 text-xs text-white"
+          >
+            <option value="">Todas as tags</option>
+            {filterOptions.tags.map((v) => (
+              <option key={v} value={v}>
+                {v}
+              </option>
+            ))}
+          </select>
+
+          <select
+            aria-label="Filtrar por nota"
+            value={ratingFilter}
+            onChange={(e) => setRatingFilter(e.target.value)}
+            className="rounded-lg border border-white/10 bg-[#090d14] px-2.5 py-2 text-xs text-white"
+          >
+            <option value="">Qualquer nota</option>
+            <option value="rated">Apenas avaliados</option>
+            <option value="unrated">Sem avaliação</option>
+            <option value="9">Nota ≥ 9</option>
+            <option value="8">Nota ≥ 8</option>
+            <option value="7">Nota ≥ 7</option>
+          </select>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+          <div className="flex flex-wrap items-center gap-3">
+            <p role="status" className="tabular-nums text-xs text-[#9eb0c7]">
+              {filtered.length
+                ? `Mostrando ${Math.min(filtered.length, visibleLimit)} de ${filtered.length} obras`
+                : 'Nenhuma obra encontrada'}
+            </p>
+
+            <button
+              type="button"
+              onClick={resetFilters}
+              className="text-xs font-medium text-[#eab56b] hover:underline"
+            >
+              Limpar filtros
+            </button>
+          </div>
+
+          <div
+            role="group"
+            aria-label="Modo de visualização"
+            className="flex items-center gap-1 rounded-lg border border-white/10 bg-[#0c121c] p-1"
+          >
+            {(
+              [
+                ['large', 'Grade ampla', LayoutGrid],
+                ['compact', 'Grade compacta', Rows3],
+                ['list', 'Lista', List],
+              ] as const
+            ).map(([mode, label, Icon]) => (
+              <button
+                key={mode}
+                type="button"
+                aria-label={label}
+                aria-pressed={layout === mode}
+                onClick={() => setLayout(mode)}
+                className={`rounded-md p-1.5 transition ${
+                  layout === mode
+                    ? 'bg-[#eab56b] text-[#140e06]'
+                    : 'text-[#8d9fb6] hover:text-white'
+                }`}
+              >
+                <Icon className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {chapterStatusMsg && (
+          <p role="status" className="text-xs text-[#eab56b]">
+            {chapterStatusMsg}
+          </p>
+        )}
+      </section>
+
+      {/* Grid / List */}
+      {filtered.length === 0 ? (
+        <div className="rounded-2xl border border-white/[0.07] bg-[#111824] p-12 text-center">
+          <h3 className="font-display text-lg font-semibold text-white">
+            {entries.length ? 'Nenhuma obra corresponde aos filtros' : 'Biblioteca de mangás vazia'}
+          </h3>
+          <p className="mt-2 text-sm text-[#9eb0c7]">
+            {entries.length
+              ? 'Tente limpar os filtros para visualizar sua coleção completa.'
+              : 'Use o botão Sincronizar no cabeçalho para importar seus mangás do AniList.'}
+          </p>
+          {entries.length > 0 && (
+            <button
+              type="button"
+              onClick={resetFilters}
+              className="mt-4 rounded-lg bg-[#eab56b] px-4 py-2 text-xs font-bold text-[#140e06]"
+            >
+              Limpar filtros
+            </button>
+          )}
+        </div>
+      ) : (
+        <div
+          className={
+            layout === 'list'
+              ? 'grid grid-cols-1 gap-3'
+              : layout === 'compact'
+                ? 'grid grid-cols-2 gap-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6'
+                : 'grid grid-cols-1 gap-4 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4'
+          }
+        >
+          {filtered.slice(0, visibleLimit).map((e) => {
+            const m = e.media;
+            const name = resolveMediaTitle(m, aliases);
+            const creators = resolveCreators(m);
+            const model = computeMangaProgress(
+              e,
+              chapterRefs[String(m.id)],
+              chapterSources[String(m.id)],
+            );
+            const primaryScore = e.score > 0 ? e.score.toFixed(1) : '—';
+
+            if (layout === 'list') {
+              return (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => onOpenManga(m.id)}
+                  className="flex items-center gap-4 rounded-xl border border-white/[0.07] bg-[#111824] p-3.5 text-left transition hover:border-[#eab56b]/45"
+                >
+                  <div className="h-24 w-16 shrink-0 overflow-hidden rounded-lg border border-white/10">
+                    <MediaImage src={resolveCoverUrl(m)} alt={name} title={name} />
+                  </div>
+                  <div className="min-w-0 flex-1 space-y-1.5">
+                    <div className="flex flex-wrap items-baseline justify-between gap-2">
+                      <h3 className="truncate font-display text-sm font-semibold text-white">
+                        {name}
+                      </h3>
+                      <span className="tabular-nums text-xs font-semibold text-[#eab56b]">
+                        ★ {primaryScore} · AniList {m.averageScore ?? '—'}
+                      </span>
+                    </div>
+                    <p className="truncate text-xs text-[#9eb0c7]">
+                      {creators.summary} · {classifyMangaOrigin(m)} ·{' '}
+                      {m.startDate?.year || 'Ano indisponível'} · {publicationLabel(m.status)}
+                    </p>
+                    <ProgressBar model={model} unit="capítulos lidos" />
+                  </div>
+                </button>
+              );
+            }
+
+            return (
+              <button
+                key={m.id}
+                type="button"
+                onClick={() => onOpenManga(m.id)}
+                className="group flex flex-col overflow-hidden rounded-xl border border-white/[0.07] bg-[#111824] text-left transition hover:border-[#eab56b]/50"
+              >
+                <div className="aspect-[2/3] w-full overflow-hidden bg-[#0c121c]">
+                  <MediaImage
+                    src={resolveCoverUrl(m)}
+                    alt={`Capa de ${name}`}
+                    title={name}
+                    className="transition-transform duration-300 group-hover:scale-[1.03]"
+                  />
+                </div>
+                <div className="flex flex-1 flex-col justify-between gap-2.5 p-3.5">
+                  <div className="space-y-1">
+                    <p className="text-[11px] font-medium text-[#eab56b]">
+                      {MANGA_STATUS_LABELS[e.status || ''] || e.status}
+                    </p>
+                    <h3 className="line-clamp-2 font-display text-sm font-semibold leading-snug text-white">
+                      {name}
+                    </h3>
+                    {layout === 'large' && (
+                      <p className="truncate text-[11px] text-[#8d9fb6]">
+                        {creators.hasStaff ? creators.summary : (m.genres || []).slice(0, 3).join(' · ') || classifyMangaOrigin(m)}
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="space-y-2">
+                    <ProgressBar
+                      model={model}
+                      unit="capítulos"
+                      compact={layout === 'compact'}
+                    />
+                    <div className="tabular-nums flex items-center justify-between border-t border-white/[0.06] pt-2 text-xs">
+                      <span className="font-semibold text-[#eab56b]">
+                        ★ {primaryScore}{' '}
+                        <span className="font-normal text-[#7c8da5]">nota</span>
+                      </span>
+                      <span className="text-[#9eb0c7]">{m.averageScore ?? '—'}/100</span>
+                    </div>
+                  </div>
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {filtered.length > visibleLimit && (
+        <div className="flex flex-wrap gap-3">
+          <button
+            type="button"
+            onClick={() => setVisibleLimit((n) => n + 48)}
+            className="flex-1 rounded-xl border border-white/10 bg-[#111824] py-3 text-xs font-semibold text-[#e2e8f0] transition hover:border-[#eab56b]/50"
+          >
+            Mostrar mais {Math.min(48, filtered.length - visibleLimit)} obras
+          </button>
+          <button
+            type="button"
+            onClick={() => setVisibleLimit(filtered.length)}
+            className="rounded-xl border border-[#eab56b]/30 bg-[#eab56b]/10 px-5 py-3 text-xs font-semibold text-[#eab56b] transition hover:bg-[#eab56b]/20"
+          >
+            Mostrar todos ({filtered.length})
+          </button>
+        </div>
+      )}
+
+      {/* Footer category banner for Mangas (per DECISOES_INTERFACE.md) */}
+      <BannerHeader
+        scope="mangas"
+        eyebrow="COLEÇÃO EDITORIAL"
+        title="Mangás"
+        subtitle="Personalize a imagem de capa da sua estante de mangás."
+        preference={bannerPref}
+        options={bannerOptions}
+        onSavePreference={onSaveBanner}
+        onUploadFile={onUploadBanner}
+      />
+    </div>
+  );
+}

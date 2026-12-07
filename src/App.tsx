@@ -1,0 +1,999 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { User } from '@supabase/supabase-js';
+import { X } from 'lucide-react';
+import { AnimeWorkspace } from '@/src/components/AnimeWorkspace';
+import { AuthGate } from '@/src/components/AuthGate';
+import { DataAuditView } from '@/src/components/DataAuditView';
+import { DiscoverView } from '@/src/components/DiscoverView';
+import { ImportView } from '@/src/components/ImportView';
+import { MangaWorkspace } from '@/src/components/MangaWorkspace';
+import { MediaDossier } from '@/src/components/MediaDossier';
+import { MediaModal, type ModalTarget } from '@/src/components/MediaModal';
+import { ProfileView } from '@/src/components/ProfileView';
+import { RatingsRankingView } from '@/src/components/RatingsRankingView';
+import { DesktopContextBar, SidebarNav } from '@/src/components/SidebarNav';
+import { StatsActivityView } from '@/src/components/StatsActivityView';
+import { TrackingHubView } from '@/src/components/TrackingHubView';
+import { runAccountDataAudit } from '@/src/lib/analytics';
+import { batchRefreshAnimeAirings, fetchAniListActivity } from '@/src/lib/anilist';
+import {
+  exportFullAccountBackup,
+  fetchChapterReferencesFromEdge,
+  getPreference,
+  importAniListFileToCloud,
+  importCrunchyrollFileToCloud,
+  importCrunchyrollRowsToCloud,
+  loadAllAnimeSeriesMetadata,
+  loadCriticalRatings,
+  loadLibraryEntries,
+  loadSavedAniListUsername,
+  loadWatchEvents,
+  readBanner,
+  refreshMissingMangaStaffInCloud,
+  removeSingleLibraryEntry,
+  restoreAccountBackup,
+  saveAnimeSeriesMetadata,
+  saveAniListUsername,
+  saveBanner,
+  saveBatchCriticalRatings,
+  saveCriticalRating,
+  setPreference,
+  syncAniListToCloud,
+  uploadBannerFile,
+} from '@/src/lib/cloud';
+import { groupWatchEventsBySeries, normalizeCriticalDimensions } from '@/src/lib/mediaHelpers';
+import { computeMangaProgress, publishedAnimeCount } from '@/src/lib/progress';
+import { getSupabase } from '@/src/lib/supabase';
+import type {
+  ActivityItem,
+  AniListMedia,
+  AnimeSeriesGroup,
+  AnimeSeriesMetadata,
+  BannerPreference,
+  BannerScope,
+  ChapterReference,
+  LibraryEntry,
+  MainSection,
+  MediaType,
+  ToastMessage,
+  WatchEvent,
+} from '@/src/types/atlas';
+
+const CHAPTER_CACHE_KEY = 'atlas-chapter-lookup-v1';
+const SIDEBAR_COLLAPSED_KEY = 'atlas-sidebar-collapsed-v1';
+
+const SECTION_META: Record<MainSection, { title: string; subtitle: string }> = {
+  perfil: {
+    title: 'Meu Perfil',
+    subtitle: 'Painel consolidado de leitura, atividade temporal e estatísticas',
+  },
+  acompanhamento: {
+    title: 'Central de Acompanhamento',
+    subtitle: 'Obras em andamento, capítulos pendentes e controle de fontes',
+  },
+  mangas: {
+    title: 'Mangás',
+    subtitle: 'Coleção completa com busca ampla, autoria e modos de visualização',
+  },
+  animes: {
+    title: 'Animes',
+    subtitle: 'Coleção AniList e histórico Crunchyroll integrados',
+  },
+  ranking: {
+    title: 'Avaliações e Ranking',
+    subtitle: 'Notas críticas em 9 dimensões e comparações com o AniList',
+  },
+  estatisticas: {
+    title: 'Atividades e Estatísticas',
+    subtitle: 'Mapa de atividade real, sequências e distribuição histórica',
+  },
+  descobrir: {
+    title: 'Descobrir Obras',
+    subtitle: 'Recomendações personalizadas com afinidade explicada',
+  },
+  importar: {
+    title: 'Importar e Backup',
+    subtitle: 'Sincronização AniList, Itamae direto e restauração validada',
+  },
+  auditoria: {
+    title: 'Auditoria de Dados',
+    subtitle: 'Diagnóstico de consistência de progresso, autoria e metadados',
+  },
+};
+
+function readChapterCache(): Record<string, ChapterReference> {
+  try {
+    const raw = JSON.parse(localStorage.getItem(CHAPTER_CACHE_KEY) || '{}');
+    return raw && typeof raw === 'object' ? raw : {};
+  } catch {
+    return {};
+  }
+}
+
+function downloadJsonFile(filename: string, payload: unknown) {
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
+
+export default function App() {
+  const [authReady, setAuthReady] = useState(false);
+  const [authError, setAuthError] = useState('');
+  const [user, setUser] = useState<User | null>(null);
+  const [loadingAccount, setLoadingAccount] = useState(false);
+
+  const [section, setSection] = useState<MainSection>('perfil');
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [syncing, setSyncing] = useState(false);
+  const [toasts, setToasts] = useState<ToastMessage[]>([]);
+
+  // Profile quick-edit modal
+  const [profileEditOpen, setProfileEditOpen] = useState(false);
+  const [profileNameDraft, setProfileNameDraft] = useState('');
+  const [savingProfileEdit, setSavingProfileEdit] = useState(false);
+
+  // Persistent account state
+  const [username, setUsername] = useState('');
+  const [mangaEntries, setMangaEntries] = useState<LibraryEntry[]>([]);
+  const [animeEntries, setAnimeEntries] = useState<LibraryEntry[]>([]);
+  const [animeLastSync, setAnimeLastSync] = useState<string | null>(null);
+  const [watchEvents, setWatchEvents] = useState<WatchEvent[]>([]);
+  const [aliases, setAliases] = useState<Record<string, string>>({});
+  const [chapterRefs, setChapterRefs] = useState<Record<string, number>>({});
+  const [chapterSources, setChapterSources] = useState<Record<string, ChapterReference>>(readChapterCache);
+  const [mangaRatings, setMangaRatings] = useState<Record<string, Record<string, number>>>({});
+  const [animeRatings, setAnimeRatings] = useState<Record<string, Record<string, number>>>({});
+  const [animeMetadata, setAnimeMetadata] = useState<Record<string, AnimeSeriesMetadata>>({});
+  const [banners, setBanners] = useState<Record<BannerScope, BannerPreference>>({
+    profile: { mode: 'automatic' },
+    mangas: { mode: 'automatic' },
+    animes: { mode: 'automatic' },
+  });
+
+  // Feed & Active views
+  const [activities, setActivities] = useState<ActivityItem[]>([]);
+  const [activityError, setActivityError] = useState('');
+  const [activityLoading, setActivityLoading] = useState(false);
+  const [modalTarget, setModalTarget] = useState<ModalTarget | null>(null);
+  const [dossierTarget, setDossierTarget] = useState<ModalTarget | null>(null);
+
+  const toastCounter = useRef(0);
+  const loadedUserId = useRef('');
+
+  const pushToast = useCallback((text: string, tone: ToastMessage['tone'] = 'info') => {
+    const id = ++toastCounter.current;
+    setToasts((prev) => [...prev.slice(-2), { id, text, tone }]);
+    setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 5500);
+  }, []);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(SIDEBAR_COLLAPSED_KEY, sidebarCollapsed ? '1' : '0');
+    } catch {
+      // ignore
+    }
+  }, [sidebarCollapsed]);
+
+  const animeGroups = useMemo(() => groupWatchEventsBySeries(watchEvents), [watchEvents]);
+
+  const ongoingPendingCount = useMemo(() => {
+    let count = 0;
+    for (const e of mangaEntries) {
+      if (e.status !== 'CURRENT' && e.status !== 'REPEATING') continue;
+      const p = computeMangaProgress(e, chapterRefs[String(e.media.id)], chapterSources[String(e.media.id)]);
+      if ((p.pendingOriginal ?? 0) > 0 || (p.pendingTranslated ?? 0) > 0) count++;
+    }
+    return count;
+  }, [mangaEntries, chapterRefs, chapterSources]);
+
+  const auditIssues = useMemo(
+    () =>
+      runAccountDataAudit({
+        mangaEntries,
+        animeEntries,
+        animeGroups,
+        animeMetadata,
+        aliases,
+        chapterRefs,
+        chapterSources,
+        mangaRatings,
+        animeRatings,
+      }),
+    [
+      mangaEntries,
+      animeEntries,
+      animeGroups,
+      animeMetadata,
+      aliases,
+      chapterRefs,
+      chapterSources,
+      mangaRatings,
+      animeRatings,
+    ],
+  );
+
+  const loadAccountData = useCallback(
+    async (uid: string) => {
+      setLoadingAccount(true);
+      try {
+        const [
+          savedName,
+          lib,
+          watch,
+          savedAliases,
+          savedChapterRefs,
+          ratings,
+          animeMeta,
+          profileBanner,
+          mangasBanner,
+          animesBanner,
+        ] = await Promise.all([
+          loadSavedAniListUsername(uid),
+          loadLibraryEntries(uid),
+          loadWatchEvents(uid),
+          getPreference<Record<string, string>>(uid, 'aliases', {}),
+          getPreference<Record<string, number>>(uid, 'chapter_refs', {}),
+          loadCriticalRatings(uid),
+          loadAllAnimeSeriesMetadata(uid),
+          readBanner(uid, 'profile'),
+          readBanner(uid, 'mangas'),
+          readBanner(uid, 'animes'),
+        ]);
+
+        setUsername(savedName);
+        setMangaEntries(lib.mangas);
+        setAnimeEntries(lib.animes);
+        setAnimeLastSync(lib.animeLastSync);
+        setWatchEvents(watch);
+        setAliases(savedAliases || {});
+        setChapterRefs(savedChapterRefs || {});
+        setMangaRatings(ratings.manga);
+        setAnimeRatings(ratings.anime);
+        setAnimeMetadata(animeMeta);
+        setBanners({
+          profile: profileBanner,
+          mangas: mangasBanner,
+          animes: animesBanner,
+        });
+
+        if (!lib.mangas.length && !lib.animes.length && !watch.length) {
+          setSection('importar');
+        }
+
+        // Background refresh of chapter references & confirmed anime airings
+        void fetchChapterReferencesFromEdge()
+          .then((res) => {
+            setChapterSources((prev) => {
+              const merged = { ...prev, ...res.references };
+              try {
+                localStorage.setItem(CHAPTER_CACHE_KEY, JSON.stringify(merged));
+              } catch {
+                // ignore
+              }
+              return merged;
+            });
+          })
+          .catch(() => {
+            // Edge Function may not be enabled yet; keep cached values silently
+          });
+
+        const linkedIds = Object.values(animeMeta)
+          .filter((v) => v?.confirmed && Number.isSafeInteger(v.anilistId))
+          .map((v) => v.anilistId!);
+        if (linkedIds.length) {
+          void batchRefreshAnimeAirings([...new Set(linkedIds)])
+            .then((mediaMap) => {
+              setAnimeMetadata((prev) => {
+                const next = { ...prev };
+                for (const [seriesId, meta] of Object.entries(prev)) {
+                  if (!meta.confirmed || !meta.anilistId) continue;
+                  const published = publishedAnimeCount(mediaMap.get(meta.anilistId));
+                  if (published !== null && published !== meta.episodes) {
+                    next[seriesId] = { ...meta, episodes: published };
+                  }
+                }
+                return next;
+              });
+            })
+            .catch(() => {});
+        }
+      } catch (err) {
+        pushToast(
+          `Falha ao carregar a conta: ${err instanceof Error ? err.message : 'erro inesperado'}`,
+          'error',
+        );
+      } finally {
+        setLoadingAccount(false);
+      }
+    },
+    [pushToast],
+  );
+
+  // Auth lifecycle
+  useEffect(() => {
+    const db = getSupabase();
+    const params = new URLSearchParams(window.location.search);
+    const errParam = params.get('error_description') || params.get('error');
+    if (errParam) {
+      setAuthError(errParam);
+      window.history.replaceState({}, '', window.location.pathname);
+    }
+
+    db.auth
+      .getSession()
+      .then(({ data, error }) => {
+        if (error) {
+          setAuthError(error.message);
+        } else {
+          setUser(data.session?.user ?? null);
+          if (data.session?.user && loadedUserId.current !== data.session.user.id) {
+            loadedUserId.current = data.session.user.id;
+            void loadAccountData(data.session.user.id);
+          }
+        }
+      })
+      .finally(() => setAuthReady(true));
+
+    const { data: subscription } = db.auth.onAuthStateChange((event, session) => {
+      const nextUser = session?.user ?? null;
+      setUser(nextUser);
+      if (event === 'SIGNED_OUT' || !nextUser) {
+        loadedUserId.current = '';
+        setMangaEntries([]);
+        setAnimeEntries([]);
+        setWatchEvents([]);
+        return;
+      }
+      if (loadedUserId.current !== nextUser.id) {
+        loadedUserId.current = nextUser.id;
+        void loadAccountData(nextUser.id);
+      }
+    });
+
+    return () => {
+      subscription.subscription.unsubscribe();
+    };
+  }, [loadAccountData]);
+
+  // Load AniList reading & anime activity feed when username is present
+  const refreshActivity = useCallback(async () => {
+    if (!username) {
+      setActivityError('Configure seu usuário AniList em Importar ou Editar perfil para visualizar o feed.');
+      return;
+    }
+    setActivityLoading(true);
+    setActivityError('');
+    try {
+      const res = await fetchAniListActivity(username);
+      setActivities(res.activities);
+    } catch (err) {
+      setActivityError(err instanceof Error ? err.message : 'Feed indisponível.');
+    } finally {
+      setActivityLoading(false);
+    }
+  }, [username]);
+
+  useEffect(() => {
+    if (user && username && !activities.length && !activityLoading && !activityError) {
+      void refreshActivity();
+    }
+  }, [user, username, activities.length, activityLoading, activityError, refreshActivity]);
+
+  async function handleSyncAniList(targetUsername?: string, mediaType: MediaType = 'MANGA') {
+    if (!user) return;
+    const nameToUse = (targetUsername ?? username).trim();
+    if (!nameToUse) {
+      setSection('importar');
+      pushToast('Configure seu usuário AniList uma única vez em Importar.', 'info');
+      return;
+    }
+    setSyncing(true);
+    try {
+      const { synced, removed } = await syncAniListToCloud(user.id, nameToUse, mediaType, (msg) =>
+        pushToast(msg, 'info'),
+      );
+      setUsername(nameToUse);
+      const lib = await loadLibraryEntries(user.id);
+      setMangaEntries(lib.mangas);
+      setAnimeEntries(lib.animes);
+      setAnimeLastSync(lib.animeLastSync);
+      const label = mediaType === 'MANGA' ? 'mangás' : 'animes';
+      const removedNote =
+        removed > 0 ? ` (${removed} removido${removed > 1 ? 's' : ''} da lista)` : '';
+      pushToast(`${synced} ${label} sincronizados com sucesso${removedNote}.`, 'success');
+    } catch (err) {
+      pushToast(
+        err instanceof Error ? err.message : 'Não foi possível sincronizar o AniList.',
+        'error',
+      );
+    } finally {
+      setSyncing(false);
+    }
+  }
+
+  async function handleRefreshChapters() {
+    let checked = 0;
+    let pending = 0;
+    for (let i = 0; i < 4; i++) {
+      const res = await fetchChapterReferencesFromEdge();
+      setChapterSources((prev) => {
+        const merged = { ...prev, ...res.references };
+        try {
+          localStorage.setItem(CHAPTER_CACHE_KEY, JSON.stringify(merged));
+        } catch {
+          // ignore
+        }
+        return merged;
+      });
+      checked += res.checked;
+      pending = res.pending;
+      if (!pending || !res.checked) break;
+    }
+    pushToast(
+      checked > 0
+        ? `${checked} referências de capítulos verificadas.`
+        : 'Referências de capítulos atualizadas.',
+      'success',
+    );
+  }
+
+  async function handleRefreshMissingStaff() {
+    if (!user) return;
+    const updated = await refreshMissingMangaStaffInCloud(user.id, mangaEntries, (msg) =>
+      pushToast(msg, 'info'),
+    );
+    if (updated > 0) {
+      const lib = await loadLibraryEntries(user.id);
+      setMangaEntries(lib.mangas);
+      pushToast(`Autoria e metadados atualizados em ${updated} mangás.`, 'success');
+    } else {
+      pushToast('Todos os mangás sincronizados já possuem autoria registrada.', 'info');
+    }
+  }
+
+  async function handleSaveChapterRef(id: number, count: number | null) {
+    if (!user) return;
+    const next = { ...chapterRefs };
+    if (count) next[String(id)] = count;
+    else delete next[String(id)];
+    await setPreference(user.id, 'chapter_refs', next);
+    setChapterRefs(next);
+    pushToast('Referência de capítulos salva.', 'success');
+  }
+
+  async function handleImportRatingsFile(file: File) {
+    if (!user) return;
+    try {
+      const parsed = JSON.parse(await file.text());
+      const rawMangaMap = parsed.manga || parsed.ratings || parsed;
+      const rawAnimeMap = parsed.anime || {};
+      let total = 0;
+      if (rawMangaMap && typeof rawMangaMap === 'object' && !Array.isArray(rawMangaMap)) {
+        const normalizedMap: Record<string, Record<string, number>> = {};
+        for (const [k, v] of Object.entries(rawMangaMap)) {
+          if (v && typeof v === 'object') {
+            normalizedMap[k] = normalizeCriticalDimensions(v as Record<string, unknown>);
+          }
+        }
+        total += await saveBatchCriticalRatings(user.id, 'MANGA', normalizedMap);
+        setMangaRatings((prev) => ({ ...prev, ...normalizedMap }));
+      }
+      if (rawAnimeMap && typeof rawAnimeMap === 'object' && !Array.isArray(rawAnimeMap)) {
+        const normalizedMap: Record<string, Record<string, number>> = {};
+        for (const [k, v] of Object.entries(rawAnimeMap)) {
+          if (v && typeof v === 'object') {
+            normalizedMap[k] = normalizeCriticalDimensions(v as Record<string, unknown>);
+          }
+        }
+        total += await saveBatchCriticalRatings(user.id, 'ANIME', normalizedMap);
+        setAnimeRatings((prev) => ({ ...prev, ...normalizedMap }));
+      }
+      pushToast(`${total} avaliações importadas.`, 'success');
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Arquivo inválido.', 'error');
+    }
+  }
+
+  function handleExportRatings() {
+    downloadJsonFile('manga-atlas-avaliacoes.json', {
+      version: 2,
+      exportedAt: new Date().toISOString(),
+      manga: mangaRatings,
+      anime: animeRatings,
+    });
+    pushToast('Avaliações exportadas.', 'success');
+  }
+
+  function openMangaDossier(id: number, discoverMedia?: AniListMedia) {
+    const existing = mangaEntries.find((e) => e.media.id === id);
+    if (existing) {
+      setDossierTarget({ kind: 'anilist', mediaType: 'MANGA', entry: existing });
+    } else if (discoverMedia) {
+      setDossierTarget({
+        kind: 'anilist',
+        mediaType: 'MANGA',
+        entry: {
+          media_type: 'MANGA',
+          anilist_id: discoverMedia.id,
+          media: discoverMedia,
+          status: 'DISCOVER',
+          progress: 0,
+          score: 0,
+        },
+      });
+    }
+  }
+
+  function openAnimeAniListDossier(id: number, discoverMedia?: AniListMedia) {
+    const existing = animeEntries.find((e) => e.media.id === id);
+    if (existing) {
+      setDossierTarget({ kind: 'anilist', mediaType: 'ANIME', entry: existing });
+    } else if (discoverMedia) {
+      setDossierTarget({
+        kind: 'anilist',
+        mediaType: 'ANIME',
+        entry: {
+          media_type: 'ANIME',
+          anilist_id: discoverMedia.id,
+          media: discoverMedia,
+          status: 'DISCOVER',
+          progress: 0,
+          score: 0,
+        },
+      });
+    }
+  }
+
+  function openAnimeSeriesDossier(seriesId: string) {
+    const group = animeGroups.find((g) => g.id === seriesId);
+    if (group) {
+      setDossierTarget({ kind: 'crunchyroll', group });
+    }
+  }
+
+  if (!authReady || loadingAccount) {
+    return (
+      <div className="flex min-h-screen flex-col items-center justify-center gap-4 bg-[#090d14] text-[#eab56b]">
+        <div className="h-10 w-10 animate-spin rounded-full border-2 border-[#253145] border-t-[#eab56b]" />
+        <p className="text-sm font-medium text-[#cbd5e1]">Carregando Manga Atlas…</p>
+      </div>
+    );
+  }
+
+  if (!user) {
+    return <AuthGate initialError={authError} />;
+  }
+
+  const activeMeta = dossierTarget
+    ? {
+        title: 'Dossiê da Obra',
+        subtitle:
+          dossierTarget.kind === 'crunchyroll'
+            ? dossierTarget.group.title
+            : aliases[String(dossierTarget.entry.media.id)] ||
+              dossierTarget.entry.media.title?.english ||
+              dossierTarget.entry.media.title?.romaji ||
+              'Detalhes completos',
+      }
+    : SECTION_META[section];
+
+  return (
+    <div className="flex min-h-screen flex-col bg-[#090d14] text-[#eef2f7] lg:flex-row">
+      <SidebarNav
+        section={section}
+        onSelectSection={(next) => {
+          setDossierTarget(null);
+          setSection(next);
+        }}
+        collapsed={sidebarCollapsed}
+        onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
+        userEmail={user.email || 'Conta autenticada'}
+        username={username}
+        syncing={syncing}
+        onSyncAniList={() => void handleSyncAniList(username, section === 'animes' ? 'ANIME' : 'MANGA')}
+        onEditProfile={() => {
+          setProfileNameDraft(username);
+          setProfileEditOpen(true);
+        }}
+        onSignOut={async () => {
+          await getSupabase().auth.signOut();
+        }}
+        counts={{
+          mangas: mangaEntries.length,
+          animes: animeEntries.length + animeGroups.length,
+          ongoingPending: ongoingPendingCount,
+          auditIssues: auditIssues.length,
+        }}
+        contextualTitle={activeMeta.title}
+        contextualSubtitle={activeMeta.subtitle}
+      />
+
+      <div className="flex min-w-0 flex-1 flex-col">
+        <DesktopContextBar
+          title={activeMeta.title}
+          subtitle={activeMeta.subtitle}
+          syncing={syncing}
+          onSyncAniList={() => void handleSyncAniList(username, section === 'animes' ? 'ANIME' : 'MANGA')}
+          onEditProfile={() => {
+            setProfileNameDraft(username);
+            setProfileEditOpen(true);
+          }}
+        />
+
+        <main className="mx-auto w-full max-w-[1440px] flex-1 px-4 py-7 sm:px-6 lg:px-8">
+          {dossierTarget ? (
+            <MediaDossier
+              target={dossierTarget}
+              allMangaEntries={mangaEntries}
+              allAnimeEntries={animeEntries}
+              aliases={aliases}
+              chapterRefs={chapterRefs}
+              chapterSources={chapterSources}
+              animeMetadata={animeMetadata}
+              mangaRatings={mangaRatings}
+              animeRatings={animeRatings}
+              onBack={() => setDossierTarget(null)}
+              onEditModal={(target) => setModalTarget(target)}
+              onSaveCrunchyMetadata={async (seriesId, patch) => {
+                const saved = await saveAnimeSeriesMetadata(user.id, seriesId, patch);
+                setAnimeMetadata((prev) => ({ ...prev, [seriesId]: saved }));
+              }}
+              onRemoveFromLibrary={async (mediaType, anilistId) => {
+                await removeSingleLibraryEntry(user.id, mediaType, anilistId);
+                const lib = await loadLibraryEntries(user.id);
+                setMangaEntries(lib.mangas);
+                setAnimeEntries(lib.animes);
+                setDossierTarget(null);
+                pushToast('Obra removida da biblioteca local.', 'success');
+              }}
+              onOpenManga={(id) => openMangaDossier(id)}
+              onOpenAnimeAniList={(id) => openAnimeAniListDossier(id)}
+            />
+          ) : section === 'perfil' ? (
+            <ProfileView
+              username={username}
+              mangaEntries={mangaEntries}
+              animeEntries={animeEntries}
+              watchEvents={watchEvents}
+              animeGroups={animeGroups}
+              animeMetadata={animeMetadata}
+              aliases={aliases}
+              chapterRefs={chapterRefs}
+              chapterSources={chapterSources}
+              activities={activities}
+              activityError={activityError}
+              activityLoading={activityLoading}
+              animeLastSync={animeLastSync}
+              onRefreshActivity={() => void refreshActivity()}
+              onRefreshChapterSources={handleRefreshChapters}
+              onRefreshMissingStaff={handleRefreshMissingStaff}
+              bannerPref={banners.profile}
+              onSaveBanner={async (pref) => {
+                const updated = await saveBanner(user.id, 'profile', pref);
+                setBanners((prev) => ({ ...prev, profile: updated }));
+              }}
+              onUploadBanner={async (file) => {
+                const updated = await uploadBannerFile(user.id, 'profile', file);
+                setBanners((prev) => ({ ...prev, profile: updated }));
+              }}
+              onOpenManga={(id) => openMangaDossier(id)}
+              onOpenAnimeSeries={openAnimeSeriesDossier}
+              onOpenAnimeAniList={(id) => openAnimeAniListDossier(id)}
+            />
+          ) : section === 'acompanhamento' ? (
+            <TrackingHubView
+              mangaEntries={mangaEntries}
+              animeEntries={animeEntries}
+              aliases={aliases}
+              chapterRefs={chapterRefs}
+              chapterSources={chapterSources}
+              onRefreshChapterSources={handleRefreshChapters}
+              onSaveChapterRef={handleSaveChapterRef}
+              onOpenManga={(id) => openMangaDossier(id)}
+              onOpenAnimeAniList={(id) => openAnimeAniListDossier(id)}
+            />
+          ) : section === 'mangas' ? (
+            <MangaWorkspace
+              entries={mangaEntries}
+              aliases={aliases}
+              chapterRefs={chapterRefs}
+              chapterSources={chapterSources}
+              bannerPref={banners.mangas}
+              onSaveBanner={async (pref) => {
+                const updated = await saveBanner(user.id, 'mangas', pref);
+                setBanners((prev) => ({ ...prev, mangas: updated }));
+              }}
+              onUploadBanner={async (file) => {
+                const updated = await uploadBannerFile(user.id, 'mangas', file);
+                setBanners((prev) => ({ ...prev, mangas: updated }));
+              }}
+              onRefreshChapterSources={handleRefreshChapters}
+              onOpenManga={(id) => openMangaDossier(id)}
+            />
+          ) : section === 'animes' ? (
+            <AnimeWorkspace
+              animeEntries={animeEntries}
+              animeLastSync={animeLastSync}
+              watchEvents={watchEvents}
+              animeGroups={animeGroups}
+              animeMetadata={animeMetadata}
+              aliases={aliases}
+              bannerPref={banners.animes}
+              onSaveBanner={async (pref) => {
+                const updated = await saveBanner(user.id, 'animes', pref);
+                setBanners((prev) => ({ ...prev, animes: updated }));
+              }}
+              onUploadBanner={async (file) => {
+                const updated = await uploadBannerFile(user.id, 'animes', file);
+                setBanners((prev) => ({ ...prev, animes: updated }));
+              }}
+              onOpenAnimeSeries={openAnimeSeriesDossier}
+              onOpenAnimeAniList={(id) => openAnimeAniListDossier(id)}
+            />
+          ) : section === 'ranking' ? (
+            <RatingsRankingView
+              mangaEntries={mangaEntries}
+              animeEntries={animeEntries}
+              mangaRatings={mangaRatings}
+              animeRatings={animeRatings}
+              aliases={aliases}
+              onOpenManga={(id) => openMangaDossier(id)}
+              onOpenAnimeAniList={(id) => openAnimeAniListDossier(id)}
+              onExportRatings={handleExportRatings}
+              onImportRatings={handleImportRatingsFile}
+            />
+          ) : section === 'estatisticas' ? (
+            <StatsActivityView
+              mangaEntries={mangaEntries}
+              animeEntries={animeEntries}
+              watchEvents={watchEvents}
+              animeGroups={animeGroups}
+              activities={activities}
+              activityLoading={activityLoading}
+              activityError={activityError}
+              aliases={aliases}
+              onRefreshActivity={() => void refreshActivity()}
+              onOpenManga={(id) => openMangaDossier(id)}
+              onOpenAnimeAniList={(id) => openAnimeAniListDossier(id)}
+              onOpenAnimeSeries={openAnimeSeriesDossier}
+            />
+          ) : section === 'descobrir' ? (
+            <DiscoverView
+              mangaEntries={mangaEntries}
+              animeEntries={animeEntries}
+              aliases={aliases}
+              onOpenDiscoverMedia={(media, mediaType) => {
+                if (mediaType === 'ANIME') openAnimeAniListDossier(media.id, media);
+                else openMangaDossier(media.id, media);
+              }}
+            />
+          ) : section === 'auditoria' ? (
+            <DataAuditView
+              issues={auditIssues}
+              onRefreshMissingStaff={handleRefreshMissingStaff}
+              onRefreshChapterSources={handleRefreshChapters}
+              onOpenManga={(id) => openMangaDossier(id)}
+              onOpenAnimeAniList={(id) => openAnimeAniListDossier(id)}
+              onOpenAnimeSeries={openAnimeSeriesDossier}
+            />
+          ) : (
+            <ImportView
+              savedUsername={username}
+              onSyncAniList={async (name, mediaType) => {
+                await handleSyncAniList(name, mediaType);
+              }}
+              onImportAniListFile={async (file) => {
+                const count = await importAniListFileToCloud(user.id, file, (msg) =>
+                  pushToast(msg, 'info'),
+                );
+                const lib = await loadLibraryEntries(user.id);
+                setMangaEntries(lib.mangas);
+                setAnimeEntries(lib.animes);
+                pushToast(`${count} registros importados do arquivo AniList.`, 'success');
+              }}
+              onImportCrunchyrollFile={async (file) => {
+                const count = await importCrunchyrollFileToCloud(user.id, file, (msg) =>
+                  pushToast(msg, 'info'),
+                );
+                const watch = await loadWatchEvents(user.id);
+                setWatchEvents(watch);
+                pushToast(`${count} reproduções Crunchyroll importadas.`, 'success');
+              }}
+              onImportCrunchyrollRows={async (rows) => {
+                const count = await importCrunchyrollRowsToCloud(user.id, rows);
+                const watch = await loadWatchEvents(user.id);
+                setWatchEvents(watch);
+                pushToast(`${count} reproduções sincronizadas via Itamae.`, 'success');
+                return count;
+              }}
+              onExportFullBackup={async () => {
+                const data = await exportFullAccountBackup(user.id);
+                downloadJsonFile('manga-atlas-backup-completo.json', data);
+                pushToast('Backup completo baixado.', 'success');
+              }}
+              onRestoreBackup={async (preview) => {
+                const res = await restoreAccountBackup(user.id, preview, (msg) =>
+                  pushToast(msg, 'info'),
+                );
+                await loadAccountData(user.id);
+                pushToast('Backup restaurado com sucesso.', 'success');
+                return res;
+              }}
+            />
+          )}
+        </main>
+      </div>
+
+      {/* Edit Profile Modal */}
+      {profileEditOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Editar perfil"
+          onClick={() => setProfileEditOpen(false)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md space-y-4 rounded-2xl border border-white/15 bg-[#101622] p-6 shadow-2xl"
+          >
+            <div className="flex items-center justify-between">
+              <h2 className="font-display text-lg font-bold text-white">Editar perfil</h2>
+              <button
+                type="button"
+                aria-label="Fechar"
+                onClick={() => setProfileEditOpen(false)}
+                className="rounded-lg p-1.5 text-[#9eb0c7] hover:bg-white/10 hover:text-white"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
+
+            <div className="space-y-1">
+              <p className="text-[11px] text-[#8d9fb6]">Conta autenticada</p>
+              <p className="text-xs font-medium text-white">{user.email}</p>
+            </div>
+
+            <label className="block text-xs font-semibold text-[#cbd5e1]">
+              Usuário público do AniList
+              <input
+                type="text"
+                value={profileNameDraft}
+                onChange={(e) => setProfileNameDraft(e.target.value)}
+                placeholder="ex.: Mjohlnir"
+                className="mt-1.5 w-full rounded-xl border border-white/15 bg-[#090d14] px-3 py-2 text-sm text-white outline-none focus:border-[#eab56b]"
+              />
+            </label>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setProfileEditOpen(false);
+                  setDossierTarget(null);
+                  setSection('perfil');
+                }}
+                className="rounded-lg border border-white/10 px-3 py-2 text-xs font-medium text-[#cbd5e1] hover:bg-white/[0.05]"
+              >
+                Ir para capa do perfil
+              </button>
+
+              <button
+                type="button"
+                disabled={savingProfileEdit || !profileNameDraft.trim()}
+                onClick={async () => {
+                  setSavingProfileEdit(true);
+                  try {
+                    const saved = await saveAniListUsername(user.id, profileNameDraft);
+                    setUsername(saved);
+                    setProfileEditOpen(false);
+                    pushToast(`Usuário AniList salvo: ${saved}.`, 'success');
+                    void refreshActivity();
+                  } catch (err) {
+                    pushToast(
+                      err instanceof Error ? err.message : 'Nome de usuário inválido.',
+                      'error',
+                    );
+                  } finally {
+                    setSavingProfileEdit(false);
+                  }
+                }}
+                className="rounded-xl bg-[#eab56b] px-4 py-2 text-xs font-bold text-[#140e06] disabled:opacity-50"
+              >
+                {savingProfileEdit ? 'Salvando…' : 'Salvar perfil'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <MediaModal
+        target={modalTarget}
+        aliases={aliases}
+        ratings={
+          modalTarget?.kind === 'anilist' && modalTarget.mediaType === 'ANIME'
+            ? animeRatings
+            : mangaRatings
+        }
+        chapterRefs={chapterRefs}
+        chapterSources={chapterSources}
+        animeMetadata={animeMetadata}
+        onClose={() => setModalTarget(null)}
+        onSaveAlias={async (id, alias) => {
+          const next = { ...aliases };
+          if (alias) next[String(id)] = alias;
+          else delete next[String(id)];
+          await setPreference(user.id, 'aliases', next);
+          setAliases(next);
+          pushToast('Título preferido atualizado.', 'success');
+        }}
+        onSaveRating={async (mediaType, id, dimensions) => {
+          await saveCriticalRating(user.id, mediaType, id, dimensions);
+          if (mediaType === 'ANIME') {
+            setAnimeRatings((prev) => ({ ...prev, [String(id)]: dimensions }));
+          } else {
+            setMangaRatings((prev) => ({ ...prev, [String(id)]: dimensions }));
+          }
+          pushToast('Avaliação crítica salva.', 'success');
+        }}
+        onSaveChapterRef={handleSaveChapterRef}
+        onRefreshChapters={handleRefreshChapters}
+        onToggleCrunchyCompleted={async (group: AnimeSeriesGroup) => {
+          const cur = animeMetadata[group.id] || { userStatus: null };
+          const nextStatus = cur.userStatus === 'COMPLETED' ? null : 'COMPLETED';
+          const saved = await saveAnimeSeriesMetadata(user.id, group.id, {
+            ...cur,
+            userStatus: nextStatus,
+          });
+          setAnimeMetadata((prev) => ({ ...prev, [group.id]: saved }));
+          pushToast(
+            nextStatus === 'COMPLETED'
+              ? 'Série marcada como concluída.'
+              : 'Marcação de conclusão removida.',
+            'success',
+          );
+        }}
+        onOpenDossier={(t) => {
+          setModalTarget(null);
+          setDossierTarget(t);
+        }}
+      />
+
+      {/* Live toast stack */}
+      <div
+        aria-live="polite"
+        className="pointer-events-none fixed bottom-5 right-5 z-50 flex max-w-sm flex-col gap-2"
+      >
+        {toasts.map((t) => (
+          <div
+            key={t.id}
+            role="status"
+            className={`pointer-events-auto rounded-xl border px-4 py-3 text-xs font-medium shadow-xl backdrop-blur ${
+              t.tone === 'error'
+                ? 'border-rose-500/40 bg-[#2a1217]/95 text-rose-100'
+                : t.tone === 'success'
+                  ? 'border-emerald-500/40 bg-[#102923]/95 text-emerald-100'
+                  : 'border-[#eab56b]/35 bg-[#161c28]/95 text-[#f1f5f9]'
+            }`}
+          >
+            {t.text}
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}

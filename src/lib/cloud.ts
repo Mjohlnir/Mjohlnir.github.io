@@ -1,0 +1,851 @@
+import {
+  batchRefreshMangaMetadata,
+  fetchAniListCollection,
+  type RawAniListListEntry,
+} from '@/src/lib/anilist';
+import { extractRestoreBatches } from '@/src/lib/backup';
+import { normalizeCriticalDimensions } from '@/src/lib/mediaHelpers';
+import { getAtlasConfig, getSupabase } from '@/src/lib/supabase';
+import type {
+  AnimeSeriesMetadata,
+  BackupPreview,
+  BannerPreference,
+  BannerScope,
+  ChapterReference,
+  LibraryEntry,
+  MediaType,
+  WatchEvent,
+} from '@/src/types/atlas';
+
+const BATCH_SIZE = 75;
+
+function convertScoreToTen(raw: unknown, scoreFormat: string | null): number | null {
+  if (raw === null || raw === undefined || raw === '') return null;
+  let n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) return null;
+  if (scoreFormat === 'POINT_100' || (scoreFormat === 'POINT_10_DECIMAL' && n > 10)) {
+    n /= 10;
+  } else if (scoreFormat === 'POINT_5') {
+    n *= 2;
+  } else if (scoreFormat === 'POINT_3') {
+    n = (n / 3) * 10;
+  } else if (n > 10 && n <= 100) {
+    n /= 10;
+  }
+  if (n > 10) return null;
+  return Math.round(n * 100) / 100;
+}
+
+async function fetchAllRows<T = Record<string, unknown>>(
+  table: string,
+  userId: string,
+  orderColumn?: string,
+): Promise<T[]> {
+  const db = getSupabase();
+  const result: T[] = [];
+  for (let offset = 0; offset < 50000; offset += 1000) {
+    let query = db.from(table).select('*').eq('user_id', userId).range(offset, offset + 999);
+    if (orderColumn) {
+      query = query.order(orderColumn, { ascending: false });
+    }
+    const { data, error } = await query;
+    if (error) throw error;
+    const rows = (data || []) as T[];
+    result.push(...rows);
+    if (rows.length < 1000) return result;
+  }
+  return result;
+}
+
+async function upsertBatched(
+  table: string,
+  rows: Record<string, unknown>[],
+  onConflict: string,
+  onProgress?: (done: number, total: number) => void,
+): Promise<void> {
+  const db = getSupabase();
+  for (let i = 0; i < rows.length; i += BATCH_SIZE) {
+    const slice = rows.slice(i, i + BATCH_SIZE);
+    const { error } = await db.from(table).upsert(slice, { onConflict });
+    if (error) {
+      throw new Error(`Falha no lote ${Math.floor(i / BATCH_SIZE) + 1}: ${error.message}`);
+    }
+    onProgress?.(Math.min(i + BATCH_SIZE, rows.length), rows.length);
+  }
+}
+
+export async function getPreference<T = unknown>(
+  userId: string,
+  key: string,
+  fallback: T,
+): Promise<T> {
+  const db = getSupabase();
+  const { data, error } = await db
+    .from('user_preferences')
+    .select('value')
+    .eq('user_id', userId)
+    .eq('preference_key', key)
+    .maybeSingle();
+  if (error) throw error;
+  return (data?.value as T) ?? fallback;
+}
+
+export async function setPreference(
+  userId: string,
+  key: string,
+  value: unknown,
+): Promise<void> {
+  const db = getSupabase();
+  const { error } = await db.from('user_preferences').upsert(
+    {
+      user_id: userId,
+      preference_key: key,
+      value,
+      updated_at: new Date().toISOString(),
+    },
+    { onConflict: 'user_id,preference_key' },
+  );
+  if (error) throw error;
+}
+
+export async function loadSavedAniListUsername(userId: string): Promise<string> {
+  const saved = await getPreference<string | { name?: string }>(userId, 'anilist_username', '');
+  if (typeof saved === 'string') return saved.trim();
+  return typeof saved?.name === 'string' ? saved.name.trim() : '';
+}
+
+export async function saveAniListUsername(userId: string, raw: string): Promise<string> {
+  const name = raw.trim();
+  if (!/^[\w-]{2,50}$/.test(name)) {
+    throw new Error('Informe um nome de usuário AniList válido (2 a 50 caracteres).');
+  }
+  await setPreference(userId, 'anilist_username', { name });
+  return name;
+}
+
+interface RawDbLibraryRow {
+  media_type: MediaType;
+  anilist_id: number;
+  status: string | null;
+  progress: number | null;
+  personal_score: number | null;
+  payload: Partial<RawAniListListEntry> | null;
+}
+
+interface HiddenLibraryMap {
+  MANGA?: number[];
+  ANIME?: number[];
+}
+
+export async function loadLibraryEntries(userId: string): Promise<{
+  mangas: LibraryEntry[];
+  animes: LibraryEntry[];
+  animeLastSync: string | null;
+}> {
+  const db = getSupabase();
+  const [rows, syncRes, hiddenPref] = await Promise.all([
+    fetchAllRows<RawDbLibraryRow>('library_entries', userId),
+    db
+      .from('sync_state')
+      .select('last_success')
+      .eq('user_id', userId)
+      .eq('media_type', 'ANIME')
+      .maybeSingle(),
+    getPreference<HiddenLibraryMap>(userId, 'hidden_library_ids', {}),
+  ]);
+
+  const hiddenManga = new Set((hiddenPref?.MANGA || []).map(Number));
+  const hiddenAnime = new Set((hiddenPref?.ANIME || []).map(Number));
+
+  const toEntry = (r: RawDbLibraryRow): LibraryEntry => {
+    const p = r.payload || {};
+    return {
+      media_type: r.media_type === 'ANIME' ? 'ANIME' : 'MANGA',
+      anilist_id: Number(r.anilist_id),
+      status: r.status ?? p.status ?? null,
+      progress: Number(r.progress ?? p.progress ?? 0) || 0,
+      progressVolumes: p.progressVolumes ?? 0,
+      score: Number(r.personal_score ?? p.score ?? 0) || 0,
+      updatedAt: p.updatedAt ?? null,
+      notes: p.notes ?? null,
+      startedAt: p.startedAt ?? null,
+      completedAt: p.completedAt ?? null,
+      media: p.media || { id: Number(r.anilist_id) },
+    };
+  };
+
+  const mangas: LibraryEntry[] = [];
+  const animes: LibraryEntry[] = [];
+  for (const row of rows) {
+    const mapped = toEntry(row);
+    if (mapped.media_type === 'ANIME') {
+      if (!hiddenAnime.has(mapped.anilist_id)) animes.push(mapped);
+    } else if (!hiddenManga.has(mapped.anilist_id)) {
+      mangas.push(mapped);
+    }
+  }
+
+  return {
+    mangas,
+    animes,
+    animeLastSync: (syncRes.data?.last_success as string | null) ?? null,
+  };
+}
+
+function thumbnailFromRaw(r: Record<string, unknown>): string | null {
+  if (typeof r.thumbnail === 'string' && r.thumbnail) return r.thumbnail;
+  const panel = (r.panel as Record<string, unknown>) || {};
+  const images = (panel.images as Record<string, unknown>) || (r.images as Record<string, unknown>) || {};
+  for (const candidate of [images.thumbnail, images.poster_tall]) {
+    if (!Array.isArray(candidate)) continue;
+    const flat = candidate.flat(3) as Array<{ width?: number; source?: string }>;
+    const preferred = flat.find((x) => (x?.width ?? 0) >= 600 && x?.source) || flat.find((x) => x?.source);
+    if (preferred?.source) return preferred.source;
+  }
+  return null;
+}
+
+export function normalizeWatchRecord(raw: Record<string, unknown>): WatchEvent {
+  const panel = (raw.panel as Record<string, unknown>) || {};
+  const metaRoot = (raw.metadata as Record<string, unknown>) || {};
+  const meta =
+    (panel.episode_metadata as Record<string, unknown>) ||
+    (metaRoot.episode_metadata as Record<string, unknown>) ||
+    metaRoot;
+
+  const id = raw.id || raw.content_id || raw.source_event_id || raw.episode_id || panel.id;
+  const seriesId =
+    raw.series_id || meta.series_id || raw.parent_id || raw.crunchyroll_series_id || null;
+  const date =
+    (raw.date as string) ||
+    (raw.date_played as string) ||
+    (raw.watched_at as string) ||
+    (raw.updated_at as string) ||
+    null;
+  const duration = raw.duration_ms ?? meta.duration_ms ?? null;
+  const playhead = raw.playhead ?? raw.playhead_seconds ?? null;
+
+  return {
+    id: id ? String(id) : '',
+    episode_id: (raw.episode_id ?? raw.content_id ?? panel.id ?? null) as string | number | null,
+    series_total_episodes:
+      raw.series_total_episodes == null ? null : Number(raw.series_total_episodes),
+    series_id: seriesId ? String(seriesId) : null,
+    series: String(raw.series || meta.series_title || raw.series_title || ''),
+    season:
+      (raw.season ?? meta.season_number ?? null) === null
+        ? null
+        : Number(raw.season ?? meta.season_number),
+    episode:
+      (raw.episode ?? meta.episode_number ?? null) === null
+        ? null
+        : Number(raw.episode ?? meta.episode_number),
+    title: String(raw.title || panel.title || meta.title || ''),
+    date,
+    playhead: playhead == null ? null : Number(playhead),
+    duration_ms: duration == null ? null : Number(duration),
+    completed: raw.completed === true || raw.fully_watched === true,
+    thumbnail: thumbnailFromRaw(raw),
+    metadata: Boolean(
+      raw.metadata === true || meta.series_title || raw.series || raw.episode != null,
+    ),
+  };
+}
+
+interface RawDbWatchRow {
+  source_event_id: string;
+  crunchyroll_series_id: string | null;
+  watched_at: string | null;
+  completed: boolean | null;
+  playhead_seconds: number | null;
+  duration_ms: number | null;
+  payload: Record<string, unknown> | null;
+}
+
+export async function loadWatchEvents(userId: string): Promise<WatchEvent[]> {
+  const rows = await fetchAllRows<RawDbWatchRow>('watch_events', userId, 'watched_at');
+  return rows
+    .map((w) => {
+      const p = w.payload || {};
+      return normalizeWatchRecord({
+        ...p,
+        id: p.id || w.source_event_id,
+        series_id: p.series_id || w.crunchyroll_series_id,
+        date: p.date || w.watched_at,
+        completed: p.completed ?? w.completed,
+        playhead: p.playhead ?? w.playhead_seconds,
+        duration_ms: p.duration_ms ?? w.duration_ms,
+      });
+    })
+    .sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')));
+}
+
+export async function loadCriticalRatings(
+  userId: string,
+): Promise<{ manga: Record<string, Record<string, number>>; anime: Record<string, Record<string, number>> }> {
+  const rows = await fetchAllRows<{
+    media_type: MediaType;
+    anilist_id: number;
+    dimensions: Record<string, number> | null;
+  }>('critical_ratings', userId);
+
+  const manga: Record<string, Record<string, number>> = {};
+  const anime: Record<string, Record<string, number>> = {};
+
+  for (const r of rows) {
+    const key = String(r.anilist_id);
+    const normalized = normalizeCriticalDimensions(r.dimensions || {});
+    if (r.media_type === 'ANIME') anime[key] = normalized;
+    else manga[key] = normalized;
+  }
+  return { manga, anime };
+}
+
+export async function saveCriticalRating(
+  userId: string,
+  mediaType: MediaType,
+  anilistId: number,
+  dimensions: Record<string, number>,
+): Promise<void> {
+  const sanitized = normalizeCriticalDimensions(dimensions);
+
+  await upsertBatched(
+    'critical_ratings',
+    [
+      {
+        user_id: userId,
+        media_type: mediaType,
+        anilist_id: anilistId,
+        dimensions: sanitized,
+        updated_at: new Date().toISOString(),
+      },
+    ],
+    'user_id,media_type,anilist_id',
+  );
+}
+
+export async function saveBatchCriticalRatings(
+  userId: string,
+  mediaType: MediaType,
+  ratingsMap: Record<string, Record<string, number>>,
+): Promise<number> {
+  const values = Object.entries(ratingsMap)
+    .filter(([id, v]) => /^\d+$/.test(id) && v && typeof v === 'object' && !Array.isArray(v))
+    .map(([id, v]) => ({
+      user_id: userId,
+      media_type: mediaType,
+      anilist_id: Number(id),
+      dimensions: normalizeCriticalDimensions(v),
+      updated_at: new Date().toISOString(),
+    }));
+
+  if (values.length) {
+    await upsertBatched('critical_ratings', values, 'user_id,media_type,anilist_id');
+  }
+  return values.length;
+}
+
+export function computeStaleLibraryIds(
+  existingIds: number[],
+  currentIds: Iterable<number>,
+): number[] {
+  const currentSet = new Set(currentIds);
+  return existingIds.filter((id) => Number.isFinite(id) && !currentSet.has(id));
+}
+
+export async function syncAniListToCloud(
+  userId: string,
+  rawUsername: string,
+  mediaType: MediaType,
+  onStatus?: (text: string) => void,
+): Promise<{ synced: number; removed: number }> {
+  const username = await saveAniListUsername(userId, rawUsername);
+  onStatus?.(`Consultando ${mediaType === 'MANGA' ? 'mangás' : 'animes'} públicos de ${username}…`);
+
+  const { scoreFormat, entries } = await fetchAniListCollection(username, mediaType, (count) => {
+    onStatus?.(`AniList: ${count} ${mediaType === 'MANGA' ? 'mangás' : 'animes'} encontrados…`);
+  });
+
+  const normalized = entries
+    .filter((e) => Number.isSafeInteger(Number(e?.media?.id)) && Number(e.media.id) > 0)
+    .map((e) => {
+      const score = convertScoreToTen(e.score, scoreFormat);
+      const progress = Math.max(0, Math.round(Number(e.progress) || 0));
+      return {
+        user_id: userId,
+        media_type: mediaType,
+        anilist_id: Number(e.media.id),
+        status: e.status || null,
+        progress,
+        personal_score: score,
+        payload: { ...e, score: score ?? 0, media: e.media },
+        updated_at: new Date().toISOString(),
+      };
+    });
+
+  const unique = [...new Map(normalized.map((item) => [item.anilist_id, item])).values()];
+  if (!unique.length) {
+    throw new Error(
+      `O AniList não retornou ${mediaType === 'MANGA' ? 'mangás' : 'animes'} para este usuário.`,
+    );
+  }
+
+  await upsertBatched('library_entries', unique, 'user_id,media_type,anilist_id', (done, total) => {
+    onStatus?.(`Salvando registros: ${done}/${total}`);
+  });
+
+  // Remove entries that were deleted from AniList (ratings & preferences in separate tables are preserved)
+  const db = getSupabase();
+  const existingRows = await fetchAllRows<{ media_type: MediaType; anilist_id: number }>(
+    'library_entries',
+    userId,
+  );
+  const existingIds = existingRows
+    .filter((r) => (r.media_type === 'ANIME' ? 'ANIME' : 'MANGA') === mediaType)
+    .map((r) => Number(r.anilist_id));
+  const staleIds = computeStaleLibraryIds(
+    existingIds,
+    unique.map((u) => u.anilist_id),
+  );
+
+  const deletedSet = new Set<number>();
+  if (staleIds.length) {
+    onStatus?.(`Removendo ${staleIds.length} obra(s) excluída(s) do AniList…`);
+    for (let i = 0; i < staleIds.length; i += BATCH_SIZE) {
+      const slice = staleIds.slice(i, i + BATCH_SIZE);
+      const { data: deletedRows, error } = await db
+        .from('library_entries')
+        .delete()
+        .eq('user_id', userId)
+        .eq('media_type', mediaType)
+        .in('anilist_id', slice)
+        .select('anilist_id');
+      if (!error && Array.isArray(deletedRows)) {
+        for (const row of deletedRows) {
+          deletedSet.add(Number((row as { anilist_id: number }).anilist_id));
+        }
+      }
+    }
+  }
+
+  // Fallback for Supabase RLS policies without DELETE permission + unhide re-added works
+  const currentSet = new Set(unique.map((u) => u.anilist_id));
+  const hiddenPref = await getPreference<HiddenLibraryMap>(userId, 'hidden_library_ids', {});
+  const prevHidden = (hiddenPref?.[mediaType] || []).map(Number).filter((id) => !currentSet.has(id));
+  const unremovedStale = staleIds.filter((id) => !deletedSet.has(id));
+  const nextHiddenForType = [...new Set([...prevHidden, ...unremovedStale])];
+  const prevRawList = (hiddenPref?.[mediaType] || []).map(Number);
+
+  if (
+    nextHiddenForType.length !== prevRawList.length ||
+    nextHiddenForType.some((id, idx) => id !== prevRawList[idx])
+  ) {
+    await setPreference(userId, 'hidden_library_ids', {
+      ...hiddenPref,
+      [mediaType]: nextHiddenForType,
+    });
+  }
+
+  return { synced: unique.length, removed: staleIds.length };
+}
+
+export async function removeSingleLibraryEntry(
+  userId: string,
+  mediaType: MediaType,
+  anilistId: number,
+): Promise<void> {
+  const db = getSupabase();
+  const { data: deletedRows, error } = await db
+    .from('library_entries')
+    .delete()
+    .eq('user_id', userId)
+    .eq('media_type', mediaType)
+    .eq('anilist_id', anilistId)
+    .select('anilist_id');
+
+  const actuallyDeleted = !error && Array.isArray(deletedRows) && deletedRows.length > 0;
+  if (!actuallyDeleted) {
+    const hiddenPref = await getPreference<HiddenLibraryMap>(userId, 'hidden_library_ids', {});
+    const prevList = (hiddenPref?.[mediaType] || []).map(Number);
+    if (!prevList.includes(anilistId)) {
+      await setPreference(userId, 'hidden_library_ids', {
+        ...hiddenPref,
+        [mediaType]: [...prevList, anilistId],
+      });
+    }
+  }
+}
+
+export async function importAniListFileToCloud(
+  userId: string,
+  file: File,
+  onStatus?: (text: string) => void,
+): Promise<number> {
+  if (file.size > 55 * 1024 * 1024) {
+    throw new Error('Arquivo acima do limite de 55 MB.');
+  }
+  const parsed = JSON.parse(await file.text());
+  const lists = parsed?.data?.MediaListCollection?.lists || parsed?.MediaListCollection?.lists || parsed?.lists;
+  if (!Array.isArray(lists)) {
+    throw new Error('Estrutura JSON AniList incompatível.');
+  }
+
+  const rawEntries = lists.flatMap((l: { entries?: RawAniListListEntry[] }) => l.entries || []);
+  const values = rawEntries
+    .filter((e) => Number.isSafeInteger(Number(e?.media?.id)) && Number(e.media.id) > 0)
+    .map((e) => {
+      const type: MediaType = e.media.type === 'ANIME' ? 'ANIME' : 'MANGA';
+      const score = convertScoreToTen(e.score, null);
+      return {
+        user_id: userId,
+        media_type: type,
+        anilist_id: Number(e.media.id),
+        status: e.status || null,
+        progress: Math.max(0, Math.round(Number(e.progress) || 0)),
+        personal_score: score,
+        payload: { ...e, score: score ?? 0, media: e.media },
+        updated_at: new Date().toISOString(),
+      };
+    });
+
+  if (!values.length) {
+    throw new Error('Nenhum registro válido encontrado no JSON.');
+  }
+
+  await upsertBatched('library_entries', values, 'user_id,media_type,anilist_id', (done, total) => {
+    onStatus?.(`Importando AniList: ${done}/${total}`);
+  });
+  return values.length;
+}
+
+export async function importCrunchyrollRowsToCloud(
+  userId: string,
+  rows: Record<string, unknown>[],
+  onStatus?: (text: string) => void,
+): Promise<number> {
+  const mapped = rows.map((raw, idx) => {
+    const p = normalizeWatchRecord(raw);
+    if (!p.id) {
+      throw new Error(`Reprodução ${idx + 1} sem identificador; importação cancelada para evitar duplicidades.`);
+    }
+    return {
+      user_id: userId,
+      source: 'crunchyroll',
+      source_event_id: p.id,
+      crunchyroll_series_id: p.series_id,
+      watched_at:
+        p.date && Number.isFinite(Date.parse(p.date)) ? new Date(p.date).toISOString() : null,
+      completed: p.completed,
+      playhead_seconds: p.playhead,
+      duration_ms: p.duration_ms == null ? null : Math.round(p.duration_ms),
+      payload: p,
+    };
+  });
+
+  const unique = [...new Map(mapped.map((x) => [x.source_event_id, x])).values()];
+  if (!unique.length) {
+    throw new Error('Nenhuma reprodução válida encontrada.');
+  }
+
+  await upsertBatched('watch_events', unique, 'user_id,source,source_event_id', (done, total) => {
+    onStatus?.(`Importando reproduções: ${done}/${total}`);
+  });
+  return unique.length;
+}
+
+export async function importCrunchyrollFileToCloud(
+  userId: string,
+  file: File,
+  onStatus?: (text: string) => void,
+): Promise<number> {
+  if (file.size > 55 * 1024 * 1024) {
+    throw new Error('Arquivo acima do limite de 55 MB.');
+  }
+  const parsed = JSON.parse(await file.text());
+  const rows: Record<string, unknown>[] | null = Array.isArray(parsed)
+    ? parsed
+    : Array.isArray(parsed?.data)
+      ? parsed.data
+      : Array.isArray(parsed?.data?.items)
+        ? parsed.data.items
+        : Array.isArray(parsed?.items)
+          ? parsed.items
+          : null;
+
+  if (!rows) {
+    throw new Error('O JSON não contém um histórico Crunchyroll/Itamae reconhecível.');
+  }
+
+  return importCrunchyrollRowsToCloud(userId, rows, onStatus);
+}
+
+export async function loadAllAnimeSeriesMetadata(
+  userId: string,
+): Promise<Record<string, AnimeSeriesMetadata>> {
+  const db = getSupabase();
+  const { data, error } = await db
+    .from('user_preferences')
+    .select('preference_key,value')
+    .eq('user_id', userId)
+    .like('preference_key', 'anime-progress:%');
+  if (error) throw error;
+  return Object.fromEntries(
+    (data || []).map((row) => [
+      String(row.preference_key).slice(15),
+      row.value as AnimeSeriesMetadata,
+    ]),
+  );
+}
+
+export async function saveAnimeSeriesMetadata(
+  userId: string,
+  seriesId: string,
+  value: AnimeSeriesMetadata,
+): Promise<AnimeSeriesMetadata> {
+  if (!seriesId || seriesId.length > 200) {
+    throw new Error('Identificador de série inválido.');
+  }
+  const saved: AnimeSeriesMetadata = {
+    userStatus: value.userStatus === 'COMPLETED' ? 'COMPLETED' : null,
+  };
+  if (
+    value.confirmed === true &&
+    value.season !== undefined &&
+    Number.isInteger(value.season) &&
+    value.season >= 0 &&
+    value.episodes !== undefined &&
+    Number.isInteger(value.episodes) &&
+    value.episodes > 0
+  ) {
+    saved.confirmed = true;
+    saved.season = value.season;
+    saved.episodes = value.episodes;
+    if (Number.isSafeInteger(value.anilistId) && (value.anilistId ?? 0) > 0) {
+      saved.anilistId = value.anilistId;
+    }
+  }
+  await setPreference(userId, `anime-progress:${seriesId}`, saved);
+  return saved;
+}
+
+export async function fetchChapterReferencesFromEdge(): Promise<{
+  references: Record<string, ChapterReference>;
+  checked: number;
+  pending: number;
+}> {
+  const db = getSupabase();
+  const cfg = getAtlasConfig();
+  const {
+    data: { session },
+  } = await db.auth.getSession();
+  if (!session?.access_token) {
+    throw new Error('Sessão expirada.');
+  }
+
+  const res = await fetch(`${cfg.supabaseUrl}/functions/v1/atlas-chapters`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${session.access_token}`,
+      apikey: cfg.supabaseAnonKey,
+      'Content-Type': 'application/json',
+    },
+    body: '{}',
+  });
+
+  const payload = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    if (/permission denied.*chapter_references/i.test(payload.error || '')) {
+      throw new Error(
+        'O Supabase ainda não permite consultar o catálogo de capítulos publicados.',
+      );
+    }
+    throw new Error(payload.error || 'Falha ao consultar referências de capítulos.');
+  }
+
+  const out: Record<string, ChapterReference> = {};
+  for (const [id, r] of Object.entries(
+    (payload.references || {}) as Record<string, Record<string, unknown>>,
+  )) {
+    const orig = Number(r.original_chapters) || null;
+    const translated = Number(r.translated_chapters) || null;
+    out[id] = {
+      chapter: orig,
+      original_chapters: orig,
+      translated_chapters: translated,
+      original_source: (r.original_source as string | null) ?? null,
+      translation_source: (r.translation_source as string | null) ?? null,
+      translation_url: (r.translation_url as string | null) ?? null,
+      source: orig ? String(r.original_source || 'Fonte original') : 'Publicação original não confirmada',
+      confidence: orig ? 'Referência da publicação original' : 'Publicação original não confirmada',
+      checkedAt: (r.checked_at as string | null) ?? null,
+      errors: r.error_message ? [String(r.error_message)] : [],
+    };
+  }
+
+  return {
+    references: out,
+    checked: Number(payload.updated) || 0,
+    pending: Number(payload.pending) || 0,
+  };
+}
+
+export async function refreshMissingMangaStaffInCloud(
+  userId: string,
+  entries: LibraryEntry[],
+  onStatus?: (text: string) => void,
+): Promise<number> {
+  const missing = entries.filter(
+    (e) =>
+      !(e.media.staff?.edges || []).some((edge) => Boolean(edge.role && edge.node?.name?.full)),
+  );
+  if (!missing.length) return 0;
+
+  const targetIds = missing.slice(0, 75).map((e) => e.anilist_id);
+  onStatus?.(`Consultando autoria de ${targetIds.length} mangás no AniList…`);
+  const fetched = await batchRefreshMangaMetadata(targetIds);
+
+  const updates = missing
+    .slice(0, 75)
+    .map((entry) => {
+      const freshMedia = fetched.get(entry.anilist_id);
+      if (!freshMedia) return null;
+      return {
+        user_id: userId,
+        media_type: 'MANGA' as const,
+        anilist_id: entry.anilist_id,
+        status: entry.status,
+        progress: entry.progress,
+        personal_score: entry.score > 0 ? entry.score : null,
+        payload: {
+          status: entry.status,
+          progress: entry.progress,
+          progressVolumes: entry.progressVolumes,
+          score: entry.score,
+          updatedAt: entry.updatedAt,
+          notes: entry.notes,
+          startedAt: entry.startedAt,
+          completedAt: entry.completedAt,
+          media: { ...entry.media, ...freshMedia },
+        },
+        updated_at: new Date().toISOString(),
+      };
+    })
+    .filter((x): x is NonNullable<typeof x> => x !== null);
+
+  if (updates.length) {
+    await upsertBatched('library_entries', updates, 'user_id,media_type,anilist_id', (done, total) => {
+      onStatus?.(`Atualizando autoria e metadados: ${done}/${total}`);
+    });
+  }
+  return updates.length;
+}
+
+export async function readBanner(
+  userId: string,
+  scope: BannerScope,
+): Promise<BannerPreference> {
+  const db = getSupabase();
+  const value = await getPreference<BannerPreference>(userId, `${scope}_banner`, {
+    mode: 'automatic',
+  });
+  if (value?.mode === 'upload' && value.path) {
+    const { data, error } = await db.storage
+      .from('atlas-banners')
+      .createSignedUrl(value.path, 3600);
+    return { ...value, url: error ? '' : data?.signedUrl || '' };
+  }
+  return value || { mode: 'automatic' };
+}
+
+export async function saveBanner(
+  userId: string,
+  scope: BannerScope,
+  value: BannerPreference,
+): Promise<BannerPreference> {
+  await setPreference(userId, `${scope}_banner`, value);
+  return readBanner(userId, scope);
+}
+
+export async function uploadBannerFile(
+  userId: string,
+  scope: BannerScope,
+  file: File,
+): Promise<BannerPreference> {
+  if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
+    throw new Error('Use JPG, PNG ou WebP.');
+  }
+  if (file.size > 5 * 1024 * 1024) {
+    throw new Error('A imagem deve ter no máximo 5 MB.');
+  }
+  const db = getSupabase();
+  const ext = file.type === 'image/png' ? 'png' : file.type === 'image/webp' ? 'webp' : 'jpg';
+  const path = `${userId}/${scope}-banner.${ext}`;
+  const { error } = await db.storage.from('atlas-banners').upload(path, file, {
+    upsert: true,
+    contentType: file.type,
+    cacheControl: '3600',
+  });
+  if (error) throw error;
+  return saveBanner(userId, scope, { mode: 'upload', path });
+}
+
+export async function exportFullAccountBackup(userId: string): Promise<Record<string, unknown>> {
+  const [lib, watch, ratings, prefs] = await Promise.all([
+    fetchAllRows('library_entries', userId),
+    fetchAllRows('watch_events', userId, 'watched_at'),
+    fetchAllRows('critical_ratings', userId),
+    fetchAllRows('user_preferences', userId),
+  ]);
+  return {
+    version: 2,
+    exportedAt: new Date().toISOString(),
+    library_entries: lib,
+    watch_events: watch,
+    critical_ratings: ratings,
+    user_preferences: prefs,
+  };
+}
+
+export async function restoreAccountBackup(
+  userId: string,
+  preview: BackupPreview,
+  onStatus?: (text: string) => void,
+): Promise<{
+  library: number;
+  watch: number;
+  ratings: number;
+  preferences: number;
+}> {
+  if (!preview.valid) {
+    throw new Error('O backup não passou na validação estrutural.');
+  }
+  const { libraryRows, watchRows, ratingRows, prefRows } = extractRestoreBatches(userId, preview);
+
+  if (libraryRows.length) {
+    await upsertBatched('library_entries', libraryRows, 'user_id,media_type,anilist_id', (d, t) =>
+      onStatus?.(`Restaurando biblioteca: ${d}/${t}`),
+    );
+  }
+  if (watchRows.length) {
+    await upsertBatched('watch_events', watchRows, 'user_id,source,source_event_id', (d, t) =>
+      onStatus?.(`Restaurando reproduções: ${d}/${t}`),
+    );
+  }
+  if (ratingRows.length) {
+    await upsertBatched('critical_ratings', ratingRows, 'user_id,media_type,anilist_id', (d, t) =>
+      onStatus?.(`Restaurando avaliações críticas: ${d}/${t}`),
+    );
+  }
+  if (prefRows.length) {
+    await upsertBatched('user_preferences', prefRows, 'user_id,preference_key', (d, t) =>
+      onStatus?.(`Restaurando preferências: ${d}/${t}`),
+    );
+  }
+
+  return {
+    library: libraryRows.length,
+    watch: watchRows.length,
+    ratings: ratingRows.length,
+    preferences: prefRows.length,
+  };
+}

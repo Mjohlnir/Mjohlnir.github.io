@@ -1,0 +1,222 @@
+import { useState, type ReactNode } from 'react';
+import { Pencil, X } from 'lucide-react';
+import { isSafeHttpUrl } from '@/src/lib/mediaHelpers';
+import type { BannerPreference, BannerScope } from '@/src/types/atlas';
+
+export interface BannerOption {
+  id: string;
+  title: string;
+  image: string;
+  score: number;
+}
+
+interface BannerHeaderProps {
+  scope: BannerScope;
+  title: string;
+  eyebrow: string;
+  subtitle?: string;
+  preference: BannerPreference;
+  options: BannerOption[];
+  fallbackImage?: string;
+  onSavePreference: (pref: BannerPreference) => Promise<void>;
+  onUploadFile: (file: File) => Promise<void>;
+  children?: ReactNode;
+}
+
+export function BannerHeader({
+  title,
+  eyebrow,
+  subtitle,
+  preference,
+  options,
+  fallbackImage,
+  onSavePreference,
+  onUploadFile,
+  children,
+}: BannerHeaderProps) {
+  const [editing, setEditing] = useState(false);
+  const [statusText, setStatusText] = useState('');
+  const [localPos, setLocalPos] = useState<number | null>(null);
+
+  const selectedOption =
+    preference.mode === 'library'
+      ? options.find((o) => o.id === String(preference.id)) || options[0]
+      : options[0];
+
+  const resolvedImage =
+    preference.mode === 'upload'
+      ? preference.url || ''
+      : selectedOption?.image || fallbackImage || '';
+
+  const safeBg = isSafeHttpUrl(resolvedImage) ? resolvedImage : '';
+  const verticalPos = localPos ?? preference.position ?? 50;
+
+  async function handleSave(next: BannerPreference) {
+    setStatusText('Salvando…');
+    try {
+      await onSavePreference(next);
+      setStatusText('Capa salva.');
+    } catch (err) {
+      setStatusText(err instanceof Error ? err.message : 'Erro ao salvar.');
+    }
+  }
+
+  return (
+    <section className="relative overflow-hidden rounded-2xl border border-white/[0.08] bg-[#111824]">
+      {safeBg && (
+        <div
+          aria-hidden="true"
+          className="absolute inset-0 bg-cover transition-[background-position] duration-150"
+          style={{
+            backgroundImage: `url(${JSON.stringify(safeBg)})`,
+            backgroundPosition: `center ${verticalPos}%`,
+          }}
+        />
+      )}
+      <div
+        aria-hidden="true"
+        className="absolute inset-0 bg-gradient-to-t from-[#090d14] via-[#090d14]/80 to-[#090d14]/45"
+      />
+
+      <div className="relative z-10 flex flex-col justify-between gap-6 p-6 sm:p-8">
+        <div className="flex items-start justify-between gap-4">
+          <div className="min-w-0">
+            <p className="text-xs font-semibold tracking-[0.18em] text-[#eab56b]">{eyebrow}</p>
+            <h1 className="mt-1 font-display text-2xl font-bold tracking-tight text-white sm:text-4xl">
+              {title}
+            </h1>
+            {subtitle && (
+              <p className="mt-1.5 max-w-2xl text-sm text-[#b2c1d6]">{subtitle}</p>
+            )}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setEditing((v) => !v)}
+            aria-label="Personalizar imagem de capa"
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-white/15 bg-[#0d131d]/85 px-3 py-1.5 text-xs font-medium text-[#e2e8f0] backdrop-blur transition hover:border-[#eab56b]/60 hover:text-white"
+          >
+            {editing ? (
+              <>
+                <X className="h-3.5 w-3.5" aria-hidden="true" />
+                Fechar
+              </>
+            ) : (
+              <>
+                <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                Editar capa
+              </>
+            )}
+          </button>
+        </div>
+
+        {editing && (
+          <div className="max-w-md space-y-3 rounded-xl border border-white/10 bg-[#0d1420]/95 p-4 backdrop-blur">
+            <div>
+              <label className="block text-xs font-semibold text-[#cbd5e1]">Imagem de fundo</label>
+              <select
+                value={preference.mode || 'automatic'}
+                onChange={(e) => {
+                  const mode = e.target.value as BannerPreference['mode'];
+                  if (mode !== 'upload') {
+                    void handleSave({
+                      mode,
+                      id: preference.id || options[0]?.id,
+                      position: verticalPos,
+                    });
+                  } else {
+                    void handleSave({ ...preference, mode: 'upload', position: verticalPos });
+                  }
+                }}
+                className="mt-1.5 w-full rounded-lg border border-white/15 bg-[#090d14] px-3 py-2 text-xs text-white"
+              >
+                <option value="automatic">Automático — obra mais bem avaliada</option>
+                <option value="library">Escolher da biblioteca</option>
+                <option value="upload">Imagem personalizada</option>
+              </select>
+            </div>
+
+            {preference.mode === 'library' && (
+              <div>
+                <label className="block text-xs font-semibold text-[#cbd5e1]">Obra</label>
+                <select
+                  value={String(preference.id || options[0]?.id || '')}
+                  onChange={(e) =>
+                    void handleSave({
+                      mode: 'library',
+                      id: e.target.value,
+                      position: verticalPos,
+                    })
+                  }
+                  className="mt-1.5 w-full rounded-lg border border-white/15 bg-[#090d14] px-3 py-2 text-xs text-white"
+                >
+                  {options.map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.title}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
+            {preference.mode === 'upload' && (
+              <div>
+                <label className="block text-xs font-semibold text-[#cbd5e1]">
+                  Enviar imagem (JPG, PNG ou WebP · máx. 5 MB)
+                </label>
+                <input
+                  type="file"
+                  accept="image/jpeg,image/png,image/webp"
+                  onChange={async (e) => {
+                    const file = e.target.files?.[0];
+                    if (!file) return;
+                    setStatusText('Enviando…');
+                    try {
+                      await onUploadFile(file);
+                      setStatusText('Capa enviada e salva.');
+                    } catch (err) {
+                      setStatusText(err instanceof Error ? err.message : 'Erro no envio.');
+                    }
+                  }}
+                  className="mt-1.5 block w-full text-xs text-[#cbd5e1] file:mr-3 file:rounded-md file:border-0 file:bg-[#eab56b] file:px-3 file:py-1.5 file:text-xs file:font-bold file:text-[#140e06]"
+                />
+              </div>
+            )}
+
+            <div>
+              <div className="flex items-center justify-between text-xs text-[#cbd5e1]">
+                <span>Enquadramento vertical</span>
+                <span className="tabular-nums text-[#9eb0c7]">{verticalPos}%</span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                step={5}
+                value={verticalPos}
+                onChange={(e) => setLocalPos(Number(e.target.value))}
+                onMouseUp={() => {
+                  setLocalPos(null);
+                  void handleSave({ ...preference, position: verticalPos });
+                }}
+                onTouchEnd={() => {
+                  setLocalPos(null);
+                  void handleSave({ ...preference, position: verticalPos });
+                }}
+                className="mt-1.5 w-full accent-[#eab56b]"
+              />
+            </div>
+
+            {statusText && (
+              <p role="status" className="text-xs text-[#eab56b]">
+                {statusText}
+              </p>
+            )}
+          </div>
+        )}
+
+        {children}
+      </div>
+    </section>
+  );
+}

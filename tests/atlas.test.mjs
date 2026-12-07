@@ -1,0 +1,375 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import path from 'node:path';
+import { createRequire } from 'node:module';
+import { buildSync } from 'esbuild';
+
+const require = createRequire(import.meta.url);
+
+function loadTsModule(entryRelativePath) {
+  const result = buildSync({
+    entryPoints: [path.resolve(entryRelativePath)],
+    bundle: true,
+    platform: 'node',
+    format: 'cjs',
+    target: 'es2022',
+    write: false,
+    external: ['react', 'react-dom', 'react/jsx-runtime', 'lucide-react', '@supabase/supabase-js'],
+    alias: {
+      '@': path.resolve('.'),
+    },
+  });
+  const code = result.outputFiles[0].text;
+  const mod = { exports: {} };
+  const fn = new Function('exports', 'require', 'module', code);
+  fn(mod.exports, require, mod);
+  return mod.exports;
+}
+
+const progress = loadTsModule('src/lib/progress.ts');
+const mediaHelpers = loadTsModule('src/lib/mediaHelpers.ts');
+const analytics = loadTsModule('src/lib/analytics.ts');
+const backup = loadTsModule('src/lib/backup.ts');
+const cloud = loadTsModule('src/lib/cloud.ts');
+
+test('mangá em andamento: separa em dia de concluído e calcula pendências originais e traduzidas', () => {
+  const freshDate = new Date().toISOString();
+  const res = progress.computeMangaProgress(
+    { progress: 120, status: 'CURRENT', media: { id: 1, status: 'RELEASING' } },
+    null,
+    {
+      original_chapters: 125,
+      translated_chapters: 122,
+      checkedAt: freshDate,
+    },
+  );
+  assert.equal(res.total, 125);
+  assert.equal(res.pendingOriginal, 5);
+  assert.equal(res.pendingTranslated, 2);
+  assert.equal(res.health, 'pending');
+  assert.equal(res.staleReference, false);
+
+  const caughtUp = progress.computeMangaProgress(
+    { progress: 125, status: 'CURRENT', media: { id: 2, status: 'RELEASING' } },
+    null,
+    {
+      original_chapters: 125,
+      translated_chapters: 125,
+      checkedAt: freshDate,
+    },
+  );
+  assert.equal(caughtUp.health, 'caught_up');
+  assert.equal(caughtUp.caughtUp, true);
+  assert.notEqual(caughtUp.health, 'completed');
+});
+
+test('referência desatualizada (> 14 dias) é sinalizada em obras em publicação', () => {
+  const oldDate = new Date(Date.now() - 20 * 86400000).toISOString();
+  const res = progress.computeMangaProgress(
+    { progress: 50, status: 'CURRENT', media: { id: 3, status: 'RELEASING' } },
+    null,
+    {
+      original_chapters: 50,
+      checkedAt: oldDate,
+    },
+  );
+  assert.equal(res.staleReference, true);
+  assert.equal(res.health, 'stale');
+});
+
+test('compatibilidade entre chaves numéricas antigas ("0".."8") e nomes das 9 dimensões', () => {
+  const legacy = { '0': 9, '1': 8.5, '8': 10 };
+  const normalized = mediaHelpers.normalizeCriticalDimensions(legacy);
+  assert.equal(normalized['Arte'], 9);
+  assert.equal(normalized['História'], 8.5);
+  assert.equal(normalized['Apego emocional'], 10);
+
+  const mean = mediaHelpers.getCriticalMean(legacy);
+  assert.ok(mean !== null && Math.abs(mean - (9 + 8.5 + 10) / 3) < 0.001);
+});
+
+test('resolveCreators separa roteiro/arte e sinaliza ausência de staff', () => {
+  const withStaff = mediaHelpers.resolveCreators({
+    staff: {
+      edges: [
+        { role: 'Story', node: { name: { full: 'Eiichiro Oda' } } },
+        { role: 'Art', node: { name: { full: 'Boichi' } } },
+      ],
+    },
+  });
+  assert.equal(withStaff.hasStaff, true);
+  assert.match(withStaff.summary, /Eiichiro Oda/);
+  assert.match(withStaff.summary, /Boichi/);
+
+  const missing = mediaHelpers.resolveCreators({});
+  assert.equal(missing.hasStaff, false);
+});
+
+test('buildRankedEntries exclui obras planejadas não iniciadas da média de experiências concluídas por padrão', () => {
+  const entries = [
+    {
+      media_type: 'MANGA',
+      anilist_id: 10,
+      status: 'COMPLETED',
+      progress: 100,
+      score: 9,
+      media: { id: 10, title: { english: 'Obra Concluída' } },
+    },
+    {
+      media_type: 'MANGA',
+      anilist_id: 20,
+      status: 'PLANNING',
+      progress: 0,
+      score: 10,
+      media: { id: 20, title: { english: 'Obra Planejada' } },
+    },
+  ];
+  const ratings = {};
+
+  const excluded = analytics.buildRankedEntries(entries, ratings, {}, {
+    includePlannedInExperience: false,
+    scoreSource: 'critical_or_anilist',
+  });
+  assert.equal(excluded.items.length, 1);
+  assert.equal(excluded.excludedPlannedCount, 1);
+  assert.equal(excluded.averageExperienceScore, 9);
+
+  const included = analytics.buildRankedEntries(entries, ratings, {}, {
+    includePlannedInExperience: true,
+    scoreSource: 'critical_or_anilist',
+  });
+  assert.equal(included.items.length, 2);
+  assert.equal(included.averageExperienceScore, 9.5);
+});
+
+test('timeline e sequências (streaks) usam apenas eventos datados reais e ignoram datas futuras', () => {
+  const now = new Date('2026-06-10T18:00:00');
+  const activities = [
+    { id: 1, createdAt: Math.floor(new Date('2026-06-08T10:00:00').getTime() / 1000), media: { id: 1, type: 'MANGA', title: { romaji: 'A' } } },
+    { id: 2, createdAt: Math.floor(new Date('2026-06-09T14:00:00').getTime() / 1000), media: { id: 1, type: 'MANGA', title: { romaji: 'A' } } },
+    { id: 3, createdAt: Math.floor(new Date('2026-06-10T15:00:00').getTime() / 1000), media: { id: 1, type: 'MANGA', title: { romaji: 'A' } } },
+    { id: 4, createdAt: Math.floor(new Date('2026-06-15T15:00:00').getTime() / 1000), media: { id: 1, type: 'MANGA', title: { romaji: 'Future' } } },
+  ];
+  const events = analytics.buildRealTimelineEvents(activities, [], 'anilist');
+  const summary = analytics.summarizeTimeline(events, 91, now);
+  assert.equal(summary.dated, 3);
+  assert.equal(summary.timed, 3);
+  assert.equal(summary.longestStreakDays, 3);
+  assert.equal(summary.currentStreakDays, 3);
+  assert.equal(summary.cells.length, 91);
+});
+
+test('explainAffinity gera justificativas humanas e penaliza gêneros de obras abandonadas', () => {
+  const library = [
+    {
+      media_type: 'MANGA',
+      anilist_id: 1,
+      status: 'COMPLETED',
+      progress: 50,
+      score: 9.5,
+      media: {
+        id: 1,
+        genres: ['Seinen', 'Drama'],
+        tags: [{ name: 'Psychological' }],
+        staff: { edges: [{ role: 'Story', node: { name: { full: 'Naoki Urasawa' } } }] },
+      },
+    },
+    {
+      media_type: 'MANGA',
+      anilist_id: 2,
+      status: 'DROPPED',
+      progress: 3,
+      score: 3,
+      media: { id: 2, genres: ['Ecchi'] },
+    },
+  ];
+  const candidateGood = {
+    id: 99,
+    averageScore: 88,
+    genres: ['Seinen', 'Drama'],
+    tags: [{ name: 'Psychological' }],
+    staff: { edges: [{ role: 'Story', node: { name: { full: 'Naoki Urasawa' } } }] },
+  };
+  const candidateBad = {
+    id: 100,
+    averageScore: 60,
+    genres: ['Ecchi'],
+  };
+  const expGood = mediaHelpers.explainAffinity(candidateGood, library);
+  const expBad = mediaHelpers.explainAffinity(candidateBad, library);
+  assert.ok(expGood.score > expBad.score);
+  assert.match(expGood.reason, /Gêneros afinados/);
+});
+
+test('validateAccountBackup rejeita objeto vazio e resume backup válido corretamente', () => {
+  const invalid = backup.validateAccountBackup({});
+  assert.equal(invalid.valid, false);
+
+  const valid = backup.validateAccountBackup({
+    version: 2,
+    exportedAt: '2026-06-01T12:00:00Z',
+    library_entries: [
+      { media_type: 'MANGA', anilist_id: 101, status: 'CURRENT', progress: 12 },
+      { media_type: 'ANIME', anilist_id: 202, status: 'COMPLETED', progress: 24 },
+    ],
+    watch_events: [{ id: 'ep-1', series: 'Frieren', episode: 1, season: 1, completed: true }],
+    critical_ratings: [{ media_type: 'MANGA', anilist_id: 101, dimensions: { '0': 9 } }],
+    user_preferences: [{ preference_key: 'aliases', value: { '101': 'Meu Título' } }],
+  });
+  assert.equal(valid.valid, true);
+  assert.equal(valid.mangaCount, 1);
+  assert.equal(valid.animeCount, 1);
+  assert.equal(valid.watchEventCount, 1);
+  assert.equal(valid.criticalRatingCount, 1);
+  assert.equal(valid.preferenceCount, 1);
+});
+
+test('normalizeWatchRecord preserva episode_id, completed e metadados Crunchyroll', () => {
+  const rec = cloud.normalizeWatchRecord({
+    id: 'evt-1',
+    date_played: '2026-05-01T20:00:00Z',
+    fully_watched: true,
+    panel: {
+      id: 'ep-99',
+      title: 'The Journey Begins',
+      episode_metadata: {
+        series_id: 'ser-1',
+        series_title: 'Frieren',
+        season_number: 1,
+        episode_number: 1,
+        duration_ms: 1440000,
+      },
+    },
+  });
+  assert.equal(rec.id, 'evt-1');
+  assert.equal(rec.series_id, 'ser-1');
+  assert.equal(rec.series, 'Frieren');
+  assert.equal(rec.season, 1);
+  assert.equal(rec.episode, 1);
+  assert.equal(rec.completed, true);
+  assert.equal(rec.metadata, true);
+});
+
+test('renderização SSR das novas views principais ocorre sem exceções', async () => {
+  const React = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { SidebarNav, DesktopContextBar } = loadTsModule('src/components/SidebarNav.tsx');
+  const { ActivityCharts, ScoreHistogram } = loadTsModule('src/components/ActivityCharts.tsx');
+  const { TrackingHubView } = loadTsModule('src/components/TrackingHubView.tsx');
+  const { RatingsRankingView } = loadTsModule('src/components/RatingsRankingView.tsx');
+  const { StatsActivityView } = loadTsModule('src/components/StatsActivityView.tsx');
+  const { DataAuditView } = loadTsModule('src/components/DataAuditView.tsx');
+  const { ImportView } = loadTsModule('src/components/ImportView.tsx');
+
+  const sampleManga = {
+    media_type: 'MANGA',
+    anilist_id: 1,
+    status: 'CURRENT',
+    progress: 10,
+    score: 8.5,
+    media: {
+      id: 1,
+      type: 'MANGA',
+      status: 'RELEASING',
+      title: { english: 'Sample Manga' },
+      genres: ['Action'],
+      staff: { edges: [{ role: 'Story', node: { name: { full: 'Author X' } } }] },
+    },
+  };
+
+  const html = renderToStaticMarkup(
+    React.createElement(
+      'div',
+      null,
+      React.createElement(SidebarNav, {
+        section: 'perfil',
+        onSelectSection: () => {},
+        collapsed: false,
+        onToggleCollapse: () => {},
+        userEmail: 'test@example.com',
+        username: 'tester',
+        syncing: false,
+        onSyncAniList: () => {},
+        onEditProfile: () => {},
+        onSignOut: () => {},
+        counts: { mangas: 1, animes: 0, ongoingPending: 1, auditIssues: 0 },
+        contextualTitle: 'Meu Perfil',
+      }),
+      React.createElement(DesktopContextBar, {
+        title: 'Meu Perfil',
+        syncing: false,
+        onSyncAniList: () => {},
+        onEditProfile: () => {},
+      }),
+      React.createElement(ActivityCharts, {
+        activities: [],
+        watchEvents: [],
+      }),
+      React.createElement(ScoreHistogram, {
+        scores: [8.5, 9],
+      }),
+      React.createElement(TrackingHubView, {
+        mangaEntries: [sampleManga],
+        animeEntries: [],
+        aliases: {},
+        chapterRefs: {},
+        chapterSources: {},
+        onRefreshChapterSources: async () => {},
+        onSaveChapterRef: async () => {},
+        onOpenManga: () => {},
+        onOpenAnimeAniList: () => {},
+      }),
+      React.createElement(RatingsRankingView, {
+        mangaEntries: [sampleManga],
+        animeEntries: [],
+        mangaRatings: { '1': { '0': 9, '1': 8 } },
+        animeRatings: {},
+        aliases: {},
+        onOpenManga: () => {},
+        onOpenAnimeAniList: () => {},
+        onExportRatings: () => {},
+        onImportRatings: async () => {},
+      }),
+      React.createElement(StatsActivityView, {
+        mangaEntries: [sampleManga],
+        animeEntries: [],
+        watchEvents: [],
+        animeGroups: [],
+        activities: [],
+        activityLoading: false,
+        activityError: '',
+        aliases: {},
+        onRefreshActivity: () => {},
+        onOpenManga: () => {},
+        onOpenAnimeAniList: () => {},
+        onOpenAnimeSeries: () => {},
+      }),
+      React.createElement(DataAuditView, {
+        issues: [],
+        onRefreshMissingStaff: async () => {},
+        onRefreshChapterSources: async () => {},
+        onOpenManga: () => {},
+        onOpenAnimeAniList: () => {},
+        onOpenAnimeSeries: () => {},
+      }),
+      React.createElement(ImportView, {
+        savedUsername: 'tester',
+        onSyncAniList: async () => {},
+        onImportAniListFile: async () => {},
+        onImportCrunchyrollFile: async () => {},
+        onImportCrunchyrollRows: async () => 0,
+        onExportFullBackup: async () => {},
+        onRestoreBackup: async () => ({ library: 0, watch: 0, ratings: 0, preferences: 0 }),
+      }),
+    ),
+  );
+
+  assert.match(html, /Central de Acompanhamento|Acompanhamento/);
+  assert.match(html, /Conectar aba Crunchyroll/);
+});
+
+test('computeStaleLibraryIds identifica apenas obras removidas do AniList', () => {
+  const stale = cloud.computeStaleLibraryIds([10, 20, 30, 40], [10, 30, 50]);
+  assert.deepEqual(stale, [20, 40]);
+});
+

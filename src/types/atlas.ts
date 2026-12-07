@@ -1,0 +1,270 @@
+export type MainSection =
+  | 'perfil'
+  | 'acompanhamento'
+  | 'mangas'
+  | 'animes'
+  | 'ranking'
+  | 'estatisticas'
+  | 'descobrir'
+  | 'importar'
+  | 'auditoria';
+
+export type MangaSubTab = 'biblioteca' | 'estatisticas' | 'descobrir';
+export type LayoutMode = 'compact' | 'large' | 'list';
+export type MediaType = 'MANGA' | 'ANIME';
+
+export interface FuzzyDate {
+  year?: number | null;
+  month?: number | null;
+  day?: number | null;
+}
+
+export interface AniListTitle {
+  english?: string | null;
+  romaji?: string | null;
+  native?: string | null;
+}
+
+export interface AniListCoverImage {
+  extraLarge?: string | null;
+  large?: string | null;
+  medium?: string | null;
+}
+
+export interface AniListTag {
+  name: string;
+  rank?: number | null;
+}
+
+export interface AniListStaffEdge {
+  role?: string | null;
+  node?: {
+    id?: number;
+    name?: { full?: string | null };
+    image?: { medium?: string | null };
+  } | null;
+}
+
+export interface AniListCharacterEdge {
+  role?: string | null;
+  node?: {
+    id?: number;
+    name?: { full?: string | null };
+    image?: { medium?: string | null };
+  } | null;
+}
+
+export interface AniListRelationEdge {
+  relationType?: string | null;
+  node?: {
+    id: number;
+    type?: 'MANGA' | 'ANIME';
+    format?: string | null;
+    title?: AniListTitle | null;
+    coverImage?: AniListCoverImage | null;
+    siteUrl?: string | null;
+  } | null;
+}
+
+export interface AniListMedia {
+  id: number;
+  type?: 'MANGA' | 'ANIME';
+  title?: AniListTitle | null;
+  synonyms?: string[] | null;
+  coverImage?: AniListCoverImage | null;
+  bannerImage?: string | null;
+  description?: string | null;
+  format?: string | null;
+  status?: string | null;
+  countryOfOrigin?: string | null;
+  startDate?: FuzzyDate | null;
+  endDate?: FuzzyDate | null;
+  chapters?: number | null;
+  volumes?: number | null;
+  episodes?: number | null;
+  duration?: number | null;
+  seasonYear?: number | null;
+  nextAiringEpisode?: { episode?: number | null; airingAt?: number | null } | null;
+  genres?: string[] | null;
+  tags?: AniListTag[] | null;
+  averageScore?: number | null;
+  popularity?: number | null;
+  siteUrl?: string | null;
+  studios?: { nodes?: Array<{ name: string; isAnimationStudio?: boolean }> } | null;
+  staff?: { edges?: AniListStaffEdge[] } | null;
+  characters?: { edges?: AniListCharacterEdge[] } | null;
+  relations?: { edges?: AniListRelationEdge[] } | null;
+  recommendations?: {
+    nodes?: Array<{
+      rating?: number | null;
+      mediaRecommendation?: AniListMedia | null;
+    }>;
+  } | null;
+  stats?: {
+    scoreDistribution?: Array<{ score: number; amount: number }>;
+    statusDistribution?: Array<{ status: string; amount: number }>;
+  } | null;
+  trailer?: {
+    id?: string | null;
+    site?: string | null;
+    thumbnail?: string | null;
+  } | null;
+}
+
+export interface LibraryEntry {
+  media_type: MediaType;
+  anilist_id: number;
+  status: string | null;
+  progress: number;
+  progressVolumes?: number;
+  score: number;
+  updatedAt?: number | null;
+  notes?: string | null;
+  startedAt?: FuzzyDate | null;
+  completedAt?: FuzzyDate | null;
+  media: AniListMedia;
+}
+
+export interface WatchEvent {
+  id: string;
+  episode_id: string | number | null;
+  series_total_episodes: number | null;
+  series_id: string | null;
+  series: string;
+  season: number | null;
+  episode: number | null;
+  title: string;
+  date: string | null;
+  playhead: number | null;
+  duration_ms: number | null;
+  completed: boolean;
+  thumbnail: string | null;
+  metadata: boolean;
+}
+
+export interface AnimeSeriesMetadata {
+  userStatus: 'COMPLETED' | null;
+  confirmed?: boolean;
+  season?: number;
+  episodes?: number;
+  anilistId?: number;
+}
+
+export interface AnimeSeriesGroup {
+  id: string;
+  title: string;
+  rows: WatchEvent[];
+  completeCount: number;
+  uniqueEpisodeCount: number;
+  years: Set<string>;
+  latestDate: string;
+}
+
+export type TrackingHealth =
+  | 'completed'
+  | 'caught_up'
+  | 'pending'
+  | 'hiatus'
+  | 'stale'
+  | 'unconfirmed'
+  | 'inconsistent';
+
+export interface ProgressModel {
+  amount: number | null;
+  total: number | null;
+  complete: boolean;
+  caughtUp: boolean;
+  percent: number | null;
+  reference?: string | null;
+  note?: string | null;
+  unidentified?: boolean;
+  originalChapters?: number | null;
+  translatedChapters?: number | null;
+  pendingOriginal?: number | null;
+  pendingTranslated?: number | null;
+  staleReference?: boolean;
+  health?: TrackingHealth;
+}
+
+export interface ChapterReference {
+  chapter: number | null;
+  original_chapters: number | null;
+  translated_chapters: number | null;
+  original_source?: string | null;
+  translation_source?: string | null;
+  translation_url?: string | null;
+  source?: string | null;
+  confidence?: string | null;
+  checkedAt?: string | null;
+  errors?: string[];
+}
+
+export interface BannerPreference {
+  mode: 'automatic' | 'library' | 'upload';
+  id?: string;
+  path?: string;
+  position?: number;
+  url?: string;
+}
+
+export type BannerScope = 'profile' | 'mangas' | 'animes';
+
+export interface ActivityItem {
+  id: number;
+  createdAt: number;
+  status?: string | null;
+  progress?: string | number | null;
+  media: AniListMedia;
+}
+
+export interface AnimeCoverCacheItem {
+  url: string | null;
+  bannerImage?: string;
+  id?: number;
+  averageScore?: number | null;
+  genres?: string[];
+  format?: string;
+  seasonYear?: number;
+  status?: string;
+  episodes?: number | null;
+  popularity?: number;
+  siteUrl?: string;
+  unmatched?: boolean;
+}
+
+export interface ToastMessage {
+  id: number;
+  text: string;
+  tone: 'info' | 'error' | 'success';
+}
+
+export interface DatedTimelineEvent {
+  date: Date;
+  hasTime: boolean;
+  source: 'anilist_manga' | 'anilist_anime' | 'crunchyroll' | 'library_date';
+  label?: string;
+}
+
+export interface AuditIssue {
+  id: string;
+  severity: 'error' | 'warning' | 'info';
+  category: 'progress' | 'metadata' | 'chapters' | 'ratings' | 'dates' | 'crunchyroll';
+  title: string;
+  detail: string;
+  mediaType?: MediaType;
+  anilistId?: number;
+  seriesId?: string;
+}
+
+export interface BackupPreview {
+  valid: boolean;
+  version: number | string;
+  exportedAt: string | null;
+  mangaCount: number;
+  animeCount: number;
+  watchEventCount: number;
+  criticalRatingCount: number;
+  preferenceCount: number;
+  warnings: string[];
+  raw: Record<string, unknown>;
+}
