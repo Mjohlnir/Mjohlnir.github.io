@@ -246,6 +246,7 @@ export default function App() {
           watch,
           savedAliases,
           savedChapterRefs,
+          savedChapterSources,
           ratings,
           animeMeta,
           profileBanner,
@@ -257,6 +258,7 @@ export default function App() {
           loadWatchEvents(uid),
           getPreference<Record<string, string>>(uid, 'aliases', {}),
           getPreference<Record<string, number>>(uid, 'chapter_refs', {}),
+          getPreference<Record<string, ChapterReference>>(uid, 'chapter_sources_cache', {}),
           loadCriticalRatings(uid),
           loadAllAnimeSeriesMetadata(uid),
           readBanner(uid, 'profile'),
@@ -284,9 +286,11 @@ export default function App() {
           setSection('importar');
         }
 
-        // Background refresh of chapter references (Edge Function + automatic MangaBaka lookup)
+        // Synchronize cached + remote chapter references and run direct catalog lookup immediately
         const applyChapterPatch = (patch: Record<string, ChapterReference>) => {
           if (!Object.keys(patch).length) return;
+          const nextLocal = mergeChapterReferences(chapterSourcesRef.current, patch);
+          chapterSourcesRef.current = nextLocal;
           setChapterSources((prev) => {
             const merged = mergeChapterReferences(prev, patch);
             try {
@@ -298,25 +302,37 @@ export default function App() {
           });
         };
 
+        if (savedChapterSources && Object.keys(savedChapterSources).length > 0) {
+          applyChapterPatch(savedChapterSources);
+        }
+
+        chapterLookupAbort.current?.abort();
+        const controller = new AbortController();
+        chapterLookupAbort.current = controller;
+
+        void enrichMissingMangaChapters(
+          lib.mangas,
+          chapterSourcesRef.current,
+          savedChapterRefs || {},
+          savedAliases || {},
+          applyChapterPatch,
+          { maxItems: 400, signal: controller.signal },
+        )
+          .then((res) => {
+            if (res.updated > 0 && !controller.signal.aborted) {
+              void setPreference(uid, 'chapter_sources_cache', chapterSourcesRef.current).catch(
+                () => {},
+              );
+            }
+          })
+          .catch(() => {});
+
         void fetchChapterReferencesFromEdge()
           .then((res) => {
             applyChapterPatch(res.references);
           })
           .catch(() => {
-            // Edge Function may not be enabled yet; keep cached values silently
-          })
-          .finally(() => {
-            chapterLookupAbort.current?.abort();
-            const controller = new AbortController();
-            chapterLookupAbort.current = controller;
-            void enrichMissingMangaChapters(
-              lib.mangas,
-              chapterSourcesRef.current,
-              savedChapterRefs || {},
-              savedAliases || {},
-              applyChapterPatch,
-              { maxItems: 80, signal: controller.signal },
-            ).catch(() => {});
+            // Optional secondary enrichment from Edge Function; ignore silently if unavailable
           });
 
         const linkedIds = Object.values(animeMeta)
@@ -443,6 +459,41 @@ export default function App() {
       const removedNote =
         removed > 0 ? ` (${removed} removido${removed > 1 ? 's' : ''} da lista)` : '';
       pushToast(`${synced} ${label} sincronizados com sucesso${removedNote}.`, 'success');
+
+      if (mediaType === 'MANGA') {
+        chapterLookupAbort.current?.abort();
+        const controller = new AbortController();
+        chapterLookupAbort.current = controller;
+        void enrichMissingMangaChapters(
+          lib.mangas,
+          chapterSourcesRef.current,
+          chapterRefs,
+          aliases,
+          (patch) => {
+            if (!Object.keys(patch).length) return;
+            const nextLocal = mergeChapterReferences(chapterSourcesRef.current, patch);
+            chapterSourcesRef.current = nextLocal;
+            setChapterSources((prev) => {
+              const merged = mergeChapterReferences(prev, patch);
+              try {
+                localStorage.setItem(CHAPTER_CACHE_KEY, JSON.stringify(merged));
+              } catch {
+                // ignore
+              }
+              return merged;
+            });
+          },
+          { maxItems: 400, signal: controller.signal },
+        )
+          .then((res) => {
+            if (res.updated > 0 && !controller.signal.aborted) {
+              void setPreference(user.id, 'chapter_sources_cache', chapterSourcesRef.current).catch(
+                () => {},
+              );
+            }
+          })
+          .catch(() => {});
+      }
     } catch (err) {
       pushToast(
         err instanceof Error ? err.message : 'Não foi possível sincronizar o AniList.',
@@ -454,9 +505,15 @@ export default function App() {
   }
 
   async function handleRefreshChapters() {
+    chapterLookupAbort.current?.abort();
+    const controller = new AbortController();
+    chapterLookupAbort.current = controller;
+
     let checked = 0;
     const applyPatch = (patch: Record<string, ChapterReference>) => {
       if (!Object.keys(patch).length) return;
+      const nextLocal = mergeChapterReferences(chapterSourcesRef.current, patch);
+      chapterSourcesRef.current = nextLocal;
       setChapterSources((prev) => {
         const merged = mergeChapterReferences(prev, patch);
         try {
@@ -468,26 +525,29 @@ export default function App() {
       });
     };
 
-    try {
-      for (let i = 0; i < 4; i++) {
-        const res = await fetchChapterReferencesFromEdge();
-        applyPatch(res.references);
-        checked += res.checked;
-        if (!res.pending || !res.checked) break;
-      }
-    } catch {
-      // Fallback gracefully to direct browser lookup when Edge Function fails
-    }
-
     const mb = await enrichMissingMangaChapters(
       mangaEntries,
       chapterSourcesRef.current,
       chapterRefs,
       aliases,
       applyPatch,
-      { forceRefresh: true, maxItems: 65 },
+      { forceRefresh: true, maxItems: 400, signal: controller.signal },
     );
     checked += mb.updated;
+
+    if (user && mb.updated > 0 && !controller.signal.aborted) {
+      void setPreference(user.id, 'chapter_sources_cache', chapterSourcesRef.current).catch(
+        () => {},
+      );
+    }
+
+    try {
+      const res = await fetchChapterReferencesFromEdge();
+      applyPatch(res.references);
+      checked += res.checked;
+    } catch {
+      // Optional secondary source
+    }
 
     pushToast(
       checked > 0

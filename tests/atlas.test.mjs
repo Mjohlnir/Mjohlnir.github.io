@@ -729,15 +729,20 @@ test('publication labels e chapterLookup preservam Em Hiato e totais de capítul
   assert.equal(vagabondModel.staleReference, false);
   assert.equal(vagabondModel.caughtUp, true);
 
-  // Merge não sobrescreve capítulos descobertos com referência nula da edge function
+  // Merge não sobrescreve capítulos descobertos com referência nula da edge function e preserva mangabaka_id
+  const builtFromMb = chapterLookup.buildChapterReferenceFromMangaBaka({
+    id: 4061,
+    status: 'releasing',
+    total_chapters: '128',
+    canonical_url: 'https://mangabaka.org/manhwa/4061/Myst-Might-Mayhem',
+  });
+  assert.equal(builtFromMb.mangabaka_id, 4061);
+  assert.equal(builtFromMb.original_chapters, 128);
+
   const merged = chapterLookup.mergeChapterReferences(
     {
       '175946': {
-        chapter: 128,
-        original_chapters: 128,
-        translated_chapters: null,
-        publication_status: 'RELEASING',
-        source: 'MangaBaka',
+        ...builtFromMb,
       },
     },
     {
@@ -752,6 +757,15 @@ test('publication labels e chapterLookup preservam Em Hiato e totais de capítul
   assert.equal(merged['175946'].original_chapters, 128);
   assert.equal(merged['175946'].chapter, 128);
   assert.equal(merged['175946'].publication_status, 'RELEASING');
+  assert.equal(merged['175946'].mangabaka_id, 4061);
+
+  const pickedNovel = chapterLookup.pickBestMangaBakaSeries(
+    [{ id: 900, type: 'novel', status: 'releasing', total_chapters: '210', source: { anilist: { id: 85976 } } }],
+    85976,
+    ['Overlord'],
+    { allowNovel: true },
+  );
+  assert.equal(pickedNovel?.id, 900);
 });
 
 test('buildAtlasWrapped isola ano somente de animes (2017) e reconcilia progresso acumulado em Todo o período', () => {

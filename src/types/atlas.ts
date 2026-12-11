@@ -199,6 +199,7 @@ export interface ChapterReference {
   source?: string | null;
   confidence?: string | null;
   checkedAt?: string | null;
+  mangabaka_id?: number | null;
   errors?: string[];
 }
 

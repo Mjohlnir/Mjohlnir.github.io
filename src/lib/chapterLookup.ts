@@ -3,8 +3,10 @@ import { normalizeSearchText } from '@/src/lib/progress';
 import type { ChapterReference, LibraryEntry } from '@/src/types/atlas';
 
 const MANGABAKA_BASE = 'https://api.mangabaka.org/v1';
+const KITSU_BASE = 'https://kitsu.io/api/edge';
+const SHIKIMORI_BASE = 'https://shikimori.one/api';
 
-interface RawMangaBakaSeries {
+export interface RawMangaBakaSeries {
   id?: number;
   type?: string | null;
   state?: string | null;
@@ -27,11 +29,13 @@ export function mapMangaBakaStatus(
     .trim()
     .toLowerCase();
   if (!norm) return null;
-  if (norm === 'releasing' || norm === 'ongoing') return 'RELEASING';
-  if (norm === 'completed' || norm === 'finished') return 'FINISHED';
-  if (norm === 'hiatus') return 'HIATUS';
+  if (norm === 'releasing' || norm === 'ongoing' || norm === 'current') return 'RELEASING';
+  if (norm === 'completed' || norm === 'finished' || norm === 'released') return 'FINISHED';
+  if (norm === 'hiatus' || norm === 'paused') return 'HIATUS';
   if (norm === 'cancelled' || norm === 'discontinued') return 'CANCELLED';
-  if (norm === 'upcoming' || norm === 'not_yet_released') return 'NOT_YET_RELEASED';
+  if (norm === 'upcoming' || norm === 'not_yet_released' || norm === 'tba' || norm === 'anons') {
+    return 'NOT_YET_RELEASED';
+  }
   return null;
 }
 
@@ -68,14 +72,15 @@ export function pickBestMangaBakaSeries(
   seriesList: unknown[],
   anilistId: number,
   candidateTitles: string[] = [],
+  options: { allowNovel?: boolean } = {},
 ): RawMangaBakaSeries | null {
-  const candidates = (seriesList || []).filter(
-    (x): x is RawMangaBakaSeries =>
-      Boolean(x) &&
-      typeof x === 'object' &&
-      (x as RawMangaBakaSeries).type !== 'novel' &&
-      (x as RawMangaBakaSeries).state !== 'merged',
-  );
+  const candidates = (seriesList || []).filter((x): x is RawMangaBakaSeries => {
+    if (!x || typeof x !== 'object') return false;
+    const item = x as RawMangaBakaSeries;
+    if (item.state === 'merged') return false;
+    if (!options.allowNovel && item.type === 'novel') return false;
+    return true;
+  });
   if (!candidates.length) return null;
 
   const exactById = candidates.find((s) => s.source?.anilist?.id === anilistId);
@@ -109,8 +114,11 @@ export function buildChapterReferenceFromMangaBaka(
     translation_url: series.canonical_url ?? null,
     publication_status: pubStatus,
     source: totalChapters ? 'MangaBaka' : 'Publicação original não confirmada',
-    confidence: totalChapters ? 'Referência da publicação original' : 'Publicação original não confirmada',
+    confidence: totalChapters
+      ? 'Referência da publicação original'
+      : 'Publicação original não confirmada',
     checkedAt,
+    mangabaka_id: typeof series.id === 'number' && series.id > 0 ? series.id : null,
     errors: [],
   };
 }
@@ -146,17 +154,21 @@ export function mergeChapterReferences(
       original_chapters: orig,
       translated_chapters: trans,
       original_source:
-        inc.original_chapters && (!cur.original_chapters || inc.original_chapters >= cur.original_chapters)
+        inc.original_chapters &&
+        (!cur.original_chapters || inc.original_chapters >= cur.original_chapters)
           ? inc.original_source || cur.original_source
           : cur.original_source || inc.original_source,
       translation_source:
-        inc.translated_chapters && (!cur.translated_chapters || inc.translated_chapters >= cur.translated_chapters)
+        inc.translated_chapters &&
+        (!cur.translated_chapters || inc.translated_chapters >= cur.translated_chapters)
           ? inc.translation_source || cur.translation_source
           : cur.translation_source || inc.translation_source,
       publication_status: inc.publication_status ?? cur.publication_status ?? null,
       checkedAt: inc.checkedAt || cur.checkedAt || null,
+      mangabaka_id: inc.mangabaka_id ?? cur.mangabaka_id ?? null,
       source: orig
-        ? (inc.original_chapters && (!cur.original_chapters || inc.original_chapters >= cur.original_chapters)
+        ? (inc.original_chapters &&
+          (!cur.original_chapters || inc.original_chapters >= cur.original_chapters)
             ? inc.source || inc.original_source
             : cur.source || cur.original_source) || 'Fonte original'
         : inc.source || cur.source,
@@ -169,57 +181,276 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function withTimeoutSignal(ms: number, outerSignal?: AbortSignal): AbortSignal {
+  const timeoutSignal =
+    typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+      ? AbortSignal.timeout(ms)
+      : undefined;
+  if (
+    outerSignal &&
+    timeoutSignal &&
+    typeof AbortSignal !== 'undefined' &&
+    typeof AbortSignal.any === 'function'
+  ) {
+    return AbortSignal.any([outerSignal, timeoutSignal]);
+  }
+  return outerSignal ?? timeoutSignal ?? new AbortController().signal;
+}
+
+async function fetchJsonWithBackoff(
+  url: string,
+  options: { signal?: AbortSignal; timeoutMs?: number; retries?: number; headers?: Record<string, string> } = {},
+): Promise<{ status: number; json: unknown | null }> {
+  const maxRetries = options.retries ?? 2;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    if (options.signal?.aborted) return { status: 0, json: null };
+    try {
+      const res = await fetch(url, {
+        headers: options.headers,
+        signal: withTimeoutSignal(options.timeoutMs ?? 8000, options.signal),
+      });
+      if (res.status === 429 && attempt < maxRetries) {
+        const retryHeader = Number(res.headers.get('retry-after'));
+        const waitMs =
+          Number.isFinite(retryHeader) && retryHeader > 0
+            ? Math.min(8000, retryHeader * 1000)
+            : 1400 * (attempt + 1);
+        await sleep(waitMs);
+        continue;
+      }
+      if (!res.ok) {
+        return { status: res.status, json: null };
+      }
+      const json = await res.json().catch(() => null);
+      return { status: res.status, json };
+    } catch {
+      if (attempt < maxRetries && !options.signal?.aborted) {
+        await sleep(500 * (attempt + 1));
+        continue;
+      }
+      return { status: 0, json: null };
+    }
+  }
+  return { status: 0, json: null };
+}
+
+function buildCandidateTitles(entry: LibraryEntry, aliases: Record<string, string>): string[] {
+  const raw = [
+    entry.media?.title?.english,
+    entry.media?.title?.romaji,
+    resolveMediaTitle(entry.media, aliases),
+    entry.media?.title?.native,
+    ...(entry.media?.synonyms || []),
+  ];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    const clean = typeof item === 'string' ? item.trim() : '';
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+  }
+  return out;
+}
+
+export async function fetchMangaBakaBatchByIds(
+  seriesIds: number[],
+  signal?: AbortSignal,
+): Promise<Map<number, RawMangaBakaSeries>> {
+  const out = new Map<number, RawMangaBakaSeries>();
+  const uniqueIds = [...new Set(seriesIds.filter((n) => Number.isSafeInteger(n) && n > 0))];
+  for (let i = 0; i < uniqueIds.length; i += 50) {
+    if (signal?.aborted) break;
+    const slice = uniqueIds.slice(i, i + 50);
+    const qs = slice.map((id) => `id=${id}`).join('&');
+    const res = await fetchJsonWithBackoff(`${MANGABAKA_BASE}/series/batch?${qs}`, {
+      signal,
+      timeoutMs: 10000,
+      retries: 2,
+    });
+    const list = (res.json as { data?: RawMangaBakaSeries[] } | null)?.data;
+    if (Array.isArray(list)) {
+      for (const s of list) {
+        if (s?.id && s.state !== 'merged') {
+          out.set(s.id, s);
+        }
+      }
+    }
+  }
+  return out;
+}
+
+async function fetchKitsuFallbackReference(
+  candidateTitles: string[],
+  allowNovel: boolean,
+): Promise<ChapterReference | null> {
+  for (const q of candidateTitles.slice(0, 2)) {
+    const res = await fetchJsonWithBackoff(
+      `${KITSU_BASE}/manga?filter[text]=${encodeURIComponent(q)}&page[limit]=4`,
+      { timeoutMs: 7000, retries: 1 },
+    );
+    const items = (
+      res.json as {
+        data?: Array<{
+          id?: string;
+          attributes?: {
+            canonicalTitle?: string | null;
+            titles?: Record<string, string> | null;
+            chapterCount?: number | null;
+            status?: string | null;
+            subtype?: string | null;
+          };
+        }>;
+      } | null
+    )?.data;
+    if (!Array.isArray(items) || !items.length) continue;
+
+    const wanted = new Set(candidateTitles.map(normalizeSearchText).filter(Boolean));
+    const filtered = items.filter((d) => allowNovel || d.attributes?.subtype !== 'novel');
+    const matched = filtered.find((d) => {
+      const titles = [
+        d.attributes?.canonicalTitle,
+        ...Object.values(d.attributes?.titles || {}),
+      ]
+        .map(normalizeSearchText)
+        .filter(Boolean);
+      return titles.some((t) => wanted.has(t));
+    });
+    if (!matched?.attributes) continue;
+    const chapters = parsePublishedChapterNumber(matched.attributes.chapterCount);
+    const pubStatus = mapMangaBakaStatus(matched.attributes.status);
+    if (!chapters && !pubStatus) continue;
+    return {
+      chapter: chapters,
+      original_chapters: chapters,
+      translated_chapters: null,
+      original_source: chapters ? 'Kitsu' : null,
+      translation_source: null,
+      translation_url: matched.id ? `https://kitsu.io/manga/${matched.id}` : null,
+      publication_status: pubStatus,
+      source: chapters ? 'Kitsu' : 'Publicação original não confirmada',
+      confidence: chapters
+        ? 'Referência da publicação original'
+        : 'Publicação original não confirmada',
+      checkedAt: new Date().toISOString(),
+      errors: [],
+    };
+  }
+  return null;
+}
+
+async function fetchShikimoriFallbackReference(
+  candidateTitles: string[],
+  allowNovel: boolean,
+): Promise<ChapterReference | null> {
+  for (const q of candidateTitles.slice(0, 2)) {
+    const res = await fetchJsonWithBackoff(
+      `${SHIKIMORI_BASE}/mangas?search=${encodeURIComponent(q)}&limit=4`,
+      { timeoutMs: 7000, retries: 1 },
+    );
+    const items = res.json as Array<{
+      id?: number;
+      name?: string | null;
+      russian?: string | null;
+      kind?: string | null;
+      status?: string | null;
+      chapters?: number | null;
+      url?: string | null;
+    }> | null;
+    if (!Array.isArray(items) || !items.length) continue;
+
+    const wanted = new Set(candidateTitles.map(normalizeSearchText).filter(Boolean));
+    const filtered = items.filter(
+      (d) => allowNovel || (d.kind !== 'light_novel' && d.kind !== 'novel'),
+    );
+    const matched = filtered.find((d) => wanted.has(normalizeSearchText(d.name)));
+    if (!matched) continue;
+    const chapters = parsePublishedChapterNumber(matched.chapters);
+    const pubStatus = mapMangaBakaStatus(matched.status);
+    if (!chapters && !pubStatus) continue;
+    return {
+      chapter: chapters,
+      original_chapters: chapters,
+      translated_chapters: null,
+      original_source: chapters ? 'Shikimori' : null,
+      translation_source: null,
+      translation_url: matched.url ? `https://shikimori.one${matched.url}` : null,
+      publication_status: pubStatus,
+      source: chapters ? 'Shikimori' : 'Publicação original não confirmada',
+      confidence: chapters
+        ? 'Referência da publicação original'
+        : 'Publicação original não confirmada',
+      checkedAt: new Date().toISOString(),
+      errors: [],
+    };
+  }
+  return null;
+}
+
 export async function fetchMangaBakaReferenceForEntry(
   entry: LibraryEntry,
   aliases: Record<string, string> = {},
+  signal?: AbortSignal,
 ): Promise<ChapterReference | null> {
   const id = entry.media?.id || entry.anilist_id;
   if (!id) return null;
 
-  const candidateTitles = [
-    resolveMediaTitle(entry.media, aliases),
-    entry.media?.title?.english,
-    entry.media?.title?.romaji,
-    entry.media?.title?.native,
-    ...(entry.media?.synonyms || []),
-  ].filter((t): t is string => Boolean(t && t.trim()));
+  const allowNovel = entry.media?.format === 'NOVEL';
+  const candidateTitles = buildCandidateTitles(entry, aliases);
 
-  try {
-    const res = await fetch(`${MANGABAKA_BASE}/source/anilist/${id}`, {
-      signal: AbortSignal.timeout(7000),
-    });
-    if (res.ok) {
-      const json = await res.json();
-      const picked = pickBestMangaBakaSeries(json?.data?.series || [], id, candidateTitles);
-      if (picked) {
-        return buildChapterReferenceFromMangaBaka(picked);
-      }
-    } else if (res.status === 429) {
-      return null;
-    }
-  } catch {
-    // try title fallback below
-  }
+  let bestPartial: ChapterReference | null = null;
 
-  const primaryTitle = candidateTitles[0];
-  if (!primaryTitle) return null;
-
-  try {
-    const res = await fetch(
-      `${MANGABAKA_BASE}/series/search?q=${encodeURIComponent(primaryTitle)}&type_not=novel`,
-      { signal: AbortSignal.timeout(7000) },
-    );
-    if (!res.ok) return null;
-    const json = await res.json();
-    const picked = pickBestMangaBakaSeries(json?.data || [], id, candidateTitles);
+  // 1) Primary source: MangaBaka direct AniList ID mapping
+  const byId = await fetchJsonWithBackoff(`${MANGABAKA_BASE}/source/anilist/${id}`, {
+    signal,
+    timeoutMs: 8000,
+    retries: 2,
+  });
+  if (byId.json) {
+    const seriesList = (byId.json as { data?: { series?: unknown[] } })?.data?.series || [];
+    const picked = pickBestMangaBakaSeries(seriesList, id, candidateTitles, { allowNovel });
     if (picked) {
-      return buildChapterReferenceFromMangaBaka(picked);
+      const ref = buildChapterReferenceFromMangaBaka(picked);
+      if (ref.original_chapters) return ref;
+      bestPartial = ref;
     }
-  } catch {
-    return null;
   }
 
-  return null;
+  // 2) Secondary MangaBaka title search across English, Romaji, and alias variants
+  const searchQueries = candidateTitles.slice(0, 3);
+  for (const q of searchQueries) {
+    if (signal?.aborted) break;
+    const typeFilter = allowNovel ? '' : '&type_not=novel';
+    const bySearch = await fetchJsonWithBackoff(
+      `${MANGABAKA_BASE}/series/search?q=${encodeURIComponent(q)}${typeFilter}`,
+      { signal, timeoutMs: 8000, retries: 2 },
+    );
+    if (!bySearch.json) continue;
+    const list = (bySearch.json as { data?: unknown[] })?.data || [];
+    const picked = pickBestMangaBakaSeries(list, id, candidateTitles, { allowNovel });
+    if (picked) {
+      const ref = buildChapterReferenceFromMangaBaka(picked);
+      if (ref.original_chapters) return ref;
+      bestPartial ??= ref;
+    }
+  }
+
+  if (signal?.aborted) return bestPartial;
+
+  // 3) Kitsu fallback
+  const kitsuRef = await fetchKitsuFallbackReference(candidateTitles, allowNovel);
+  if (kitsuRef?.original_chapters) return kitsuRef;
+  bestPartial ??= kitsuRef;
+
+  if (signal?.aborted) return bestPartial;
+
+  // 4) Shikimori fallback
+  const shikiRef = await fetchShikimoriFallbackReference(candidateTitles, allowNovel);
+  if (shikiRef?.original_chapters) return shikiRef;
+
+  return bestPartial ?? shikiRef;
 }
 
 export function selectEntriesNeedingChapterLookup(
@@ -265,7 +496,12 @@ export function selectEntriesNeedingChapterLookup(
       return aniStatus !== 'FINISHED' || !hasConfirmedTotal || belowProgress;
     }
 
-    return !hasConfirmedTotal || belowProgress || missingPubStatus || (aniStatus === 'RELEASING' && ageHours > ttlHours);
+    return (
+      !hasConfirmedTotal ||
+      belowProgress ||
+      missingPubStatus ||
+      (aniStatus === 'RELEASING' && ageHours > ttlHours)
+    );
   });
 
   candidates.sort(
@@ -285,33 +521,85 @@ export async function enrichMissingMangaChapters(
 ): Promise<{ checked: number; updated: number }> {
   const queue = selectEntriesNeedingChapterLookup(entries, sources, chapterRefs, {
     forceRefresh: options.forceRefresh,
-    maxItems: options.maxItems ?? 45,
+    maxItems: options.maxItems,
   });
   if (!queue.length) return { checked: 0, updated: 0 };
 
   let checked = 0;
   let updated = 0;
+  const resolvedEntryIds = new Set<string>();
+
+  // Phase 1: Batch-refresh all queued items that already have a cached MangaBaka ID (50 per call!)
+  const withMbId: Array<{ entryId: string; mbId: number }> = [];
+  for (const entry of queue) {
+    const id = String(entry.media?.id || entry.anilist_id);
+    const mbId = sources[id]?.mangabaka_id;
+    if (typeof mbId === 'number' && mbId > 0) {
+      withMbId.push({ entryId: id, mbId });
+    }
+  }
+
+  if (withMbId.length > 0 && !options.signal?.aborted) {
+    const batchMap = await fetchMangaBakaBatchByIds(
+      withMbId.map((x) => x.mbId),
+      options.signal,
+    );
+    const batchPatch: Record<string, ChapterReference> = {};
+    for (const item of withMbId) {
+      const series = batchMap.get(item.mbId);
+      if (series) {
+        const ref = buildChapterReferenceFromMangaBaka(series);
+        batchPatch[item.entryId] = ref;
+        resolvedEntryIds.add(item.entryId);
+        checked++;
+        if (ref.original_chapters) updated++;
+      }
+    }
+    if (Object.keys(batchPatch).length > 0) {
+      onBatchUpdate(batchPatch);
+    }
+  }
+
+  // Phase 2: Resolve remaining unmapped entries cleanly with 2 polite workers & fast UI flushes
+  const remaining = queue.filter((e) => !resolvedEntryIds.has(String(e.media?.id || e.anilist_id)));
+  if (!remaining.length || options.signal?.aborted) {
+    return { checked, updated };
+  }
+
+  let cursor = 0;
   let pendingPatch: Record<string, ChapterReference> = {};
 
-  for (const entry of queue) {
-    if (options.signal?.aborted) break;
-    const id = String(entry.media?.id || entry.anilist_id);
-    const ref = await fetchMangaBakaReferenceForEntry(entry, aliases);
-    checked++;
-    if (ref) {
-      pendingPatch[id] = ref;
-      updated++;
-    }
-    if (Object.keys(pendingPatch).length >= 5) {
-      onBatchUpdate(pendingPatch);
+  const flushPending = () => {
+    if (Object.keys(pendingPatch).length > 0) {
+      const copy = pendingPatch;
       pendingPatch = {};
+      onBatchUpdate(copy);
     }
-    await sleep(180);
+  };
+
+  async function worker() {
+    while (cursor < remaining.length) {
+      if (options.signal?.aborted) break;
+      const entry = remaining[cursor++];
+      const id = String(entry.media?.id || entry.anilist_id);
+      const ref = await fetchMangaBakaReferenceForEntry(entry, aliases, options.signal);
+      checked++;
+      if (ref) {
+        pendingPatch[id] = ref;
+        if (ref.original_chapters || ref.publication_status) {
+          updated++;
+        }
+      }
+      if (Object.keys(pendingPatch).length >= 3) {
+        flushPending();
+      }
+      await sleep(220);
+    }
   }
 
-  if (Object.keys(pendingPatch).length > 0) {
-    onBatchUpdate(pendingPatch);
-  }
+  const workerCount = Math.min(2, remaining.length);
+  await Promise.all(Array.from({ length: workerCount }, () => worker()));
+  flushPending();
 
   return { checked, updated };
 }
