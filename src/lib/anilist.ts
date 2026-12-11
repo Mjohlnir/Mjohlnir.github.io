@@ -181,8 +181,8 @@ export async function fetchAniListActivity(
   const uid = u.User?.id;
   if (!uid) throw new Error('Usuário AniList não encontrado.');
 
-  const daysBack = options.daysBack ?? 740;
-  const maxPages = options.maxPages ?? 14;
+  const daysBack = options.daysBack ?? 3650;
+  const maxPages = options.maxPages ?? 32;
   const cutoff = Math.floor((Date.now() - daysBack * 86400000) / 1000);
   const found = new Map<number, ActivityItem>();
   let complete = false;

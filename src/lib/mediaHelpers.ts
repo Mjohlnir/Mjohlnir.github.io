@@ -77,6 +77,49 @@ export const RELATION_LABELS: Record<string, string> = {
   CONTAINS: 'Contém',
 };
 
+export const GENRE_LABELS: Record<string, string> = {
+  Action: 'Ação',
+  Adventure: 'Aventura',
+  Comedy: 'Comédia',
+  Drama: 'Drama',
+  Ecchi: 'Ecchi',
+  Fantasy: 'Fantasia',
+  Hentai: 'Hentai',
+  Horror: 'Terror',
+  'Mahou Shoujo': 'Garota Mágica',
+  Mecha: 'Mecha',
+  Music: 'Música',
+  Mystery: 'Mistério',
+  Psychological: 'Psicológico',
+  Romance: 'Romance',
+  'Sci-Fi': 'Ficção Científica',
+  'Slice of Life': 'Cotidiano',
+  Sports: 'Esportes',
+  Supernatural: 'Sobrenatural',
+  Thriller: 'Suspense',
+  'Martial Arts': 'Artes Marciais',
+  Historical: 'Histórico',
+  School: 'Escolar',
+  Isekai: 'Isekai',
+  Harem: 'Harém',
+  'Boys Love': 'Boys Love',
+  'Girls Love': 'Girls Love',
+  Gourmet: 'Gastronomia',
+  'Avant Garde': 'Vanguarda',
+  'Award Winning': 'Premiado',
+  Suspense: 'Suspense',
+};
+
+const GENRE_LABELS_LOWER: Record<string, string> = Object.fromEntries(
+  Object.entries(GENRE_LABELS).map(([k, v]) => [k.toLowerCase(), v]),
+);
+
+export function translateGenre(genre?: string | null): string {
+  if (!genre) return '';
+  const trimmed = genre.trim();
+  return GENRE_LABELS[trimmed] || GENRE_LABELS_LOWER[trimmed.toLowerCase()] || trimmed;
+}
+
 export function resolveMediaTitle(
   media?: Partial<AniListMedia> | null,
   aliases: Record<string, string> = {},
@@ -299,7 +342,7 @@ export function explainAffinity(
 
   const reasons: string[] = [];
   if (matchedGenres.length) {
-    reasons.push(`Gêneros afinados: ${matchedGenres.slice(0, 3).join(', ')}`);
+    reasons.push(`Gêneros afinados: ${matchedGenres.slice(0, 3).map(translateGenre).join(', ')}`);
   }
   if (matchedTags.length) {
     reasons.push(`Temas: ${matchedTags.slice(0, 2).join(', ')}`);

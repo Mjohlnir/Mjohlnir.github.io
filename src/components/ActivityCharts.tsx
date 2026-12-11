@@ -78,8 +78,8 @@ export function ActivityCharts({
     source === 'anilist'
       ? 'Feed AniList (datas reais)'
       : source === 'crunchyroll'
-        ? 'Reproduções Crunchyroll (datas reais)'
-        : 'AniList + Crunchyroll (eventos datados reais)';
+        ? 'Reproduções Crunchyroll / Jellyfin (datas reais)'
+        : 'AniList + Crunchyroll / Jellyfin (eventos datados reais)';
 
   function handleCellSelect(idx: number) {
     const cell = summary.cells[idx];
@@ -126,9 +126,9 @@ export function ActivityCharts({
           onChange={(e) => setSource(e.target.value as 'anilist' | 'crunchyroll' | 'all')}
           className="rounded-lg border border-white/10 bg-[#090d14] px-2.5 py-1.5 text-[11px] text-[#e2e8f0]"
         >
-          <option value="all">AniList + Crunchyroll</option>
+          <option value="all">AniList + Streaming</option>
           <option value="anilist">Somente AniList</option>
-          <option value="crunchyroll">Somente Crunchyroll</option>
+          <option value="crunchyroll">Crunchyroll / Jellyfin</option>
         </select>
       </div>
 

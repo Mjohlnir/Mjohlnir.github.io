@@ -21,6 +21,7 @@ import {
   resolveEffectivePublicationStatus,
   resolveMediaTitle,
   stripHtml,
+  translateGenre,
 } from '@/src/lib/mediaHelpers';
 import {
   computeAnimeWatchProgress,
@@ -313,7 +314,7 @@ export function MediaDossier({
 
             {primaryMedia?.genres?.length ? (
               <p className="text-xs font-medium text-[#a8b8cd]">
-                {primaryMedia.genres.join(' · ')}
+                {primaryMedia.genres.map(translateGenre).join(' · ')}
               </p>
             ) : null}
 

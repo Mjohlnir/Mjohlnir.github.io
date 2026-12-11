@@ -5,10 +5,23 @@ import {
   Download,
   ExternalLink,
   RefreshCw,
+  Server,
   ShieldCheck,
   Upload,
 } from 'lucide-react';
 import { validateAccountBackup } from '@/src/lib/backup';
+import {
+  authenticateJellyfin,
+  clearJellyfinSession,
+  fetchJellyfinLibraries,
+  fetchJellyfinPlayedItems,
+  JellyfinNetworkError,
+  loadSavedJellyfinSession,
+  mapJellyfinItemToWatchRow,
+  parseJellyfinCsvToWatchRows,
+  type JellyfinLibraryView,
+  type JellyfinSession,
+} from '@/src/lib/jellyfin';
 import type { BackupPreview, MediaType } from '@/src/types/atlas';
 
 interface ImportViewProps {
@@ -17,6 +30,7 @@ interface ImportViewProps {
   onImportAniListFile: (file: File) => Promise<void>;
   onImportCrunchyrollFile: (file: File) => Promise<void>;
   onImportCrunchyrollRows: (rows: Record<string, unknown>[]) => Promise<number>;
+  onImportJellyfinRows?: (rows: Record<string, unknown>[]) => Promise<number>;
   onExportFullBackup: () => Promise<void>;
   onRestoreBackup: (preview: BackupPreview) => Promise<{
     library: number;
@@ -35,6 +49,7 @@ export function ImportView({
   onImportAniListFile,
   onImportCrunchyrollFile,
   onImportCrunchyrollRows,
+  onImportJellyfinRows,
   onExportFullBackup,
   onRestoreBackup,
 }: ImportViewProps) {
@@ -56,6 +71,21 @@ export function ImportView({
   );
   const [itamaeSyncedTotal, setItamaeSyncedTotal] = useState(0);
 
+  // Jellyfin direct sync + CSV state
+  const [jellySession, setJellySession] = useState<JellyfinSession | null>(() => loadSavedJellyfinSession());
+  const [jellyServerUrl, setJellyServerUrl] = useState<string>(
+    () => loadSavedJellyfinSession()?.serverUrl || 'https://jellyfin.porthunt.xyz',
+  );
+  const [jellyUsername, setJellyUsername] = useState<string>(
+    () => loadSavedJellyfinSession()?.username || '',
+  );
+  const [jellyPassword, setJellyPassword] = useState('');
+  const [jellyLibraries, setJellyLibraries] = useState<JellyfinLibraryView[]>([]);
+  const [jellySelectedLibIds, setJellySelectedLibIds] = useState<string[]>([]);
+  const [jellyStatus, setJellyStatus] = useState<{ text: string; tone: 'info' | 'error' | 'success' } | null>(null);
+  const [jellyCsvFile, setJellyCsvFile] = useState<File | null>(null);
+  const [showJellyCsv, setShowJellyCsv] = useState(false);
+
   // Validated backup restore preview
   const [backupPreview, setBackupPreview] = useState<BackupPreview | null>(null);
   const [backupFileName, setBackupFileName] = useState('');
@@ -63,6 +93,28 @@ export function ImportView({
   useEffect(() => {
     setUsername(savedUsername);
   }, [savedUsername]);
+
+  // Preload Jellyfin libraries automatically if user already has a saved session token
+  useEffect(() => {
+    if (!jellySession) return;
+    let cancelled = false;
+    void fetchJellyfinLibraries(jellySession)
+      .then((libs) => {
+        if (cancelled) return;
+        setJellyLibraries(libs);
+        setJellySelectedLibIds((prev) => {
+          if (prev.length) return prev;
+          const animeLibs = libs.filter((l) => /anime/i.test(l.name)).map((l) => l.id);
+          return animeLibs;
+        });
+      })
+      .catch(() => {
+        // Ignore silent background check until user triggers action
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [jellySession]);
 
   useEffect(() => {
     const onMessage = async (event: MessageEvent) => {
@@ -195,6 +247,112 @@ export function ImportView({
         tone: 'error',
       });
     }
+  }
+
+  const importJellyRows = onImportJellyfinRows ?? onImportCrunchyrollRows;
+
+  async function handleConnectJellyfin() {
+    setBusy('jelly-connect');
+    setJellyStatus(null);
+    try {
+      const session = await authenticateJellyfin(jellyServerUrl, jellyUsername, jellyPassword);
+      setJellyPassword('');
+      setJellySession(session);
+      const libs = await fetchJellyfinLibraries(session).catch(() => []);
+      setJellyLibraries(libs);
+      const animeLibs = libs.filter((l) => /anime/i.test(l.name)).map((l) => l.id);
+      setJellySelectedLibIds(animeLibs);
+      setJellyStatus({
+        text: animeLibs.length
+          ? `Conectado como ${session.username}! Biblioteca de animes pré-selecionada.`
+          : `Conectado como ${session.username}! Pronto para sincronizar seu histórico.`,
+        tone: 'success',
+      });
+    } catch (err) {
+      if (err instanceof JellyfinNetworkError) {
+        setShowJellyCsv(true);
+      }
+      setJellyStatus({
+        text: err instanceof Error ? err.message : 'Não foi possível conectar ao Jellyfin.',
+        tone: 'error',
+      });
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleSyncJellyfin() {
+    if (!jellySession) return;
+    setBusy('jelly-sync');
+    setJellyStatus({ text: 'Consultando episódios e filmes assistidos no Jellyfin…', tone: 'info' });
+    try {
+      const items = await fetchJellyfinPlayedItems(jellySession, jellySelectedLibIds);
+      if (!items.length) {
+        setJellyStatus({
+          text: 'Nenhum episódio ou filme marcado como assistido foi encontrado nas bibliotecas selecionadas.',
+          tone: 'info',
+        });
+        return;
+      }
+      const rows = items.map((item) => mapJellyfinItemToWatchRow(item, jellySession.serverUrl));
+      const saved = await importJellyRows(rows);
+      setJellyStatus({
+        text: `${saved} reproduções do Jellyfin sincronizadas com sucesso (episódios duplicados são ignorados).`,
+        tone: 'success',
+      });
+    } catch (err) {
+      if (err instanceof JellyfinNetworkError) {
+        setShowJellyCsv(true);
+      } else if (err instanceof Error && /expirada/i.test(err.message)) {
+        clearJellyfinSession();
+        setJellySession(null);
+      }
+      setJellyStatus({
+        text: err instanceof Error ? err.message : 'Falha ao sincronizar histórico Jellyfin.',
+        tone: 'error',
+      });
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleImportJellyfinCsv() {
+    if (!jellyCsvFile) return;
+    setBusy('jelly-csv');
+    setJellyStatus(null);
+    try {
+      if (jellyCsvFile.size > 30 * 1024 * 1024) {
+        throw new Error('Arquivo CSV acima do limite de 30 MB.');
+      }
+      const rows = parseJellyfinCsvToWatchRows(await jellyCsvFile.text());
+      const saved = await importJellyRows(rows);
+      setJellyStatus({
+        text: `${saved} registros importados do CSV do Jellyfin.`,
+        tone: 'success',
+      });
+      setJellyCsvFile(null);
+    } catch (err) {
+      setJellyStatus({
+        text: err instanceof Error ? err.message : 'Falha ao ler CSV do Jellyfin.',
+        tone: 'error',
+      });
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  function handleDisconnectJellyfin() {
+    clearJellyfinSession();
+    setJellySession(null);
+    setJellyLibraries([]);
+    setJellySelectedLibIds([]);
+    setJellyStatus({ text: 'Conexão Jellyfin desconectada deste navegador.', tone: 'info' });
+  }
+
+  function toggleJellyLibrary(libId: string) {
+    setJellySelectedLibIds((prev) =>
+      prev.includes(libId) ? prev.filter((id) => id !== libId) : [...prev, libId],
+    );
   }
 
   return (
@@ -388,6 +546,177 @@ export function ImportView({
           </div>
         </section>
       </div>
+
+      {/* Jellyfin Direct Sync + Jelly.sh CSV Card */}
+      <section className="space-y-4 rounded-2xl border border-violet-400/25 bg-[#111824] p-6">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2">
+              <Server className="h-4 w-4 text-violet-300" aria-hidden="true" />
+              <h2 className="font-display text-lg font-semibold text-white">
+                Sync Jellyfin (servidor ou CSV do Jelly.sh)
+              </h2>
+            </div>
+            <p className="mt-1 text-xs leading-relaxed text-[#9eb0c7]">
+              Conecte-se ao seu servidor Jellyfin para buscar episódios e filmes já assistidos com datas reais — ou envie o arquivo CSV gerado pelo script <span className="font-mono text-[#cbd5e1]">Jelly.sh</span>. Sua senha nunca é salva; guardamos apenas o token de acesso neste navegador.
+            </p>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setShowJellyCsv((v) => !v)}
+            className="text-xs font-medium text-violet-300 hover:underline"
+          >
+            {showJellyCsv ? 'Ocultar importação via CSV' : 'Prefere importar arquivo .csv?'}
+          </button>
+        </div>
+
+        {jellyStatus && (
+          <p
+            role="status"
+            className={`rounded-xl border px-3.5 py-2.5 text-xs ${
+              jellyStatus.tone === 'error'
+                ? 'border-rose-500/30 bg-rose-500/10 text-rose-200'
+                : jellyStatus.tone === 'success'
+                  ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-200'
+                  : 'border-violet-400/25 bg-violet-500/10 text-violet-200'
+            }`}
+          >
+            {jellyStatus.text}
+          </p>
+        )}
+
+        {jellySession ? (
+          <div className="space-y-4 rounded-xl border border-white/[0.08] bg-[#0c121c] p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs">
+                <p className="font-semibold text-white">
+                  Conectado como <span className="text-violet-300">{jellySession.username}</span>
+                </p>
+                <p className="text-[11px] text-[#8d9fb6]">{jellySession.serverUrl}</p>
+              </div>
+              <button
+                type="button"
+                onClick={handleDisconnectJellyfin}
+                className="rounded-lg border border-white/10 px-2.5 py-1.5 text-[11px] font-medium text-[#cbd5e1] hover:border-rose-400/40 hover:text-rose-200"
+              >
+                Desconectar
+              </button>
+            </div>
+
+            {jellyLibraries.length > 0 && (
+              <div className="space-y-2">
+                <p className="text-[11px] font-semibold uppercase tracking-wider text-[#8d9fb6]">
+                  Bibliotecas para importar (deixe desmarcado para importar todas)
+                </p>
+                <div className="flex flex-wrap gap-1.5">
+                  {jellyLibraries.map((lib) => {
+                    const active = jellySelectedLibIds.includes(lib.id);
+                    return (
+                      <button
+                        key={lib.id}
+                        type="button"
+                        onClick={() => toggleJellyLibrary(lib.id)}
+                        className={`rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
+                          active
+                            ? 'bg-violet-400 text-[#120b24] font-semibold'
+                            : 'border border-white/10 bg-[#121a2a] text-[#cbd5e1] hover:border-violet-400/40'
+                        }`}
+                      >
+                        {lib.name}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                disabled={busy !== null}
+                onClick={handleSyncJellyfin}
+                className="inline-flex items-center gap-2 rounded-xl bg-violet-400 px-4 py-2.5 text-xs font-bold text-[#120b24] transition hover:brightness-105 disabled:opacity-50"
+              >
+                <RefreshCw
+                  className={`h-3.5 w-3.5 ${busy === 'jelly-sync' ? 'animate-spin' : ''}`}
+                  aria-hidden="true"
+                />
+                <span>{busy === 'jelly-sync' ? 'Sincronizando Jellyfin…' : 'Sincronizar histórico Jellyfin'}</span>
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <label className="block text-xs font-semibold text-[#cbd5e1]">
+              URL do servidor
+              <input
+                type="url"
+                value={jellyServerUrl}
+                onChange={(e) => setJellyServerUrl(e.target.value)}
+                placeholder="https://jellyfin.porthunt.xyz"
+                className="mt-1.5 w-full rounded-xl border border-white/15 bg-[#090d14] px-3 py-2 text-xs text-white outline-none focus:border-violet-400"
+              />
+            </label>
+            <label className="block text-xs font-semibold text-[#cbd5e1]">
+              Usuário
+              <input
+                type="text"
+                value={jellyUsername}
+                onChange={(e) => setJellyUsername(e.target.value)}
+                placeholder="Seu usuário Jellyfin"
+                className="mt-1.5 w-full rounded-xl border border-white/15 bg-[#090d14] px-3 py-2 text-xs text-white outline-none focus:border-violet-400"
+              />
+            </label>
+            <label className="block text-xs font-semibold text-[#cbd5e1]">
+              Senha
+              <input
+                type="password"
+                value={jellyPassword}
+                onChange={(e) => setJellyPassword(e.target.value)}
+                placeholder="Sua senha (não é salva)"
+                className="mt-1.5 w-full rounded-xl border border-white/15 bg-[#090d14] px-3 py-2 text-xs text-white outline-none focus:border-violet-400"
+              />
+            </label>
+            <div className="sm:col-span-3">
+              <button
+                type="button"
+                disabled={busy !== null || !jellyServerUrl.trim() || !jellyUsername.trim()}
+                onClick={handleConnectJellyfin}
+                className="inline-flex items-center gap-2 rounded-xl bg-violet-400 px-4 py-2.5 text-xs font-bold text-[#120b24] transition hover:brightness-105 disabled:opacity-50"
+              >
+                <Server className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{busy === 'jelly-connect' ? 'Conectando…' : 'Conectar ao Jellyfin'}</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {showJellyCsv && (
+          <div className="space-y-2 rounded-xl border border-white/[0.08] bg-[#0b1019] p-4">
+            <label className="block text-xs font-semibold text-[#cbd5e1]">
+              Importar CSV gerado pelo Jelly.sh (colunas: Serie, Episodio, Data)
+            </label>
+            <div className="flex flex-col gap-2 pt-1 sm:flex-row">
+              <input
+                type="file"
+                accept=".csv,text/csv"
+                onChange={(e) => setJellyCsvFile(e.target.files?.[0] ?? null)}
+                className="flex-1 rounded-xl border border-white/10 bg-[#090d14] px-3 py-2 text-xs text-[#cbd5e1] file:mr-3 file:rounded-md file:border-0 file:bg-white/10 file:px-3 file:py-1 file:text-xs file:text-white"
+              />
+              <button
+                type="button"
+                disabled={busy !== null || !jellyCsvFile}
+                onClick={handleImportJellyfinCsv}
+                className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-violet-400/40 bg-violet-500/15 px-4 py-2 text-xs font-semibold text-violet-200 disabled:opacity-40"
+              >
+                <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{busy === 'jelly-csv' ? 'Importando CSV…' : 'Importar CSV Jellyfin'}</span>
+              </button>
+            </div>
+          </div>
+        )}
+      </section>
 
       {/* JSON Importers Card */}
       <section className="grid grid-cols-1 gap-6 rounded-2xl border border-white/[0.08] bg-[#111824] p-6 lg:grid-cols-2">

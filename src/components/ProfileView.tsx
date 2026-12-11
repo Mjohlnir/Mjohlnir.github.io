@@ -20,6 +20,7 @@ import {
   resolveCreators,
   resolveEffectivePublicationStatus,
   resolveMediaTitle,
+  translateGenre,
 } from '@/src/lib/mediaHelpers';
 import {
   collator,
@@ -420,15 +421,12 @@ export function ProfileView({
         <aside className="space-y-6 lg:col-span-3">
           <section className="rounded-2xl border border-white/[0.07] bg-[#111824] p-5">
             <h2 className="font-display text-base font-semibold text-white">Gêneros favoritos</h2>
-            <p className="mt-1 text-xs text-[#8d9fb6]">
-              Quantidade na seleção · média considera apenas obras avaliadas.
-            </p>
             <div className="mt-4 space-y-3">
               {topGenres.length ? (
                 topGenres.map(([genre, info]) => (
                   <div key={genre} className="space-y-1">
                     <div className="flex items-center justify-between text-xs">
-                      <span className="font-medium text-[#e2e8f0]">{genre}</span>
+                      <span className="font-medium text-[#e2e8f0]">{translateGenre(genre)}</span>
                       <span className="tabular-nums text-[#9eb0c7]">
                         {info.count} · ★ {info.scores.length ? computeMean(info.scores).toFixed(1) : '—'}
                       </span>

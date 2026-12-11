@@ -12,6 +12,7 @@ import {
   MANGA_STATUS_LABELS,
   resolveCoverUrl,
   resolveMediaTitle,
+  translateGenre,
 } from '@/src/lib/mediaHelpers';
 import type {
   ActivityItem,
@@ -225,7 +226,7 @@ export function StatsActivityView({
               Evolução mensal (eventos reais)
             </h3>
             <p className="mt-1 text-xs text-[#8d9fb6]">
-              Últimos 12 meses com eventos datados no AniList ou Crunchyroll.
+              Últimos 12 meses com eventos datados no AniList, Crunchyroll ou Jellyfin.
             </p>
 
             {timelineSummary.monthlyCounts.length === 0 ? (
@@ -280,7 +281,7 @@ export function StatsActivityView({
             {genreStats.items.map(([g, info]) => (
               <div key={g} className="space-y-1">
                 <div className="flex items-center justify-between text-xs">
-                  <span className="text-[#e2e8f0]">{g}</span>
+                  <span className="text-[#e2e8f0]">{translateGenre(g)}</span>
                   <span className="tabular-nums text-[#9eb0c7]">
                     {info.count} · ★ {info.scores.length ? computeMean(info.scores).toFixed(1) : '—'}
                   </span>
@@ -311,7 +312,7 @@ export function StatsActivityView({
 
           <div className="border-t border-white/[0.06] pt-4">
             <h3 className="font-display text-base font-semibold text-white">
-              Séries mais assistidas (Crunchyroll)
+              Séries mais assistidas (Streaming)
             </h3>
             <div className="mt-3 space-y-2">
               {mostWatchedGroups.length ? (
@@ -329,7 +330,7 @@ export function StatsActivityView({
                   </button>
                 ))
               ) : (
-                <p className="text-xs text-[#7c8da5]">Sem histórico Crunchyroll importado.</p>
+                <p className="text-xs text-[#7c8da5]">Sem histórico Crunchyroll ou Jellyfin importado.</p>
               )}
             </div>
           </div>
@@ -377,7 +378,7 @@ export function StatsActivityView({
                 logTab === 'crunchyroll' ? 'bg-[#43c9bf] text-[#081314]' : 'text-[#9eb0c7]'
               }`}
             >
-              Crunchyroll ({watchEvents.length})
+              Crunchyroll / Jellyfin ({watchEvents.length})
             </button>
           </div>
         </div>
@@ -444,7 +445,7 @@ export function StatsActivityView({
             ))}
             {watchEvents.length === 0 && (
               <p className="py-6 text-center text-xs text-[#7c8da5]">
-                Nenhuma reprodução Crunchyroll importada.
+                Nenhuma reprodução Crunchyroll ou Jellyfin importada.
               </p>
             )}
           </div>

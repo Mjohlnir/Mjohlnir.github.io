@@ -32,6 +32,7 @@ const analytics = loadTsModule('src/lib/analytics.ts');
 const backup = loadTsModule('src/lib/backup.ts');
 const cloud = loadTsModule('src/lib/cloud.ts');
 const chapterLookup = loadTsModule('src/lib/chapterLookup.ts');
+const jellyfin = loadTsModule('src/lib/jellyfin.ts');
 
 test('mangá em andamento: separa em dia de concluído e calcula pendências originais e traduzidas', () => {
   const freshDate = new Date().toISOString();
@@ -428,6 +429,7 @@ test('renderização SSR das novas views principais ocorre sem exceções', asyn
         onImportAniListFile: async () => {},
         onImportCrunchyrollFile: async () => {},
         onImportCrunchyrollRows: async () => 0,
+        onImportJellyfinRows: async () => 0,
         onExportFullBackup: async () => {},
         onRestoreBackup: async () => ({ library: 0, watch: 0, ratings: 0, preferences: 0 }),
       }),
@@ -512,6 +514,9 @@ test('renderização SSR das novas views principais ocorre sem exceções', asyn
 
   assert.match(html, /Central de Acompanhamento|Acompanhamento/);
   assert.match(html, /Sincronizar Crunchyroll automaticamente/);
+  assert.match(html, /Sync Jellyfin/);
+  assert.match(html, /Conectar ao Jellyfin/);
+  assert.match(html, /https:\/\/jellyfin\.porthunt\.xyz/);
   assert.match(html, /2 de 389 avaliadas/);
   assert.match(html, /data-progress-tone="ongoing"/);
   assert.match(html, /data-progress-tone="planned"/);
@@ -529,6 +534,21 @@ test('renderização SSR das novas views principais ocorre sem exceções', asyn
   assert.match(html, /Cancelado/);
   assert.match(html, /data-publication-hiatus="true"/);
   assert.doesNotMatch(html, /total em aberto/);
+  assert.doesNotMatch(html, /Quantidade na seleção · média considera apenas obras avaliadas/);
+  assert.match(html, />Ação</);
+  assert.equal(mediaHelpers.translateGenre('Action'), 'Ação');
+  assert.equal(mediaHelpers.translateGenre('Fantasy'), 'Fantasia');
+  assert.equal(mediaHelpers.translateGenre('Adventure'), 'Aventura');
+  assert.equal(mediaHelpers.translateGenre('Comedy'), 'Comédia');
+  assert.equal(mediaHelpers.translateGenre('Supernatural'), 'Sobrenatural');
+  assert.equal(mediaHelpers.translateGenre('Sci-Fi'), 'Ficção Científica');
+  assert.equal(mediaHelpers.translateGenre('Slice of Life'), 'Cotidiano');
+  assert.equal(mediaHelpers.translateGenre('Thriller'), 'Suspense');
+  assert.equal(mediaHelpers.translateGenre('Horror'), 'Terror');
+  assert.equal(mediaHelpers.translateGenre('Mystery'), 'Mistério');
+  assert.equal(mediaHelpers.translateGenre('Psychological'), 'Psicológico');
+  assert.equal(mediaHelpers.translateGenre('Sports'), 'Esportes');
+  assert.equal(mediaHelpers.translateGenre('Music'), 'Música');
   // Unknown total ongoing bar should NOT fill width:100%
   assert.match(html, /data-progress-state="unknown"[^>]*>.*?style="width:38%"/s);
 
@@ -732,6 +752,254 @@ test('publication labels e chapterLookup preservam Em Hiato e totais de capítul
   assert.equal(merged['175946'].original_chapters, 128);
   assert.equal(merged['175946'].chapter, 128);
   assert.equal(merged['175946'].publication_status, 'RELEASING');
+});
+
+test('buildAtlasWrapped isola ano somente de animes (2017) e reconcilia progresso acumulado em Todo o período', () => {
+  const mangaEntries = [
+    {
+      media_type: 'MANGA',
+      anilist_id: 30,
+      status: 'CURRENT',
+      progress: 650,
+      score: 9.5,
+      media: {
+        id: 30,
+        type: 'MANGA',
+        countryOfOrigin: 'KR',
+        title: { english: 'Tower of God' },
+        genres: ['Action', 'Fantasy'],
+        staff: { edges: [{ role: 'Story & Art', node: { name: { full: 'SIU' } } }] },
+      },
+    },
+    {
+      media_type: 'MANGA',
+      anilist_id: 31,
+      status: 'CURRENT',
+      progress: 260,
+      score: 9,
+      media: {
+        id: 31,
+        type: 'MANGA',
+        countryOfOrigin: 'KR',
+        title: { english: 'Nano Machine' },
+        genres: ['Action', 'Martial Arts'],
+      },
+    },
+    {
+      media_type: 'MANGA',
+      anilist_id: 32,
+      status: 'CURRENT',
+      progress: 250,
+      score: 8.5,
+      media: {
+        id: 32,
+        type: 'MANGA',
+        countryOfOrigin: 'KR',
+        title: { english: 'Murim Login' },
+        genres: ['Action'],
+      },
+    },
+  ];
+  const animeEntries = [
+    {
+      media_type: 'ANIME',
+      anilist_id: 901,
+      status: 'COMPLETED',
+      progress: 12,
+      score: 9,
+      media: {
+        id: 901,
+        type: 'ANIME',
+        title: { english: 'KonoSuba' },
+        genres: ['Comedy', 'Fantasy'],
+      },
+    },
+  ];
+  const watchEvents = [
+    {
+      id: 'w17-1',
+      episode_id: 'e1',
+      series_id: 'cr-konosuba',
+      series: 'KonoSuba',
+      episode: 1,
+      season: 1,
+      completed: true,
+      duration_ms: 1440000,
+      date: '2017-04-08T01:15:00',
+    },
+    {
+      id: 'w17-2',
+      episode_id: 'e2',
+      series_id: 'cr-konosuba',
+      series: 'KonoSuba',
+      episode: 2,
+      season: 1,
+      completed: true,
+      duration_ms: 1440000,
+      date: '2017-04-09T01:20:00',
+    },
+  ];
+  const activities = [
+    {
+      id: 1001,
+      status: 'read chapter',
+      progress: '240 - 250',
+      createdAt: Math.floor(new Date('2025-01-10T22:00:00').getTime() / 1000),
+      media: mangaEntries[2].media,
+    },
+  ];
+
+  // Recorte 2017: zero capítulos lidos, zero vazamento de origens/autores dos mangás
+  const report2017 = analytics.buildAtlasWrapped({
+    activities,
+    mangaEntries,
+    animeEntries,
+    watchEvents,
+    mangaRatings: {},
+    animeRatings: {},
+    aliases: {},
+    year: 2017,
+    pace: 'standard',
+    now: new Date('2026-12-01T12:00:00'),
+  });
+  assert.equal(report2017.totalChaptersRead, 0);
+  assert.equal(report2017.origins.length, 0);
+  assert.equal(report2017.topAuthors.length, 0);
+  assert.equal(report2017.genreMetric, 'episodes');
+  assert.equal(report2017.topGenres[0]?.name, 'Comedy');
+  assert.equal(report2017.topGenres[0]?.chapters, 2);
+  assert.equal(report2017.peakMonth?.key, '2017-04');
+  assert.equal(report2017.peakMonth?.topAnimeTitle, 'KonoSuba');
+  assert.equal(report2017.peakMonth?.topAnimeEpisodes, 2);
+
+  // Recorte Todo o período: inclui Tower of God e Nano Machine com progresso real da biblioteca
+  const reportAll = analytics.buildAtlasWrapped({
+    activities,
+    mangaEntries,
+    animeEntries,
+    watchEvents,
+    mangaRatings: {},
+    animeRatings: {},
+    aliases: {},
+    year: 'all',
+    pace: 'standard',
+    now: new Date('2026-12-01T12:00:00'),
+  });
+  assert.equal(reportAll.totalChaptersRead, 650 + 260 + 250);
+  assert.equal(reportAll.totalMangaTitlesActive, 3);
+  assert.equal(reportAll.topMangas[0]?.title, 'Tower of God');
+  assert.equal(reportAll.topMangas[0]?.chaptersRead, 650);
+  assert.equal(reportAll.topMangas[1]?.title, 'Nano Machine');
+  assert.equal(reportAll.topMangas[1]?.chaptersRead, 260);
+  assert.equal(reportAll.topAuthors[0]?.name, 'SIU');
+
+  // Renderização SSR do WrappedView para 2017 sem rótulos quebrados (sem 58e, sem 0%, sem 0 caps no mês)
+  const React = require('react');
+  const ReactDOMServer = require('react-dom/server');
+  const { WrappedView } = loadTsModule('src/components/WrappedView.tsx');
+  const html2017 = ReactDOMServer.renderToStaticMarkup(
+    React.createElement(WrappedView, {
+      username: 'Mjohlnir',
+      activities: [],
+      activityLoading: false,
+      activityError: '',
+      mangaEntries,
+      animeEntries,
+      watchEvents,
+      mangaRatings: {},
+      animeRatings: {},
+      aliases: {},
+      onRefreshActivity: () => {},
+      onOpenManga: () => {},
+      onOpenAnimeAniList: () => {},
+      onOpenAnimeSeries: () => {},
+    }),
+  );
+  assert.match(html2017, /Mês mais ativo:/);
+  assert.match(html2017, /Anime mais assistido no mês/);
+  assert.match(html2017, /Nenhuma leitura de mangá registrada neste período/);
+  assert.match(html2017, /Gerar card visual \(PNG\)/);
+  assert.doesNotMatch(html2017, />2e</);
+  assert.doesNotMatch(html2017, /\(0%\)/);
+});
+
+test('integração Jellyfin: mapeia itens da API, interpreta CSV do Jelly.sh e preserva provider', () => {
+  const episodeRow = jellyfin.mapJellyfinItemToWatchRow(
+    {
+      Id: 'ep-abc-123',
+      Type: 'Episode',
+      SeriesId: 'ser-xyz',
+      SeriesName: 'Sousou no Frieren',
+      ParentIndexNumber: 1,
+      IndexNumber: 4,
+      Name: 'A Terra onde Repousam as Almas',
+      RunTimeTicks: 14400000000, // 24 min
+      UserData: {
+        Played: true,
+        LastPlayedDate: '2026-08-10T21:30:00.000Z',
+      },
+    },
+    'https://jellyfin.porthunt.xyz/',
+  );
+  assert.equal(episodeRow.id, 'jf:ep-abc-123');
+  assert.equal(episodeRow.series_id, 'jf-series:ser-xyz');
+  assert.equal(episodeRow.series, 'Sousou no Frieren');
+  assert.equal(episodeRow.season, 1);
+  assert.equal(episodeRow.episode, 4);
+  assert.equal(episodeRow.duration_ms, 1440000);
+  assert.equal(episodeRow.provider, 'jellyfin');
+  assert.equal(episodeRow.metadata, true);
+  assert.equal(
+    episodeRow.thumbnail,
+    'https://jellyfin.porthunt.xyz/Items/ser-xyz/Images/Primary?maxWidth=400',
+  );
+
+  const movieRow = jellyfin.mapJellyfinItemToWatchRow(
+    {
+      Id: 'mov-999',
+      Type: 'Movie',
+      Name: 'Suzume',
+      ProductionYear: 2022,
+      RunTimeTicks: 73200000000,
+      UserData: {
+        Played: true,
+        LastPlayedDate: '2026-08-12T22:00:00Z',
+      },
+    },
+    'jellyfin.porthunt.xyz',
+  );
+  assert.equal(movieRow.id, 'jf:mov-999');
+  assert.equal(movieRow.series_id, 'jf-movie:mov-999');
+  assert.equal(movieRow.series, 'Suzume (2022)');
+  assert.equal(movieRow.title, 'Filme');
+  assert.equal(movieRow.provider, 'jellyfin');
+
+  const csv = [
+    'Serie,Episodio,Data',
+    '"Kaguya-sama: Love Is War","S01E01 - Eu vou fazê-lo confessar",2025-11-01T20:10:00Z',
+    '"Kaguya-sama: Love Is War","S00E02",2025-11-02T20:15:00Z',
+    '"A Viagem de Chihiro (2001)","Filme",2025-11-05T21:00:00Z',
+  ].join('\n');
+
+  const csvRows = jellyfin.parseJellyfinCsvToWatchRows(csv);
+  assert.equal(csvRows.length, 3);
+  assert.equal(csvRows[0].series, 'Kaguya-sama: Love Is War');
+  assert.equal(csvRows[0].season, 1);
+  assert.equal(csvRows[0].episode, 1);
+  assert.equal(csvRows[0].title, 'Eu vou fazê-lo confessar');
+  assert.equal(csvRows[0].provider, 'jellyfin');
+  assert.equal(csvRows[1].season, 0);
+  assert.equal(csvRows[1].episode, 2);
+  assert.equal(csvRows[2].series, 'A Viagem de Chihiro (2001)');
+  assert.equal(csvRows[2].title, 'Filme');
+
+  const normalizedJf = cloud.normalizeWatchRecord(episodeRow);
+  assert.equal(normalizedJf.provider, 'jellyfin');
+  assert.equal(normalizedJf.series, 'Sousou no Frieren');
+  assert.equal(normalizedJf.completed, true);
+
+  const normalizedCsv = cloud.normalizeWatchRecord({ ...csvRows[0], id: csvRows[0].id });
+  assert.equal(normalizedCsv.provider, 'jellyfin');
 });
 
 

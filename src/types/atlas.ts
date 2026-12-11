@@ -141,6 +141,7 @@ export interface WatchEvent {
   completed: boolean;
   thumbnail: string | null;
   metadata: boolean;
+  provider?: string;
 }
 
 export interface AnimeSeriesMetadata {

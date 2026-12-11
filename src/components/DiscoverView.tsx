@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { RefreshCw, Sparkles } from 'lucide-react';
 import { MediaImage } from '@/src/components/MediaImage';
 import { fetchDiscoverAnime, fetchDiscoverManga } from '@/src/lib/anilist';
-import { explainAffinity, resolveCoverUrl, resolveMediaTitle } from '@/src/lib/mediaHelpers';
+import { explainAffinity, resolveCoverUrl, resolveMediaTitle, translateGenre } from '@/src/lib/mediaHelpers';
 import { normalizeSearchText } from '@/src/lib/progress';
 import type { AniListMedia, LibraryEntry, MediaType } from '@/src/types/atlas';
 
@@ -233,7 +233,7 @@ export function DiscoverView({
           </p>
           {topGenres.length > 0 && (
             <p className="text-[11px] text-[#7c8da5]">
-              Base de preferência detectada: {topGenres.join(' · ')}
+              Base de preferência detectada: {topGenres.map(translateGenre).join(' · ')}
               {activeMeta
                 ? ` · ${activeMeta.fromCache ? 'cache local sem novas chamadas' : 'atualizado'} (${new Date(activeMeta.updatedAt).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })})`
                 : ''}

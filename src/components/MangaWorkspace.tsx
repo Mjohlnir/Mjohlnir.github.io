@@ -12,6 +12,7 @@ import {
   resolveCreators,
   resolveEffectivePublicationStatus,
   resolveMediaTitle,
+  translateGenre,
 } from '@/src/lib/mediaHelpers';
 import { collator, computeMangaProgress, matchesSearch } from '@/src/lib/progress';
 import type {
@@ -120,6 +121,7 @@ export function MangaWorkspace({
         ...(m.synonyms || []),
         m.description,
         ...(m.genres || []),
+        ...(m.genres || []).map(translateGenre),
         ...(m.tags || []).map((t) => t.name),
         ...allCreators,
         m.startDate?.year ? String(m.startDate.year) : '',
@@ -299,7 +301,7 @@ export function MangaWorkspace({
             <option value="">Todos os gêneros</option>
             {filterOptions.genres.map((v) => (
               <option key={v} value={v}>
-                {v}
+                {translateGenre(v)}
               </option>
             ))}
           </select>
@@ -614,7 +616,7 @@ export function MangaWorkspace({
                     </h3>
                     {(layout === 'large' || layout === 'medium') && (
                       <p className="truncate text-[11px] text-[#8d9fb6]">
-                        {creators.hasStaff ? creators.summary : (m.genres || []).slice(0, 3).join(' · ') || classifyMangaOrigin(m)}
+                        {creators.hasStaff ? creators.summary : (m.genres || []).slice(0, 3).map(translateGenre).join(' · ') || classifyMangaOrigin(m)}
                       </p>
                     )}
                   </div>

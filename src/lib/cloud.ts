@@ -225,8 +225,18 @@ export function normalizeWatchRecord(raw: Record<string, unknown>): WatchEvent {
   const duration = raw.duration_ms ?? meta.duration_ms ?? null;
   const playhead = raw.playhead ?? raw.playhead_seconds ?? null;
 
+  const idStr = id ? String(id) : '';
+  const inferredProvider =
+    typeof raw.provider === 'string' && raw.provider.trim()
+      ? raw.provider.trim().toLowerCase()
+      : typeof raw.source === 'string' && raw.source.trim()
+        ? raw.source.trim().toLowerCase()
+        : idStr.startsWith('jf:') || idStr.startsWith('jf-csv:')
+          ? 'jellyfin'
+          : 'crunchyroll';
+
   return {
-    id: id ? String(id) : '',
+    id: idStr,
     episode_id: (raw.episode_id ?? raw.content_id ?? panel.id ?? null) as string | number | null,
     series_total_episodes:
       raw.series_total_episodes == null ? null : Number(raw.series_total_episodes),
@@ -249,10 +259,12 @@ export function normalizeWatchRecord(raw: Record<string, unknown>): WatchEvent {
     metadata: Boolean(
       raw.metadata === true || meta.series_title || raw.series || raw.episode != null,
     ),
+    provider: inferredProvider,
   };
 }
 
 interface RawDbWatchRow {
+  source?: string | null;
   source_event_id: string;
   crunchyroll_series_id: string | null;
   watched_at: string | null;
@@ -275,6 +287,7 @@ export async function loadWatchEvents(userId: string): Promise<WatchEvent[]> {
         completed: p.completed ?? w.completed,
         playhead: p.playhead ?? w.playhead_seconds,
         duration_ms: p.duration_ms ?? w.duration_ms,
+        provider: p.provider || w.source,
       });
     })
     .sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')));
@@ -518,19 +531,20 @@ export async function importAniListFileToCloud(
   return values.length;
 }
 
-export async function importCrunchyrollRowsToCloud(
+async function importWatchRowsForSource(
   userId: string,
+  source: 'crunchyroll' | 'jellyfin',
   rows: Record<string, unknown>[],
   onStatus?: (text: string) => void,
 ): Promise<number> {
   const mapped = rows.map((raw, idx) => {
-    const p = normalizeWatchRecord(raw);
+    const p = normalizeWatchRecord({ ...raw, provider: raw.provider || source });
     if (!p.id) {
       throw new Error(`Reprodução ${idx + 1} sem identificador; importação cancelada para evitar duplicidades.`);
     }
     return {
       user_id: userId,
-      source: 'crunchyroll',
+      source,
       source_event_id: p.id,
       crunchyroll_series_id: p.series_id,
       watched_at:
@@ -538,7 +552,7 @@ export async function importCrunchyrollRowsToCloud(
       completed: p.completed,
       playhead_seconds: p.playhead,
       duration_ms: p.duration_ms == null ? null : Math.round(p.duration_ms),
-      payload: p,
+      payload: { ...p, provider: p.provider || source },
     };
   });
 
@@ -547,10 +561,40 @@ export async function importCrunchyrollRowsToCloud(
     throw new Error('Nenhuma reprodução válida encontrada.');
   }
 
-  await upsertBatched('watch_events', unique, 'user_id,source,source_event_id', (done, total) => {
-    onStatus?.(`Importando reproduções: ${done}/${total}`);
-  });
+  try {
+    await upsertBatched('watch_events', unique, 'user_id,source,source_event_id', (done, total) => {
+      onStatus?.(`Importando reproduções: ${done}/${total}`);
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String((err as { message?: string })?.message || err);
+    const code = (err as { code?: string })?.code;
+    // Fallback gracefully if remote Supabase watch_events table restricts `source` via CHECK constraint
+    if (source === 'jellyfin' && (code === '23514' || /check constraint|watch_events_source/i.test(msg))) {
+      const fallbackRows = unique.map((item) => ({ ...item, source: 'crunchyroll' }));
+      await upsertBatched('watch_events', fallbackRows, 'user_id,source,source_event_id', (done, total) => {
+        onStatus?.(`Importando reproduções: ${done}/${total}`);
+      });
+    } else {
+      throw err;
+    }
+  }
   return unique.length;
+}
+
+export async function importCrunchyrollRowsToCloud(
+  userId: string,
+  rows: Record<string, unknown>[],
+  onStatus?: (text: string) => void,
+): Promise<number> {
+  return importWatchRowsForSource(userId, 'crunchyroll', rows, onStatus);
+}
+
+export async function importJellyfinRowsToCloud(
+  userId: string,
+  rows: Record<string, unknown>[],
+  onStatus?: (text: string) => void,
+): Promise<number> {
+  return importWatchRowsForSource(userId, 'jellyfin', rows, onStatus);
 }
 
 export async function importCrunchyrollFileToCloud(

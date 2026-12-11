@@ -24,6 +24,7 @@ import {
   importAniListFileToCloud,
   importCrunchyrollFileToCloud,
   importCrunchyrollRowsToCloud,
+  importJellyfinRowsToCloud,
   loadAllAnimeSeriesMetadata,
   loadCriticalRatings,
   loadLibraryEntries,
@@ -79,7 +80,7 @@ const SECTION_META: Record<MainSection, { title: string; subtitle: string }> = {
   },
   animes: {
     title: 'Animes',
-    subtitle: 'Coleção AniList e histórico Crunchyroll integrados',
+    subtitle: 'Coleção AniList, Crunchyroll e Jellyfin integrados',
   },
   ranking: {
     title: 'Avaliações e Ranking',
@@ -99,7 +100,7 @@ const SECTION_META: Record<MainSection, { title: string; subtitle: string }> = {
   },
   importar: {
     title: 'Importar e Backup',
-    subtitle: 'Sincronização AniList, Itamae direto e restauração validada',
+    subtitle: 'Sincronização AniList, Crunchyroll, Jellyfin e restauração validada',
   },
   auditoria: {
     title: 'Auditoria de Dados',
@@ -886,6 +887,13 @@ export default function App() {
                 const watch = await loadWatchEvents(user.id);
                 setWatchEvents(watch);
                 pushToast(`${count} reproduções sincronizadas via Itamae.`, 'success');
+                return count;
+              }}
+              onImportJellyfinRows={async (rows) => {
+                const count = await importJellyfinRowsToCloud(user.id, rows);
+                const watch = await loadWatchEvents(user.id);
+                setWatchEvents(watch);
+                pushToast(`${count} reproduções do Jellyfin sincronizadas.`, 'success');
                 return count;
               }}
               onExportFullBackup={async () => {

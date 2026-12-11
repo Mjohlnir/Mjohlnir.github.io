@@ -9,6 +9,7 @@ import {
   normalizeCriticalDimensions,
   resolveCoverUrl,
   resolveMediaTitle,
+  translateGenre,
 } from '@/src/lib/mediaHelpers';
 import type { LibraryEntry, MediaType } from '@/src/types/atlas';
 
@@ -214,7 +215,7 @@ export function RatingsRankingView({
             <option value="">Todos os gêneros</option>
             {filterChoices.genres.map((g) => (
               <option key={g} value={g}>
-                {g}
+                {translateGenre(g)}
               </option>
             ))}
           </select>

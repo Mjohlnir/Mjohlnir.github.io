@@ -12,6 +12,7 @@ import {
   publicationLabel,
   resolveCoverUrl,
   resolveMediaTitle,
+  translateGenre,
 } from '@/src/lib/mediaHelpers';
 import {
   collator,
@@ -231,6 +232,7 @@ export function AnimeWorkspace({
           ...(m.synonyms || []),
           m.description,
           ...(m.genres || []),
+          ...(m.genres || []).map(translateGenre),
           ...(m.tags || []).map((t) => t.name),
           ...(m.studios?.nodes || []).map((s) => s.name),
           m.seasonYear || m.startDate?.year ? String(m.seasonYear || m.startDate?.year) : '',
@@ -359,7 +361,13 @@ export function AnimeWorkspace({
                 : 'text-[#9eb0c7] hover:text-white'
             }`}
           >
-            Histórico Crunchyroll ({animeGroups.length})
+            {(() => {
+              const hasJf = watchEvents.some((w) => w.provider === 'jellyfin');
+              const hasCr = watchEvents.some((w) => w.provider !== 'jellyfin');
+              if (hasJf && hasCr) return `Crunchyroll & Jellyfin (${animeGroups.length})`;
+              if (hasJf) return `Histórico Jellyfin (${animeGroups.length})`;
+              return `Histórico Crunchyroll (${animeGroups.length})`;
+            })()}
           </button>
         </div>
 
@@ -368,7 +376,7 @@ export function AnimeWorkspace({
             <strong className="font-semibold text-white">{animeEntries.length}</strong> AniList
           </span>
           <span className="tabular-nums">
-            <strong className="font-semibold text-white">{animeGroups.length}</strong> séries Crunchyroll
+            <strong className="font-semibold text-white">{animeGroups.length}</strong> séries em streaming
           </span>
           <span className="tabular-nums">
             <strong className="font-semibold text-white">
@@ -398,7 +406,7 @@ export function AnimeWorkspace({
             placeholder={
               sourceTab === 'anilist'
                 ? 'Buscar título, estúdio, gênero, tag ou sinopse…'
-                : 'Buscar série Crunchyroll…'
+                : 'Buscar série (Crunchyroll / Jellyfin)…'
             }
             className="rounded-lg border border-white/10 bg-[#090d14] px-3.5 py-2 text-xs text-white placeholder-[#687991] outline-none focus:border-[#43c9bf] sm:col-span-2"
           />
@@ -406,7 +414,7 @@ export function AnimeWorkspace({
           {sourceTab === 'crunchyroll' ? (
             <>
               <select
-                aria-label="Filtrar por ano Crunchyroll"
+                aria-label="Filtrar por ano do histórico"
                 value={yearFilter}
                 onChange={(e) => setYearFilter(e.target.value)}
                 className="rounded-lg border border-white/10 bg-[#090d14] px-3 py-2 text-xs text-white"
@@ -456,7 +464,7 @@ export function AnimeWorkspace({
                 <option value="">Todos os gêneros</option>
                 {aniListFilterOptions.genres.map((g) => (
                   <option key={g} value={g}>
-                    {g}
+                    {translateGenre(g)}
                   </option>
                 ))}
               </select>
@@ -685,7 +693,7 @@ export function AnimeWorkspace({
                           {isHiatus && <Clock className="h-3 w-3 shrink-0" aria-hidden="true" />}
                           {pubText}
                         </span>
-                        {m.genres?.length ? <span>· {m.genres.slice(0, 3).join(' · ')}</span> : null}
+                        {m.genres?.length ? <span>· {m.genres.slice(0, 3).map(translateGenre).join(' · ')}</span> : null}
                       </p>
                       <ProgressBar
                         model={model}
@@ -738,7 +746,7 @@ export function AnimeWorkspace({
                       </h3>
                       {(layout === 'large' || layout === 'medium') && (
                         <p className="mt-1 truncate text-[11px] text-[#8d9fb6]">
-                          {studioLabel || (m.genres || []).slice(0, 3).join(' · ') || m.format || 'Anime'}
+                          {studioLabel || (m.genres || []).slice(0, 3).map(translateGenre).join(' · ') || m.format || 'Anime'}
                         </p>
                       )}
                     </div>
@@ -768,12 +776,12 @@ export function AnimeWorkspace({
           <h3 className="font-display text-lg font-semibold text-white">
             {animeGroups.length
               ? 'Nenhuma série corresponde aos filtros'
-              : 'Nenhum histórico Crunchyroll importado'}
+              : 'Nenhum histórico de streaming importado'}
           </h3>
           <p className="mt-2 text-sm text-[#9eb0c7]">
             {animeGroups.length
               ? 'Limpe os filtros para ver todas as séries.'
-              : 'Use a aba Importar para conectar sua conta Crunchyroll via Itamae ou enviar o JSON.'}
+              : 'Use a aba Importar para conectar Crunchyroll, Jellyfin ou enviar seu histórico.'}
           </p>
         </div>
       ) : (
@@ -820,9 +828,25 @@ export function AnimeWorkspace({
                   </div>
                   <div className="min-w-0 flex-1 space-y-2">
                     <div>
-                      <p className="text-[10px] font-semibold tracking-wider text-[#43c9bf]">
-                        ANIME · CRUNCHYROLL
-                      </p>
+                      {(() => {
+                        const hasJf = g.rows.some((r) => r.provider === 'jellyfin');
+                        const hasCr = g.rows.some((r) => r.provider !== 'jellyfin');
+                        const label =
+                          hasJf && hasCr
+                            ? 'ANIME · CRUNCHYROLL & JELLYFIN'
+                            : hasJf
+                              ? 'ANIME · JELLYFIN'
+                              : 'ANIME · CRUNCHYROLL';
+                        return (
+                          <p
+                            className={`text-[10px] font-semibold tracking-wider ${
+                              hasJf && !hasCr ? 'text-violet-300' : 'text-[#43c9bf]'
+                            }`}
+                          >
+                            {label}
+                          </p>
+                        );
+                      })()}
                       <h3
                         className={`mt-0.5 line-clamp-2 font-display font-semibold text-white ${
                           layout === 'medium' ? 'text-[13px]' : 'text-sm'
@@ -942,7 +966,7 @@ export function AnimeWorkspace({
         scope="animes"
         eyebrow="ANIME ATLAS"
         title="Animes"
-        subtitle="Coleção AniList e histórico de reprodução Crunchyroll padronizados no mesmo sistema."
+        subtitle="Coleção AniList e histórico Crunchyroll/Jellyfin padronizados no mesmo sistema."
         preference={bannerPref}
         options={bannerOptions}
         onSavePreference={onSaveBanner}

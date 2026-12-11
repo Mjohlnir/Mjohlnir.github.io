@@ -1,0 +1,435 @@
+export interface JellyfinSession {
+  serverUrl: string;
+  userId: string;
+  username: string;
+  accessToken: string;
+}
+
+export interface JellyfinLibraryView {
+  id: string;
+  name: string;
+  collectionType?: string | null;
+}
+
+export interface JellyfinItem {
+  Id: string;
+  Name?: string | null;
+  Type: 'Episode' | 'Movie' | string;
+  SeriesName?: string | null;
+  SeriesId?: string | null;
+  ParentIndexNumber?: number | null;
+  IndexNumber?: number | null;
+  ProductionYear?: number | null;
+  RunTimeTicks?: number | null;
+  UserData?: {
+    Played?: boolean;
+    LastPlayedDate?: string | null;
+    PlayCount?: number | null;
+  } | null;
+}
+
+const SESSION_STORAGE_KEY = 'atlas-jellyfin-session-v1';
+const CLIENT_NAME = 'Manga Atlas';
+const DEVICE_NAME = 'Web Browser';
+const DEVICE_ID = 'atlas-web-01';
+const CLIENT_VERSION = '1.0.0';
+
+function slugifyIdPart(raw: string): string {
+  return raw
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64);
+}
+
+export function normalizeJellyfinServerUrl(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  if (!trimmed) return '';
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  return `https://${trimmed}`;
+}
+
+export function loadSavedJellyfinSession(): JellyfinSession | null {
+  if (typeof localStorage === 'undefined') return null;
+  try {
+    const raw = JSON.parse(localStorage.getItem(SESSION_STORAGE_KEY) || 'null');
+    if (
+      raw &&
+      typeof raw.serverUrl === 'string' &&
+      typeof raw.userId === 'string' &&
+      typeof raw.accessToken === 'string'
+    ) {
+      return raw as JellyfinSession;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
+
+export function saveJellyfinSession(session: JellyfinSession): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    // Store only token & server metadata — never store user passwords
+    localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(session));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function clearJellyfinSession(): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    localStorage.removeItem(SESSION_STORAGE_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+export class JellyfinNetworkError extends Error {
+  readonly isCorsOrNetwork = true;
+}
+
+function buildAuthHeader(token?: string): string {
+  const base = `MediaBrowser Client="${CLIENT_NAME}", Device="${DEVICE_NAME}", DeviceId="${DEVICE_ID}", Version="${CLIENT_VERSION}"`;
+  return token ? `${base}, Token="${token}"` : base;
+}
+
+export async function authenticateJellyfin(
+  serverUrlInput: string,
+  username: string,
+  password: string,
+): Promise<JellyfinSession> {
+  const serverUrl = normalizeJellyfinServerUrl(serverUrlInput);
+  if (!serverUrl) throw new Error('Informe a URL do servidor Jellyfin.');
+  if (!username.trim()) throw new Error('Informe o usuário do Jellyfin.');
+
+  let res: Response;
+  try {
+    res = await fetch(`${serverUrl}/Users/AuthenticateByName`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: buildAuthHeader(),
+      },
+      body: JSON.stringify({
+        Username: username.trim(),
+        Pw: password,
+      }),
+    });
+  } catch {
+    throw new JellyfinNetworkError(
+      'Não foi possível conectar direto ao servidor Jellyfin pelo navegador (bloqueio de rede ou CORS). Use a importação via CSV do script Jelly.sh abaixo.',
+    );
+  }
+
+  if (res.status === 401 || res.status === 403) {
+    throw new Error('Usuário ou senha do Jellyfin inválidos.');
+  }
+  if (!res.ok) {
+    throw new Error(`Falha ao autenticar no Jellyfin (HTTP ${res.status}).`);
+  }
+
+  const data = (await res.json().catch(() => null)) as {
+    AccessToken?: string;
+    User?: { Id?: string; Name?: string };
+  } | null;
+
+  const accessToken = data?.AccessToken;
+  const userId = data?.User?.Id;
+  if (!accessToken || !userId) {
+    throw new Error('Resposta de autenticação do Jellyfin incompleta.');
+  }
+
+  const session: JellyfinSession = {
+    serverUrl,
+    userId,
+    username: data?.User?.Name || username.trim(),
+    accessToken,
+  };
+  saveJellyfinSession(session);
+  return session;
+}
+
+export async function fetchJellyfinLibraries(
+  session: JellyfinSession,
+): Promise<JellyfinLibraryView[]> {
+  let res: Response;
+  try {
+    res = await fetch(`${session.serverUrl}/Users/${encodeURIComponent(session.userId)}/Views`, {
+      headers: {
+        Authorization: buildAuthHeader(session.accessToken),
+      },
+    });
+  } catch {
+    throw new JellyfinNetworkError(
+      'Conexão direta bloqueada pelo navegador (CORS). Use o importador de CSV abaixo.',
+    );
+  }
+
+  if (res.status === 401) {
+    throw new Error('Sessão Jellyfin expirada. Entre novamente com sua senha.');
+  }
+  if (!res.ok) {
+    throw new Error(`Erro ao listar bibliotecas do Jellyfin (HTTP ${res.status}).`);
+  }
+
+  const payload = (await res.json().catch(() => null)) as {
+    Items?: Array<{ Id?: string; Name?: string; CollectionType?: string | null }>;
+  } | null;
+
+  return (payload?.Items || [])
+    .filter((v): v is { Id: string; Name?: string; CollectionType?: string | null } => Boolean(v?.Id))
+    .map((v) => ({
+      id: v.Id,
+      name: v.Name || 'Biblioteca',
+      collectionType: v.CollectionType ?? null,
+    }));
+}
+
+async function fetchPlayedItemsSingleScope(
+  session: JellyfinSession,
+  parentId?: string,
+): Promise<JellyfinItem[]> {
+  const params = new URLSearchParams({
+    userId: session.userId,
+    Recursive: 'true',
+    Filters: 'IsPlayed',
+    SortBy: 'DatePlayed',
+    SortOrder: 'Ascending',
+    IncludeItemTypes: 'Movie,Episode',
+    Fields: 'UserData',
+  });
+  if (parentId) {
+    params.set('parentId', parentId);
+  }
+
+  let res: Response;
+  try {
+    res = await fetch(`${session.serverUrl}/Items?${params.toString()}`, {
+      headers: {
+        Authorization: buildAuthHeader(session.accessToken),
+      },
+    });
+  } catch {
+    throw new JellyfinNetworkError(
+      'Conexão direta bloqueada pelo navegador (CORS). Use o importador de CSV abaixo.',
+    );
+  }
+
+  if (res.status === 401) {
+    throw new Error('Sessão Jellyfin expirada. Reconecte sua conta para renovar o token.');
+  }
+  if (!res.ok) {
+    throw new Error(`Falha ao consultar histórico do Jellyfin (HTTP ${res.status}).`);
+  }
+
+  const data = (await res.json().catch(() => null)) as { Items?: JellyfinItem[] } | null;
+  return Array.isArray(data?.Items) ? data.Items : [];
+}
+
+export async function fetchJellyfinPlayedItems(
+  session: JellyfinSession,
+  parentIds: string[] = [],
+): Promise<JellyfinItem[]> {
+  const scopes = parentIds.length > 0 ? parentIds : [undefined];
+  const byId = new Map<string, JellyfinItem>();
+
+  for (const pid of scopes) {
+    const batch = await fetchPlayedItemsSingleScope(session, pid);
+    for (const item of batch) {
+      if (item?.Id) byId.set(item.Id, item);
+    }
+  }
+
+  return [...byId.values()];
+}
+
+export function mapJellyfinItemToWatchRow(
+  item: JellyfinItem,
+  serverUrl?: string,
+): Record<string, unknown> {
+  const isEpisode = item.Type === 'Episode';
+  const lastPlayed = item.UserData?.LastPlayedDate || null;
+  const durationMs =
+    typeof item.RunTimeTicks === 'number' && Number.isFinite(item.RunTimeTicks) && item.RunTimeTicks > 0
+      ? Math.round(item.RunTimeTicks / 10000)
+      : null;
+
+  const baseUrl = serverUrl ? normalizeJellyfinServerUrl(serverUrl) : '';
+  const thumbTargetId = isEpisode && item.SeriesId ? item.SeriesId : item.Id;
+  const thumbnail = baseUrl && thumbTargetId ? `${baseUrl}/Items/${thumbTargetId}/Images/Primary?maxWidth=400` : null;
+
+  if (isEpisode) {
+    const seriesTitle = (item.SeriesName || item.Name || 'Série Jellyfin').trim();
+    const seriesId = item.SeriesId
+      ? `jf-series:${item.SeriesId}`
+      : `jf-series:${slugifyIdPart(seriesTitle) || item.Id}`;
+
+    const hasSeasonAndEp =
+      typeof item.ParentIndexNumber === 'number' && typeof item.IndexNumber === 'number';
+
+    return {
+      id: `jf:${item.Id}`,
+      episode_id: `jf:${item.Id}`,
+      series_id: seriesId,
+      series: seriesTitle,
+      season: item.ParentIndexNumber ?? null,
+      episode: item.IndexNumber ?? null,
+      title: (item.Name || '').trim(),
+      date: lastPlayed,
+      duration_ms: durationMs,
+      completed: true,
+      thumbnail,
+      provider: 'jellyfin',
+      metadata: hasSeasonAndEp,
+    };
+  }
+
+  const movieTitle =
+    item.ProductionYear && item.Name
+      ? `${item.Name.trim()} (${item.ProductionYear})`
+      : (item.Name || 'Filme Jellyfin').trim();
+
+  return {
+    id: `jf:${item.Id}`,
+    episode_id: `jf:${item.Id}`,
+    series_id: `jf-movie:${item.Id}`,
+    series: movieTitle,
+    season: 1,
+    episode: 1,
+    title: 'Filme',
+    date: lastPlayed,
+    duration_ms: durationMs,
+    completed: true,
+    thumbnail,
+    provider: 'jellyfin',
+    metadata: true,
+  };
+}
+
+function parseCsvMatrix(text: string): string[][] {
+  const clean = text.replace(/^\uFEFF/, '');
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let field = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < clean.length; i++) {
+    const ch = clean[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (clean[i + 1] === '"') {
+          field += '"';
+          i++;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        field += ch;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ',') {
+      row.push(field);
+      field = '';
+    } else if (ch === '\r') {
+      if (clean[i + 1] === '\n') i++;
+      row.push(field);
+      rows.push(row);
+      row = [];
+      field = '';
+    } else if (ch === '\n') {
+      row.push(field);
+      rows.push(row);
+      row = [];
+      field = '';
+    } else {
+      field += ch;
+    }
+  }
+
+  if (field.length > 0 || row.length > 0) {
+    row.push(field);
+    rows.push(row);
+  }
+  return rows.filter((r) => r.some((cell) => cell.trim() !== ''));
+}
+
+export function parseJellyfinCsvToWatchRows(csvText: string): Record<string, unknown>[] {
+  const matrix = parseCsvMatrix(csvText);
+  if (!matrix.length) {
+    throw new Error('O arquivo CSV está vazio.');
+  }
+
+  let startIndex = 0;
+  const firstRowLower = matrix[0].map((c) => c.trim().toLowerCase());
+  if (firstRowLower[0] === 'serie' && (firstRowLower[1] === 'episodio' || firstRowLower[1] === 'episódio')) {
+    startIndex = 1;
+  }
+
+  const out: Record<string, unknown>[] = [];
+  for (let idx = startIndex; idx < matrix.length; idx++) {
+    const cols = matrix[idx];
+    if (cols.length < 2) continue;
+
+    const seriesRaw = (cols[0] || '').trim();
+    const epRaw = (cols[1] || '').trim();
+    const dateRaw = (cols[2] || '').trim() || null;
+
+    if (!seriesRaw && !epRaw) continue;
+
+    const seriesSlug = slugifyIdPart(seriesRaw || `item-${idx}`);
+    const match = epRaw.match(/^S(\d+)E(\d+)(?:\s*-\s*(.+))?$/i);
+
+    if (match) {
+      const season = Number(match[1]);
+      const episode = Number(match[2]);
+      const title = (match[3] || '').trim();
+      const eventId = `jf-csv:${seriesSlug}:s${season}e${episode}`;
+
+      out.push({
+        id: eventId,
+        episode_id: eventId,
+        series_id: `jf-csv-series:${seriesSlug}`,
+        series: seriesRaw || 'Série Jellyfin',
+        season,
+        episode,
+        title,
+        date: dateRaw,
+        completed: true,
+        provider: 'jellyfin',
+        metadata: true,
+      });
+    } else {
+      const isMovie = epRaw.toLowerCase() === 'filme' || epRaw.toLowerCase() === 'movie';
+      const epSlug = slugifyIdPart(epRaw || 'filme');
+      const eventId = `jf-csv:${seriesSlug}:${isMovie ? 'movie' : epSlug}`;
+
+      out.push({
+        id: eventId,
+        episode_id: eventId,
+        series_id: isMovie ? `jf-csv-movie:${seriesSlug}` : `jf-csv-series:${seriesSlug}`,
+        series: seriesRaw || epRaw || 'Título Jellyfin',
+        season: 1,
+        episode: 1,
+        title: isMovie ? 'Filme' : epRaw,
+        date: dateRaw,
+        completed: true,
+        provider: 'jellyfin',
+        metadata: true,
+      });
+    }
+  }
+
+  if (!out.length) {
+    throw new Error('Nenhum episódio ou filme válido encontrado no CSV do Jellyfin.');
+  }
+
+  return out;
+}
