@@ -255,11 +255,17 @@ test('renderização SSR das novas views principais ocorre sem exceções', asyn
   const { renderToStaticMarkup } = await import('react-dom/server');
   const { SidebarNav, DesktopContextBar } = loadTsModule('src/components/SidebarNav.tsx');
   const { ActivityCharts, ScoreHistogram } = loadTsModule('src/components/ActivityCharts.tsx');
+  const { ProgressBar } = loadTsModule('src/components/ProgressBar.tsx');
   const { TrackingHubView } = loadTsModule('src/components/TrackingHubView.tsx');
   const { RatingsRankingView } = loadTsModule('src/components/RatingsRankingView.tsx');
   const { StatsActivityView } = loadTsModule('src/components/StatsActivityView.tsx');
+  const { WrappedView } = loadTsModule('src/components/WrappedView.tsx');
   const { DataAuditView } = loadTsModule('src/components/DataAuditView.tsx');
   const { ImportView } = loadTsModule('src/components/ImportView.tsx');
+  const { AuthGate } = loadTsModule('src/components/AuthGate.tsx');
+  const { MangaWorkspace } = loadTsModule('src/components/MangaWorkspace.tsx');
+  const { AnimeWorkspace } = loadTsModule('src/components/AnimeWorkspace.tsx');
+  const { DiscoverView, buildDiscoverSignature } = loadTsModule('src/components/DiscoverView.tsx');
 
   const sampleManga = {
     media_type: 'MANGA',
@@ -276,6 +282,23 @@ test('renderização SSR das novas views principais ocorre sem exceções', asyn
       staff: { edges: [{ role: 'Story', node: { name: { full: 'Author X' } } }] },
     },
   };
+
+  const sampleActivities = [
+    {
+      id: 11,
+      status: 'read chapter',
+      progress: '1 - 5',
+      createdAt: Math.floor(new Date('2026-03-10T21:15:00').getTime() / 1000),
+      media: {
+        id: 1,
+        type: 'MANGA',
+        countryOfOrigin: 'KR',
+        title: { english: 'Sample Manga' },
+        genres: ['Action'],
+        staff: { edges: [{ role: 'Story', node: { name: { full: 'Author X' } } }] },
+      },
+    },
+  ];
 
   const html = renderToStaticMarkup(
     React.createElement(
@@ -302,11 +325,39 @@ test('renderização SSR das novas views principais ocorre sem exceções', asyn
         onEditProfile: () => {},
       }),
       React.createElement(ActivityCharts, {
-        activities: [],
+        activities: sampleActivities,
         watchEvents: [],
       }),
       React.createElement(ScoreHistogram, {
         scores: [8.5, 9],
+        totalCount: 389,
+      }),
+      React.createElement(ProgressBar, {
+        model: progress.computeMangaProgress(
+          { progress: 10, status: 'CURRENT', media: { id: 1, status: 'RELEASING' } },
+          null,
+          undefined,
+        ),
+        unit: 'caps.',
+        entryStatus: 'CURRENT',
+      }),
+      React.createElement(ProgressBar, {
+        model: progress.computeMangaProgress(
+          { progress: 0, status: 'PLANNING', media: { id: 2, status: 'FINISHED', chapters: 50 } },
+          null,
+          undefined,
+        ),
+        unit: 'caps.',
+        entryStatus: 'PLANNING',
+      }),
+      React.createElement(ProgressBar, {
+        model: progress.computeMangaProgress(
+          { progress: 50, status: 'COMPLETED', media: { id: 3, status: 'FINISHED', chapters: 50 } },
+          null,
+          undefined,
+        ),
+        unit: 'caps.',
+        entryStatus: 'COMPLETED',
       }),
       React.createElement(TrackingHubView, {
         mangaEntries: [sampleManga],
@@ -335,9 +386,26 @@ test('renderização SSR das novas views principais ocorre sem exceções', asyn
         animeEntries: [],
         watchEvents: [],
         animeGroups: [],
-        activities: [],
+        activities: sampleActivities,
         activityLoading: false,
         activityError: '',
+        aliases: {},
+        onRefreshActivity: () => {},
+        onOpenWrapped: () => {},
+        onOpenManga: () => {},
+        onOpenAnimeAniList: () => {},
+        onOpenAnimeSeries: () => {},
+      }),
+      React.createElement(WrappedView, {
+        username: 'tester',
+        activities: sampleActivities,
+        activityLoading: false,
+        activityError: '',
+        mangaEntries: [sampleManga],
+        animeEntries: [],
+        watchEvents: [],
+        mangaRatings: { '1': { '0': 9, '1': 8 } },
+        animeRatings: {},
         aliases: {},
         onRefreshActivity: () => {},
         onOpenManga: () => {},
@@ -361,15 +429,197 @@ test('renderização SSR das novas views principais ocorre sem exceções', asyn
         onExportFullBackup: async () => {},
         onRestoreBackup: async () => ({ library: 0, watch: 0, ratings: 0, preferences: 0 }),
       }),
+      React.createElement(AuthGate, {}),
+      React.createElement(SidebarNav, {
+        section: 'perfil',
+        onSelectSection: () => {},
+        collapsed: true,
+        onToggleCollapse: () => {},
+        userEmail: 'test@example.com',
+        username: 'tester',
+        syncing: false,
+        onSyncAniList: () => {},
+        onEditProfile: () => {},
+        onSignOut: () => {},
+        counts: { mangas: 1, animes: 0, ongoingPending: 1, auditIssues: 0 },
+        contextualTitle: 'Meu Perfil',
+      }),
+      React.createElement(MangaWorkspace, {
+        entries: [sampleManga],
+        aliases: {},
+        chapterRefs: {},
+        chapterSources: {},
+        bannerPref: { mode: 'automatic' },
+        onSaveBanner: async () => {},
+        onUploadBanner: async () => {},
+        onRefreshChapterSources: async () => {},
+        onOpenManga: () => {},
+      }),
+      React.createElement(AnimeWorkspace, {
+        animeEntries: [],
+        animeLastSync: null,
+        watchEvents: [],
+        animeGroups: [],
+        animeMetadata: {},
+        aliases: {},
+        bannerPref: { mode: 'automatic' },
+        onSaveBanner: async () => {},
+        onUploadBanner: async () => {},
+        onOpenAnimeSeries: () => {},
+        onOpenAnimeAniList: () => {},
+      }),
+      React.createElement(DiscoverView, {
+        mangaEntries: [sampleManga],
+        animeEntries: [],
+        aliases: {},
+        onOpenDiscoverMedia: () => {},
+      }),
     ),
   );
 
   assert.match(html, /Central de Acompanhamento|Acompanhamento/);
-  assert.match(html, /Conectar aba Crunchyroll/);
+  assert.match(html, /Sincronizar Crunchyroll automaticamente/);
+  assert.match(html, /2 de 389 avaliadas/);
+  assert.match(html, /data-progress-tone="ongoing"/);
+  assert.match(html, /data-progress-tone="planned"/);
+  assert.match(html, /data-progress-tone="completed"/);
+  assert.match(html, /Retrospectiva Atlas/);
+  assert.doesNotMatch(html, /BIBLIOTECA PRIVADA/);
+  assert.doesNotMatch(html, /Autenticação via Google OAuth no Supabase/);
+  assert.match(html, /flex-col items-center gap-2\.5/);
+  assert.match(html, /Grade média/);
+  assert.match(html, /24h/);
+  assert.match(html, />Dom</);
+
+  const sig1 = buildDiscoverSignature('MANGA', [sampleManga], ['Action']);
+  const sig2 = buildDiscoverSignature('MANGA', [sampleManga], ['Action']);
+  assert.equal(sig1, sig2);
+  const sig3 = buildDiscoverSignature('MANGA', [{ ...sampleManga, progress: 11 }], ['Action']);
+  assert.notEqual(sig1, sig3);
+});
+
+test('collapseConsecutiveActivities colapsa repetições consecutivas da mesma obra mantendo retornos intercalados', () => {
+  const input = [
+    { id: 1, createdAt: 500, media: { id: 100, type: 'MANGA', title: { english: 'Obra A' } } },
+    { id: 2, createdAt: 400, media: { id: 100, type: 'MANGA', title: { english: 'Obra A' } } },
+    { id: 3, createdAt: 300, media: { id: 200, type: 'MANGA', title: { english: 'Obra B' } } },
+    { id: 4, createdAt: 200, media: { id: 300, type: 'MANGA', title: { english: 'Obra C' } } },
+    { id: 5, createdAt: 100, media: { id: 300, type: 'MANGA', title: { english: 'Obra C' } } },
+    { id: 6, createdAt: 50, media: { id: 100, type: 'MANGA', title: { english: 'Obra A' } } },
+  ];
+  const collapsed = analytics.collapseConsecutiveActivities(input);
+  assert.deepEqual(
+    collapsed.map((x) => x.id),
+    [1, 3, 4, 6],
+  );
+});
+
+test('buildAtlasWrapped calcula estatísticas mês a mês, obra #1, autor favorito e tempo estimado de leitura', () => {
+  const mangaEntries = [
+    {
+      media_type: 'MANGA',
+      anilist_id: 10,
+      status: 'CURRENT',
+      progress: 125,
+      score: 9,
+      media: {
+        id: 10,
+        type: 'MANGA',
+        countryOfOrigin: 'KR',
+        title: { english: 'Myst, Might, Mayhem' },
+        genres: ['Action', 'Fantasy'],
+        staff: { edges: [{ role: 'Story', node: { name: { full: 'Han-Jung-Wol-Ya' } } }] },
+      },
+    },
+    {
+      media_type: 'MANGA',
+      anilist_id: 20,
+      status: 'COMPLETED',
+      progress: 12,
+      score: 8,
+      media: {
+        id: 20,
+        type: 'MANGA',
+        countryOfOrigin: 'JP',
+        title: { english: 'Short Manga' },
+        genres: ['Drama'],
+        staff: { edges: [{ role: 'Story', node: { name: { full: 'Autor B' } } }] },
+      },
+    },
+  ];
+  const activities = [
+    {
+      id: 1,
+      status: 'read chapter',
+      progress: '100',
+      createdAt: Math.floor(new Date('2026-02-10T22:00:00').getTime() / 1000),
+      media: mangaEntries[0].media,
+    },
+    {
+      id: 2,
+      status: 'read chapter',
+      progress: '101 - 110',
+      createdAt: Math.floor(new Date('2026-02-11T22:10:00').getTime() / 1000),
+      media: mangaEntries[0].media,
+    },
+    {
+      id: 3,
+      status: 'read chapter',
+      progress: '111 - 125',
+      createdAt: Math.floor(new Date('2026-04-05T20:00:00').getTime() / 1000),
+      media: mangaEntries[0].media,
+    },
+    {
+      id: 4,
+      status: 'read chapter',
+      progress: '1 - 5',
+      createdAt: Math.floor(new Date('2026-04-06T20:30:00').getTime() / 1000),
+      media: mangaEntries[1].media,
+    },
+  ];
+
+  const report = analytics.buildAtlasWrapped({
+    activities,
+    mangaEntries,
+    animeEntries: [],
+    watchEvents: [
+      {
+        id: 'w1',
+        episode_id: 'e1',
+        series_id: 's1',
+        series: 'Frieren',
+        episode: 1,
+        season: 1,
+        completed: true,
+        duration_ms: 1440000,
+        date: '2026-04-07T19:00:00',
+      },
+    ],
+    mangaRatings: { '10': { '0': 9.5 } },
+    animeRatings: {},
+    aliases: {},
+    year: 2026,
+    pace: 'standard',
+    now: new Date('2026-12-01T12:00:00'),
+  });
+
+  // 1 (chap 100) + 10 (101-110) + 15 (111-125) + 5 (1-5) = 31 chapters
+  assert.equal(report.totalChaptersRead, 31);
+  // 26 KR * 5 min + 5 JP * 6 min = 160 min
+  assert.equal(report.estimatedReadingMinutes, 160);
+  assert.equal(report.months.length, 12);
+  assert.equal(report.peakMonth?.key, '2026-04');
+  assert.equal(report.peakMonth?.chapters, 20);
+  assert.equal(report.topMangas[0].mediaId, 10);
+  assert.equal(report.topMangas[0].chaptersRead, 26);
+  assert.equal(report.topAuthors[0].name, 'Han-Jung-Wol-Ya');
+  assert.equal(report.totalAnimeEpisodesWatched, 1);
+  assert.equal(report.totalAnimeWatchMinutes, 24);
 });
 
 test('computeStaleLibraryIds identifica apenas obras removidas do AniList', () => {
   const stale = cloud.computeStaleLibraryIds([10, 20, 30, 40], [10, 30, 50]);
   assert.deepEqual(stale, [20, 40]);
 });
+
 

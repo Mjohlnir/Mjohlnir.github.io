@@ -55,14 +55,22 @@ test('referência original ou manual válida calcula percentual corretamente', (
   assert.ok(Math.abs(res.percent - (100 * 364) / 390) < 0.001);
 });
 
-test('tradução desatualizada abaixo da leitura não preenche barra como 100%', () => {
+test('tradução desatualizada abaixo da leitura não preenche barra como 100% nem acusa divergência falsa', () => {
   const res = computeMangaProgress(
     { progress: 96, status: 'CURRENT', media: { status: 'RELEASING' } },
     null,
     { translated_chapters: 3 },
   );
   assert.equal(res.percent, null);
+  assert.equal(res.health, 'unconfirmed');
   assert.match(res.note, /abaixo do progresso registrado/);
+
+  const inconsistentClosed = computeMangaProgress(
+    { progress: 120, status: 'CURRENT', media: { status: 'FINISHED', chapters: 100 } },
+    null,
+    undefined,
+  );
+  assert.equal(inconsistentClosed.health, 'inconsistent');
 });
 
 test('anime deduplica reproduções e separa temporadas', () => {

@@ -4,6 +4,7 @@ import {
   Award,
   BookMarked,
   BookOpen,
+  CalendarRange,
   Compass,
   DatabaseBackup,
   Film,
@@ -110,6 +111,7 @@ export function SidebarNav({
       items: [
         { id: 'ranking', label: 'Avaliações e Ranking', icon: Award },
         { id: 'estatisticas', label: 'Atividades e Stats', icon: Activity },
+        { id: 'retrospectiva', label: 'Retrospectiva', icon: CalendarRange },
         { id: 'descobrir', label: 'Descobrir obras', icon: Compass },
       ],
     },
@@ -139,14 +141,20 @@ export function SidebarNav({
       <div className="flex h-full flex-col bg-[#0c121c] text-[#eef2f7]">
         {/* Brand Top */}
         <div
-          className={`flex items-center border-b border-white/[0.07] px-3.5 py-4 ${
-            isCollapsed ? 'justify-center' : 'justify-between gap-2'
+          className={`flex border-b border-white/[0.07] ${
+            isCollapsed
+              ? 'flex-col items-center gap-2.5 px-2 py-3.5'
+              : 'items-center justify-between gap-2 px-3.5 py-4'
           }`}
         >
           <button
             type="button"
+            title={isCollapsed ? 'Manga Atlas — Início' : undefined}
+            aria-label={isCollapsed ? 'Manga Atlas — Ir para Meu perfil' : undefined}
             onClick={() => handleSelect('perfil')}
-            className="flex min-w-0 items-center gap-2.5 text-left focus-visible:outline-2 focus-visible:outline-[#eab56b]"
+            className={`flex min-w-0 items-center text-left focus-visible:outline-2 focus-visible:outline-[#eab56b] ${
+              isCollapsed ? 'justify-center' : 'gap-2.5'
+            }`}
           >
             <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[#eab56b]/35 bg-[#151e2e] text-[#eab56b]">
               <BookMarked className="h-4 w-4" aria-hidden="true" />
@@ -173,7 +181,7 @@ export function SidebarNav({
               aria-label={isCollapsed ? 'Expandir menu lateral' : 'Recolher menu lateral'}
               title={isCollapsed ? 'Expandir menu' : 'Recolher menu'}
               onClick={onToggleCollapse}
-              className="hidden rounded-lg p-1.5 text-[#8d9fb6] transition hover:bg-white/[0.05] hover:text-white lg:inline-flex"
+              className="hidden h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-transparent text-[#8d9fb6] transition hover:border-white/10 hover:bg-white/[0.05] hover:text-white lg:inline-flex"
             >
               {isCollapsed ? (
                 <PanelLeftOpen className="h-4 w-4" aria-hidden="true" />

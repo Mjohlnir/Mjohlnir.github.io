@@ -47,6 +47,7 @@ interface MediaDossierProps {
   onBack: () => void;
   onEditModal: (target: ModalTarget) => void;
   onSaveCrunchyMetadata: (seriesId: string, patch: AnimeSeriesMetadata) => Promise<void>;
+  onSaveChapterRef?: (id: number, count: number | null) => Promise<void>;
   onRemoveFromLibrary?: (mediaType: 'MANGA' | 'ANIME', anilistId: number) => Promise<void>;
   onOpenManga: (id: number) => void;
   onOpenAnimeAniList: (id: number) => void;
@@ -65,6 +66,7 @@ export function MediaDossier({
   onBack,
   onEditModal,
   onSaveCrunchyMetadata,
+  onSaveChapterRef,
   onRemoveFromLibrary,
   onOpenManga,
   onOpenAnimeAniList,
@@ -80,6 +82,8 @@ export function MediaDossier({
   const [statusMsg, setStatusMsg] = useState('');
   const [confirmRemove, setConfirmRemove] = useState(false);
   const [removing, setRemoving] = useState(false);
+  const [editingChapterRef, setEditingChapterRef] = useState(false);
+  const [chapterRefDraft, setChapterRefDraft] = useState('');
 
   useEffect(() => {
     window.scrollTo(0, 0);
@@ -396,6 +400,7 @@ export function MediaDossier({
                       chapterSources[String(target.entry.media.id)],
                     )}
                     unit="capítulos lidos"
+                    entryStatus={target.entry.status}
                   />
                   {chapterRefSource && (
                     <p className="tabular-nums text-[11px] text-[#8d9fb6]">
@@ -403,6 +408,68 @@ export function MediaDossier({
                       Tradução: {chapterRefSource.translated_chapters ?? '—'} ({chapterRefSource.translation_source || 'sem fonte'}) ·{' '}
                       Verificado em {formatIsoDate(chapterRefSource.checkedAt)}
                     </p>
+                  )}
+                  {onSaveChapterRef && (
+                    <div className="pt-1">
+                      {editingChapterRef ? (
+                        <div className="flex flex-wrap items-center gap-2 rounded-lg border border-white/10 bg-[#0b1019] p-2.5">
+                          <label className="flex items-center gap-2 text-[11px] text-[#cbd5e1]">
+                            Total de capítulos publicados:
+                            <input
+                              type="number"
+                              min={1}
+                              max={99999}
+                              value={chapterRefDraft}
+                              onChange={(e) => setChapterRefDraft(e.target.value)}
+                              className="tabular-nums w-24 rounded border border-white/15 bg-[#090d14] px-2 py-1 text-xs text-white"
+                            />
+                          </label>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const parsed = Number(chapterRefDraft);
+                              await onSaveChapterRef(
+                                target.entry.media.id,
+                                Number.isInteger(parsed) && parsed > 0 ? parsed : null,
+                              );
+                              setEditingChapterRef(false);
+                            }}
+                            className="rounded bg-[#eab56b] px-2.5 py-1 text-[11px] font-bold text-[#140e06]"
+                          >
+                            Salvar ref.
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setEditingChapterRef(false)}
+                            className="text-[11px] text-[#9eb0c7] hover:text-white"
+                          >
+                            Cancelar
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const currentManual = chapterRefs[String(target.entry.media.id)];
+                            setChapterRefDraft(
+                              currentManual
+                                ? String(currentManual)
+                                : String(
+                                    chapterRefSource?.original_chapters ||
+                                      target.entry.progress ||
+                                      '',
+                                  ),
+                            );
+                            setEditingChapterRef(true);
+                          }}
+                          className="text-[11px] font-medium text-[#eab56b] hover:underline"
+                        >
+                          {chapterRefs[String(target.entry.media.id)]
+                            ? `Referência manual: ${chapterRefs[String(target.entry.media.id)]} cap. (editar)`
+                            : 'Ajustar referência manual de capítulos'}
+                        </button>
+                      )}
+                    </div>
                   )}
                 </>
               ) : (
@@ -413,6 +480,7 @@ export function MediaDossier({
                     target.entry.status === 'COMPLETED',
                   )}
                   unit="episódios assistidos"
+                  entryStatus={target.entry.status}
                 />
               )}
             </div>

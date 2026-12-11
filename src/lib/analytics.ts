@@ -441,3 +441,782 @@ export function runAccountDataAudit(params: {
 
   return issues;
 }
+
+export function collapseConsecutiveActivities(activities: ActivityItem[]): ActivityItem[] {
+  const result: ActivityItem[] = [];
+  for (const item of activities) {
+    const prev = result[result.length - 1];
+    const prevId = Number(prev?.media?.id);
+    const curId = Number(item?.media?.id);
+    if (prev && prevId > 0 && curId > 0 && prevId === curId) {
+      continue;
+    }
+    result.push(item);
+  }
+  return result;
+}
+
+export type ReadingPaceKey = 'fast' | 'standard' | 'deep';
+
+export const READING_PACE_PRESETS: Record<
+  ReadingPaceKey,
+  {
+    label: string;
+    mangaMinPerChap: number;
+    manhwaMinPerChap: number;
+    manhuaMinPerChap: number;
+    description: string;
+  }
+> = {
+  fast: {
+    label: 'Ágil',
+    mangaMinPerChap: 4,
+    manhwaMinPerChap: 3.5,
+    manhuaMinPerChap: 3,
+    description: '~4 min/cap. mangá · ~3,5 min/cap. webtoon',
+  },
+  standard: {
+    label: 'Padrão',
+    mangaMinPerChap: 6,
+    manhwaMinPerChap: 5,
+    manhuaMinPerChap: 4.5,
+    description: '~6 min/cap. mangá · ~5 min/cap. webtoon',
+  },
+  deep: {
+    label: 'Imersivo',
+    mangaMinPerChap: 9,
+    manhwaMinPerChap: 7,
+    manhuaMinPerChap: 6,
+    description: '~9 min/cap. mangá · ~7 min/cap. webtoon',
+  },
+};
+
+export interface WrappedMonthBucket {
+  monthIndex: number;
+  key: string;
+  shortLabel: string;
+  fullLabel: string;
+  chapters: number;
+  episodes: number;
+  readingMinutes: number;
+  watchMinutes: number;
+  events: number;
+  activeDays: number;
+  topWorkTitle: string | null;
+  topWorkChapters: number;
+}
+
+export interface WrappedMangaRankItem {
+  mediaId: number;
+  title: string;
+  coverUrl: string;
+  origin: string;
+  creators: string;
+  chaptersRead: number;
+  estimatedMinutes: number;
+  personalScore: number | null;
+  status: string | null;
+}
+
+export interface WrappedAnimeRankItem {
+  key: string;
+  title: string;
+  coverUrl: string;
+  episodesWatched: number;
+  watchMinutes: number;
+  confirmedMinutes: number;
+  anilistId?: number;
+  seriesId?: string;
+}
+
+export interface WrappedAuthorRankItem {
+  name: string;
+  chaptersRead: number;
+  worksCount: number;
+  averageScore: number | null;
+  topWorkTitle: string;
+}
+
+export interface AtlasWrappedReport {
+  year: number | 'all';
+  availableYears: number[];
+  pace: ReadingPaceKey;
+  totalChaptersRead: number;
+  totalMangaTitlesActive: number;
+  totalCompletedWorks: number;
+  estimatedReadingMinutes: number;
+  totalAnimeEpisodesWatched: number;
+  totalAnimeWatchMinutes: number;
+  confirmedAnimeMinutes: number;
+  activeDaysCount: number;
+  longestStreakDays: number;
+  totalEvents: number;
+  months: WrappedMonthBucket[];
+  peakMonth: WrappedMonthBucket | null;
+  topMangas: WrappedMangaRankItem[];
+  topAnimes: WrappedAnimeRankItem[];
+  topAuthors: WrappedAuthorRankItem[];
+  highestRatedAuthor: WrappedAuthorRankItem | null;
+  topGenres: Array<{ name: string; count: number; chapters: number }>;
+  origins: Array<{ label: string; chapters: number; titles: number }>;
+  peakWeekday: { index: number; label: string; events: number } | null;
+  peakHour: { hour: number; events: number; periodLabel: string } | null;
+  archetype: { title: string; subtitle: string };
+}
+
+const MONTH_SHORT_PT = ['Jan', 'Fev', 'Mar', 'Abr', 'Mai', 'Jun', 'Jul', 'Ago', 'Set', 'Out', 'Nov', 'Dez'];
+const MONTH_FULL_PT = [
+  'Janeiro',
+  'Fevereiro',
+  'Março',
+  'Abril',
+  'Maio',
+  'Junho',
+  'Julho',
+  'Agosto',
+  'Setembro',
+  'Outubro',
+  'Novembro',
+  'Dezembro',
+];
+const WEEKDAY_FULL_PT = ['Domingo', 'Segunda', 'Terça', 'Quarta', 'Quinta', 'Sexta', 'Sábado'];
+
+function minutesPerChapterForOrigin(
+  countryOfOrigin: string | null | undefined,
+  pace: ReadingPaceKey,
+): number {
+  const preset = READING_PACE_PRESETS[pace];
+  if (countryOfOrigin === 'KR') return preset.manhwaMinPerChap;
+  if (countryOfOrigin === 'CN' || countryOfOrigin === 'TW') return preset.manhuaMinPerChap;
+  return preset.mangaMinPerChap;
+}
+
+function parseProgressRange(raw: unknown): { start: number; end: number } | null {
+  if (raw === null || raw === undefined) return null;
+  const text = String(raw).trim();
+  if (!text) return null;
+  const range = text.match(/(\d+)\s*[-–]\s*(\d+)/);
+  if (range) {
+    const a = Number(range[1]);
+    const b = Number(range[2]);
+    if (Number.isFinite(a) && Number.isFinite(b)) {
+      return { start: Math.min(a, b), end: Math.max(a, b) };
+    }
+  }
+  const single = text.match(/(\d+)/);
+  if (single) {
+    const n = Number(single[1]);
+    if (Number.isFinite(n) && n > 0) return { start: n, end: n };
+  }
+  return null;
+}
+
+function classifyOriginShort(country?: string | null, format?: string | null): string {
+  if (country === 'KR') return 'Manhwa / Webtoon';
+  if (country === 'CN' || country === 'TW') return 'Manhua';
+  if (country === 'JP') return 'Mangá';
+  return format || 'Outro';
+}
+
+export function buildAtlasWrapped(params: {
+  activities: ActivityItem[];
+  mangaEntries: LibraryEntry[];
+  animeEntries: LibraryEntry[];
+  watchEvents: WatchEvent[];
+  mangaRatings: Record<string, Record<string, number>>;
+  animeRatings: Record<string, Record<string, number>>;
+  aliases: Record<string, string>;
+  year: number | 'all';
+  pace?: ReadingPaceKey;
+  now?: Date;
+}): AtlasWrappedReport {
+  const pace = params.pace ?? 'standard';
+  const now = params.now ?? new Date();
+  const mangaById = new Map<number, LibraryEntry>(params.mangaEntries.map((e) => [e.anilist_id, e]));
+  const animeById = new Map<number, LibraryEntry>(params.animeEntries.map((e) => [e.anilist_id, e]));
+
+  const yearsSet = new Set<number>();
+  const chronological = params.activities
+    .filter((a) => a.createdAt > 0 && a.createdAt * 1000 <= now.getTime())
+    .slice()
+    .sort((a, b) => a.createdAt - b.createdAt);
+
+  for (const a of chronological) {
+    yearsSet.add(new Date(a.createdAt * 1000).getFullYear());
+  }
+  for (const w of params.watchEvents) {
+    if (!w.date) continue;
+    const d = /^\d{4}-\d{2}-\d{2}$/.test(w.date) ? new Date(`${w.date}T00:00:00`) : new Date(w.date);
+    if (Number.isFinite(d.getTime()) && d <= now) {
+      yearsSet.add(d.getFullYear());
+    }
+  }
+
+  const availableYears = [...yearsSet].sort((a, b) => b - a);
+  const inYear = (d: Date) => params.year === 'all' || d.getFullYear() === params.year;
+
+  // Walk chronologically to compute real deltas across sequential single-number progress updates
+  const lastEndByMedia = new Map<number, number>();
+  const activeDaysSet = new Set<string>();
+  const weekdayCounts = Array(7).fill(0) as number[];
+  const hourCounts = Array(24).fill(0) as number[];
+
+  const monthMap = new Map<
+    string,
+    {
+      monthIndex: number;
+      key: string;
+      shortLabel: string;
+      fullLabel: string;
+      chapters: number;
+      episodes: number;
+      readingMinutes: number;
+      watchMinutes: number;
+      events: number;
+      days: Set<string>;
+      mangaChapters: Map<number, { title: string; chapters: number }>;
+    }
+  >();
+
+  if (params.year !== 'all') {
+    for (let m = 0; m < 12; m++) {
+      const key = `${params.year}-${String(m + 1).padStart(2, '0')}`;
+      monthMap.set(key, {
+        monthIndex: m,
+        key,
+        shortLabel: MONTH_SHORT_PT[m],
+        fullLabel: `${MONTH_FULL_PT[m]} ${params.year}`,
+        chapters: 0,
+        episodes: 0,
+        readingMinutes: 0,
+        watchMinutes: 0,
+        events: 0,
+        days: new Set(),
+        mangaChapters: new Map(),
+      });
+    }
+  }
+
+  const ensureMonth = (d: Date) => {
+    const m = d.getMonth();
+    const y = d.getFullYear();
+    const key = `${y}-${String(m + 1).padStart(2, '0')}`;
+    let bucket = monthMap.get(key);
+    if (!bucket) {
+      bucket = {
+        monthIndex: m,
+        key,
+        shortLabel: params.year === 'all' ? `${MONTH_SHORT_PT[m]}/${String(y).slice(-2)}` : MONTH_SHORT_PT[m],
+        fullLabel: `${MONTH_FULL_PT[m]} ${y}`,
+        chapters: 0,
+        episodes: 0,
+        readingMinutes: 0,
+        watchMinutes: 0,
+        events: 0,
+        days: new Set(),
+        mangaChapters: new Map(),
+      };
+      monthMap.set(key, bucket);
+    }
+    return bucket;
+  };
+
+  const mangaAccum = new Map<
+    number,
+    {
+      media: ActivityItem['media'];
+      chaptersRead: number;
+      estimatedMinutes: number;
+    }
+  >();
+  const aniAnimeAccum = new Map<
+    number,
+    {
+      media: ActivityItem['media'];
+      episodesWatched: number;
+      watchMinutes: number;
+    }
+  >();
+
+  let totalChaptersRead = 0;
+  let estimatedReadingMinutes = 0;
+  let totalCompletedWorks = 0;
+  let totalEvents = 0;
+  let aniListAnimeEpisodes = 0;
+  let aniListAnimeMinutes = 0;
+
+  for (const act of chronological) {
+    const d = new Date(act.createdAt * 1000);
+    const mediaId = act.media?.id;
+    if (!mediaId) continue;
+
+    const statusLower = (act.status || '').toLowerCase();
+    const parsed = parseProgressRange(act.progress);
+    const isManga = act.media.type !== 'ANIME';
+    const isRead = /read|reread/.test(statusLower);
+    const isWatch = /watch|rewatch/.test(statusLower);
+    const isComplete = statusLower.includes('completed');
+
+    let delta = 0;
+    if (parsed && (isRead || isWatch)) {
+      if (parsed.end > parsed.start) {
+        delta = parsed.end - parsed.start + 1;
+      } else {
+        const prev = lastEndByMedia.get(mediaId);
+        if (prev !== undefined && parsed.end > prev) {
+          delta = parsed.end - prev;
+        } else {
+          delta = parsed.end <= 3 ? parsed.end : 1;
+        }
+      }
+      lastEndByMedia.set(mediaId, parsed.end);
+    }
+
+    if (!inYear(d)) continue;
+
+    totalEvents++;
+    const dKey = dateKey(d);
+    activeDaysSet.add(dKey);
+    weekdayCounts[d.getDay()]++;
+    hourCounts[d.getHours()]++;
+
+    const bucket = ensureMonth(d);
+    bucket.events++;
+    bucket.days.add(dKey);
+
+    if (isComplete) totalCompletedWorks++;
+
+    if (isManga && delta > 0) {
+      const lib = mangaById.get(mediaId);
+      const mergedMedia = lib ? { ...act.media, ...lib.media } : act.media;
+      const mins = delta * minutesPerChapterForOrigin(mergedMedia.countryOfOrigin, pace);
+      const title = resolveMediaTitle(mergedMedia, params.aliases);
+
+      totalChaptersRead += delta;
+      estimatedReadingMinutes += mins;
+
+      bucket.chapters += delta;
+      bucket.readingMinutes += mins;
+      const mc = bucket.mangaChapters.get(mediaId) || { title, chapters: 0 };
+      mc.chapters += delta;
+      bucket.mangaChapters.set(mediaId, mc);
+
+      const mSlot = mangaAccum.get(mediaId) || {
+        media: mergedMedia,
+        chaptersRead: 0,
+        estimatedMinutes: 0,
+      };
+      mSlot.chaptersRead += delta;
+      mSlot.estimatedMinutes += mins;
+      mangaAccum.set(mediaId, mSlot);
+    } else if (!isManga && delta > 0) {
+      const lib = animeById.get(mediaId);
+      const mergedMedia = lib ? { ...act.media, ...lib.media } : act.media;
+      const epMins = delta * (mergedMedia.duration && mergedMedia.duration > 0 ? mergedMedia.duration : 24);
+      aniListAnimeEpisodes += delta;
+      aniListAnimeMinutes += epMins;
+
+      const aSlot = aniAnimeAccum.get(mediaId) || {
+        media: mergedMedia,
+        episodesWatched: 0,
+        watchMinutes: 0,
+      };
+      aSlot.episodesWatched += delta;
+      aSlot.watchMinutes += epMins;
+      aniAnimeAccum.set(mediaId, aSlot);
+    }
+  }
+
+  // Process Crunchyroll watch events in selected year
+  const crunchySeriesAccum = new Map<
+    string,
+    {
+      seriesId: string;
+      title: string;
+      episodes: Set<string>;
+      watchMinutes: number;
+      confirmedMinutes: number;
+      coverUrl: string;
+    }
+  >();
+  let crunchyEpisodes = 0;
+  let crunchyMinutes = 0;
+  let crunchyConfirmedMinutes = 0;
+
+  for (const w of params.watchEvents) {
+    if (!w.date) continue;
+    const d = /^\d{4}-\d{2}-\d{2}$/.test(w.date) ? new Date(`${w.date}T00:00:00`) : new Date(w.date);
+    if (!Number.isFinite(d.getTime()) || d > now || !inYear(d)) continue;
+
+    totalEvents++;
+    const dKey = dateKey(d);
+    activeDaysSet.add(dKey);
+    weekdayCounts[d.getDay()]++;
+    if (/T\d{2}:\d{2}/.test(w.date)) {
+      hourCounts[d.getHours()]++;
+    }
+
+    const bucket = ensureMonth(d);
+    bucket.events++;
+    bucket.days.add(dKey);
+
+    if (!w.completed) continue;
+    crunchyEpisodes++;
+    const hasDur = Boolean(w.duration_ms && w.duration_ms > 0);
+    const mins = hasDur ? w.duration_ms! / 60000 : 24;
+    crunchyMinutes += mins;
+    if (hasDur) crunchyConfirmedMinutes += mins;
+
+    bucket.episodes++;
+    bucket.watchMinutes += mins;
+
+    const sKey = w.series_id || `title:${w.series || w.id}`;
+    const slot = crunchySeriesAccum.get(sKey) || {
+      seriesId: w.series_id || `sem-id-${w.id}`,
+      title: w.series || 'Série Crunchyroll',
+      episodes: new Set<string>(),
+      watchMinutes: 0,
+      confirmedMinutes: 0,
+      coverUrl: w.thumbnail || '',
+    };
+    const epId =
+      w.season !== null && w.episode !== null
+        ? `${w.season}:${w.episode}`
+        : String(w.episode_id || w.id);
+    slot.episodes.add(epId);
+    slot.watchMinutes += mins;
+    if (hasDur) slot.confirmedMinutes += mins;
+    if (!slot.coverUrl && w.thumbnail) slot.coverUrl = w.thumbnail;
+    crunchySeriesAccum.set(sKey, slot);
+  }
+
+  // Merge AniList anime episodes into monthly buckets only when Crunchyroll didn't already cover animes
+  if (crunchyEpisodes === 0 && aniListAnimeEpisodes > 0) {
+    for (const act of chronological) {
+      if (act.media?.type !== 'ANIME') continue;
+      const d = new Date(act.createdAt * 1000);
+      if (!inYear(d)) continue;
+      const parsed = parseProgressRange(act.progress);
+      if (!parsed) continue;
+      const bucket = ensureMonth(d);
+      const count = parsed.end > parsed.start ? parsed.end - parsed.start + 1 : 1;
+      bucket.episodes += count;
+      bucket.watchMinutes += count * ((act.media.duration || 24) > 0 ? act.media.duration || 24 : 24);
+    }
+  }
+
+  // Build sorted months
+  const months: WrappedMonthBucket[] = [...monthMap.values()]
+    .sort((a, b) => a.key.localeCompare(b.key))
+    .map((b) => {
+      let topWorkTitle: string | null = null;
+      let topWorkChapters = 0;
+      for (const item of b.mangaChapters.values()) {
+        if (item.chapters > topWorkChapters) {
+          topWorkChapters = item.chapters;
+          topWorkTitle = item.title;
+        }
+      }
+      return {
+        monthIndex: b.monthIndex,
+        key: b.key,
+        shortLabel: b.shortLabel,
+        fullLabel: b.fullLabel,
+        chapters: b.chapters,
+        episodes: b.episodes,
+        readingMinutes: Math.round(b.readingMinutes),
+        watchMinutes: Math.round(b.watchMinutes),
+        events: b.events,
+        activeDays: b.days.size,
+        topWorkTitle,
+        topWorkChapters,
+      };
+    });
+
+  const peakMonth =
+    months
+      .filter((m) => m.chapters > 0 || m.episodes > 0 || m.events > 0)
+      .sort(
+        (a, b) =>
+          b.chapters - a.chapters || b.episodes - a.episodes || b.events - a.events,
+      )[0] ?? null;
+
+  // Longest streak within selected period
+  const sortedDays = [...activeDaysSet].sort();
+  let longestStreakDays = 0;
+  let streakRun = 0;
+  let prevTs: number | null = null;
+  for (const k of sortedDays) {
+    const ts = Date.parse(`${k}T00:00:00Z`);
+    if (prevTs !== null && Math.round((ts - prevTs) / 86400000) === 1) streakRun++;
+    else streakRun = 1;
+    if (streakRun > longestStreakDays) longestStreakDays = streakRun;
+    prevTs = ts;
+  }
+
+  // Top Mangás
+  const topMangas: WrappedMangaRankItem[] = [...mangaAccum.entries()]
+    .map(([mediaId, item]) => {
+      const lib = mangaById.get(mediaId);
+      const crit = getCriticalMean(params.mangaRatings[String(mediaId)]);
+      const personalScore = crit ?? (lib && lib.score > 0 ? lib.score : null);
+      return {
+        mediaId,
+        title: resolveMediaTitle(item.media, params.aliases),
+        coverUrl: resolveCoverUrl(item.media),
+        origin: classifyOriginShort(item.media.countryOfOrigin, item.media.format),
+        creators: resolveCreators(item.media).summary,
+        chaptersRead: item.chaptersRead,
+        estimatedMinutes: Math.round(item.estimatedMinutes),
+        personalScore,
+        status: lib?.status ?? null,
+      };
+    })
+    .sort((a, b) => b.chaptersRead - a.chaptersRead || (b.personalScore ?? 0) - (a.personalScore ?? 0))
+    .slice(0, 8);
+
+  // Top Animes
+  const topAnimes: WrappedAnimeRankItem[] =
+    crunchySeriesAccum.size > 0
+      ? [...crunchySeriesAccum.values()]
+          .map((s) => ({
+            key: s.seriesId,
+            title: s.title,
+            coverUrl: s.coverUrl,
+            episodesWatched: s.episodes.size,
+            watchMinutes: Math.round(s.watchMinutes),
+            confirmedMinutes: Math.round(s.confirmedMinutes),
+            seriesId: s.seriesId,
+          }))
+          .sort((a, b) => b.episodesWatched - a.episodesWatched || b.watchMinutes - a.watchMinutes)
+          .slice(0, 6)
+      : [...aniAnimeAccum.entries()]
+          .map(([id, s]) => ({
+            key: `anilist-${id}`,
+            title: resolveMediaTitle(s.media, params.aliases),
+            coverUrl: resolveCoverUrl(s.media),
+            episodesWatched: s.episodesWatched,
+            watchMinutes: Math.round(s.watchMinutes),
+            confirmedMinutes: 0,
+            anilistId: id,
+          }))
+          .sort((a, b) => b.episodesWatched - a.episodesWatched)
+          .slice(0, 6);
+
+  // Favorite Authors (weighted by chapters read in year + fallback to rated library if no activity)
+  const authorMap = new Map<
+    string,
+    {
+      chaptersRead: number;
+      works: Set<number>;
+      scores: number[];
+      topWorkTitle: string;
+      topWorkWeight: number;
+    }
+  >();
+
+  const registerAuthorWork = (
+    media: ActivityItem['media'],
+    mediaId: number,
+    chapters: number,
+    score: number | null,
+  ) => {
+    const creators = resolveCreators(media);
+    if (!creators.hasStaff) return;
+    const title = resolveMediaTitle(media, params.aliases);
+    for (const name of creators.names) {
+      const slot = authorMap.get(name) || {
+        chaptersRead: 0,
+        works: new Set<number>(),
+        scores: [],
+        topWorkTitle: title,
+        topWorkWeight: -1,
+      };
+      slot.chaptersRead += chapters;
+      slot.works.add(mediaId);
+      if (score !== null && score > 0) slot.scores.push(score);
+      const weight = chapters > 0 ? chapters : score ?? 0;
+      if (weight > slot.topWorkWeight) {
+        slot.topWorkWeight = weight;
+        slot.topWorkTitle = title;
+      }
+      authorMap.set(name, slot);
+    }
+  };
+
+  if (mangaAccum.size > 0) {
+    for (const [mediaId, item] of mangaAccum.entries()) {
+      const lib = mangaById.get(mediaId);
+      const crit = getCriticalMean(params.mangaRatings[String(mediaId)]);
+      const score = crit ?? (lib && lib.score > 0 ? lib.score : null);
+      registerAuthorWork(item.media, mediaId, item.chaptersRead, score);
+    }
+  } else {
+    for (const e of params.mangaEntries) {
+      const crit = getCriticalMean(params.mangaRatings[String(e.anilist_id)]);
+      const score = crit ?? (e.score > 0 ? e.score : null);
+      registerAuthorWork(e.media, e.anilist_id, e.progress || 0, score);
+    }
+  }
+
+  const allAuthors: WrappedAuthorRankItem[] = [...authorMap.entries()].map(([name, s]) => ({
+    name,
+    chaptersRead: s.chaptersRead,
+    worksCount: s.works.size,
+    averageScore: s.scores.length ? computeMean(s.scores) : null,
+    topWorkTitle: s.topWorkTitle,
+  }));
+
+  const topAuthors = allAuthors
+    .slice()
+    .sort(
+      (a, b) =>
+        b.chaptersRead - a.chaptersRead ||
+        b.worksCount - a.worksCount ||
+        (b.averageScore ?? 0) - (a.averageScore ?? 0),
+    )
+    .slice(0, 6);
+
+  const highestRatedAuthor =
+    allAuthors
+      .filter((a) => a.averageScore !== null)
+      .slice()
+      .sort(
+        (a, b) =>
+          (b.averageScore ?? 0) - (a.averageScore ?? 0) ||
+          b.worksCount - a.worksCount ||
+          b.chaptersRead - a.chaptersRead,
+      )[0] ?? null;
+
+  // Genres & Origins weighted by active year
+  const genreMap = new Map<string, { count: number; chapters: number }>();
+  const originMap = new Map<string, { chapters: number; titles: Set<number> }>();
+
+  const activeSourceItems =
+    mangaAccum.size > 0
+      ? [...mangaAccum.entries()].map(([id, v]) => ({
+          id,
+          media: v.media,
+          chapters: v.chaptersRead,
+        }))
+      : params.mangaEntries.map((e) => ({
+          id: e.anilist_id,
+          media: e.media,
+          chapters: e.progress || 0,
+        }));
+
+  for (const item of activeSourceItems) {
+    const origin = classifyOriginShort(item.media.countryOfOrigin, item.media.format);
+    const oSlot = originMap.get(origin) || { chapters: 0, titles: new Set<number>() };
+    oSlot.chapters += item.chapters;
+    oSlot.titles.add(item.id);
+    originMap.set(origin, oSlot);
+
+    for (const g of item.media.genres || []) {
+      const gSlot = genreMap.get(g) || { count: 0, chapters: 0 };
+      gSlot.count++;
+      gSlot.chapters += item.chapters;
+      genreMap.set(g, gSlot);
+    }
+  }
+
+  const topGenres = [...genreMap.entries()]
+    .map(([name, v]) => ({ name, count: v.count, chapters: v.chapters }))
+    .sort((a, b) => b.chapters - a.chapters || b.count - a.count)
+    .slice(0, 6);
+
+  const origins = [...originMap.entries()]
+    .map(([label, v]) => ({ label, chapters: v.chapters, titles: v.titles.size }))
+    .sort((a, b) => b.chapters - a.chapters || b.titles - a.titles);
+
+  const maxWd = Math.max(...weekdayCounts);
+  const peakWeekdayIdx = maxWd > 0 ? weekdayCounts.indexOf(maxWd) : -1;
+  const peakWeekday =
+    peakWeekdayIdx >= 0
+      ? {
+          index: peakWeekdayIdx,
+          label: WEEKDAY_FULL_PT[peakWeekdayIdx],
+          events: maxWd,
+        }
+      : null;
+
+  const maxHr = Math.max(...hourCounts);
+  const peakHrIdx = maxHr > 0 ? hourCounts.indexOf(maxHr) : -1;
+  const periodForHour = (h: number) => {
+    if (h < 6) return 'Madrugada';
+    if (h < 12) return 'Manhã';
+    if (h < 18) return 'Tarde';
+    return 'Noite';
+  };
+  const peakHour =
+    peakHrIdx >= 0
+      ? { hour: peakHrIdx, events: maxHr, periodLabel: periodForHour(peakHrIdx) }
+      : null;
+
+  const totalAnimeEpisodesWatched =
+    crunchyEpisodes > 0 ? crunchyEpisodes : aniListAnimeEpisodes;
+  const totalAnimeWatchMinutes = Math.round(
+    crunchyEpisodes > 0 ? crunchyMinutes : aniListAnimeMinutes,
+  );
+  const confirmedAnimeMinutes = Math.round(crunchyConfirmedMinutes);
+
+  // Archetype strictly backed by real stats
+  const topOrigin = origins[0];
+  const originShare =
+    totalChaptersRead > 0 && topOrigin
+      ? Math.round((topOrigin.chapters / totalChaptersRead) * 100)
+      : 0;
+  let archetype = {
+    title: 'Explorador do Catálogo',
+    subtitle: `${totalChaptersRead.toLocaleString('pt-BR')} capítulos e ${totalAnimeEpisodesWatched.toLocaleString('pt-BR')} episódios acompanhados`,
+  };
+  if (topOrigin?.label === 'Manhwa / Webtoon' && originShare >= 50) {
+    archetype = {
+      title: 'Maratonista de Webtoons',
+      subtitle: `${originShare}% dos capítulos lidos no período vieram de Manhwas/Webtoons`,
+    };
+  } else if (peakHour && (peakHour.hour >= 22 || peakHour.hour < 4)) {
+    archetype = {
+      title: 'Coruja da Madrugada',
+      subtitle: `Horário favorito às ${String(peakHour.hour).padStart(2, '0')}h (${peakHour.events} registros)`,
+    };
+  } else if (longestStreakDays >= 7) {
+    archetype = {
+      title: 'Ritmo Inquebrável',
+      subtitle: `Sequência máxima de ${longestStreakDays} dias seguidos ativos`,
+    };
+  } else if (topGenres[0]) {
+    archetype = {
+      title: `Especialista em ${topGenres[0].name}`,
+      subtitle: `${topGenres[0].chapters.toLocaleString('pt-BR')} capítulos no seu gênero #1`,
+    };
+  }
+
+  return {
+    year: params.year,
+    availableYears,
+    pace,
+    totalChaptersRead,
+    totalMangaTitlesActive: mangaAccum.size,
+    totalCompletedWorks,
+    estimatedReadingMinutes: Math.round(estimatedReadingMinutes),
+    totalAnimeEpisodesWatched,
+    totalAnimeWatchMinutes,
+    confirmedAnimeMinutes,
+    activeDaysCount: activeDaysSet.size,
+    longestStreakDays,
+    totalEvents,
+    months,
+    peakMonth,
+    topMangas,
+    topAnimes,
+    topAuthors,
+    highestRatedAuthor,
+    topGenres,
+    origins,
+    peakWeekday,
+    peakHour,
+    archetype,
+  };
+}
+

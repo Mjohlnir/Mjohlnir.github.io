@@ -340,7 +340,7 @@ export function TrackingHubView({
                         ? ` · Próx. ep. ${entry.media.nextAiringEpisode.episode}`
                         : ''}
                     </p>
-                    <ProgressBar model={model} unit="episódios" />
+                    <ProgressBar model={model} unit="episódios" entryStatus={entry.status} />
                   </div>
                 </button>
               </div>
@@ -358,14 +358,16 @@ export function TrackingHubView({
             const isEditing = editingId === id;
             const badgeText =
               model.health === 'inconsistent'
-                ? 'Divergência'
+                ? 'Divergência de referência'
                 : pendingCount > 0
                   ? `${formatNum(pendingCount)} cap. pendentes`
                   : model.caughtUp
                     ? 'Em dia · aguardando lançamento'
                     : model.health === 'hiatus'
                       ? 'Hiato'
-                      : 'Sem total confirmado';
+                      : model.note?.includes('abaixo do progresso registrado')
+                        ? 'Ref. externa desatualizada'
+                        : 'Sem total confirmado';
 
             return (
               <div
@@ -413,7 +415,7 @@ export function TrackingHubView({
                         {publicationLabel(entry.media.status)} · {creatorsSummary}
                       </p>
 
-                      <ProgressBar model={model} unit="capítulos lidos" />
+                      <ProgressBar model={model} unit="capítulos lidos" entryStatus={entry.status} />
 
                       <p className="tabular-nums text-[11px] text-[#7c8da5]">
                         {source?.checkedAt

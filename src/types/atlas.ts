@@ -5,12 +5,13 @@ export type MainSection =
   | 'animes'
   | 'ranking'
   | 'estatisticas'
+  | 'retrospectiva'
   | 'descobrir'
   | 'importar'
   | 'auditoria';
 
 export type MangaSubTab = 'biblioteca' | 'estatisticas' | 'descobrir';
-export type LayoutMode = 'compact' | 'large' | 'list';
+export type LayoutMode = 'large' | 'medium' | 'compact' | 'list';
 export type MediaType = 'MANGA' | 'ANIME';
 
 export interface FuzzyDate {

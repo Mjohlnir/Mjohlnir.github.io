@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { ChevronDown, ChevronUp, LayoutGrid, List, Rows3 } from 'lucide-react';
+import { ChevronDown, ChevronUp, Columns3, LayoutGrid, List, Rows3 } from 'lucide-react';
 import { BannerHeader, type BannerOption } from '@/src/components/BannerHeader';
 import { MediaImage } from '@/src/components/MediaImage';
 import { ProgressBar } from '@/src/components/ProgressBar';
@@ -74,7 +74,9 @@ export function AnimeWorkspace({
   const [layout, setLayout] = useState<LayoutMode>(() => {
     try {
       const saved = localStorage.getItem('atlas-anime-layout');
-      if (saved === 'compact' || saved === 'large' || saved === 'list') return saved;
+      if (saved === 'compact' || saved === 'medium' || saved === 'large' || saved === 'list') {
+        return saved;
+      }
     } catch {
       // ignore
     }
@@ -566,28 +568,31 @@ export function AnimeWorkspace({
           <div
             role="group"
             aria-label="Modo de visualização"
-            className="flex items-center gap-1 rounded-lg border border-white/10 bg-[#0c121c] p-1"
+            className="flex flex-wrap items-center gap-1 rounded-lg border border-white/10 bg-[#0c121c] p-1"
           >
             {(
               [
-                ['large', 'Grade ampla', LayoutGrid],
-                ['compact', 'Grade compacta', Rows3],
-                ['list', 'Lista', List],
+                ['large', 'Grade ampla', 'Ampla', LayoutGrid],
+                ['medium', 'Grade média', 'Média', Columns3],
+                ['compact', 'Grade compacta', 'Compacta', Rows3],
+                ['list', 'Lista', 'Lista', List],
               ] as const
-            ).map(([mode, label, Icon]) => (
+            ).map(([mode, label, shortLabel, Icon]) => (
               <button
                 key={mode}
                 type="button"
                 aria-label={label}
+                title={label}
                 aria-pressed={layout === mode}
                 onClick={() => setLayout(mode)}
-                className={`rounded-md p-1.5 transition ${
+                className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition ${
                   layout === mode
-                    ? 'bg-[#43c9bf] text-[#081314]'
+                    ? 'bg-[#43c9bf] font-semibold text-[#081314]'
                     : 'text-[#8d9fb6] hover:text-white'
                 }`}
               >
                 <Icon className="h-3.5 w-3.5" aria-hidden="true" />
+                <span className="hidden sm:inline">{shortLabel}</span>
               </button>
             ))}
           </div>
@@ -608,12 +613,15 @@ export function AnimeWorkspace({
           </div>
         ) : (
           <div
+            data-layout={layout}
             className={
               layout === 'list'
                 ? 'grid grid-cols-1 gap-3'
                 : layout === 'compact'
                   ? 'grid grid-cols-2 gap-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6'
-                  : 'grid grid-cols-1 gap-4 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4'
+                  : layout === 'medium'
+                    ? 'grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5'
+                    : 'grid grid-cols-1 gap-4 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4'
             }
           >
             {filteredAniListAnimes.slice(0, visibleLimit).map((e) => {
@@ -676,15 +684,23 @@ export function AnimeWorkspace({
                       className="transition-transform duration-300 group-hover:scale-[1.03]"
                     />
                   </div>
-                  <div className="flex flex-1 flex-col justify-between gap-2.5 p-3.5">
+                  <div
+                    className={`flex flex-1 flex-col justify-between ${
+                      layout === 'medium' ? 'gap-2 p-3' : 'gap-2.5 p-3.5'
+                    }`}
+                  >
                     <div>
                       <p className="text-[11px] font-medium text-[#43c9bf]">
                         {ANIME_STATUS_LABELS[e.status || ''] || e.status}
                       </p>
-                      <h3 className="mt-0.5 line-clamp-2 font-display text-sm font-semibold text-white">
+                      <h3
+                        className={`mt-0.5 line-clamp-2 font-display font-semibold text-white ${
+                          layout === 'medium' ? 'text-[13px]' : 'text-sm'
+                        }`}
+                      >
                         {name}
                       </h3>
-                      {layout === 'large' && (
+                      {(layout === 'large' || layout === 'medium') && (
                         <p className="mt-1 truncate text-[11px] text-[#8d9fb6]">
                           {studioLabel || (m.genres || []).slice(0, 3).join(' · ') || m.format || 'Anime'}
                         </p>
@@ -694,7 +710,8 @@ export function AnimeWorkspace({
                       <ProgressBar
                         model={model}
                         unit="episódios"
-                        compact={layout === 'compact'}
+                        entryStatus={e.status}
+                        compact={layout === 'compact' || layout === 'medium'}
                       />
                       <div className="tabular-nums flex items-center justify-between border-t border-white/[0.06] pt-2 text-xs">
                         <span className="font-semibold text-[#eab56b]">
@@ -724,12 +741,15 @@ export function AnimeWorkspace({
         </div>
       ) : (
         <div
+          data-layout={layout}
           className={
             layout === 'list'
               ? 'grid grid-cols-1 gap-3'
               : layout === 'compact'
                 ? 'grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5'
-                : 'grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3'
+                : layout === 'medium'
+                  ? 'grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4'
+                  : 'grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3'
           }
         >
           {filteredCrunchyGroups.slice(0, visibleLimit).map((g) => {
@@ -750,9 +770,15 @@ export function AnimeWorkspace({
                 <button
                   type="button"
                   onClick={() => onOpenAnimeSeries(g.id)}
-                  className="flex flex-1 gap-3.5 p-3.5 text-left transition hover:bg-white/[0.02]"
+                  className={`flex flex-1 text-left transition hover:bg-white/[0.02] ${
+                    layout === 'medium' ? 'gap-3 p-3' : 'gap-3.5 p-3.5'
+                  }`}
                 >
-                  <div className="aspect-[2/3] w-20 shrink-0 overflow-hidden rounded-lg border border-white/10 bg-[#0c121c]">
+                  <div
+                    className={`aspect-[2/3] shrink-0 overflow-hidden rounded-lg border border-white/10 bg-[#0c121c] ${
+                      layout === 'medium' ? 'w-16' : 'w-20'
+                    }`}
+                  >
                     <MediaImage src={coverUrl} alt={g.title} title={g.title} kind="anime" />
                   </div>
                   <div className="min-w-0 flex-1 space-y-2">
@@ -760,7 +786,11 @@ export function AnimeWorkspace({
                       <p className="text-[10px] font-semibold tracking-wider text-[#43c9bf]">
                         ANIME · CRUNCHYROLL
                       </p>
-                      <h3 className="mt-0.5 line-clamp-2 font-display text-sm font-semibold text-white">
+                      <h3
+                        className={`mt-0.5 line-clamp-2 font-display font-semibold text-white ${
+                          layout === 'medium' ? 'text-[13px]' : 'text-sm'
+                        }`}
+                      >
                         {g.title}
                       </h3>
                     </div>
@@ -773,7 +803,7 @@ export function AnimeWorkspace({
                     <ProgressBar
                       model={model}
                       unit="episódios assistidos"
-                      compact={layout === 'compact'}
+                      compact={layout === 'compact' || layout === 'medium'}
                     />
 
                     {latest && (

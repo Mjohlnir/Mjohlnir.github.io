@@ -64,10 +64,7 @@ export function AuthGate({ initialError }: AuthGateProps) {
           <BookMarked className="h-6 w-6" aria-hidden="true" />
         </div>
 
-        <p className="text-center text-xs font-semibold tracking-[0.2em] text-[#eab56b]">
-          BIBLIOTECA PRIVADA
-        </p>
-        <h1 className="mt-2 text-center font-display text-3xl font-bold tracking-tight text-white">
+        <h1 className="mt-1 text-center font-display text-3xl font-bold tracking-tight text-white">
           Manga <span className="text-[#eab56b]">Atlas</span>
         </h1>
         <p className="mt-3 text-center text-sm leading-relaxed text-[#9eb0c7]">
@@ -130,10 +127,6 @@ export function AuthGate({ initialError }: AuthGateProps) {
             </button>
           )}
         </div>
-
-        <p className="mt-7 border-t border-white/[0.08] pt-4 text-center text-[11px] leading-relaxed text-[#7c8da5]">
-          Autenticação via Google OAuth no Supabase · Acesso restrito a contas autorizadas.
-        </p>
       </div>
     </div>
   );

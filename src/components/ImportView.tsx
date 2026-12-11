@@ -47,8 +47,12 @@ export function ImportView({
   // Itamae direct sync state
   const popupRef = useRef<Window | null>(null);
   const helloTimerRef = useRef<number | null>(null);
+  const itamaeConnectedRef = useRef(false);
+  const [itamaeConnected, setItamaeConnected] = useState(false);
+  const [itamaeMissingHint, setItamaeMissingHint] = useState(false);
+  const [showSetupGuide, setShowSetupGuide] = useState(false);
   const [itamaeStatus, setItamaeStatus] = useState<string>(
-    'Pronto para conectar uma aba do Crunchyroll com o userscript Itamae.',
+    'Clique abaixo para abrir o Crunchyroll e importar seu histórico automaticamente.',
   );
   const [itamaeSyncedTotal, setItamaeSyncedTotal] = useState(0);
 
@@ -67,18 +71,36 @@ export function ImportView({
         protocol?: string;
         type?: string;
         batch?: number;
+        count?: number;
         rows?: Record<string, unknown>[];
       } | null;
-      if (!data || data.protocol !== PROTOCOL || data.type !== 'history' || !Array.isArray(data.rows)) {
+      if (!data || data.protocol !== PROTOCOL) return;
+
+      if (data.type === 'itamae_ready') {
+        itamaeConnectedRef.current = true;
+        setItamaeConnected(true);
+        setItamaeMissingHint(false);
+        setItamaeStatus(
+          data.count && data.count > 0
+            ? `Conector ativo no Crunchyroll (${data.count} registros capturados). Sincronizando automaticamente…`
+            : 'Conector ativo! Rolando o histórico do Crunchyroll automaticamente…',
+        );
         return;
       }
 
+      if (data.type !== 'history' || !Array.isArray(data.rows)) {
+        return;
+      }
+
+      itamaeConnectedRef.current = true;
+      setItamaeConnected(true);
+      setItamaeMissingHint(false);
       const batch = data.batch ?? 0;
       try {
         setItamaeStatus(`Recebendo lote #${batch} (${data.rows.length} registros)…`);
         const count = await onImportCrunchyrollRows(data.rows);
         setItamaeSyncedTotal((prev) => prev + count);
-        setItamaeStatus(`Lote #${batch} confirmado no Supabase (${count} registros).`);
+        setItamaeStatus(`Sincronização automática confirmada: lote #${batch} salvo (${count} registros).`);
         (event.source as Window | null)?.postMessage(
           { protocol: PROTOCOL, type: 'ack', batch, count },
           event.origin,
@@ -101,13 +123,19 @@ export function ImportView({
   }, [onImportCrunchyrollRows]);
 
   function openCrunchyrollItamae() {
-    const popup = window.open('https://www.crunchyroll.com/history', 'atlas-itamae-cr');
+    const popup = window.open(
+      'https://www.crunchyroll.com/history#atlas-autosync',
+      'atlas-itamae-cr',
+    );
     if (!popup) {
-      setItamaeStatus('O navegador bloqueou a abertura da aba. Permita popups ou use a importação por arquivo JSON.');
+      setItamaeStatus('O navegador bloqueou a abertura da aba. Permita popups neste site ou use a importação por arquivo JSON abaixo.');
       return;
     }
     popupRef.current = popup;
-    setItamaeStatus('Aba Crunchyroll aberta. Na barra do Itamae, clique em "Enviar ao Atlas".');
+    itamaeConnectedRef.current = false;
+    setItamaeConnected(false);
+    setItamaeMissingHint(false);
+    setItamaeStatus('Aba do Crunchyroll aberta! Aguardando conexão automática com o Itamae…');
 
     if (helloTimerRef.current) window.clearInterval(helloTimerRef.current);
     let ticks = 0;
@@ -118,12 +146,19 @@ export function ImportView({
         helloTimerRef.current = null;
         return;
       }
+      if (ticks === 5 && !itamaeConnectedRef.current) {
+        setItamaeMissingHint(true);
+        setShowSetupGuide(true);
+      }
       try {
-        popupRef.current.postMessage({ protocol: PROTOCOL, type: 'hello' }, 'https://www.crunchyroll.com');
+        popupRef.current.postMessage(
+          { protocol: PROTOCOL, type: 'hello', autoSync: true },
+          'https://www.crunchyroll.com',
+        );
       } catch {
         // ignore cross-origin transient state while loading
       }
-    }, 1500);
+    }, 1400);
   }
 
   async function runTask(key: string, fn: () => Promise<void>, successText?: string) {
@@ -172,7 +207,7 @@ export function ImportView({
           Importar e preservar dados
         </h1>
         <p className="mt-2 max-w-2xl text-sm text-[#9eb0c7]">
-          Conecte seu usuário AniList, sincronize seu histórico Crunchyroll diretamente pelo Itamae ou
+          Conecte seu usuário AniList, sincronize seu histórico Crunchyroll automaticamente ou
           restaure backups completos validados sem perda de avaliações críticas.
         </p>
       </div>
@@ -244,41 +279,112 @@ export function ImportView({
         </section>
 
         {/* Itamae Direct Sync Card */}
-        <section className="flex flex-col justify-between rounded-2xl border border-[#43c9bf]/25 bg-[#111824] p-6">
-          <div className="space-y-2.5">
+        <section className="flex flex-col justify-between gap-4 rounded-2xl border border-[#43c9bf]/25 bg-[#111824] p-6">
+          <div className="space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="font-display text-lg font-semibold text-white">
-                Sync direto Crunchyroll (Itamae)
+                Sync automático Crunchyroll
               </h2>
-              <a
-                href="./integracoes/itamae-crunchyroll.user.js"
-                download="itamae-crunchyroll.user.js"
-                className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-[#0c121c] px-2.5 py-1 text-[11px] font-medium text-[#cbd5e1] hover:border-[#43c9bf]/50 hover:text-white"
+              <button
+                type="button"
+                onClick={() => setShowSetupGuide((v) => !v)}
+                className="text-xs font-medium text-[#43c9bf] hover:underline"
               >
-                <Download className="h-3 w-3 text-[#43c9bf]" aria-hidden="true" />
-                Baixar script Itamae
-              </a>
+                {showSetupGuide ? 'Ocultar guia rápido' : 'Primeira vez? Configurar em 2 passos'}
+              </button>
             </div>
             <p className="text-xs leading-relaxed text-[#9eb0c7]">
-              Com o userscript Itamae instalado no navegador, abra o histórico do Crunchyroll por aqui e
-              clique em <strong className="text-white">Enviar ao Atlas</strong> para transmitir os
-              registros sem precisar baixar JSON.
+              Ao clicar no botão abaixo, o Atlas abre seu histórico do Crunchyroll, rola os episódios e importa tudo sozinho em segundo plano — sem baixar arquivos.
             </p>
-            <p role="status" className="rounded-lg border border-white/[0.06] bg-[#0c121c] px-3 py-2 text-xs text-[#cbd5e1]">
-              {itamaeStatus}
+
+            {showSetupGuide && (
+              <div className="space-y-2.5 rounded-xl border border-[#43c9bf]/20 bg-[#0b1019] p-3.5 text-xs text-[#cbd5e1]">
+                <p className="font-semibold text-white">Configuração única para iniciantes (1 minuto):</p>
+                <ol className="list-decimal space-y-1.5 pl-4 text-[11px] leading-relaxed text-[#9eb0c7]">
+                  <li>
+                    Instale a extensão gratuita <strong className="text-white">Tampermonkey</strong>:{' '}
+                    <a
+                      href="https://chromewebstore.google.com/detail/tampermonkey/dhdgffkkebhmkfjojejmpbldmpobfkfo"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="text-[#43c9bf] underline"
+                    >
+                      Chrome / Edge
+                    </a>{' '}
+                    ou{' '}
+                    <a
+                      href="https://addons.mozilla.org/firefox/addon/tampermonkey/"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="text-[#43c9bf] underline"
+                    >
+                      Firefox
+                    </a>
+                    .
+                  </li>
+                  <li>
+                    Clique em <strong className="text-white">Instalar conector automático</strong> abaixo e confirme na janela do Tampermonkey. Depois disso, não precisa repetir esta etapa!
+                  </li>
+                </ol>
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <a
+                    href="./integracoes/itamae-crunchyroll.user.js"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#43c9bf]/15 border border-[#43c9bf]/40 px-3 py-1.5 text-[11px] font-semibold text-[#43c9bf] hover:bg-[#43c9bf]/25"
+                  >
+                    <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                    Instalar conector automático
+                  </a>
+                  <a
+                    href="./integracoes/itamae-crunchyroll.user.js"
+                    download="itamae-crunchyroll.user.js"
+                    className="inline-flex items-center gap-1 rounded-lg border border-white/10 px-2.5 py-1.5 text-[11px] text-[#8d9fb6] hover:text-white"
+                  >
+                    <Download className="h-3 w-3" aria-hidden="true" />
+                    Baixar .js
+                  </a>
+                </div>
+              </div>
+            )}
+
+            <p
+              role="status"
+              className={`rounded-lg border px-3 py-2 text-xs ${
+                itamaeConnected
+                  ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-200'
+                  : itamaeMissingHint
+                    ? 'border-amber-500/30 bg-amber-500/10 text-amber-200'
+                    : 'border-white/[0.06] bg-[#0c121c] text-[#cbd5e1]'
+              }`}
+            >
+              {itamaeMissingHint && !itamaeConnected
+                ? 'Não detectamos o conector instalado na aba do Crunchyroll. Siga os 2 passos acima e depois clique em Sincronizar novamente.'
+                : itamaeStatus}
               {itamaeSyncedTotal > 0 ? ` Total na sessão: ${itamaeSyncedTotal}.` : ''}
             </p>
           </div>
 
-          <div className="mt-4 flex flex-wrap gap-3">
+          <div className="flex flex-wrap items-center gap-3">
             <button
               type="button"
               onClick={openCrunchyrollItamae}
               className="inline-flex items-center gap-2 rounded-xl bg-[#43c9bf] px-4 py-2.5 text-xs font-bold text-[#081314] transition hover:brightness-105"
             >
               <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
-              Conectar aba Crunchyroll
+              Sincronizar Crunchyroll automaticamente
             </button>
+
+            {!showSetupGuide && (
+              <a
+                href="./integracoes/itamae-crunchyroll.user.js"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-[#0c121c] px-3 py-2.5 text-xs font-medium text-[#cbd5e1] transition hover:border-[#43c9bf]/50 hover:text-white"
+              >
+                Instalar conector
+              </a>
+            )}
           </div>
         </section>
       </div>

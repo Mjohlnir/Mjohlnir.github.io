@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { LayoutGrid, List, RefreshCw, Rows3 } from 'lucide-react';
+import { Columns3, LayoutGrid, List, RefreshCw, Rows3 } from 'lucide-react';
 import { BannerHeader, type BannerOption } from '@/src/components/BannerHeader';
 import { MediaImage } from '@/src/components/MediaImage';
 import { ProgressBar } from '@/src/components/ProgressBar';
@@ -45,7 +45,9 @@ export function MangaWorkspace({
   const [layout, setLayout] = useState<LayoutMode>(() => {
     try {
       const saved = localStorage.getItem('manga-atlas-layout');
-      if (saved === 'compact' || saved === 'large' || saved === 'list') return saved;
+      if (saved === 'compact' || saved === 'medium' || saved === 'large' || saved === 'list') {
+        return saved;
+      }
     } catch {
       // ignore storage errors
     }
@@ -425,28 +427,31 @@ export function MangaWorkspace({
           <div
             role="group"
             aria-label="Modo de visualização"
-            className="flex items-center gap-1 rounded-lg border border-white/10 bg-[#0c121c] p-1"
+            className="flex flex-wrap items-center gap-1 rounded-lg border border-white/10 bg-[#0c121c] p-1"
           >
             {(
               [
-                ['large', 'Grade ampla', LayoutGrid],
-                ['compact', 'Grade compacta', Rows3],
-                ['list', 'Lista', List],
+                ['large', 'Grade ampla', 'Ampla', LayoutGrid],
+                ['medium', 'Grade média', 'Média', Columns3],
+                ['compact', 'Grade compacta', 'Compacta', Rows3],
+                ['list', 'Lista', 'Lista', List],
               ] as const
-            ).map(([mode, label, Icon]) => (
+            ).map(([mode, label, shortLabel, Icon]) => (
               <button
                 key={mode}
                 type="button"
                 aria-label={label}
+                title={label}
                 aria-pressed={layout === mode}
                 onClick={() => setLayout(mode)}
-                className={`rounded-md p-1.5 transition ${
+                className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition ${
                   layout === mode
-                    ? 'bg-[#eab56b] text-[#140e06]'
+                    ? 'bg-[#eab56b] font-semibold text-[#140e06]'
                     : 'text-[#8d9fb6] hover:text-white'
                 }`}
               >
                 <Icon className="h-3.5 w-3.5" aria-hidden="true" />
+                <span className="hidden sm:inline">{shortLabel}</span>
               </button>
             ))}
           </div>
@@ -482,12 +487,15 @@ export function MangaWorkspace({
         </div>
       ) : (
         <div
+          data-layout={layout}
           className={
             layout === 'list'
               ? 'grid grid-cols-1 gap-3'
               : layout === 'compact'
                 ? 'grid grid-cols-2 gap-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6'
-                : 'grid grid-cols-1 gap-4 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4'
+                : layout === 'medium'
+                  ? 'grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5'
+                  : 'grid grid-cols-1 gap-4 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4'
           }
         >
           {filtered.slice(0, visibleLimit).map((e) => {
@@ -525,7 +533,7 @@ export function MangaWorkspace({
                       {creators.summary} · {classifyMangaOrigin(m)} ·{' '}
                       {m.startDate?.year || 'Ano indisponível'} · {publicationLabel(m.status)}
                     </p>
-                    <ProgressBar model={model} unit="capítulos lidos" />
+                    <ProgressBar model={model} unit="capítulos lidos" entryStatus={e.status} />
                   </div>
                 </button>
               );
@@ -546,15 +554,23 @@ export function MangaWorkspace({
                     className="transition-transform duration-300 group-hover:scale-[1.03]"
                   />
                 </div>
-                <div className="flex flex-1 flex-col justify-between gap-2.5 p-3.5">
+                <div
+                  className={`flex flex-1 flex-col justify-between ${
+                    layout === 'medium' ? 'gap-2 p-3' : 'gap-2.5 p-3.5'
+                  }`}
+                >
                   <div className="space-y-1">
                     <p className="text-[11px] font-medium text-[#eab56b]">
                       {MANGA_STATUS_LABELS[e.status || ''] || e.status}
                     </p>
-                    <h3 className="line-clamp-2 font-display text-sm font-semibold leading-snug text-white">
+                    <h3
+                      className={`line-clamp-2 font-display font-semibold leading-snug text-white ${
+                        layout === 'medium' ? 'text-[13px]' : 'text-sm'
+                      }`}
+                    >
                       {name}
                     </h3>
-                    {layout === 'large' && (
+                    {(layout === 'large' || layout === 'medium') && (
                       <p className="truncate text-[11px] text-[#8d9fb6]">
                         {creators.hasStaff ? creators.summary : (m.genres || []).slice(0, 3).join(' · ') || classifyMangaOrigin(m)}
                       </p>
@@ -565,12 +581,15 @@ export function MangaWorkspace({
                     <ProgressBar
                       model={model}
                       unit="capítulos"
-                      compact={layout === 'compact'}
+                      entryStatus={e.status}
+                      compact={layout === 'compact' || layout === 'medium'}
                     />
                     <div className="tabular-nums flex items-center justify-between border-t border-white/[0.06] pt-2 text-xs">
                       <span className="font-semibold text-[#eab56b]">
                         ★ {primaryScore}{' '}
-                        <span className="font-normal text-[#7c8da5]">nota</span>
+                        {layout !== 'medium' && (
+                          <span className="font-normal text-[#7c8da5]">nota</span>
+                        )}
                       </span>
                       <span className="text-[#9eb0c7]">{m.averageScore ?? '—'}/100</span>
                     </div>

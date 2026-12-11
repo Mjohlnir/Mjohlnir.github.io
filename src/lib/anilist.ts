@@ -170,6 +170,7 @@ export async function fetchAniListCollection(
 export async function fetchAniListActivity(
   username: string,
   mediaType?: MediaType,
+  options: { daysBack?: number; maxPages?: number; skipCache?: boolean } = {},
 ): Promise<{ activities: ActivityItem[]; partial: boolean }> {
   const u = await anilistQuery<{ User?: { id: number } }>(
     `query($name:String){User(name:$name){id name}}`,
@@ -180,11 +181,13 @@ export async function fetchAniListActivity(
   const uid = u.User?.id;
   if (!uid) throw new Error('Usuário AniList não encontrado.');
 
-  const cutoff = Math.floor((Date.now() - 92 * 86400000) / 1000);
+  const daysBack = options.daysBack ?? 740;
+  const maxPages = options.maxPages ?? 14;
+  const cutoff = Math.floor((Date.now() - daysBack * 86400000) / 1000);
   const found = new Map<number, ActivityItem>();
   let complete = false;
 
-  for (let page = 1; page <= 8; page++) {
+  for (let page = 1; page <= maxPages; page++) {
     const d = await anilistQuery<{
       Page?: {
         pageInfo?: { hasNextPage?: boolean };
@@ -197,7 +200,12 @@ export async function fetchAniListActivity(
           activities(userId:$id,type:$type,sort:ID_DESC){
             ... on ListActivity{
               id createdAt status progress
-              media{id type title{romaji english native} coverImage{extraLarge large medium}}
+              media{
+                id type countryOfOrigin format duration chapters episodes genres
+                title{romaji english native}
+                coverImage{extraLarge large medium}
+                staff(perPage:6){edges{role node{id name{full}}}}
+              }
             }
           }
         }
@@ -207,7 +215,7 @@ export async function fetchAniListActivity(
         page,
         type: mediaType === 'MANGA' ? 'MANGA_LIST' : mediaType === 'ANIME' ? 'ANIME_LIST' : 'MEDIA_LIST',
       },
-      { ttlMs: 3 * 60 * 1000 },
+      { ttlMs: 5 * 60 * 1000, skipCache: options.skipCache },
     );
 
     const raw = d.Page?.activities || [];

@@ -4,6 +4,7 @@ import { ActivityCharts, ScoreHistogram } from '@/src/components/ActivityCharts'
 import { BannerHeader, type BannerOption } from '@/src/components/BannerHeader';
 import { MediaImage } from '@/src/components/MediaImage';
 import { ProgressBar } from '@/src/components/ProgressBar';
+import { collapseConsecutiveActivities } from '@/src/lib/analytics';
 import {
   ANIME_STATUS_LABELS,
   classifyMangaOrigin,
@@ -11,6 +12,7 @@ import {
   formatFuzzyDate,
   formatIsoDate,
   fuzzyToDate,
+  getCriticalMean,
   MANGA_STATUS_LABELS,
   resolveCoverUrl,
   resolveCreators,
@@ -40,6 +42,8 @@ interface ProfileViewProps {
   animeGroups: AnimeSeriesGroup[];
   animeMetadata: Record<string, AnimeSeriesMetadata>;
   aliases: Record<string, string>;
+  mangaRatings?: Record<string, Record<string, number>>;
+  animeRatings?: Record<string, Record<string, number>>;
   chapterRefs: Record<string, number>;
   chapterSources: Record<string, ChapterReference>;
   activities: ActivityItem[];
@@ -65,6 +69,8 @@ export function ProfileView({
   animeGroups,
   animeMetadata,
   aliases,
+  mangaRatings = {},
+  animeRatings = {},
   chapterRefs,
   chapterSources,
   activities,
@@ -98,13 +104,25 @@ export function ProfileView({
     return [...mangaEntries, ...animeEntries];
   }, [scopeMode, mangaEntries, animeEntries]);
 
-  const scoredItems = useMemo(
-    () => activeCollection.filter((e) => e.score > 0),
-    [activeCollection],
-  );
-  const averagePersonalScore = scoredItems.length
-    ? computeMean(scoredItems.map((e) => e.score))
+  const personalScoresList = useMemo(() => {
+    const scores: number[] = [];
+    for (const e of activeCollection) {
+      const ratingsMap = e.media_type === 'ANIME' ? animeRatings : mangaRatings;
+      const crit = getCriticalMean(ratingsMap[String(e.anilist_id)]);
+      const effective = crit ?? (e.score > 0 ? e.score : null);
+      if (effective !== null && effective > 0) scores.push(effective);
+    }
+    return scores;
+  }, [activeCollection, mangaRatings, animeRatings]);
+
+  const averagePersonalScore = personalScoresList.length
+    ? computeMean(personalScoresList)
     : null;
+
+  const collapsedFeedActivities = useMemo(
+    () => collapseConsecutiveActivities(activities).slice(0, 10),
+    [activities],
+  );
 
   const totalChaptersRead = useMemo(
     () => mangaEntries.reduce((acc, e) => acc + Math.max(0, e.progress || 0), 0),
@@ -463,7 +481,7 @@ export function ProfileView({
             ) : activities.length ? (
               <>
                 <div className="mt-4 flex gap-3 overflow-x-auto pb-2">
-                  {activities.slice(0, 10).map((a) => (
+                  {collapsedFeedActivities.map((a) => (
                     <button
                       key={a.id}
                       type="button"
@@ -685,7 +703,12 @@ export function ProfileView({
                       <p className="truncate text-[11px] text-[#8d9fb6]">
                         {classifyMangaOrigin(m)} · {MANGA_STATUS_LABELS[e.status || ''] || e.status} · {creators.summary}
                       </p>
-                      <ProgressBar model={model} unit="cap." compact />
+                      <ProgressBar
+                        model={model}
+                        unit="cap."
+                        entryStatus={e.status}
+                        compact
+                      />
                     </div>
                   </button>
                 );
@@ -758,7 +781,8 @@ export function ProfileView({
 
           <section className="rounded-2xl border border-white/[0.07] bg-[#111824] p-5">
             <ScoreHistogram
-              scores={scoredItems.map((e) => e.score)}
+              scores={personalScoresList}
+              totalCount={activeCollection.length}
               title="Notas pessoais"
               accent={scopeMode === 'anime' ? 'cyan' : 'gold'}
             />

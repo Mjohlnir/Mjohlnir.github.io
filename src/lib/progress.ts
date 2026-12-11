@@ -122,14 +122,27 @@ export function computeMangaProgress(
   const isPublishedClosed = media.status === 'FINISHED';
   const known = candidates.filter((pair): pair is [number, string] => pair[0] !== null);
   const selected = known.find(
-    ([count]) => complete || isPublishedClosed || read === null || count >= read,
+    ([count]) => complete || read === null || count >= read,
   );
-  const insufficient = !selected ? known[0] : undefined;
-  const note = insufficient
-    ? `${insufficient[1]}: ${formatNum(insufficient[0])} · abaixo do progresso registrado`
+  const closedRef =
+    !selected && isPublishedClosed && finishedChapters !== null
+      ? ([finishedChapters, 'Total da obra · AniList'] as [number, string])
+      : undefined;
+  const manualRefBelow =
+    !selected && !closedRef && manual !== null
+      ? ([manual, 'Capítulos publicados · referência pessoal'] as [number, string])
+      : undefined;
+  const outdatedAuto = !selected && !closedRef && !manualRefBelow ? known[0] : undefined;
+  const fallbackRef = closedRef ?? manualRefBelow ?? outdatedAuto;
+  const note = fallbackRef
+    ? `${fallbackRef[1]}: ${formatNum(fallbackRef[0])} · abaixo do progresso registrado`
     : null;
 
-  const base = computeProgress(entry.progress, selected?.[0] ?? null, complete);
+  const effectiveTotal = complete
+    ? selected?.[0] ?? (read !== null && read > 0 ? read : known[0]?.[0] ?? null)
+    : selected?.[0] ?? null;
+
+  const base = computeProgress(entry.progress, effectiveTotal, complete);
   const staleReference = isStaleChapterReference(source, media.status, nowMs);
 
   const pendingOriginal =
@@ -140,7 +153,7 @@ export function computeMangaProgress(
   let health: TrackingHealth = 'unconfirmed';
   if (complete) {
     health = 'completed';
-  } else if (insufficient || (base.total !== null && read !== null && read > base.total)) {
+  } else if (closedRef || manualRefBelow || (base.total !== null && read !== null && read > base.total)) {
     health = 'inconsistent';
   } else if (media.status === 'HIATUS') {
     health = 'hiatus';

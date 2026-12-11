@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { Flame, RefreshCw } from 'lucide-react';
+import { CalendarRange, Flame, RefreshCw } from 'lucide-react';
 import { ActivityCharts, ScoreHistogram } from '@/src/components/ActivityCharts';
 import { MediaImage } from '@/src/components/MediaImage';
 import { buildRealTimelineEvents, summarizeTimeline } from '@/src/lib/analytics';
@@ -8,6 +8,7 @@ import {
   classifyMangaOrigin,
   computeMean,
   formatIsoDate,
+  getCriticalMean,
   MANGA_STATUS_LABELS,
   resolveCoverUrl,
   resolveMediaTitle,
@@ -28,7 +29,10 @@ interface StatsActivityViewProps {
   activityLoading: boolean;
   activityError: string;
   aliases: Record<string, string>;
+  mangaRatings?: Record<string, Record<string, number>>;
+  animeRatings?: Record<string, Record<string, number>>;
   onRefreshActivity: () => void;
+  onOpenWrapped?: () => void;
   onOpenManga: (id: number) => void;
   onOpenAnimeAniList: (id: number) => void;
   onOpenAnimeSeries: (seriesId: string) => void;
@@ -43,7 +47,10 @@ export function StatsActivityView({
   activityLoading,
   activityError,
   aliases,
+  mangaRatings = {},
+  animeRatings = {},
   onRefreshActivity,
+  onOpenWrapped,
   onOpenManga,
   onOpenAnimeAniList,
   onOpenAnimeSeries,
@@ -98,10 +105,16 @@ export function StatsActivityView({
     return { items, peak };
   }, [pool]);
 
-  const personalScores = useMemo(
-    () => pool.filter((e) => e.score > 0).map((e) => e.score),
-    [pool],
-  );
+  const personalScores = useMemo(() => {
+    const list: number[] = [];
+    for (const e of pool) {
+      const ratingsMap = e.media_type === 'ANIME' ? animeRatings : mangaRatings;
+      const crit = getCriticalMean(ratingsMap[String(e.anilist_id)]);
+      const effective = crit ?? (e.score > 0 ? e.score : null);
+      if (effective !== null && effective > 0) list.push(effective);
+    }
+    return list;
+  }, [pool, mangaRatings, animeRatings]);
   const communityScores = useMemo(
     () => pool.filter((e) => (e.media.averageScore || 0) > 0).map((e) => (e.media.averageScore || 0) / 10),
     [pool],
@@ -139,15 +152,27 @@ export function StatsActivityView({
           ))}
         </div>
 
-        <button
-          type="button"
-          disabled={activityLoading}
-          onClick={onRefreshActivity}
-          className="inline-flex items-center gap-2 rounded-lg border border-white/10 bg-[#111824] px-3.5 py-2 text-xs font-semibold text-[#e2e8f0] hover:border-[#eab56b]/50 disabled:opacity-50"
-        >
-          <RefreshCw className={`h-3.5 w-3.5 ${activityLoading ? 'animate-spin' : ''}`} aria-hidden="true" />
-          Atualizar feed AniList
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          {onOpenWrapped && (
+            <button
+              type="button"
+              onClick={onOpenWrapped}
+              className="inline-flex items-center gap-2 rounded-lg bg-[#eab56b] px-3.5 py-2 text-xs font-bold text-[#140e06] transition hover:brightness-105"
+            >
+              <CalendarRange className="h-3.5 w-3.5" aria-hidden="true" />
+              Abrir Retrospectiva Atlas
+            </button>
+          )}
+          <button
+            type="button"
+            disabled={activityLoading}
+            onClick={onRefreshActivity}
+            className="inline-flex items-center gap-2 rounded-lg border border-white/10 bg-[#111824] px-3.5 py-2 text-xs font-semibold text-[#e2e8f0] hover:border-[#eab56b]/50 disabled:opacity-50"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${activityLoading ? 'animate-spin' : ''}`} aria-hidden="true" />
+            Atualizar feed AniList
+          </button>
+        </div>
       </div>
 
       {/* KPI Strip */}
@@ -228,12 +253,18 @@ export function StatsActivityView({
           </div>
 
           <div className="border-t border-white/[0.06] pt-5">
-            <ScoreHistogram scores={personalScores} title="Suas notas (1–10)" accent="gold" />
+            <ScoreHistogram
+              scores={personalScores}
+              totalCount={pool.length}
+              title="Suas notas (1–10)"
+              accent="gold"
+            />
           </div>
 
           <div className="border-t border-white/[0.06] pt-5">
             <ScoreHistogram
               scores={communityScores}
+              totalCount={pool.length}
               title="Notas da comunidade AniList (escala 1–10)"
               accent="cyan"
             />

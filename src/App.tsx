@@ -14,6 +14,7 @@ import { RatingsRankingView } from '@/src/components/RatingsRankingView';
 import { DesktopContextBar, SidebarNav } from '@/src/components/SidebarNav';
 import { StatsActivityView } from '@/src/components/StatsActivityView';
 import { TrackingHubView } from '@/src/components/TrackingHubView';
+import { WrappedView } from '@/src/components/WrappedView';
 import { runAccountDataAudit } from '@/src/lib/analytics';
 import { batchRefreshAnimeAirings, fetchAniListActivity } from '@/src/lib/anilist';
 import {
@@ -86,6 +87,10 @@ const SECTION_META: Record<MainSection, { title: string; subtitle: string }> = {
   estatisticas: {
     title: 'Atividades e Estatísticas',
     subtitle: 'Mapa de atividade real, sequências e distribuição histórica',
+  },
+  retrospectiva: {
+    title: 'Retrospectiva Atlas',
+    subtitle: 'Resumo mês a mês, obras destaque, autores e tempo estimado de leitura',
   },
   descobrir: {
     title: 'Descobrir Obras',
@@ -370,7 +375,7 @@ export default function App() {
   }, [loadAccountData]);
 
   // Load AniList reading & anime activity feed when username is present
-  const refreshActivity = useCallback(async () => {
+  const refreshActivity = useCallback(async (force = false) => {
     if (!username) {
       setActivityError('Configure seu usuário AniList em Importar ou Editar perfil para visualizar o feed.');
       return;
@@ -378,7 +383,7 @@ export default function App() {
     setActivityLoading(true);
     setActivityError('');
     try {
-      const res = await fetchAniListActivity(username);
+      const res = await fetchAniListActivity(username, undefined, { skipCache: force });
       setActivities(res.activities);
     } catch (err) {
       setActivityError(err instanceof Error ? err.message : 'Feed indisponível.');
@@ -652,6 +657,7 @@ export default function App() {
                 const saved = await saveAnimeSeriesMetadata(user.id, seriesId, patch);
                 setAnimeMetadata((prev) => ({ ...prev, [seriesId]: saved }));
               }}
+              onSaveChapterRef={handleSaveChapterRef}
               onRemoveFromLibrary={async (mediaType, anilistId) => {
                 await removeSingleLibraryEntry(user.id, mediaType, anilistId);
                 const lib = await loadLibraryEntries(user.id);
@@ -674,11 +680,13 @@ export default function App() {
               aliases={aliases}
               chapterRefs={chapterRefs}
               chapterSources={chapterSources}
+              mangaRatings={mangaRatings}
+              animeRatings={animeRatings}
               activities={activities}
               activityError={activityError}
               activityLoading={activityLoading}
               animeLastSync={animeLastSync}
-              onRefreshActivity={() => void refreshActivity()}
+              onRefreshActivity={() => void refreshActivity(true)}
               onRefreshChapterSources={handleRefreshChapters}
               onRefreshMissingStaff={handleRefreshMissingStaff}
               bannerPref={banners.profile}
@@ -762,11 +770,31 @@ export default function App() {
               animeEntries={animeEntries}
               watchEvents={watchEvents}
               animeGroups={animeGroups}
+              mangaRatings={mangaRatings}
+              animeRatings={animeRatings}
               activities={activities}
               activityLoading={activityLoading}
               activityError={activityError}
               aliases={aliases}
-              onRefreshActivity={() => void refreshActivity()}
+              onRefreshActivity={() => void refreshActivity(true)}
+              onOpenWrapped={() => setSection('retrospectiva')}
+              onOpenManga={(id) => openMangaDossier(id)}
+              onOpenAnimeAniList={(id) => openAnimeAniListDossier(id)}
+              onOpenAnimeSeries={openAnimeSeriesDossier}
+            />
+          ) : section === 'retrospectiva' ? (
+            <WrappedView
+              username={username}
+              activities={activities}
+              activityLoading={activityLoading}
+              activityError={activityError}
+              mangaEntries={mangaEntries}
+              animeEntries={animeEntries}
+              watchEvents={watchEvents}
+              mangaRatings={mangaRatings}
+              animeRatings={animeRatings}
+              aliases={aliases}
+              onRefreshActivity={() => void refreshActivity(true)}
               onOpenManga={(id) => openMangaDossier(id)}
               onOpenAnimeAniList={(id) => openAnimeAniListDossier(id)}
               onOpenAnimeSeries={openAnimeSeriesDossier}

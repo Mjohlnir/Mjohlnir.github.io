@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Itamae Atlas - Exportador e Sync Crunchyroll
 // @namespace    https://github.com/Mjohlnir/Atlas
-// @version      0.2.0-atlas
-// @description  Exporta JSON e sincroniza histórico Crunchyroll diretamente com o Manga Atlas via postMessage
+// @version      0.3.0-atlas
+// @description  Exporta JSON e sincroniza histórico Crunchyroll automaticamente com o Manga Atlas via postMessage
 // @match        https://www.crunchyroll.com/*
 // @match        https://crunchyroll.com/*
 // @run-at       document-start
@@ -43,6 +43,8 @@
   let batchCounter = 0;
   const lastSent = new Map();
   let sendTimer = null;
+  let autoSyncTriggered = false;
+  let autoSyncTimer = null;
 
   const isHistory = () => /\/history\/?$/.test(location.pathname);
 
@@ -56,6 +58,18 @@
     if (sendBtn) sendBtn.disabled = !atlasOrigin;
   };
 
+  function maybeStartAutoSync() {
+    if (autoSyncTriggered || !atlasOrigin || !isHistory()) return;
+    autoSyncTriggered = true;
+    clearTimeout(autoSyncTimer);
+    autoSyncTimer = setTimeout(() => {
+      if (!enabled && !loading && atlasOrigin && isHistory()) {
+        if (status) status.textContent = 'Sincronização automática iniciada pelo Atlas…';
+        void startSend();
+      }
+    }, 1800);
+  }
+
   window.addEventListener('message', (event) => {
     if (
       event.source !== window.opener ||
@@ -67,6 +81,15 @@
     if (event.data.type === 'hello') {
       atlasOrigin = event.origin;
       if (sendBtn) sendBtn.disabled = false;
+      try {
+        window.opener?.postMessage(
+          { protocol, type: 'itamae_ready', count: entries.size },
+          atlasOrigin,
+        );
+      } catch (_) {}
+      if (event.data.autoSync || location.hash.includes('atlas-autosync')) {
+        maybeStartAutoSync();
+      }
     } else if (event.data.type === 'ack') {
       if (status) status.textContent = `Atlas confirmou ${event.data.count ?? 0} registros.`;
     } else if (event.data.type === 'error') {
@@ -270,7 +293,7 @@
 
   async function startSend() {
     if (!atlasOrigin || !window.opener || window.opener.closed) {
-      return alert('Abra o Crunchyroll pelo botão "Conectar aba Crunchyroll" dentro do Manga Atlas.');
+      return alert('Abra o Crunchyroll pelo botão "Sincronizar Crunchyroll automaticamente" dentro do Manga Atlas.');
     }
     if (loading) return;
     if (enabled) {

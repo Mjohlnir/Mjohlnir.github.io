@@ -4,6 +4,8 @@ import type { ActivityItem, WatchEvent } from '@/src/types/atlas';
 
 const WEEKDAY_NAMES = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'];
 const CALENDAR_DATE = new Intl.DateTimeFormat('pt-BR', { dateStyle: 'long' });
+const SHORT_DATE = new Intl.DateTimeFormat('pt-BR', { day: '2-digit', month: '2-digit', year: 'numeric' });
+const SHORT_MONTH = new Intl.DateTimeFormat('pt-BR', { month: 'short' });
 
 const HEAT_CLASSES = [
   'bg-[#1e2d3d] border-[#31465c]',
@@ -30,6 +32,7 @@ export function ActivityCharts({
 }: ActivityChartsProps) {
   const [source, setSource] = useState<'anilist' | 'crunchyroll' | 'all'>('all');
   const [selectedDayText, setSelectedDayText] = useState('Selecione um dia no mapa para ver os eventos.');
+  const [selectedHourText, setSelectedHourText] = useState('');
   const [activeIndex, setActiveIndex] = useState(90);
   const gridRef = useRef<HTMLDivElement>(null);
 
@@ -37,6 +40,35 @@ export function ActivityCharts({
     const events = buildRealTimelineEvents(activities, watchEvents, source);
     return summarizeTimeline(events, 91);
   }, [activities, watchEvents, source]);
+
+  const monthColumns = useMemo(() => {
+    const cols: string[] = [];
+    let lastMonth = -1;
+    let lastLabeledCol = -99;
+    const weekCols = Math.ceil(summary.cells.length / 7);
+    for (let col = 0; col < weekCols; col++) {
+      const cell = summary.cells[col * 7];
+      if (!cell) {
+        cols.push('');
+        continue;
+      }
+      const m = cell.date.getMonth();
+      if (m !== lastMonth && col - lastLabeledCol >= 2) {
+        const raw = SHORT_MONTH.format(cell.date).replace('.', '');
+        cols.push(raw.charAt(0).toUpperCase() + raw.slice(1));
+        lastLabeledCol = col;
+      } else {
+        cols.push('');
+      }
+      lastMonth = m;
+    }
+    return cols;
+  }, [summary.cells]);
+
+  const rangeText = useMemo(() => {
+    if (!summary.cells.length) return '';
+    return `${SHORT_DATE.format(summary.cells[0].date)} a ${SHORT_DATE.format(summary.cells[summary.cells.length - 1].date)}`;
+  }, [summary.cells]);
 
   const peakWeek = Math.max(1, ...summary.weekdays);
   const totalWeek = summary.weekdays.reduce((a, b) => a + b, 0);
@@ -83,7 +115,8 @@ export function ActivityCharts({
         <div>
           <h3 className="font-display text-base font-semibold text-white">Mapa de calor (91 dias)</h3>
           <p className="tabular-nums text-[11px] text-[#8d9fb6]">
-            {summary.totalInWindow.toLocaleString('pt-BR')} eventos nos últimos 91 dias · {sourceLabel}
+            {summary.totalInWindow.toLocaleString('pt-BR')} eventos
+            {rangeText ? ` · ${rangeText}` : ''} · {sourceLabel}
           </p>
         </div>
 
@@ -115,32 +148,61 @@ export function ActivityCharts({
         </p>
       ) : (
         <>
-          <div
-            ref={gridRef}
-            role="group"
-            aria-label="Mapa de calor de atividades nos últimos 91 dias"
-            className="grid grid-flow-col grid-cols-13 grid-rows-7 gap-1"
-          >
-            {summary.cells.map((cell, idx) => {
-              const title = `${CALENDAR_DATE.format(cell.date)} · ${cell.count} ${
-                cell.count === 1 ? 'evento' : 'eventos'
-              }`;
-              return (
-                <button
-                  key={cell.key}
-                  type="button"
-                  data-heat-cell
-                  tabIndex={idx === activeIndex ? 0 : -1}
-                  title={title}
-                  aria-label={title}
-                  onClick={() => handleCellSelect(idx)}
-                  onKeyDown={(e) => handleKeyDown(e, idx)}
-                  className={`aspect-square w-full min-w-0 rounded-[3px] border transition focus-visible:outline-2 focus-visible:outline-[#eab56b] ${
-                    HEAT_CLASSES[cell.level]
-                  }`}
-                />
-              );
-            })}
+          <div className="space-y-1.5">
+            {/* Month column headers aligned with the 13 week columns */}
+            <div className="grid grid-cols-[26px_minmax(0,1fr)] items-center gap-x-2" aria-hidden="true">
+              <span />
+              <div className="grid grid-cols-13 gap-1">
+                {monthColumns.map((label, colIdx) => (
+                  <span key={colIdx} className="truncate text-[10px] font-medium text-[#8d9fb6]">
+                    {label}
+                  </span>
+                ))}
+              </div>
+            </div>
+
+            {/* Weekday labels + 13x7 cells */}
+            <div className="grid grid-cols-[26px_minmax(0,1fr)] gap-x-2">
+              <div className="grid grid-rows-7 gap-1" aria-hidden="true">
+                {WEEKDAY_NAMES.map((dayName) => (
+                  <span
+                    key={dayName}
+                    className="flex items-center text-[9px] leading-none font-medium text-[#7c8da5]"
+                  >
+                    {dayName}
+                  </span>
+                ))}
+              </div>
+
+              <div
+                ref={gridRef}
+                role="group"
+                aria-label="Mapa de calor de atividades nos últimos 91 dias"
+                className="grid grid-flow-col grid-cols-13 grid-rows-7 gap-1"
+              >
+                {summary.cells.map((cell, idx) => {
+                  const title = `${CALENDAR_DATE.format(cell.date)} · ${cell.count} ${
+                    cell.count === 1 ? 'evento' : 'eventos'
+                  }`;
+                  const isSelected = idx === activeIndex;
+                  return (
+                    <button
+                      key={cell.key}
+                      type="button"
+                      data-heat-cell
+                      tabIndex={isSelected ? 0 : -1}
+                      title={title}
+                      aria-label={title}
+                      onClick={() => handleCellSelect(idx)}
+                      onKeyDown={(e) => handleKeyDown(e, idx)}
+                      className={`aspect-square w-full min-w-0 rounded-[3px] border transition focus-visible:outline-2 focus-visible:outline-[#eab56b] ${
+                        HEAT_CLASSES[cell.level]
+                      } ${isSelected ? 'ring-1 ring-[#eab56b]' : ''}`}
+                    />
+                  );
+                })}
+              </div>
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#8d9fb6]">
@@ -186,26 +248,51 @@ export function ActivityCharts({
 
           {/* Hourly Bars */}
           <div className="pt-1">
-            <h4 className="text-xs font-semibold text-[#cbd5e1]">Horário das atividades</h4>
+            <div className="flex flex-wrap items-baseline justify-between gap-2">
+              <h4 className="text-xs font-semibold text-[#cbd5e1]">Horário das atividades</h4>
+              {selectedHourText && (
+                <span className="tabular-nums text-[11px] font-medium text-[#49dfc7]">
+                  {selectedHourText}
+                </span>
+              )}
+            </div>
             {summary.timed > 0 ? (
-              <div className="mt-2 grid grid-cols-24 items-end gap-0.5">
-                {summary.hours.map((n, h) => (
-                  <div
-                    key={h}
-                    title={`${String(h).padStart(2, '0')}h–${String(h + 1).padStart(2, '0')}h · ${n} eventos`}
-                    className="flex flex-col items-center gap-1"
-                  >
-                    <div className="flex h-12 w-full items-end overflow-hidden rounded-[2px] bg-[#182233]">
-                      <div
-                        className="w-full bg-gradient-to-t from-[#187d82] to-[#49dfc7]"
-                        style={{ height: `${n > 0 ? Math.max(10, (100 * n) / peakHour) : 0}%` }}
-                      />
-                    </div>
-                    <span className="tabular-nums text-[9px] text-[#7c8da5]">
-                      {h % 4 === 0 ? `${String(h).padStart(2, '0')}h` : ''}
-                    </span>
+              <div className="mt-2.5 space-y-1.5">
+                <div className="grid h-14 grid-cols-24 items-stretch gap-1">
+                  {summary.hours.map((n, h) => {
+                    const hourLabel = `${String(h).padStart(2, '0')}h–${String(h + 1).padStart(2, '0')}h · ${n.toLocaleString('pt-BR')} ${n === 1 ? 'evento' : 'eventos'}`;
+                    return (
+                      <button
+                        key={h}
+                        type="button"
+                        title={hourLabel}
+                        aria-label={hourLabel}
+                        onClick={() => setSelectedHourText(hourLabel)}
+                        onMouseEnter={() => setSelectedHourText(hourLabel)}
+                        className="flex h-full w-full items-end overflow-hidden rounded-[2px] bg-[#182233] p-0 focus-visible:outline-2 focus-visible:outline-[#eab56b]"
+                      >
+                        <span
+                          className="block w-full rounded-t-[2px] bg-gradient-to-t from-[#187d82] to-[#49dfc7]"
+                          style={{ height: `${n > 0 ? Math.max(10, (100 * n) / peakHour) : 0}%` }}
+                        />
+                      </button>
+                    );
+                  })}
+                </div>
+                <div
+                  aria-hidden="true"
+                  className="tabular-nums grid grid-cols-6 text-[10px] leading-none text-[#7c8da5]"
+                >
+                  <span>00h</span>
+                  <span>04h</span>
+                  <span>08h</span>
+                  <span>12h</span>
+                  <span>16h</span>
+                  <div className="flex items-center justify-between">
+                    <span>20h</span>
+                    <span>24h</span>
                   </div>
-                ))}
+                </div>
               </div>
             ) : (
               <p className="mt-1.5 text-[11px] text-[#8d9fb6]">
@@ -224,10 +311,12 @@ export function ActivityCharts({
 
 export function ScoreHistogram({
   scores,
+  totalCount,
   title = 'Notas pessoais',
   accent = 'gold',
 }: {
   scores: number[];
+  totalCount?: number;
   title?: string;
   accent?: 'gold' | 'cyan';
 }) {
@@ -237,13 +326,17 @@ export function ScoreHistogram({
   });
   const peak = Math.max(1, ...counts);
   const total = counts.reduce((a, b) => a + b, 0);
+  const libraryTotal = typeof totalCount === 'number' && totalCount >= total ? totalCount : total;
+  const unratedCount = Math.max(0, libraryTotal - total);
 
   return (
     <div>
-      <div className="flex items-baseline justify-between gap-2">
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
         <h3 className="font-display text-base font-semibold text-white">{title}</h3>
         <span className="tabular-nums text-[11px] text-[#8d9fb6]">
-          {total} {total === 1 ? 'avaliada' : 'avaliadas'}
+          {totalCount !== undefined && totalCount > 0
+            ? `${total} de ${libraryTotal} avaliadas`
+            : `${total} ${total === 1 ? 'avaliada' : 'avaliadas'}`}
         </span>
       </div>
 
@@ -259,7 +352,9 @@ export function ScoreHistogram({
                 title={`Nota ${grade}: ${count} obras`}
                 className="flex flex-col items-center gap-1"
               >
-                <span className="tabular-nums text-[9px] text-[#7c8da5]">{count || ''}</span>
+                <span className="tabular-nums min-h-[14px] text-[9px] leading-[14px] text-[#7c8da5]">
+                  {count > 0 ? count : '\u00A0'}
+                </span>
                 <div className="flex h-20 w-full items-end overflow-hidden rounded bg-[#182233] p-0.5">
                   <div
                     className={`w-full rounded-sm ${
@@ -276,7 +371,10 @@ export function ScoreHistogram({
           })}
         </div>
       )}
-      <p className="mt-2.5 text-[11px] text-[#7c8da5]">Escala 1–10 (agrupado pelo teto da nota).</p>
+      <p className="mt-2.5 text-[11px] text-[#7c8da5]">
+        Escala 1–10 (agrupado pelo teto) · considera toda a seleção
+        {unratedCount > 0 ? ` (${unratedCount.toLocaleString('pt-BR')} sem nota)` : ''}.
+      </p>
     </div>
   );
 }

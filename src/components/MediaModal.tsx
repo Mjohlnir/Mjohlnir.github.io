@@ -273,6 +273,7 @@ export function MediaModal({
           <ProgressBar
             model={progressModel}
             unit={mediaType === 'MANGA' ? 'capítulos lidos' : 'episódios assistidos'}
+            entryStatus={entry.status}
           />
         </div>
 
