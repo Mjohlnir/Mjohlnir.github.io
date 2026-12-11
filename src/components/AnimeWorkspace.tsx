@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { ChevronDown, ChevronUp, Columns3, LayoutGrid, List, Rows3 } from 'lucide-react';
+import { ChevronDown, ChevronUp, Clock, Columns3, LayoutGrid, List, Rows3 } from 'lucide-react';
 import { BannerHeader, type BannerOption } from '@/src/components/BannerHeader';
 import { MediaImage } from '@/src/components/MediaImage';
 import { ProgressBar } from '@/src/components/ProgressBar';
@@ -8,6 +8,7 @@ import {
   ANIME_STATUS_LABELS,
   computeWatchStatus,
   formatIsoDate,
+  PUBLICATION_FILTER_OPTIONS,
   publicationLabel,
   resolveCoverUrl,
   resolveMediaTitle,
@@ -164,10 +165,17 @@ export function AnimeWorkspace({
   const aniListFilterOptions = useMemo(() => {
     const sortAlpha = (arr: string[]) =>
       [...new Set(arr.filter(Boolean))].sort((a, b) => collator.compare(a, b));
+    const observedPubs = animeEntries.map((e) => publicationLabel(e.media.status));
+    const publications = [
+      ...PUBLICATION_FILTER_OPTIONS,
+      ...sortAlpha(observedPubs).filter(
+        (v) => !(PUBLICATION_FILTER_OPTIONS as readonly string[]).includes(v),
+      ),
+    ];
     return {
       genres: sortAlpha(animeEntries.flatMap((e) => e.media.genres || [])),
       formats: sortAlpha(animeEntries.map((e) => e.media.format || 'Não informado')),
-      publications: sortAlpha(animeEntries.map((e) => publicationLabel(e.media.status))),
+      publications,
       tags: sortAlpha(animeEntries.flatMap((e) => (e.media.tags || []).map((t) => t.name))),
       years: [
         ...new Set(
@@ -637,6 +645,17 @@ export function AnimeWorkspace({
                 m.studios?.nodes?.[0]?.name ||
                 '';
 
+              const pubText = publicationLabel(m.status);
+              const isHiatus = m.status === 'HIATUS';
+              const pubToneClass =
+                isHiatus
+                  ? 'text-sky-300'
+                  : m.status === 'FINISHED'
+                    ? 'text-emerald-300/90'
+                    : m.status === 'CANCELLED'
+                      ? 'text-rose-300/90'
+                      : 'text-[#8d9fb6]';
+
               if (layout === 'list') {
                 return (
                   <button
@@ -657,12 +676,23 @@ export function AnimeWorkspace({
                           ★ {e.score > 0 ? e.score.toFixed(1) : '—'} · AniList {m.averageScore ?? '—'}
                         </span>
                       </div>
-                      <p className="truncate text-xs text-[#9eb0c7]">
-                        {studioLabel ? `${studioLabel} · ` : ''}
-                        {m.format || 'Anime'} · {m.seasonYear || m.startDate?.year || '—'} ·{' '}
-                        {publicationLabel(m.status)} · {(m.genres || []).slice(0, 3).join(' · ')}
+                      <p className="flex flex-wrap items-center gap-x-1.5 truncate text-xs text-[#9eb0c7]">
+                        <span>
+                          {studioLabel ? `${studioLabel} · ` : ''}
+                          {m.format || 'Anime'} · {m.seasonYear || m.startDate?.year || '—'} ·
+                        </span>
+                        <span className={`inline-flex items-center gap-1 font-medium ${pubToneClass}`}>
+                          {isHiatus && <Clock className="h-3 w-3 shrink-0" aria-hidden="true" />}
+                          {pubText}
+                        </span>
+                        {m.genres?.length ? <span>· {m.genres.slice(0, 3).join(' · ')}</span> : null}
                       </p>
-                      <ProgressBar model={model} unit="episódios assistidos" />
+                      <ProgressBar
+                        model={model}
+                        unit="episódios assistidos"
+                        entryStatus={e.status}
+                        publicationStatus={m.status}
+                      />
                     </div>
                   </button>
                 );
@@ -690,9 +720,15 @@ export function AnimeWorkspace({
                     }`}
                   >
                     <div>
-                      <p className="text-[11px] font-medium text-[#43c9bf]">
-                        {ANIME_STATUS_LABELS[e.status || ''] || e.status}
-                      </p>
+                      <div className="flex items-center justify-between gap-2 text-[11px]">
+                        <span className="truncate font-medium text-[#43c9bf]">
+                          {ANIME_STATUS_LABELS[e.status || ''] || e.status}
+                        </span>
+                        <span className={`inline-flex shrink-0 items-center gap-1 font-medium ${pubToneClass}`}>
+                          {isHiatus && <Clock className="h-3 w-3 shrink-0" aria-hidden="true" />}
+                          {pubText}
+                        </span>
+                      </div>
                       <h3
                         className={`mt-0.5 line-clamp-2 font-display font-semibold text-white ${
                           layout === 'medium' ? 'text-[13px]' : 'text-sm'
@@ -711,6 +747,7 @@ export function AnimeWorkspace({
                         model={model}
                         unit="episódios"
                         entryStatus={e.status}
+                        publicationStatus={m.status}
                         compact={layout === 'compact' || layout === 'medium'}
                       />
                       <div className="tabular-nums flex items-center justify-between border-t border-white/[0.06] pt-2 text-xs">

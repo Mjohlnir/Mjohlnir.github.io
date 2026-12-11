@@ -194,6 +194,7 @@ export interface ChapterReference {
   original_source?: string | null;
   translation_source?: string | null;
   translation_url?: string | null;
+  publication_status?: string | null;
   source?: string | null;
   confidence?: string | null;
   checkedAt?: string | null;

@@ -1,4 +1,4 @@
-import { AlertTriangle, Bookmark, CheckCircle2, Clock } from 'lucide-react';
+import { AlertTriangle, Bookmark, Check, CheckCircle2, Clock } from 'lucide-react';
 import { formatNum } from '@/src/lib/progress';
 import type { ProgressModel } from '@/src/types/atlas';
 
@@ -7,6 +7,7 @@ interface ProgressBarProps {
   unit: string;
   statusLabel?: string;
   entryStatus?: string | null;
+  publicationStatus?: string | null;
   compact?: boolean;
 }
 
@@ -15,6 +16,7 @@ export function ProgressBar({
   unit,
   statusLabel,
   entryStatus,
+  publicationStatus,
   compact = false,
 }: ProgressBarProps) {
   const {
@@ -37,6 +39,7 @@ export function ProgressBar({
   const isCompleted = complete || entryStatus === 'COMPLETED';
   const isPlanned = !isCompleted && entryStatus === 'PLANNING';
   const isDropped = !isCompleted && entryStatus === 'DROPPED';
+  const isHiatus = publicationStatus === 'HIATUS' || health === 'hiatus';
   const known = percent !== null;
 
   const absolute =
@@ -52,8 +55,10 @@ export function ProgressBar({
         ? 'Planejado'
         : isDropped
           ? 'Abandonado'
-          : health === 'hiatus'
-            ? 'Hiato'
+          : isHiatus
+            ? caughtUp
+              ? 'Em Hiato · Em dia'
+              : 'Em Hiato'
             : caughtUp
               ? 'Em dia (em andamento)'
               : '');
@@ -85,7 +90,7 @@ export function ProgressBar({
             : 'aguardando início'
         : known
           ? `${formatNum(percent)}%`
-          : 'em andamento · total em aberto',
+          : 'em andamento · sem total publicado',
     !compact ? reference : null,
     !compact && !isPlanned ? displayNote : null,
     unidentified ? 'há conclusões sem identificação' : null,
@@ -105,7 +110,7 @@ export function ProgressBar({
     trackClass = 'bg-[#152238]';
     if (known && amount !== null && amount > 0 && percent > 0) {
       barFillClass = 'bg-gradient-to-r from-[#38bdf8] to-[#818cf8]';
-      barWidthPct = Math.max(10, Math.min(100, percent));
+      barWidthPct = Math.max(8, Math.min(100, percent));
     } else {
       barFillClass = 'bg-gradient-to-r from-[#38bdf8]/75 via-[#60a5fa]/70 to-[#818cf8]/75';
       barWidthPct = 100;
@@ -114,26 +119,28 @@ export function ProgressBar({
     trackClass = 'bg-[#261a24]';
     if (known) {
       barFillClass = 'bg-rose-400/75';
-      barWidthPct = amount && amount > 0 ? Math.max(6, Math.min(100, percent)) : 100;
+      barWidthPct = amount && amount > 0 ? Math.max(4, Math.min(100, percent)) : 0;
     } else {
-      barFillClass = 'bg-gradient-to-r from-rose-400/65 to-rose-400/20';
-      barWidthPct = 100;
+      barFillClass = 'bg-gradient-to-r from-rose-400/70 to-rose-400/20';
+      barWidthPct = amount && amount > 0 ? 32 : 0;
     }
   } else if (known) {
-    barFillClass = caughtUp ? 'bg-[#43c9bf]' : 'bg-[#eab56b]';
+    barFillClass = caughtUp ? 'bg-[#43c9bf]' : isHiatus ? 'bg-sky-400' : 'bg-[#eab56b]';
     if (amount !== null && amount > 0) {
-      barWidthPct = Math.max(6, Math.min(100, percent));
+      barWidthPct = Math.max(4, Math.min(100, percent));
     } else {
-      barFillClass = 'bg-[#eab56b]/35';
-      barWidthPct = 100;
+      barFillClass = 'bg-[#eab56b]/45';
+      barWidthPct = 0;
     }
   } else if (amount !== null && amount > 0) {
-    // Ongoing work without confirmed total: crisp warm amber fill
-    barFillClass = 'bg-gradient-to-r from-[#eab56b] via-[#eab56b] to-[#d97706]/80';
-    barWidthPct = 100;
+    // Open-ended track when published total could not be resolved (never render misleading 100% fill)
+    barFillClass = isHiatus
+      ? 'bg-gradient-to-r from-sky-400/80 via-sky-400/45 to-transparent'
+      : 'bg-gradient-to-r from-[#eab56b]/85 via-[#eab56b]/50 to-transparent';
+    barWidthPct = 38;
   } else {
-    barFillClass = 'bg-[#eab56b]/35';
-    barWidthPct = 100;
+    barFillClass = 'bg-[#eab56b]/40';
+    barWidthPct = 12;
   }
 
   const hasDualChapters =
@@ -149,6 +156,7 @@ export function ProgressBar({
       data-progress-tone={
         isCompleted ? 'completed' : isPlanned ? 'planned' : isDropped ? 'dropped' : 'ongoing'
       }
+      data-publication-hiatus={isHiatus ? 'true' : undefined}
     >
       <div
         role="progressbar"
@@ -170,8 +178,11 @@ export function ProgressBar({
         {showInconsistentAlert && (
           <AlertTriangle className="h-3 w-3 shrink-0 text-rose-400" aria-hidden="true" />
         )}
-        {caughtUp && !isCompleted && !isPlanned && !staleReference && !showInconsistentAlert && (
+        {isHiatus && !isCompleted && !isPlanned && !showInconsistentAlert && (
           <Clock className="h-3 w-3 shrink-0 text-[#43c9bf]" aria-hidden="true" />
+        )}
+        {caughtUp && !isHiatus && !isCompleted && !isPlanned && !staleReference && !showInconsistentAlert && (
+          <Check className="h-3 w-3 shrink-0 text-[#43c9bf]" aria-hidden="true" />
         )}
         <span className="tabular-nums">{caption}</span>
       </div>

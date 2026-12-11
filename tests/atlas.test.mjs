@@ -31,6 +31,7 @@ const mediaHelpers = loadTsModule('src/lib/mediaHelpers.ts');
 const analytics = loadTsModule('src/lib/analytics.ts');
 const backup = loadTsModule('src/lib/backup.ts');
 const cloud = loadTsModule('src/lib/cloud.ts');
+const chapterLookup = loadTsModule('src/lib/chapterLookup.ts');
 
 test('mangá em andamento: separa em dia de concluído e calcula pendências originais e traduzidas', () => {
   const freshDate = new Date().toISOString();
@@ -265,6 +266,7 @@ test('renderização SSR das novas views principais ocorre sem exceções', asyn
   const { AuthGate } = loadTsModule('src/components/AuthGate.tsx');
   const { MangaWorkspace } = loadTsModule('src/components/MangaWorkspace.tsx');
   const { AnimeWorkspace } = loadTsModule('src/components/AnimeWorkspace.tsx');
+  const { ProfileView } = loadTsModule('src/components/ProfileView.tsx');
   const { DiscoverView, buildDiscoverSignature } = loadTsModule('src/components/DiscoverView.tsx');
 
   const sampleManga = {
@@ -474,6 +476,37 @@ test('renderização SSR das novas views principais ocorre sem exceções', asyn
         aliases: {},
         onOpenDiscoverMedia: () => {},
       }),
+      React.createElement(ProfileView, {
+        username: 'tester',
+        mangaEntries: [sampleManga],
+        animeEntries: [],
+        watchEvents: [],
+        animeGroups: [],
+        animeMetadata: {},
+        aliases: {},
+        chapterRefs: {},
+        chapterSources: {
+          '1': {
+            chapter: 128,
+            original_chapters: 128,
+            translated_chapters: null,
+            publication_status: 'HIATUS',
+          },
+        },
+        activities: sampleActivities,
+        activityError: '',
+        activityLoading: false,
+        animeLastSync: null,
+        onRefreshActivity: () => {},
+        onRefreshChapterSources: async () => {},
+        onRefreshMissingStaff: async () => {},
+        bannerPref: { mode: 'automatic' },
+        onSaveBanner: async () => {},
+        onUploadBanner: async () => {},
+        onOpenManga: () => {},
+        onOpenAnimeSeries: () => {},
+        onOpenAnimeAniList: () => {},
+      }),
     ),
   );
 
@@ -490,6 +523,14 @@ test('renderização SSR das novas views principais ocorre sem exceções', asyn
   assert.match(html, /Grade média/);
   assert.match(html, /24h/);
   assert.match(html, />Dom</);
+  assert.match(html, /Publicando/);
+  assert.match(html, /Completo/);
+  assert.match(html, /Em Hiato/);
+  assert.match(html, /Cancelado/);
+  assert.match(html, /data-publication-hiatus="true"/);
+  assert.doesNotMatch(html, /total em aberto/);
+  // Unknown total ongoing bar should NOT fill width:100%
+  assert.match(html, /data-progress-state="unknown"[^>]*>.*?style="width:38%"/s);
 
   const sig1 = buildDiscoverSignature('MANGA', [sampleManga], ['Action']);
   const sig2 = buildDiscoverSignature('MANGA', [sampleManga], ['Action']);
@@ -621,5 +662,77 @@ test('computeStaleLibraryIds identifica apenas obras removidas do AniList', () =
   const stale = cloud.computeStaleLibraryIds([10, 20, 30, 40], [10, 30, 50]);
   assert.deepEqual(stale, [20, 40]);
 });
+
+test('publication labels e chapterLookup preservam Em Hiato e totais de capítulos sem sobrescrever com nulos', () => {
+  assert.equal(mediaHelpers.publicationLabel('RELEASING'), 'Publicando');
+  assert.equal(mediaHelpers.publicationLabel('FINISHED'), 'Completo');
+  assert.equal(mediaHelpers.publicationLabel('HIATUS'), 'Em Hiato');
+  assert.equal(mediaHelpers.publicationLabel('CANCELLED'), 'Cancelado');
+
+  assert.equal(chapterLookup.mapMangaBakaStatus('hiatus'), 'HIATUS');
+  assert.equal(chapterLookup.mapMangaBakaStatus('releasing'), 'RELEASING');
+  assert.equal(chapterLookup.mapMangaBakaStatus('completed'), 'FINISHED');
+  assert.equal(chapterLookup.mapMangaBakaStatus('cancelled'), 'CANCELLED');
+  assert.equal(chapterLookup.parsePublishedChapterNumber('128'), 128);
+  assert.equal(chapterLookup.parsePublishedChapterNumber(null), null);
+
+  // Ignora novels quando houver adaptação em quadrinhos com anilist.id correspondente
+  const picked = chapterLookup.pickBestMangaBakaSeries(
+    [
+      { id: 1, type: 'novel', status: 'completed', total_chapters: '829', source: { anilist: { id: null } } },
+      { id: 2, type: 'manhwa', status: 'releasing', total_chapters: '103', source: { anilist: { id: 183376 } } },
+    ],
+    183376,
+    ['Surviving as a Genius on Borrowed Time'],
+  );
+  assert.equal(picked?.id, 2);
+  assert.equal(picked?.total_chapters, '103');
+
+  // Vagabond: AniList RELEASING + MangaBaka HIATUS -> saúde 'hiatus' e status efetivo 'HIATUS'
+  const effective = mediaHelpers.resolveEffectivePublicationStatus(
+    { status: 'RELEASING' },
+    { publication_status: 'HIATUS' },
+  );
+  assert.equal(effective, 'HIATUS');
+
+  const vagabondModel = progress.computeMangaProgress(
+    { progress: 327, status: 'CURRENT', media: { id: 30656, status: 'RELEASING' } },
+    null,
+    {
+      chapter: 327,
+      original_chapters: 327,
+      publication_status: 'HIATUS',
+      checkedAt: new Date(Date.now() - 30 * 86400000).toISOString(),
+    },
+  );
+  assert.equal(vagabondModel.health, 'hiatus');
+  assert.equal(vagabondModel.staleReference, false);
+  assert.equal(vagabondModel.caughtUp, true);
+
+  // Merge não sobrescreve capítulos descobertos com referência nula da edge function
+  const merged = chapterLookup.mergeChapterReferences(
+    {
+      '175946': {
+        chapter: 128,
+        original_chapters: 128,
+        translated_chapters: null,
+        publication_status: 'RELEASING',
+        source: 'MangaBaka',
+      },
+    },
+    {
+      '175946': {
+        chapter: null,
+        original_chapters: null,
+        translated_chapters: null,
+        source: 'Publicação original não confirmada',
+      },
+    },
+  );
+  assert.equal(merged['175946'].original_chapters, 128);
+  assert.equal(merged['175946'].chapter, 128);
+  assert.equal(merged['175946'].publication_status, 'RELEASING');
+});
+
 
 

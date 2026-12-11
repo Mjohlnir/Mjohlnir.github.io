@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { RefreshCw } from 'lucide-react';
+import { Clock, RefreshCw } from 'lucide-react';
 import { ActivityCharts, ScoreHistogram } from '@/src/components/ActivityCharts';
 import { BannerHeader, type BannerOption } from '@/src/components/BannerHeader';
 import { MediaImage } from '@/src/components/MediaImage';
@@ -14,8 +14,11 @@ import {
   fuzzyToDate,
   getCriticalMean,
   MANGA_STATUS_LABELS,
+  PUBLICATION_FILTER_OPTIONS,
+  publicationLabel,
   resolveCoverUrl,
   resolveCreators,
+  resolveEffectivePublicationStatus,
   resolveMediaTitle,
 } from '@/src/lib/mediaHelpers';
 import {
@@ -91,6 +94,7 @@ export function ProfileView({
   const [query, setQuery] = useState('');
   const [classFilter, setClassFilter] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
+  const [publicationFilter, setPublicationFilter] = useState('');
   const [yearFilter, setYearFilter] = useState('');
   const [authorFilter, setAuthorFilter] = useState('');
   const [sortBy, setSortBy] = useState('recent');
@@ -227,8 +231,23 @@ export function ProfileView({
     const authors = [
       ...new Set(mangaEntries.flatMap((e) => resolveCreators(e.media).names)),
     ].sort((a, b) => collator.compare(a, b));
-    return { classes, statuses, years, authors };
-  }, [mangaEntries]);
+    const observedPubs = [
+      ...new Set(
+        mangaEntries.map((e) =>
+          publicationLabel(
+            resolveEffectivePublicationStatus(e.media, chapterSources[String(e.media.id)]),
+          ),
+        ),
+      ),
+    ].filter(Boolean);
+    const publications = [
+      ...PUBLICATION_FILTER_OPTIONS,
+      ...observedPubs
+        .filter((v) => !(PUBLICATION_FILTER_OPTIONS as readonly string[]).includes(v))
+        .sort((a, b) => collator.compare(a, b)),
+    ];
+    return { classes, statuses, publications, years, authors };
+  }, [mangaEntries, chapterSources]);
 
   const filteredEntries = useMemo(() => {
     const list = mangaEntries.filter((e) => {
@@ -236,10 +255,12 @@ export function ProfileView({
       const title = resolveMediaTitle(m, aliases);
       const creators = resolveCreators(m);
       const statusName = MANGA_STATUS_LABELS[e.status || ''] || e.status || '';
+      const effectivePub = resolveEffectivePublicationStatus(m, chapterSources[String(m.id)]);
       return (
         matchesSearch(query, [title, m.title?.english, m.title?.romaji, ...creators.names]) &&
         (!classFilter || classifyMangaOrigin(m) === classFilter) &&
         (!statusFilter || statusName === statusFilter) &&
+        (!publicationFilter || publicationLabel(effectivePub) === publicationFilter) &&
         (!yearFilter || String(m.startDate?.year || '') === yearFilter) &&
         (!authorFilter || creators.names.includes(authorFilter))
       );
@@ -258,7 +279,18 @@ export function ProfileView({
     });
 
     return list;
-  }, [mangaEntries, aliases, query, classFilter, statusFilter, yearFilter, authorFilter, sortBy]);
+  }, [
+    mangaEntries,
+    aliases,
+    query,
+    classFilter,
+    statusFilter,
+    publicationFilter,
+    yearFilter,
+    authorFilter,
+    sortBy,
+    chapterSources,
+  ]);
 
   const recentAnimes = useMemo(() => {
     const groupMap = new Map(animeGroups.map((g) => [g.id, g]));
@@ -647,6 +679,19 @@ export function ProfileView({
                 <option value="title">Ordem alfabética</option>
               </select>
               <select
+                aria-label="Filtrar por situação da obra"
+                value={publicationFilter}
+                onChange={(e) => setPublicationFilter(e.target.value)}
+                className="rounded-lg border border-white/10 bg-[#0a0f17] px-2.5 py-2 text-xs text-white"
+              >
+                <option value="">Situação da obra</option>
+                {filterChoices.publications.map((p) => (
+                  <option key={p} value={p}>
+                    {p}
+                  </option>
+                ))}
+              </select>
+              <select
                 value={yearFilter}
                 onChange={(e) => setYearFilter(e.target.value)}
                 className="rounded-lg border border-white/10 bg-[#0a0f17] px-2.5 py-2 text-xs text-white"
@@ -661,7 +706,7 @@ export function ProfileView({
               <select
                 value={authorFilter}
                 onChange={(e) => setAuthorFilter(e.target.value)}
-                className="rounded-lg border border-white/10 bg-[#0a0f17] px-2.5 py-2 text-xs text-white sm:col-span-2"
+                className="rounded-lg border border-white/10 bg-[#0a0f17] px-2.5 py-2 text-xs text-white"
               >
                 <option value="">Todos os autores</option>
                 {filterChoices.authors.map((a) => (
@@ -682,6 +727,8 @@ export function ProfileView({
                   chapterSources[String(m.id)],
                 );
                 const creators = resolveCreators(m);
+                const effectivePub = resolveEffectivePublicationStatus(m, chapterSources[String(m.id)]);
+                const isHiatus = effectivePub === 'HIATUS';
 
                 return (
                   <button
@@ -700,13 +747,31 @@ export function ProfileView({
                           ★ {e.score > 0 ? e.score.toFixed(1) : '—'}
                         </span>
                       </div>
-                      <p className="truncate text-[11px] text-[#8d9fb6]">
-                        {classifyMangaOrigin(m)} · {MANGA_STATUS_LABELS[e.status || ''] || e.status} · {creators.summary}
+                      <p className="flex flex-wrap items-center gap-x-1.5 truncate text-[11px] text-[#8d9fb6]">
+                        <span>
+                          {classifyMangaOrigin(m)} · {MANGA_STATUS_LABELS[e.status || ''] || e.status} ·
+                        </span>
+                        <span
+                          className={`inline-flex items-center gap-1 font-medium ${
+                            isHiatus
+                              ? 'text-sky-300'
+                              : effectivePub === 'FINISHED'
+                                ? 'text-emerald-300/90'
+                                : effectivePub === 'CANCELLED'
+                                  ? 'text-rose-300/90'
+                                  : 'text-[#9eb0c7]'
+                          }`}
+                        >
+                          {isHiatus && <Clock className="h-3 w-3 shrink-0" aria-hidden="true" />}
+                          {publicationLabel(effectivePub)}
+                        </span>
+                        <span>· {creators.summary}</span>
                       </p>
                       <ProgressBar
                         model={model}
                         unit="cap."
                         entryStatus={e.status}
+                        publicationStatus={effectivePub}
                         compact
                       />
                     </div>

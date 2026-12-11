@@ -42,6 +42,7 @@ import {
   syncAniListToCloud,
   uploadBannerFile,
 } from '@/src/lib/cloud';
+import { enrichMissingMangaChapters, mergeChapterReferences } from '@/src/lib/chapterLookup';
 import { groupWatchEventsBySeries, normalizeCriticalDimensions } from '@/src/lib/mediaHelpers';
 import { computeMangaProgress, publishedAnimeCount } from '@/src/lib/progress';
 import { getSupabase } from '@/src/lib/supabase';
@@ -176,6 +177,9 @@ export default function App() {
 
   const toastCounter = useRef(0);
   const loadedUserId = useRef('');
+  const chapterLookupAbort = useRef<AbortController | null>(null);
+  const chapterSourcesRef = useRef(chapterSources);
+  chapterSourcesRef.current = chapterSources;
 
   const pushToast = useCallback((text: string, tone: ToastMessage['tone'] = 'info') => {
     const id = ++toastCounter.current;
@@ -279,21 +283,39 @@ export default function App() {
           setSection('importar');
         }
 
-        // Background refresh of chapter references & confirmed anime airings
+        // Background refresh of chapter references (Edge Function + automatic MangaBaka lookup)
+        const applyChapterPatch = (patch: Record<string, ChapterReference>) => {
+          if (!Object.keys(patch).length) return;
+          setChapterSources((prev) => {
+            const merged = mergeChapterReferences(prev, patch);
+            try {
+              localStorage.setItem(CHAPTER_CACHE_KEY, JSON.stringify(merged));
+            } catch {
+              // ignore
+            }
+            return merged;
+          });
+        };
+
         void fetchChapterReferencesFromEdge()
           .then((res) => {
-            setChapterSources((prev) => {
-              const merged = { ...prev, ...res.references };
-              try {
-                localStorage.setItem(CHAPTER_CACHE_KEY, JSON.stringify(merged));
-              } catch {
-                // ignore
-              }
-              return merged;
-            });
+            applyChapterPatch(res.references);
           })
           .catch(() => {
             // Edge Function may not be enabled yet; keep cached values silently
+          })
+          .finally(() => {
+            chapterLookupAbort.current?.abort();
+            const controller = new AbortController();
+            chapterLookupAbort.current = controller;
+            void enrichMissingMangaChapters(
+              lib.mangas,
+              chapterSourcesRef.current,
+              savedChapterRefs || {},
+              savedAliases || {},
+              applyChapterPatch,
+              { maxItems: 80, signal: controller.signal },
+            ).catch(() => {});
           });
 
         const linkedIds = Object.values(animeMeta)
@@ -432,11 +454,10 @@ export default function App() {
 
   async function handleRefreshChapters() {
     let checked = 0;
-    let pending = 0;
-    for (let i = 0; i < 4; i++) {
-      const res = await fetchChapterReferencesFromEdge();
+    const applyPatch = (patch: Record<string, ChapterReference>) => {
+      if (!Object.keys(patch).length) return;
       setChapterSources((prev) => {
-        const merged = { ...prev, ...res.references };
+        const merged = mergeChapterReferences(prev, patch);
         try {
           localStorage.setItem(CHAPTER_CACHE_KEY, JSON.stringify(merged));
         } catch {
@@ -444,14 +465,33 @@ export default function App() {
         }
         return merged;
       });
-      checked += res.checked;
-      pending = res.pending;
-      if (!pending || !res.checked) break;
+    };
+
+    try {
+      for (let i = 0; i < 4; i++) {
+        const res = await fetchChapterReferencesFromEdge();
+        applyPatch(res.references);
+        checked += res.checked;
+        if (!res.pending || !res.checked) break;
+      }
+    } catch {
+      // Fallback gracefully to direct browser lookup when Edge Function fails
     }
+
+    const mb = await enrichMissingMangaChapters(
+      mangaEntries,
+      chapterSourcesRef.current,
+      chapterRefs,
+      aliases,
+      applyPatch,
+      { forceRefresh: true, maxItems: 65 },
+    );
+    checked += mb.updated;
+
     pushToast(
       checked > 0
-        ? `${checked} referências de capítulos verificadas.`
-        : 'Referências de capítulos atualizadas.',
+        ? `${checked} referências de capítulos atualizadas.`
+        : 'Referências de capítulos verificadas.',
       'success',
     );
   }

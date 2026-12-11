@@ -10,6 +10,7 @@ import {
   publicationLabel,
   resolveCoverUrl,
   resolveCreators,
+  resolveEffectivePublicationStatus,
   resolveMediaTitle,
 } from '@/src/lib/mediaHelpers';
 import {
@@ -124,16 +125,17 @@ export function TrackingHubView({
     let finishedPending = 0;
 
     for (const row of mangaRows) {
+      const effectivePub = resolveEffectivePublicationStatus(row.entry.media, row.source);
       if (row.pendingCount > 0) {
         withPending++;
         totalPendingChapters += row.pendingCount;
       }
       if (row.model.caughtUp) caughtUp++;
-      if (row.entry.media.status === 'HIATUS' || row.entry.status === 'PAUSED') hiatusOrPaused++;
+      if (effectivePub === 'HIATUS' || row.entry.status === 'PAUSED') hiatusOrPaused++;
       if (row.model.staleReference || row.model.total === null || row.model.health === 'inconsistent') {
         staleOrUnconfirmed++;
       }
-      if (row.entry.media.status === 'FINISHED' && row.pendingCount > 0) {
+      if (effectivePub === 'FINISHED' && row.pendingCount > 0) {
         finishedPending++;
       }
     }
@@ -151,6 +153,7 @@ export function TrackingHubView({
 
   const filteredMangaRows = useMemo(() => {
     const out = mangaRows.filter((row) => {
+      const effectivePub = resolveEffectivePublicationStatus(row.entry.media, row.source);
       if (
         !matchesSearch(query, [
           row.title,
@@ -163,12 +166,12 @@ export function TrackingHubView({
       }
       if (filter === 'pending') return row.pendingCount > 0;
       if (filter === 'caught_up') return row.model.caughtUp;
-      if (filter === 'hiatus') return row.entry.media.status === 'HIATUS' || row.entry.status === 'PAUSED';
+      if (filter === 'hiatus') return effectivePub === 'HIATUS' || row.entry.status === 'PAUSED';
       if (filter === 'stale_or_missing') {
         return row.model.staleReference || row.model.total === null || row.model.health === 'inconsistent';
       }
       if (filter === 'finished_pending') {
-        return row.entry.media.status === 'FINISHED' && row.pendingCount > 0;
+        return effectivePub === 'FINISHED' && row.pendingCount > 0;
       }
       return true;
     });
@@ -356,15 +359,18 @@ export function TrackingHubView({
           {filteredMangaRows.map(({ entry, title, creatorsSummary, model, pendingCount, source }) => {
             const id = entry.media.id;
             const isEditing = editingId === id;
+            const effectivePub = resolveEffectivePublicationStatus(entry.media, source);
             const badgeText =
               model.health === 'inconsistent'
                 ? 'Divergência de referência'
                 : pendingCount > 0
                   ? `${formatNum(pendingCount)} cap. pendentes`
-                  : model.caughtUp
-                    ? 'Em dia · aguardando lançamento'
-                    : model.health === 'hiatus'
-                      ? 'Hiato'
+                  : model.health === 'hiatus'
+                    ? model.caughtUp
+                      ? 'Em Hiato · Em dia'
+                      : 'Em Hiato'
+                    : model.caughtUp
+                      ? 'Em dia · aguardando lançamento'
                       : model.note?.includes('abaixo do progresso registrado')
                         ? 'Ref. externa desatualizada'
                         : 'Sem total confirmado';
@@ -394,17 +400,17 @@ export function TrackingHubView({
                               ? 'text-rose-300'
                               : pendingCount > 0
                                 ? 'text-[#eab56b]'
-                                : model.caughtUp
-                                  ? 'text-[#43c9bf]'
-                                  : model.health === 'hiatus'
-                                    ? 'text-slate-300'
+                                : model.health === 'hiatus'
+                                  ? 'text-sky-300'
+                                  : model.caughtUp
+                                    ? 'text-[#43c9bf]'
                                     : 'text-amber-300'
                           }`}
                         >
                           {model.health === 'inconsistent' && <AlertTriangle className="h-3.5 w-3.5" />}
-                          {model.caughtUp && <Check className="h-3.5 w-3.5" />}
-                          {model.health === 'hiatus' && <PauseCircle className="h-3.5 w-3.5" />}
-                          {pendingCount > 0 && <Clock className="h-3.5 w-3.5" />}
+                          {model.caughtUp && model.health !== 'hiatus' && <Check className="h-3.5 w-3.5" />}
+                          {model.health === 'hiatus' && <Clock className="h-3.5 w-3.5" />}
+                          {pendingCount > 0 && <PauseCircle className="h-3.5 w-3.5" />}
                           {badgeText}
                         </span>
                       </div>
@@ -412,10 +418,15 @@ export function TrackingHubView({
                       <p className="truncate text-xs text-[#8d9fb6]">
                         {classifyMangaOrigin(entry.media)} ·{' '}
                         {MANGA_STATUS_LABELS[entry.status || ''] || entry.status} ·{' '}
-                        {publicationLabel(entry.media.status)} · {creatorsSummary}
+                        {publicationLabel(effectivePub)} · {creatorsSummary}
                       </p>
 
-                      <ProgressBar model={model} unit="capítulos lidos" entryStatus={entry.status} />
+                      <ProgressBar
+                        model={model}
+                        unit="capítulos lidos"
+                        entryStatus={entry.status}
+                        publicationStatus={effectivePub}
+                      />
 
                       <p className="tabular-nums text-[11px] text-[#7c8da5]">
                         {source?.checkedAt

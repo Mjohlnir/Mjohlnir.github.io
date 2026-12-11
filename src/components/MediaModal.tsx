@@ -9,8 +9,10 @@ import {
   formatIsoDate,
   MANGA_STATUS_LABELS,
   normalizeCriticalDimensions,
+  publicationLabel,
   resolveCoverUrl,
   resolveCreators,
+  resolveEffectivePublicationStatus,
   resolveMediaTitle,
 } from '@/src/lib/mediaHelpers';
 import { computeAnimeWatchProgress, computeMangaProgress, computeProgress, publishedAnimeCount } from '@/src/lib/progress';
@@ -243,7 +245,12 @@ export function MediaModal({
             </div>
             <div className="min-w-0 space-y-1.5">
               <p className="text-xs font-semibold tracking-wider text-[#eab56b]">
-                {m.format || mediaType} · {statusText || 'Biblioteca'}
+                {m.format || mediaType} · {statusText || 'Biblioteca'} ·{' '}
+                {publicationLabel(
+                  mediaType === 'MANGA'
+                    ? resolveEffectivePublicationStatus(m, chapterSources[String(m.id)])
+                    : m.status,
+                )}
               </p>
               <h2 className="font-display text-xl font-bold text-white sm:text-2xl">{title}</h2>
               {m.title?.romaji && m.title.romaji !== title && (
@@ -274,6 +281,11 @@ export function MediaModal({
             model={progressModel}
             unit={mediaType === 'MANGA' ? 'capítulos lidos' : 'episódios assistidos'}
             entryStatus={entry.status}
+            publicationStatus={
+              mediaType === 'MANGA'
+                ? resolveEffectivePublicationStatus(m, chapterSources[String(m.id)])
+                : m.status
+            }
           />
         </div>
 

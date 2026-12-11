@@ -119,7 +119,11 @@ export function computeMangaProgress(
 
   const read = toFiniteNumber(entry.progress);
   const complete = entry.status === 'COMPLETED';
-  const isPublishedClosed = media.status === 'FINISHED';
+  const effectivePubStatus =
+    media.status === 'FINISHED' || media.status === 'CANCELLED'
+      ? media.status
+      : source?.publication_status || media.status || null;
+  const isPublishedClosed = effectivePubStatus === 'FINISHED';
   const known = candidates.filter((pair): pair is [number, string] => pair[0] !== null);
   const selected = known.find(
     ([count]) => complete || read === null || count >= read,
@@ -143,7 +147,7 @@ export function computeMangaProgress(
     : selected?.[0] ?? null;
 
   const base = computeProgress(entry.progress, effectiveTotal, complete);
-  const staleReference = isStaleChapterReference(source, media.status, nowMs);
+  const staleReference = isStaleChapterReference(source, effectivePubStatus, nowMs);
 
   const pendingOriginal =
     original !== null && read !== null ? Math.max(0, original - read) : null;
@@ -155,7 +159,7 @@ export function computeMangaProgress(
     health = 'completed';
   } else if (closedRef || manualRefBelow || (base.total !== null && read !== null && read > base.total)) {
     health = 'inconsistent';
-  } else if (media.status === 'HIATUS') {
+  } else if (effectivePubStatus === 'HIATUS') {
     health = 'hiatus';
   } else if (base.total === null) {
     health = 'unconfirmed';

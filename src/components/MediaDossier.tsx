@@ -18,6 +18,7 @@ import {
   RELATION_LABELS,
   resolveCoverUrl,
   resolveCreators,
+  resolveEffectivePublicationStatus,
   resolveMediaTitle,
   stripHtml,
 } from '@/src/lib/mediaHelpers';
@@ -234,6 +235,10 @@ export function MediaDossier({
     target.kind === 'anilist' && target.mediaType === 'MANGA'
       ? chapterSources[String(target.entry.media.id)]
       : undefined;
+  const effectivePubStatus =
+    target.kind === 'anilist' && target.mediaType === 'MANGA'
+      ? resolveEffectivePublicationStatus(primaryMedia, chapterRefSource)
+      : primaryMedia?.status ?? null;
 
   const safeBanner = isSafeHttpUrl(primaryMedia?.bannerImage) ? primaryMedia!.bannerImage! : '';
 
@@ -321,7 +326,7 @@ export function MediaDossier({
               <div className="grid grid-cols-2 gap-3 rounded-xl border border-white/[0.07] bg-[#0b1019]/80 p-3.5 text-xs sm:grid-cols-4">
                 <div>
                   <span className="block text-[10px] text-[#7c8da5]">Situação editorial</span>
-                  <strong className="text-white">{publicationLabel(primaryMedia.status)}</strong>
+                  <strong className="text-white">{publicationLabel(effectivePubStatus)}</strong>
                 </div>
                 <div>
                   <span className="block text-[10px] text-[#7c8da5]">Origem / Formato</span>
@@ -401,6 +406,7 @@ export function MediaDossier({
                     )}
                     unit="capítulos lidos"
                     entryStatus={target.entry.status}
+                    publicationStatus={effectivePubStatus}
                   />
                   {chapterRefSource && (
                     <p className="tabular-nums text-[11px] text-[#8d9fb6]">

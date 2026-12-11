@@ -1,14 +1,16 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Columns3, LayoutGrid, List, RefreshCw, Rows3 } from 'lucide-react';
+import { Clock, Columns3, LayoutGrid, List, RefreshCw, Rows3 } from 'lucide-react';
 import { BannerHeader, type BannerOption } from '@/src/components/BannerHeader';
 import { MediaImage } from '@/src/components/MediaImage';
 import { ProgressBar } from '@/src/components/ProgressBar';
 import {
   classifyMangaOrigin,
   MANGA_STATUS_LABELS,
+  PUBLICATION_FILTER_OPTIONS,
   publicationLabel,
   resolveCoverUrl,
   resolveCreators,
+  resolveEffectivePublicationStatus,
   resolveMediaTitle,
 } from '@/src/lib/mediaHelpers';
 import { collator, computeMangaProgress, matchesSearch } from '@/src/lib/progress';
@@ -81,19 +83,28 @@ export function MangaWorkspace({
   const filterOptions = useMemo(() => {
     const sortAlpha = (arr: string[]) =>
       [...new Set(arr.filter(Boolean))].sort((a, b) => collator.compare(a, b));
+    const observedPubs = entries.map((e) =>
+      publicationLabel(resolveEffectivePublicationStatus(e.media, chapterSources[String(e.media.id)])),
+    );
+    const publications = [
+      ...PUBLICATION_FILTER_OPTIONS,
+      ...sortAlpha(observedPubs).filter(
+        (v) => !(PUBLICATION_FILTER_OPTIONS as readonly string[]).includes(v),
+      ),
+    ];
     return {
       statuses: sortAlpha(entries.map((e) => MANGA_STATUS_LABELS[e.status || ''] || e.status || '')),
       genres: sortAlpha(entries.flatMap((e) => e.media.genres || [])),
       formats: sortAlpha(entries.map((e) => e.media.format || 'Não informado')),
       countries: sortAlpha(entries.map((e) => classifyMangaOrigin(e.media))),
-      publications: sortAlpha(entries.map((e) => publicationLabel(e.media.status))),
+      publications,
       tags: sortAlpha(entries.flatMap((e) => (e.media.tags || []).map((t) => t.name))),
       creators: sortAlpha(entries.flatMap((e) => resolveCreators(e.media).names)),
       years: [...new Set(entries.map((e) => String(e.media.startDate?.year || '')).filter(Boolean))].sort(
         (a, b) => b.localeCompare(a),
       ),
     };
-  }, [entries]);
+  }, [entries, chapterSources]);
 
   const filtered = useMemo(() => {
     const out = entries.filter((e) => {
@@ -122,13 +133,14 @@ export function MangaWorkspace({
             ? !(e.score > 0)
             : e.score >= Number(ratingFilter));
 
+      const effectivePub = resolveEffectivePublicationStatus(m, chapterSources[String(m.id)]);
       return (
         matchesSearch(query, haystack) &&
         (!status || statusLabel === status) &&
         (!genre || (m.genres || []).includes(genre)) &&
         (!format || (m.format || 'Não informado') === format) &&
         (!country || classifyMangaOrigin(m) === country) &&
-        (!publication || publicationLabel(m.status) === publication) &&
+        (!publication || publicationLabel(effectivePub) === publication) &&
         (!tag || (m.tags || []).some((t) => t.name === tag)) &&
         (!creator || allCreators.includes(creator)) &&
         (!year || String(m.startDate?.year || '') === year) &&
@@ -168,6 +180,7 @@ export function MangaWorkspace({
     year,
     ratingFilter,
     sort,
+    chapterSources,
   ]);
 
   const bannerOptions: BannerOption[] = useMemo(
@@ -509,6 +522,18 @@ export function MangaWorkspace({
             );
             const primaryScore = e.score > 0 ? e.score.toFixed(1) : '—';
 
+            const effectivePub = resolveEffectivePublicationStatus(m, chapterSources[String(m.id)]);
+            const pubText = publicationLabel(effectivePub);
+            const isHiatus = effectivePub === 'HIATUS';
+            const pubToneClass =
+              isHiatus
+                ? 'text-sky-300'
+                : effectivePub === 'FINISHED'
+                  ? 'text-emerald-300/90'
+                  : effectivePub === 'CANCELLED'
+                    ? 'text-rose-300/90'
+                    : 'text-[#8d9fb6]';
+
             if (layout === 'list') {
               return (
                 <button
@@ -529,11 +554,22 @@ export function MangaWorkspace({
                         ★ {primaryScore} · AniList {m.averageScore ?? '—'}
                       </span>
                     </div>
-                    <p className="truncate text-xs text-[#9eb0c7]">
-                      {creators.summary} · {classifyMangaOrigin(m)} ·{' '}
-                      {m.startDate?.year || 'Ano indisponível'} · {publicationLabel(m.status)}
+                    <p className="flex flex-wrap items-center gap-x-1.5 truncate text-xs text-[#9eb0c7]">
+                      <span>
+                        {creators.summary} · {classifyMangaOrigin(m)} ·{' '}
+                        {m.startDate?.year || 'Ano indisponível'} ·
+                      </span>
+                      <span className={`inline-flex items-center gap-1 font-medium ${pubToneClass}`}>
+                        {isHiatus && <Clock className="h-3 w-3 shrink-0" aria-hidden="true" />}
+                        {pubText}
+                      </span>
                     </p>
-                    <ProgressBar model={model} unit="capítulos lidos" entryStatus={e.status} />
+                    <ProgressBar
+                      model={model}
+                      unit="capítulos lidos"
+                      entryStatus={e.status}
+                      publicationStatus={effectivePub}
+                    />
                   </div>
                 </button>
               );
@@ -560,9 +596,15 @@ export function MangaWorkspace({
                   }`}
                 >
                   <div className="space-y-1">
-                    <p className="text-[11px] font-medium text-[#eab56b]">
-                      {MANGA_STATUS_LABELS[e.status || ''] || e.status}
-                    </p>
+                    <div className="flex items-center justify-between gap-2 text-[11px]">
+                      <span className="truncate font-medium text-[#eab56b]">
+                        {MANGA_STATUS_LABELS[e.status || ''] || e.status}
+                      </span>
+                      <span className={`inline-flex shrink-0 items-center gap-1 font-medium ${pubToneClass}`}>
+                        {isHiatus && <Clock className="h-3 w-3 shrink-0" aria-hidden="true" />}
+                        {pubText}
+                      </span>
+                    </div>
                     <h3
                       className={`line-clamp-2 font-display font-semibold leading-snug text-white ${
                         layout === 'medium' ? 'text-[13px]' : 'text-sm'
@@ -582,6 +624,7 @@ export function MangaWorkspace({
                       model={model}
                       unit="capítulos"
                       entryStatus={e.status}
+                      publicationStatus={effectivePub}
                       compact={layout === 'compact' || layout === 'medium'}
                     />
                     <div className="tabular-nums flex items-center justify-between border-t border-white/[0.06] pt-2 text-xs">

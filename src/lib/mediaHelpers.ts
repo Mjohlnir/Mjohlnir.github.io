@@ -35,12 +35,19 @@ export const ANIME_STATUS_LABELS: Record<string, string> = {
 };
 
 export const PUBLICATION_LABELS: Record<string, string> = {
-  RELEASING: 'Em publicação',
-  FINISHED: 'Finalizado',
+  RELEASING: 'Publicando',
+  FINISHED: 'Completo',
   NOT_YET_RELEASED: 'Não lançado',
-  HIATUS: 'Hiato',
+  HIATUS: 'Em Hiato',
   CANCELLED: 'Cancelado',
 };
+
+export const PUBLICATION_FILTER_OPTIONS = [
+  'Publicando',
+  'Completo',
+  'Em Hiato',
+  'Cancelado',
+] as const;
 
 export const CRITICAL_DIMENSIONS = [
   'Arte',
@@ -196,6 +203,22 @@ export function classifyMangaOrigin(media?: Partial<AniListMedia> | null): strin
 export function publicationLabel(status?: string | null): string {
   if (!status) return 'Não informado';
   return PUBLICATION_LABELS[status] || status;
+}
+
+export function resolveEffectivePublicationStatus(
+  media?: Partial<AniListMedia> | null,
+  source?: { publication_status?: string | null } | null,
+): string | null {
+  const aniStatus = media?.status ?? null;
+  const extStatus = source?.publication_status ?? null;
+  if (!aniStatus) return extStatus;
+  if (aniStatus === 'FINISHED' || aniStatus === 'CANCELLED') {
+    return aniStatus;
+  }
+  if (aniStatus === 'RELEASING' && extStatus) {
+    return extStatus;
+  }
+  return extStatus || aniStatus;
 }
 
 export function fuzzyToDate(d?: FuzzyDate | null): Date | null {
