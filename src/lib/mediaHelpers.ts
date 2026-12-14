@@ -137,6 +137,28 @@ export function resolveMediaTitle(
   return media.title?.romaji || media.title?.native || 'Sem título';
 }
 
+export function translateStaffRole(role?: string | null): string {
+  const raw = String(role || '').trim();
+  if (!raw) return '';
+  if (/^story\s*&\s*art$/i.test(raw)) return 'História e Arte';
+  if (/^original\s*story$/i.test(raw)) return 'História original';
+  if (/^original\s*creator$/i.test(raw)) return 'Criador original';
+  if (/^story$/i.test(raw)) return 'História';
+  if (/^art$/i.test(raw)) return 'Arte';
+  if (/^illustrator$/i.test(raw)) return 'Ilustração';
+  if (/^author$/i.test(raw)) return 'Autor';
+  if (/^writer$/i.test(raw)) return 'Roteiro';
+  if (/^assistant$/i.test(raw)) return 'Assistente';
+  if (/^editing$/i.test(raw)) return 'Edição';
+  if (/^director$/i.test(raw)) return 'Direção';
+  return raw
+    .replace(/^Story Assistance/i, 'Assistência de história')
+    .replace(/^Translator/i, 'Tradutor')
+    .replace(/^Lettering/i, 'Letrista')
+    .replace(/^Editing/i, 'Edição')
+    .replace(/^Assistant/i, 'Assistente');
+}
+
 export function resolveCreators(media?: Partial<AniListMedia> | null): {
   summary: string;
   names: string[];
@@ -155,40 +177,84 @@ export function resolveCreators(media?: Partial<AniListMedia> | null): {
     return { summary: 'Autoria não informada no AniList', names: [], hasStaff: false };
   }
 
-  const prioritized = edges.filter((e) =>
-    /story|art|original|creator|author|writer|illustrator|director/i.test(e.role || ''),
+  const allNames = [...new Set(edges.map((e) => e.node?.name?.full?.trim() || '').filter(Boolean))];
+  const isAssist = (role: string) => /assist/i.test(role);
+
+  const storyAndArtEdges = edges.filter(
+    (e) => /story\s*&\s*art/i.test(e.role || '') && !isAssist(e.role || ''),
   );
-  const chosen = prioritized.length ? prioritized : edges;
+  const directStoryEdges = edges.filter(
+    (e) =>
+      /\b(story|author|writer)\b/i.test(e.role || '') &&
+      !/original/i.test(e.role || '') &&
+      !isAssist(e.role || ''),
+  );
+  const originalStoryEdges = edges.filter(
+    (e) => /original\s*(story|creator|work)/i.test(e.role || '') && !isAssist(e.role || ''),
+  );
+  const storyEdges = directStoryEdges.length ? directStoryEdges : originalStoryEdges;
+  const artEdges = edges.filter(
+    (e) => /\b(art|illustrator)\b/i.test(e.role || '') && !isAssist(e.role || ''),
+  );
+  const directorEdges = edges.filter(
+    (e) => /\bdirector\b/i.test(e.role || '') && !isAssist(e.role || ''),
+  );
 
-  const seen = new Set<string>();
-  const names: string[] = [];
   const parts: string[] = [];
-
-  for (const edge of chosen) {
-    const full = edge.node?.name?.full?.trim();
-    if (!full) continue;
-    if (!seen.has(full)) {
-      seen.add(full);
-      names.push(full);
+  const usedNames = new Set<string>();
+  const addPart = (name: string | null | undefined, label?: string) => {
+    const clean = name?.trim();
+    if (!clean) return;
+    const text = label ? `${clean} (${label})` : clean;
+    if (!parts.includes(text)) {
+      parts.push(text);
     }
-    if (parts.length < 2) {
-      const role = edge.role?.trim();
-      if (role && /story\s*&\s*art/i.test(role)) {
-        parts.push(full);
-      } else if (role && /story|original|author|writer/i.test(role)) {
-        parts.push(`${full} (História)`);
-      } else if (role && /art|illustrator/i.test(role)) {
-        parts.push(`${full} (Arte)`);
-      } else {
-        parts.push(full);
-      }
+    usedNames.add(clean);
+  };
+
+  for (const edge of storyAndArtEdges.slice(0, 2)) {
+    addPart(edge.node?.name?.full, 'História e Arte');
+  }
+
+  if (storyEdges.length && artEdges.length) {
+    const primaryStory = storyEdges[0];
+    const primaryArt =
+      artEdges.find((a) => a.node?.name?.full?.trim() !== primaryStory.node?.name?.full?.trim()) ||
+      artEdges[0];
+    if (
+      primaryStory.node?.name?.full?.trim() &&
+      primaryStory.node.name.full.trim() === primaryArt.node?.name?.full?.trim()
+    ) {
+      addPart(primaryStory.node.name.full, 'História e Arte');
+    } else {
+      addPart(primaryStory.node?.name?.full, 'História');
+      addPart(primaryArt.node?.name?.full, 'Arte');
+    }
+  } else if (storyEdges.length) {
+    for (const edge of storyEdges.slice(0, 2)) {
+      addPart(edge.node?.name?.full, 'História');
+    }
+  } else if (artEdges.length) {
+    for (const edge of artEdges.slice(0, 2)) {
+      addPart(edge.node?.name?.full, 'Arte');
+    }
+  } else if (directorEdges.length) {
+    for (const edge of directorEdges.slice(0, 2)) {
+      addPart(edge.node?.name?.full, 'Direção');
     }
   }
 
-  const allNames = [...new Set(edges.map((e) => e.node?.name?.full?.trim() || '').filter(Boolean))];
+  if (!parts.length) {
+    for (const edge of edges.slice(0, 2)) {
+      const full = edge.node?.name?.full?.trim();
+      const role = translateStaffRole(edge.role);
+      addPart(full, role || undefined);
+    }
+  }
+
   return {
-    summary: [...new Set(parts)].join(' · ') || 'Autoria não informada no AniList',
-    names: allNames.length ? allNames : names,
+    summary: parts.join(' · ') || 'Autoria não informada no AniList',
+    names: allNames,
     hasStaff: allNames.length > 0,
   };
 }

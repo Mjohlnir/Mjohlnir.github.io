@@ -33,6 +33,7 @@ const backup = loadTsModule('src/lib/backup.ts');
 const cloud = loadTsModule('src/lib/cloud.ts');
 const chapterLookup = loadTsModule('src/lib/chapterLookup.ts');
 const jellyfin = loadTsModule('src/lib/jellyfin.ts');
+const anilist = loadTsModule('src/lib/anilist.ts');
 
 test('mangá em andamento: separa em dia de concluído e calcula pendências originais e traduzidas', () => {
   const freshDate = new Date().toISOString();
@@ -907,11 +908,11 @@ test('buildAtlasWrapped isola ano somente de animes (2017) e reconcilia progress
   assert.equal(reportAll.topMangas[1]?.chaptersRead, 260);
   assert.equal(reportAll.topAuthors[0]?.name, 'SIU');
 
-  // Renderização SSR do WrappedView para 2017 sem rótulos quebrados (sem 58e, sem 0%, sem 0 caps no mês)
+  // Renderização SSR do WrappedView separado em Mangás vs Animes sem rótulos quebrados
   const React = require('react');
   const ReactDOMServer = require('react-dom/server');
   const { WrappedView } = loadTsModule('src/components/WrappedView.tsx');
-  const html2017 = ReactDOMServer.renderToStaticMarkup(
+  const htmlAnime2017 = ReactDOMServer.renderToStaticMarkup(
     React.createElement(WrappedView, {
       username: 'Mjohlnir',
       activities: [],
@@ -929,12 +930,38 @@ test('buildAtlasWrapped isola ano somente de animes (2017) e reconcilia progress
       onOpenAnimeSeries: () => {},
     }),
   );
-  assert.match(html2017, /Mês mais ativo:/);
-  assert.match(html2017, /Anime mais assistido no mês/);
-  assert.match(html2017, /Nenhuma leitura de mangá registrada neste período/);
-  assert.match(html2017, /Gerar card visual \(PNG\)/);
-  assert.doesNotMatch(html2017, />2e</);
-  assert.doesNotMatch(html2017, /\(0%\)/);
+  assert.match(htmlAnime2017, /Mangás/);
+  assert.match(htmlAnime2017, /Animes/);
+  assert.match(htmlAnime2017, /Mês mais ativo:/);
+  assert.match(htmlAnime2017, /Anime mais assistido no mês/);
+  assert.match(htmlAnime2017, /Fontes de reprodução/);
+  assert.match(htmlAnime2017, /Crunchyroll/);
+  assert.match(htmlAnime2017, /Gerar card visual \(PNG\)/);
+  assert.doesNotMatch(htmlAnime2017, />2e</);
+  assert.doesNotMatch(htmlAnime2017, /\(0%\)/);
+
+  const htmlManga = ReactDOMServer.renderToStaticMarkup(
+    React.createElement(WrappedView, {
+      username: 'Mjohlnir',
+      activities,
+      activityLoading: false,
+      activityError: '',
+      mangaEntries,
+      animeEntries,
+      watchEvents,
+      mangaRatings: {},
+      animeRatings: {},
+      aliases: {},
+      initialScope: 'manga',
+      onRefreshActivity: () => {},
+      onOpenManga: () => {},
+      onOpenAnimeAniList: () => {},
+      onOpenAnimeSeries: () => {},
+    }),
+  );
+  assert.match(htmlManga, /Capítulos lidos/);
+  assert.match(htmlManga, /Origens predominantes/);
+  assert.match(htmlManga, /Autores favoritos/);
 });
 
 test('integração Jellyfin: mapeia itens da API, interpreta CSV do Jelly.sh e preserva provider', () => {
@@ -1028,5 +1055,173 @@ test('index.html CSP permite requisições HTTPS externas para MangaBaka, Kitsu,
         directive.includes('kitsu.io') &&
         directive.includes('shikimori.one')),
     `connect-src não pode bloquear fontes de capítulos: ${directive}`,
+  );
+});
+
+test('resolveCreators combina Autor e Artista no resumo e ignora assistentes', () => {
+  const res = mediaHelpers.resolveCreators({
+    staff: {
+      edges: [
+        { role: 'Assistant', node: { id: 1, name: { full: 'Yuuki Akou' } } },
+        { role: 'Story', node: { id: 2, name: { full: 'Osamu Nishi' } } },
+        { role: 'Art', node: { id: 3, name: { full: 'Shiro Usazaki' } } },
+        { role: 'Assistant', node: { id: 4, name: { full: 'Arata' } } },
+      ],
+    },
+  });
+  assert.equal(res.hasStaff, true);
+  assert.equal(res.summary, 'Osamu Nishi (História) · Shiro Usazaki (Arte)');
+  assert.equal(res.names.length, 4);
+  assert.equal(mediaHelpers.translateStaffRole('Story & Art'), 'História e Arte');
+  assert.equal(mediaHelpers.translateStaffRole('Assistant'), 'Assistente');
+});
+
+test('buildAtlasWrapped isola sessões Mangás e Animes incluindo episódios de anime do AniList', () => {
+  const mangaEntries = [
+    {
+      media_type: 'MANGA',
+      anilist_id: 1,
+      status: 'COMPLETED',
+      progress: 110,
+      score: 9,
+      media: {
+        id: 1,
+        type: 'MANGA',
+        countryOfOrigin: 'JP',
+        title: { english: 'Ichi the Witch' },
+        genres: ['Fantasy'],
+        staff: {
+          edges: [
+            { role: 'Story', node: { name: { full: 'Osamu Nishi' } } },
+            { role: 'Art', node: { name: { full: 'Shiro Usazaki' } } },
+          ],
+        },
+      },
+    },
+  ];
+  const animeEntries = [
+    {
+      media_type: 'ANIME',
+      anilist_id: 500,
+      status: 'COMPLETED',
+      progress: 24,
+      score: 9,
+      media: {
+        id: 500,
+        type: 'ANIME',
+        duration: 24,
+        title: { english: 'Frieren' },
+        genres: ['Adventure', 'Drama'],
+      },
+    },
+  ];
+  const activities = [
+    {
+      id: 10,
+      status: 'read chapter',
+      progress: '1 - 10',
+      createdAt: Math.floor(new Date('2026-03-02T21:00:00').getTime() / 1000),
+      media: mangaEntries[0].media,
+    },
+    {
+      id: 11,
+      status: 'watched episode',
+      progress: '1 - 6',
+      createdAt: Math.floor(new Date('2026-03-04T21:00:00').getTime() / 1000),
+      media: animeEntries[0].media,
+    },
+  ];
+
+  const mangaScoped = analytics.buildAtlasWrapped({
+    activities,
+    mangaEntries,
+    animeEntries,
+    watchEvents: [],
+    mangaRatings: {},
+    animeRatings: {},
+    aliases: {},
+    year: 2026,
+    pace: 'standard',
+    mediaScope: 'manga',
+    now: new Date('2026-12-01T12:00:00'),
+  });
+  assert.equal(mangaScoped.mediaScope, 'manga');
+  assert.equal(mangaScoped.totalChaptersRead, 10);
+  assert.equal(mangaScoped.totalAnimeEpisodesWatched, 0);
+  assert.equal(mangaScoped.topAuthors[0]?.name, 'Osamu Nishi');
+
+  const animeScoped = analytics.buildAtlasWrapped({
+    activities,
+    mangaEntries,
+    animeEntries,
+    watchEvents: [],
+    mangaRatings: {},
+    animeRatings: {},
+    aliases: {},
+    year: 2026,
+    pace: 'standard',
+    mediaScope: 'anime',
+    now: new Date('2026-12-01T12:00:00'),
+  });
+  assert.equal(animeScoped.mediaScope, 'anime');
+  assert.equal(animeScoped.totalChaptersRead, 0);
+  assert.equal(animeScoped.totalAnimeEpisodesWatched, 6);
+  assert.equal(animeScoped.totalAnimeWatchMinutes, 144);
+  assert.equal(animeScoped.animeSources[0]?.label, 'AniList');
+  assert.equal(animeScoped.topAnimes[0]?.title, 'Frieren');
+
+  const animeAll = analytics.buildAtlasWrapped({
+    activities,
+    mangaEntries,
+    animeEntries,
+    watchEvents: [],
+    mangaRatings: {},
+    animeRatings: {},
+    aliases: {},
+    year: 'all',
+    pace: 'standard',
+    mediaScope: 'anime',
+    now: new Date('2026-12-01T12:00:00'),
+  });
+  assert.equal(animeAll.totalAnimeEpisodesWatched, 24);
+  assert.equal(animeAll.topAnimes[0]?.episodesWatched, 24);
+});
+
+test('mergeAniListActivities e shouldAutoFetchAniListActivities garantem consulta automática no máximo 1x ao dia', () => {
+  const merged = anilist.mergeAniListActivities(
+    [{ id: 2, createdAt: 200, status: 'read chapter', progress: '2', media: { id: 1, type: 'MANGA' } }],
+    [
+      { id: 2, createdAt: 200, status: 'read chapter', progress: '2', media: { id: 1, type: 'MANGA' } },
+      { id: 3, createdAt: 300, status: 'read chapter', progress: '3', media: { id: 1, type: 'MANGA' } },
+    ],
+  );
+  assert.deepEqual(
+    merged.map((x) => x.id),
+    [3, 2],
+  );
+
+  const now = Date.UTC(2026, 11, 14, 12, 0, 0);
+  // Tentativa recente (< 24h) bloqueia nova busca automática mesmo sem cache completo
+  assert.equal(
+    anilist.shouldAutoFetchAniListActivities(null, now - 2 * 60 * 60 * 1000, now),
+    false,
+  );
+  // Cache completo recente (< 24h) bloqueia nova busca automática
+  assert.equal(
+    anilist.shouldAutoFetchAniListActivities(
+      { activities: merged, fetchedAt: now - 3 * 60 * 60 * 1000, partial: false },
+      0,
+      now,
+    ),
+    false,
+  );
+  // Após 24h, busca incremental automática é permitida
+  assert.equal(
+    anilist.shouldAutoFetchAniListActivities(
+      { activities: merged, fetchedAt: now - 25 * 60 * 60 * 1000, partial: false },
+      now - 25 * 60 * 60 * 1000,
+      now,
+    ),
+    true,
   );
 });

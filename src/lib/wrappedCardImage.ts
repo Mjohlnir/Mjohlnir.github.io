@@ -244,7 +244,17 @@ export async function renderWrappedCardImage(
   const ctx = canvas.getContext('2d');
   if (!ctx) throw new Error('Contexto gráfico indisponível.');
 
-  const animeOnly = report.totalChaptersRead === 0 && report.totalAnimeEpisodesWatched > 0;
+  const animeOnly =
+    report.mediaScope === 'anime' ||
+    (report.mediaScope === 'all' &&
+      report.totalChaptersRead === 0 &&
+      report.totalAnimeEpisodesWatched > 0);
+  const scopeTitle =
+    report.mediaScope === 'anime'
+      ? 'ANIMES · '
+      : report.mediaScope === 'manga'
+        ? 'MANGÁS · '
+        : '';
   const periodLabel = report.year === 'all' ? 'TODO O PERÍODO' : String(report.year);
 
   // 1. Vibrant midnight + Spotify-Wrapped-inspired luminous backdrop
@@ -302,9 +312,9 @@ export async function renderWrappedCardImage(
 
   // Top Header Strip
   let y = 66;
-  ctx.fillStyle = '#eab56b';
+  ctx.fillStyle = animeOnly ? '#43c9bf' : '#eab56b';
   ctx.font = '800 20px "Plus Jakarta Sans", system-ui, sans-serif';
-  ctx.fillText(`RETROSPECTIVA ATLAS · ${periodLabel}`, PAD, y);
+  ctx.fillText(`RETROSPECTIVA ATLAS · ${scopeTitle}${periodLabel}`, PAD, y);
 
   if (username) {
     ctx.textAlign = 'right';
@@ -523,12 +533,15 @@ export async function renderWrappedCardImage(
       y + 74,
     );
 
-    const extraLine =
-      !animeOnly && report.totalAnimeEpisodesWatched > 0
-        ? `+ ${report.totalAnimeEpisodesWatched.toLocaleString('pt-BR')} episódios de anime`
+    const extraLine = animeOnly
+      ? report.animeSources[0]
+        ? `Fonte principal: ${report.animeSources[0].label} (${report.animeSources[0].episodes} eps.)`
         : report.peakHour
           ? `Pico às ${String(report.peakHour.hour).padStart(2, '0')}h (${report.peakHour.periodLabel})`
-          : 'Histórico sincronizado no Atlas';
+          : 'Histórico de animes sincronizado no Atlas'
+      : report.peakHour
+        ? `Pico às ${String(report.peakHour.hour).padStart(2, '0')}h (${report.peakHour.periodLabel})`
+        : 'Histórico de leitura sincronizado no Atlas';
     ctx.fillStyle = '#cbd5e1';
     ctx.font = '500 17px "Plus Jakarta Sans", system-ui, sans-serif';
     ctx.fillText(wrapTextLines(ctx, extraLine, colW, 1)[0], rx, y + 104);
@@ -537,7 +550,15 @@ export async function renderWrappedCardImage(
   // Footer
   ctx.fillStyle = '#64748b';
   ctx.font = '600 17px "Plus Jakarta Sans", system-ui, sans-serif';
-  ctx.fillText('ATLAS · RETROSPECTIVA DE MANGÁS & ANIMES', PAD, H - 44);
+  ctx.fillText(
+    report.mediaScope === 'anime'
+      ? 'ATLAS · RETROSPECTIVA DE ANIMES'
+      : report.mediaScope === 'manga'
+        ? 'ATLAS · RETROSPECTIVA DE MANGÁS'
+        : 'ATLAS · RETROSPECTIVA DE MANGÁS & ANIMES',
+    PAD,
+    H - 44,
+  );
 
   ctx.textAlign = 'right';
   ctx.fillStyle = '#94a3b8';
@@ -558,10 +579,12 @@ export async function renderWrappedCardImage(
   });
   const dataUrl = canvas.toDataURL('image/png');
   const slugYear = report.year === 'all' ? 'historico-completo' : String(report.year);
+  const slugScope =
+    report.mediaScope === 'anime' ? 'animes-' : report.mediaScope === 'manga' ? 'mangas-' : '';
 
   return {
     dataUrl,
     blob,
-    filename: `retrospectiva-atlas-${slugYear}.png`,
+    filename: `retrospectiva-atlas-${slugScope}${slugYear}.png`,
   };
 }

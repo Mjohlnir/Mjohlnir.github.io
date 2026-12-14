@@ -3,7 +3,11 @@ import { ArrowLeft, ExternalLink, Search } from 'lucide-react';
 import { MediaImage } from '@/src/components/MediaImage';
 import type { ModalTarget } from '@/src/components/MediaModal';
 import { ProgressBar } from '@/src/components/ProgressBar';
-import { fetchMediaDossierDetails, searchAnimeOnAniList } from '@/src/lib/anilist';
+import {
+  fetchMediaDossierDetails,
+  fetchRemainingStaffEdges,
+  searchAnimeOnAniList,
+} from '@/src/lib/anilist';
 import {
   ANIME_STATUS_LABELS,
   classifyMangaOrigin,
@@ -22,6 +26,7 @@ import {
   resolveMediaTitle,
   stripHtml,
   translateGenre,
+  translateStaffRole,
 } from '@/src/lib/mediaHelpers';
 import {
   computeAnimeWatchProgress,
@@ -53,6 +58,11 @@ interface MediaDossierProps {
   onRemoveFromLibrary?: (mediaType: 'MANGA' | 'ANIME', anilistId: number) => Promise<void>;
   onOpenManga: (id: number) => void;
   onOpenAnimeAniList: (id: number) => void;
+  onHydrateStaff?: (
+    mediaType: 'MANGA' | 'ANIME',
+    anilistId: number,
+    staff: NonNullable<AniListMedia['staff']>,
+  ) => void;
 }
 
 export function MediaDossier({
@@ -72,9 +82,11 @@ export function MediaDossier({
   onRemoveFromLibrary,
   onOpenManga,
   onOpenAnimeAniList,
+  onHydrateStaff,
 }: MediaDossierProps) {
   const [details, setDetails] = useState<AniListMedia | null>(null);
   const [loading, setLoading] = useState(false);
+  const [loadingMoreStaff, setLoadingMoreStaff] = useState(false);
   const [error, setError] = useState('');
 
   // Crunchyroll AniList matching
@@ -93,13 +105,40 @@ export function MediaDossier({
     setError('');
     setCandidates([]);
     setStatusMsg('');
+    setLoadingMoreStaff(false);
+
+    const loadFullStaff = async (res: AniListMedia, mediaType: 'MANGA' | 'ANIME', isCancelled: () => boolean) => {
+      if (res.staff?.edges?.length) {
+        onHydrateStaff?.(mediaType, res.id, res.staff);
+      }
+      if (res.staff?.pageInfo?.hasNextPage) {
+        setLoadingMoreStaff(true);
+        try {
+          const extra = await fetchRemainingStaffEdges(res.id, mediaType, 2);
+          if (isCancelled() || !extra.length) return;
+          const mergedEdges = [...(res.staff?.edges || []), ...extra];
+          const mergedStaff = {
+            pageInfo: { ...res.staff?.pageInfo, hasNextPage: false },
+            edges: mergedEdges,
+          };
+          setDetails((prev) => (prev && prev.id === res.id ? { ...prev, staff: mergedStaff } : prev));
+          onHydrateStaff?.(mediaType, res.id, mergedStaff);
+        } catch {
+          // keep initial page of staff if extra pages hit rate limit
+        } finally {
+          if (!isCancelled()) setLoadingMoreStaff(false);
+        }
+      }
+    };
 
     if (target.kind === 'anilist') {
       let cancelled = false;
       setLoading(true);
       fetchMediaDossierDetails(target.entry.media.id, target.mediaType)
         .then((res) => {
-          if (!cancelled) setDetails(res);
+          if (cancelled) return;
+          setDetails(res);
+          if (res) void loadFullStaff(res, target.mediaType, () => cancelled);
         })
         .catch((err) => {
           if (!cancelled) setError(err instanceof Error ? err.message : 'Falha ao consultar AniList.');
@@ -118,7 +157,9 @@ export function MediaDossier({
       setLoading(true);
       fetchMediaDossierDetails(linkedId, 'ANIME')
         .then((res) => {
-          if (!cancelled) setDetails(res);
+          if (cancelled) return;
+          setDetails(res);
+          if (res) void loadFullStaff(res, 'ANIME', () => cancelled);
         })
         .catch(() => {})
         .finally(() => {
@@ -128,7 +169,7 @@ export function MediaDossier({
         cancelled = true;
       };
     }
-  }, [target, animeMetadata]);
+  }, [target, animeMetadata, onHydrateStaff]);
 
   const similarLocal = useMemo(() => {
     if (target.kind !== 'anilist') return [];
@@ -305,11 +346,16 @@ export function MediaDossier({
                   Títulos alternativos: {altTitles.join(' · ')}
                 </p>
               )}
-              {primaryMedia && (
-                <p className="mt-1 text-xs font-medium text-[#cbd5e1]">
-                  {resolveCreators(primaryMedia).summary}
-                </p>
-              )}
+              {primaryMedia && (() => {
+                const creators = resolveCreators(primaryMedia);
+                return (
+                  <p className="mt-1 text-xs font-medium text-[#cbd5e1]">
+                    {!creators.hasStaff && loading
+                      ? 'Consultando autor e artista no AniList…'
+                      : creators.summary}
+                  </p>
+                );
+              })()}
             </div>
 
             {primaryMedia?.genres?.length ? (
@@ -831,11 +877,18 @@ export function MediaDossier({
             </section>
 
             <section className="rounded-2xl border border-white/[0.07] bg-[#111824] p-6">
-              <h2 className="font-display text-lg font-semibold text-white">Equipe criativa</h2>
+              <div className="flex flex-wrap items-baseline justify-between gap-2">
+                <h2 className="font-display text-lg font-semibold text-white">
+                  Staff completo ({(details.staff?.edges || primaryMedia?.staff?.edges || []).length})
+                </h2>
+                {loadingMoreStaff && (
+                  <span className="text-[11px] text-[#8d9fb6]">Carregando restante do staff…</span>
+                )}
+              </div>
               <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
-                {(details.staff?.edges || []).slice(0, 12).map((s, idx) => (
+                {(details.staff?.edges || primaryMedia?.staff?.edges || []).map((s, idx) => (
                   <div
-                    key={idx}
+                    key={`${s.node?.id ?? idx}-${s.role ?? ''}-${idx}`}
                     className="flex items-center gap-3 rounded-xl border border-white/[0.06] bg-[#0b1019] p-2.5"
                   >
                     <div className="h-12 w-10 shrink-0 overflow-hidden rounded-md">
@@ -845,10 +898,17 @@ export function MediaDossier({
                       <p className="truncate text-xs font-semibold text-white">
                         {s.node?.name?.full || '—'}
                       </p>
-                      <p className="truncate text-[11px] text-[#8d9fb6]">{s.role || ''}</p>
+                      <p className="truncate text-[11px] text-[#8d9fb6]">
+                        {translateStaffRole(s.role)}
+                      </p>
                     </div>
                   </div>
                 ))}
+                {!(details.staff?.edges || primaryMedia?.staff?.edges || []).length && (
+                  <p className="col-span-full text-xs text-[#7c8da5]">
+                    Nenhum membro de staff informado pelo AniList.
+                  </p>
+                )}
               </div>
             </section>
           </div>

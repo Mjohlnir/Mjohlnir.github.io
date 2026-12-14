@@ -16,7 +16,17 @@ import { StatsActivityView } from '@/src/components/StatsActivityView';
 import { TrackingHubView } from '@/src/components/TrackingHubView';
 import { WrappedView } from '@/src/components/WrappedView';
 import { runAccountDataAudit } from '@/src/lib/analytics';
-import { batchRefreshAnimeAirings, fetchAniListActivity } from '@/src/lib/anilist';
+import {
+  batchRefreshAnimeAirings,
+  compactActivityItem,
+  fetchAniListActivity,
+  markAniListActivityAttempt,
+  mergeAniListActivities,
+  readCachedAniListActivities,
+  readLastAniListActivityAttempt,
+  shouldAutoFetchAniListActivities,
+  writeCachedAniListActivities,
+} from '@/src/lib/anilist';
 import {
   exportFullAccountBackup,
   fetchChapterReferencesFromEdge,
@@ -64,6 +74,13 @@ import type {
 
 const CHAPTER_CACHE_KEY = 'atlas-chapter-lookup-v1';
 const SIDEBAR_COLLAPSED_KEY = 'atlas-sidebar-collapsed-v1';
+
+interface CloudActivitiesCache {
+  username: string;
+  fetchedAt: number;
+  partial: boolean;
+  activities: ActivityItem[];
+}
 
 const SECTION_META: Record<MainSection, { title: string; subtitle: string }> = {
   perfil: {
@@ -171,13 +188,21 @@ export default function App() {
 
   // Feed & Active views
   const [activities, setActivities] = useState<ActivityItem[]>([]);
+  const [activityLastSyncedAt, setActivityLastSyncedAt] = useState<number | null>(null);
+  const [activityPartial, setActivityPartial] = useState(false);
   const [activityError, setActivityError] = useState('');
   const [activityLoading, setActivityLoading] = useState(false);
+  const [accountHydratedForUid, setAccountHydratedForUid] = useState('');
   const [modalTarget, setModalTarget] = useState<ModalTarget | null>(null);
   const [dossierTarget, setDossierTarget] = useState<ModalTarget | null>(null);
 
   const toastCounter = useRef(0);
   const loadedUserId = useRef('');
+  const autoActivityAttemptedKey = useRef('');
+  const activitiesRef = useRef<ActivityItem[]>([]);
+  activitiesRef.current = activities;
+  const activityPartialRef = useRef(false);
+  activityPartialRef.current = activityPartial;
   const chapterLookupAbort = useRef<AbortController | null>(null);
   const chapterSourcesRef = useRef(chapterSources);
   chapterSourcesRef.current = chapterSources;
@@ -247,6 +272,7 @@ export default function App() {
           savedAliases,
           savedChapterRefs,
           savedChapterSources,
+          savedActivitiesCache,
           ratings,
           animeMeta,
           profileBanner,
@@ -259,6 +285,7 @@ export default function App() {
           getPreference<Record<string, string>>(uid, 'aliases', {}),
           getPreference<Record<string, number>>(uid, 'chapter_refs', {}),
           getPreference<Record<string, ChapterReference>>(uid, 'chapter_sources_cache', {}),
+          getPreference<CloudActivitiesCache | null>(uid, 'anilist_activities_cache', null),
           loadCriticalRatings(uid),
           loadAllAnimeSeriesMetadata(uid),
           readBanner(uid, 'profile'),
@@ -281,6 +308,52 @@ export default function App() {
           mangas: mangasBanner,
           animes: animesBanner,
         });
+
+        if (savedName) {
+          const localActCache = readCachedAniListActivities(savedName);
+          const cloudMatchesUser = Boolean(
+            savedActivitiesCache &&
+              Array.isArray(savedActivitiesCache.activities) &&
+              savedActivitiesCache.username?.trim().toLowerCase() === savedName.trim().toLowerCase(),
+          );
+          const mergedActivities = mergeAniListActivities(
+            localActCache?.activities || [],
+            cloudMatchesUser ? savedActivitiesCache!.activities : [],
+          );
+          const cachedFetchedAt = Math.max(
+            localActCache?.fetchedAt || 0,
+            cloudMatchesUser ? Number(savedActivitiesCache?.fetchedAt || 0) : 0,
+          );
+          const localComplete = Boolean(
+            localActCache && !localActCache.partial && localActCache.activities.length > 0,
+          );
+          const cloudComplete = Boolean(
+            cloudMatchesUser &&
+              !savedActivitiesCache?.partial &&
+              (savedActivitiesCache?.activities?.length || 0) > 0,
+          );
+          const isPartial = mergedActivities.length > 0 && !localComplete && !cloudComplete;
+          setActivities(mergedActivities);
+          setActivityLastSyncedAt(cachedFetchedAt || null);
+          setActivityPartial(isPartial);
+          if (
+            mergedActivities.length > 0 &&
+            (!localActCache ||
+              mergedActivities.length > localActCache.activities.length ||
+              (cloudMatchesUser &&
+                Number(savedActivitiesCache?.fetchedAt || 0) > (localActCache.fetchedAt || 0)))
+          ) {
+            writeCachedAniListActivities(savedName, {
+              activities: mergedActivities,
+              fetchedAt: cachedFetchedAt || Date.now(),
+              partial: isPartial,
+            });
+          }
+        } else {
+          setActivities([]);
+          setActivityLastSyncedAt(null);
+          setActivityPartial(false);
+        }
 
         if (!lib.mangas.length && !lib.animes.length && !watch.length) {
           setSection('importar');
@@ -377,6 +450,7 @@ export default function App() {
           'error',
         );
       } finally {
+        setAccountHydratedForUid(uid);
         setLoadingAccount(false);
       }
     },
@@ -413,9 +487,15 @@ export default function App() {
       setUser(nextUser);
       if (event === 'SIGNED_OUT' || !nextUser) {
         loadedUserId.current = '';
+        autoActivityAttemptedKey.current = '';
+        setAccountHydratedForUid('');
         setMangaEntries([]);
         setAnimeEntries([]);
         setWatchEvents([]);
+        setActivities([]);
+        setActivityLastSyncedAt(null);
+        setActivityPartial(false);
+        setActivityError('');
         return;
       }
       if (loadedUserId.current !== nextUser.id) {
@@ -429,29 +509,112 @@ export default function App() {
     };
   }, [loadAccountData]);
 
-  // Load AniList reading & anime activity feed when username is present
-  const refreshActivity = useCallback(async (force = false) => {
-    if (!username) {
-      setActivityError('Configure seu usuário AniList em Importar ou Editar perfil para visualizar o feed.');
-      return;
-    }
-    setActivityLoading(true);
-    setActivityError('');
-    try {
-      const res = await fetchAniListActivity(username, undefined, { skipCache: force });
-      setActivities(res.activities);
-    } catch (err) {
-      setActivityError(err instanceof Error ? err.message : 'Feed indisponível.');
-    } finally {
-      setActivityLoading(false);
-    }
-  }, [username]);
+  // Load AniList reading & anime activity feed when username is present (cached, max 1x/day auto)
+  const refreshActivity = useCallback(
+    async (force = false, explicitUsername?: string) => {
+      const activeName = (explicitUsername ?? username).trim();
+      if (!activeName) {
+        setActivityError(
+          'Configure seu usuário AniList em Importar ou Editar perfil para visualizar o feed.',
+        );
+        return;
+      }
+
+      const localCache = readCachedAniListActivities(activeName);
+      const switchingUsername =
+        Boolean(explicitUsername) &&
+        explicitUsername!.trim().toLowerCase() !== username.trim().toLowerCase();
+      const existingList = switchingUsername
+        ? localCache?.activities || []
+        : mergeAniListActivities(activitiesRef.current, localCache?.activities || []);
+
+      if (!force) {
+        const cacheForCheck =
+          localCache ??
+          (existingList.length > 0
+            ? {
+                activities: existingList,
+                fetchedAt: activityLastSyncedAt || 0,
+                partial: activityPartialRef.current,
+              }
+            : null);
+        if (
+          !shouldAutoFetchAniListActivities(
+            cacheForCheck,
+            readLastAniListActivityAttempt(activeName),
+          )
+        ) {
+          if (existingList.length > 0 && activitiesRef.current.length === 0) {
+            setActivities(existingList);
+          }
+          return;
+        }
+      }
+
+      markAniListActivityAttempt(activeName);
+      setActivityLoading(true);
+      setActivityError('');
+      try {
+        const shouldIncremental =
+          existingList.length > 0 && (!force || !activityPartialRef.current);
+        const res = await fetchAniListActivity(activeName, undefined, {
+          skipCache: force,
+          existingActivities: existingList,
+          incremental: shouldIncremental,
+          maxPages: force ? 25 : 20,
+        });
+
+        const merged = mergeAniListActivities(existingList, res.activities);
+        setActivities(merged);
+        setActivityLastSyncedAt(res.fetchedAt);
+        setActivityPartial(res.partial);
+
+        writeCachedAniListActivities(activeName, {
+          activities: merged,
+          fetchedAt: res.fetchedAt,
+          partial: res.partial,
+        });
+
+        if (user?.id) {
+          void setPreference(user.id, 'anilist_activities_cache', {
+            username: activeName,
+            fetchedAt: res.fetchedAt,
+            partial: res.partial,
+            activities: merged.slice(0, 4000).map(compactActivityItem),
+          }).catch(() => {});
+        }
+
+        if (res.rateLimited && res.errorMessage) {
+          setActivityError(res.errorMessage);
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Feed indisponível.';
+        setActivityError(msg);
+        if (existingList.length > 0 && activitiesRef.current.length === 0) {
+          setActivities(existingList);
+        }
+      } finally {
+        setActivityLoading(false);
+      }
+    },
+    [username, activityLastSyncedAt, user?.id],
+  );
 
   useEffect(() => {
-    if (user && username && !activities.length && !activityLoading && !activityError) {
-      void refreshActivity();
+    if (
+      !user ||
+      loadingAccount ||
+      accountHydratedForUid !== user.id ||
+      !username ||
+      activityLoading
+    ) {
+      return;
     }
-  }, [user, username, activities.length, activityLoading, activityError, refreshActivity]);
+    const attemptKey = `${user.id}:${username.trim().toLowerCase()}`;
+    if (autoActivityAttemptedKey.current === attemptKey) return;
+    autoActivityAttemptedKey.current = attemptKey;
+    void refreshActivity(false);
+  }, [user, loadingAccount, accountHydratedForUid, username, activityLoading, refreshActivity]);
 
   async function handleSyncAniList(targetUsername?: string, mediaType: MediaType = 'MANGA') {
     if (!user) return;
@@ -806,6 +969,19 @@ export default function App() {
               }}
               onOpenManga={(id) => openMangaDossier(id)}
               onOpenAnimeAniList={(id) => openAnimeAniListDossier(id)}
+              onHydrateStaff={(mediaType, anilistId, staff) => {
+                const patchList = (list: LibraryEntry[]) =>
+                  list.map((entry) =>
+                    entry.media.id === anilistId
+                      ? { ...entry, media: { ...entry.media, staff } }
+                      : entry,
+                  );
+                if (mediaType === 'MANGA') {
+                  setMangaEntries(patchList);
+                } else {
+                  setAnimeEntries(patchList);
+                }
+              }}
             />
           ) : section === 'perfil' ? (
             <ProfileView
@@ -926,9 +1102,11 @@ export default function App() {
               activities={activities}
               activityLoading={activityLoading}
               activityError={activityError}
+              activityLastSyncedAt={activityLastSyncedAt}
               mangaEntries={mangaEntries}
               animeEntries={animeEntries}
               watchEvents={watchEvents}
+              animeMetadata={animeMetadata}
               mangaRatings={mangaRatings}
               animeRatings={animeRatings}
               aliases={aliases}
@@ -1075,7 +1253,7 @@ export default function App() {
                     setUsername(saved);
                     setProfileEditOpen(false);
                     pushToast(`Usuário AniList salvo: ${saved}.`, 'success');
-                    void refreshActivity();
+                    void refreshActivity(false, saved);
                   } catch (err) {
                     pushToast(
                       err instanceof Error ? err.message : 'Nome de usuário inválido.',

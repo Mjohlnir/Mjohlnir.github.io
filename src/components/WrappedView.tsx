@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Award,
   BookOpen,
@@ -16,6 +16,7 @@ import {
   Play,
   RefreshCw,
   Sparkles,
+  Tv,
   UserCheck,
   X,
 } from 'lucide-react';
@@ -28,19 +29,27 @@ import {
 } from '@/src/lib/analytics';
 import { renderWrappedCardImage, type RenderedWrappedCard } from '@/src/lib/wrappedCardImage';
 import { translateGenre } from '@/src/lib/mediaHelpers';
-import type { ActivityItem, LibraryEntry, WatchEvent } from '@/src/types/atlas';
+import type {
+  ActivityItem,
+  AnimeSeriesMetadata,
+  LibraryEntry,
+  WatchEvent,
+} from '@/src/types/atlas';
 
 interface WrappedViewProps {
   username: string;
   activities: ActivityItem[];
   activityLoading: boolean;
   activityError: string;
+  activityLastSyncedAt?: number | null;
   mangaEntries: LibraryEntry[];
   animeEntries: LibraryEntry[];
   watchEvents: WatchEvent[];
+  animeMetadata?: Record<string, AnimeSeriesMetadata>;
   mangaRatings: Record<string, Record<string, number>>;
   animeRatings: Record<string, Record<string, number>>;
   aliases: Record<string, string>;
+  initialScope?: 'manga' | 'anime';
   onRefreshActivity: () => void;
   onOpenManga: (id: number) => void;
   onOpenAnimeAniList: (id: number) => void;
@@ -52,8 +61,8 @@ function formatDurationPt(totalMinutes: number): string {
   if (safe < 60) return `${safe} min`;
   const hours = Math.floor(safe / 60);
   const mins = safe % 60;
-  if (mins === 0) return `${hours}h`;
-  return `${hours}h ${String(mins).padStart(2, '0')}m`;
+  if (mins === 0) return `${hours.toLocaleString('pt-BR')}h`;
+  return `${hours.toLocaleString('pt-BR')}h ${String(mins).padStart(2, '0')}m`;
 }
 
 function formatDaysEquivalent(totalMinutes: number): string {
@@ -62,26 +71,42 @@ function formatDaysEquivalent(totalMinutes: number): string {
   return `${days.toFixed(1).replace('.', ',')} dias inteiros`;
 }
 
+function formatLastSyncLabel(ts?: number | null): string {
+  if (!ts || !Number.isFinite(ts) || ts <= 0) return '';
+  try {
+    return new Date(ts).toLocaleString('pt-BR', {
+      day: '2-digit',
+      month: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  } catch {
+    return '';
+  }
+}
+
 function buildShareSummaryText(report: AtlasWrappedReport, username: string): string {
   const periodLabel = report.year === 'all' ? 'Todo o histórico' : String(report.year);
+  const scopeLabel =
+    report.mediaScope === 'anime' ? 'Animes' : report.mediaScope === 'manga' ? 'Mangás' : 'Geral';
   const lines = [
-    `RETROSPECTIVA ATLAS · ${periodLabel}${username ? ` · @${username}` : ''}`,
+    `RETROSPECTIVA ATLAS · ${scopeLabel.toUpperCase()} · ${periodLabel}${username ? ` · @${username}` : ''}`,
     `Arquétipo: ${report.archetype.title} (${report.archetype.subtitle})`,
   ];
 
-  if (report.totalChaptersRead > 0) {
+  if (report.mediaScope !== 'anime' && report.totalChaptersRead > 0) {
     lines.push(
       `Capítulos lidos: ${report.totalChaptersRead.toLocaleString('pt-BR')} em ${report.totalMangaTitlesActive} obras`,
       `Tempo estimado de leitura: ${formatDurationPt(report.estimatedReadingMinutes)} (ritmo ${READING_PACE_PRESETS[report.pace].label})`,
     );
   }
-  if (report.totalAnimeEpisodesWatched > 0) {
+  if (report.mediaScope !== 'manga' && report.totalAnimeEpisodesWatched > 0) {
     lines.push(
-      `Animes acompanhados: ${report.totalAnimeEpisodesWatched.toLocaleString('pt-BR')} episódios (${formatDurationPt(report.totalAnimeWatchMinutes)})`,
+      `Animes assistidos: ${report.totalAnimeEpisodesWatched.toLocaleString('pt-BR')} episódios (${formatDurationPt(report.totalAnimeWatchMinutes)})`,
     );
   }
   if (report.peakMonth) {
-    if (report.peakMonth.chapters > 0) {
+    if (report.mediaScope !== 'anime' && report.peakMonth.chapters > 0) {
       lines.push(
         `Mês que mais li: ${report.peakMonth.fullLabel} (${report.peakMonth.chapters.toLocaleString('pt-BR')} capítulos)`,
       );
@@ -91,16 +116,16 @@ function buildShareSummaryText(report: AtlasWrappedReport, username: string): st
       );
     }
   }
-  if (report.topMangas[0]) {
+  if (report.mediaScope !== 'anime' && report.topMangas[0]) {
     lines.push(
       `Obra #1 em capítulos: ${report.topMangas[0].title} (${report.topMangas[0].chaptersRead} caps.)`,
     );
-  } else if (report.topAnimes[0]) {
+  } else if (report.mediaScope !== 'manga' && report.topAnimes[0]) {
     lines.push(
       `Anime #1 em episódios: ${report.topAnimes[0].title} (${report.topAnimes[0].episodesWatched} eps.)`,
     );
   }
-  if (report.topAuthors[0]) {
+  if (report.mediaScope !== 'anime' && report.topAuthors[0]) {
     lines.push(
       `Autor destaque: ${report.topAuthors[0].name} (${report.topAuthors[0].chaptersRead} caps.)`,
     );
@@ -113,13 +138,21 @@ function buildShareSummaryText(report: AtlasWrappedReport, username: string): st
 
 const MONTH_SHORT_COLS = ['Jan', 'Fev', 'Mar', 'Abr', 'Mai', 'Jun', 'Jul', 'Ago', 'Set', 'Out', 'Nov', 'Dez'];
 
-const SLIDE_TITLES = [
+const MANGA_SLIDE_TITLES = [
   'Abertura',
   'Ritmo & Tempo',
   'Mês Áureo',
   'Obra #1',
   'Autor Favorito',
-  'Animes & Hábitos',
+  'Pôster Final',
+];
+
+const ANIME_SLIDE_TITLES = [
+  'Abertura',
+  'Tempo & Episódios',
+  'Mês Áureo',
+  'Anime #1',
+  'Gêneros & Fontes',
   'Pôster Final',
 ];
 
@@ -128,18 +161,40 @@ export function WrappedView({
   activities,
   activityLoading,
   activityError,
+  activityLastSyncedAt,
   mangaEntries,
   animeEntries,
   watchEvents,
+  animeMetadata = {},
   mangaRatings,
   animeRatings,
   aliases,
+  initialScope,
   onRefreshActivity,
   onOpenManga,
   onOpenAnimeAniList,
   onOpenAnimeSeries,
 }: WrappedViewProps) {
   const currentYear = new Date().getFullYear();
+
+  const [mediaScope, setMediaScope] = useState<'manga' | 'anime'>(() => {
+    if (initialScope) return initialScope;
+    const hasMangaActivity = activities.some((a) => a.media?.type !== 'ANIME');
+    const hasAnimeActivityOrWatch =
+      watchEvents.length > 0 || activities.some((a) => a.media?.type === 'ANIME');
+    if (hasMangaActivity) return 'manga';
+    if (hasAnimeActivityOrWatch) return 'anime';
+    return mangaEntries.some((e) => (e.progress || 0) > 0) ? 'manga' : 'anime';
+  });
+  const userToggledScope = useRef(Boolean(initialScope));
+
+  // If manga activities arrive asynchronously right after mount and user hasn't clicked a tab yet, switch to Mangás
+  useEffect(() => {
+    if (userToggledScope.current) return;
+    if (mediaScope === 'anime' && activities.some((a) => a.media?.type !== 'ANIME')) {
+      setMediaScope('manga');
+    }
+  }, [activities, mediaScope]);
 
   const baseProbe = useMemo(
     () =>
@@ -148,19 +203,21 @@ export function WrappedView({
         mangaEntries,
         animeEntries,
         watchEvents,
+        animeMetadata,
         mangaRatings,
         animeRatings,
         aliases,
         year: 'all',
         pace: 'standard',
+        mediaScope,
       }),
-    [activities, mangaEntries, animeEntries, watchEvents, mangaRatings, animeRatings, aliases],
+    [activities, mangaEntries, animeEntries, watchEvents, animeMetadata, mangaRatings, animeRatings, aliases, mediaScope],
   );
 
   const [selectedYear, setSelectedYear] = useState<number | 'all'>(() =>
     baseProbe.availableYears.includes(currentYear)
       ? currentYear
-      : baseProbe.availableYears[0] ?? currentYear,
+      : baseProbe.availableYears[0] ?? 'all',
   );
   const [pace, setPace] = useState<ReadingPaceKey>('standard');
   const [viewMode, setViewMode] = useState<'poster' | 'slides'>('poster');
@@ -173,16 +230,19 @@ export function WrappedView({
   const [cardError, setCardError] = useState('');
   const [cardImageCopied, setCardImageCopied] = useState(false);
 
-  // Sync default year once activities arrive if the initial year wasn't present
+  // Sync default year once activities/scope change if the active year isn't present in this scope
   useEffect(() => {
-    if (
-      selectedYear !== 'all' &&
-      baseProbe.availableYears.length > 0 &&
-      !baseProbe.availableYears.includes(selectedYear)
-    ) {
-      setSelectedYear(baseProbe.availableYears[0]);
+    if (selectedYear === 'all') return;
+    if (baseProbe.availableYears.length === 0) {
+      setSelectedYear('all');
+    } else if (!baseProbe.availableYears.includes(selectedYear)) {
+      setSelectedYear(
+        baseProbe.availableYears.includes(currentYear)
+          ? currentYear
+          : baseProbe.availableYears[0],
+      );
     }
-  }, [baseProbe.availableYears, selectedYear]);
+  }, [baseProbe.availableYears, selectedYear, currentYear, mediaScope]);
 
   const report = useMemo(
     () =>
@@ -191,24 +251,34 @@ export function WrappedView({
         mangaEntries,
         animeEntries,
         watchEvents,
+        animeMetadata,
         mangaRatings,
         animeRatings,
         aliases,
         year: selectedYear,
         pace,
+        mediaScope,
       }),
     [
       activities,
       mangaEntries,
       animeEntries,
       watchEvents,
+      animeMetadata,
       mangaRatings,
       animeRatings,
       aliases,
       selectedYear,
       pace,
+      mediaScope,
     ],
   );
+
+  const slideTitles = mediaScope === 'anime' ? ANIME_SLIDE_TITLES : MANGA_SLIDE_TITLES;
+
+  useEffect(() => {
+    setSlideIndex(0);
+  }, [mediaScope]);
 
   useEffect(() => {
     if (report.peakMonth) {
@@ -218,20 +288,20 @@ export function WrappedView({
     } else {
       setSelectedMonthKey(null);
     }
-  }, [report.peakMonth, report.months, selectedYear]);
+  }, [report.peakMonth, report.months, selectedYear, mediaScope]);
 
   useEffect(() => {
     if (viewMode !== 'slides') return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'ArrowRight') {
-        setSlideIndex((i) => Math.min(SLIDE_TITLES.length - 1, i + 1));
+        setSlideIndex((i) => Math.min(slideTitles.length - 1, i + 1));
       } else if (e.key === 'ArrowLeft') {
         setSlideIndex((i) => Math.max(0, i - 1));
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [viewMode]);
+  }, [viewMode, slideTitles.length]);
 
   useEffect(() => {
     if (!cardModalOpen) return;
@@ -245,21 +315,23 @@ export function WrappedView({
   const selectedMonth: WrappedMonthBucket | null =
     report.months.find((m) => m.key === selectedMonthKey) || report.peakMonth || report.months[0] || null;
 
+  const isAnimeScope = mediaScope === 'anime';
   const maxMonthUnits = Math.max(
     1,
-    ...report.months.map((m) => Math.max(m.chapters, m.episodes)),
+    ...report.months.map((m) => (isAnimeScope ? m.episodes : m.chapters)),
   );
-  const maxMonthChapters = Math.max(1, ...report.months.map((m) => m.chapters));
-  const maxMonthEpisodes = Math.max(1, ...report.months.map((m) => m.episodes));
 
   const periodLabel = report.year === 'all' ? 'Todo o período' : String(report.year);
-  const animeOnlyPeriod = report.totalChaptersRead === 0 && report.totalAnimeEpisodesWatched > 0;
   const originsTotal = Math.max(
     1,
     report.origins.reduce((sum, item) => sum + item.chapters, 0),
   );
+  const animeSourcesTotal = Math.max(
+    1,
+    report.animeSources.reduce((sum, item) => sum + item.episodes, 0),
+  );
 
-  // Group months by year (newest first) for clean multi-year timeline matrix when year === 'all'
+  // Group months by year (newest first) for compact multi-year timeline matrix when year === 'all'
   const yearRows = useMemo(() => {
     if (report.year !== 'all') return [];
     const byYear = new Map<number, Map<number, WrappedMonthBucket>>();
@@ -277,11 +349,13 @@ export function WrappedView({
       .sort((a, b) => b[0] - a[0])
       .map(([yr, inner]) => {
         const list = Array.from({ length: 12 }, (_, idx) => inner.get(idx) ?? null);
-        const totalCaps = list.reduce((s, x) => s + (x?.chapters ?? 0), 0);
-        const totalEps = list.reduce((s, x) => s + (x?.episodes ?? 0), 0);
-        return { year: yr, months: list, totalCaps, totalEps };
+        const totalUnits = list.reduce(
+          (s, x) => s + (isAnimeScope ? x?.episodes ?? 0 : x?.chapters ?? 0),
+          0,
+        );
+        return { year: yr, months: list, totalUnits };
       });
-  }, [report.months, report.year]);
+  }, [report.months, report.year, isAnimeScope]);
 
   const handleCopySummary = async () => {
     const text = buildShareSummaryText(report, username);
@@ -334,9 +408,16 @@ export function WrappedView({
     handleDownloadCard();
   };
 
-  const heroMosaicMangas = report.topMangas.slice(0, 4);
-  const heroMosaicAnimes = animeOnlyPeriod ? report.topAnimes.slice(0, 4) : [];
+  const heroMosaicMangas = !isAnimeScope ? report.topMangas.slice(0, 4) : [];
+  const heroMosaicAnimes = isAnimeScope ? report.topAnimes.slice(0, 4) : [];
   const topOrigin = report.origins[0] ?? null;
+  const lastSyncLabel = formatLastSyncLabel(activityLastSyncedAt);
+  const accentText = isAnimeScope ? 'text-[#43c9bf]' : 'text-[#eab56b]';
+  const accentBg = isAnimeScope ? 'bg-[#43c9bf]' : 'bg-[#eab56b]';
+
+  const hasSectionData = isAnimeScope
+    ? report.totalEvents > 0 || report.totalAnimeEpisodesWatched > 0
+    : report.totalEvents > 0 || report.totalChaptersRead > 0;
 
   return (
     <div className="space-y-6">
@@ -344,14 +425,19 @@ export function WrappedView({
       <section className="rounded-2xl border border-white/[0.08] bg-[#101622] p-5">
         <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
           <div>
-            <p className="text-[11px] font-semibold uppercase tracking-[0.16em] text-[#eab56b]">
-              Retrospectiva Atlas · {periodLabel}
+            <p className={`text-[11px] font-semibold uppercase tracking-[0.16em] ${accentText}`}>
+              Retrospectiva Atlas · {isAnimeScope ? 'Animes' : 'Mangás'} · {periodLabel}
             </p>
             <h2 className="mt-1 font-display text-xl font-bold tracking-tight text-white">
-              Sua jornada em mangás e animes, mês a mês
+              {isAnimeScope
+                ? 'Sua jornada em animes, mês a mês'
+                : 'Sua jornada em mangás, mês a mês'}
             </h2>
             <p className="mt-0.5 text-xs text-[#8d9fb6]">
-              Baseado no histórico real de atividades do AniList{watchEvents.length ? ' e reproduções da Crunchyroll e Jellyfin' : ''}.
+              {isAnimeScope
+                ? 'Baseado nas reproduções da Crunchyroll, Jellyfin e histórico de animes do AniList.'
+                : 'Baseado no histórico real de leitura e biblioteca do AniList.'}
+              {lastSyncLabel ? ` · Última sincronização AniList: ${lastSyncLabel} (automática 1x/dia).` : ''}
             </p>
           </div>
 
@@ -377,7 +463,7 @@ export function WrappedView({
             <button
               type="button"
               onClick={handleGenerateCard}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[#eab56b] px-3 py-2 text-xs font-bold text-[#140e06] transition hover:brightness-105"
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-bold text-[#0c121a] transition hover:brightness-105 ${accentBg}`}
             >
               <ImageIcon className="h-3.5 w-3.5" aria-hidden="true" />
               <span>Gerar card</span>
@@ -411,13 +497,54 @@ export function WrappedView({
                 className={`h-3.5 w-3.5 ${activityLoading ? 'animate-spin' : ''}`}
                 aria-hidden="true"
               />
-              <span>{activityLoading ? 'Carregando…' : 'Atualizar histórico'}</span>
+              <span>{activityLoading ? 'Sincronizando…' : 'Atualizar histórico'}</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Selectable Section Switcher: Mangás vs Animes */}
+        <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-white/[0.06] pt-4">
+          <span className="mr-1 text-[11px] font-semibold uppercase tracking-wider text-[#7e92ad]">
+            Seção
+          </span>
+          <div className="inline-flex rounded-xl border border-white/10 bg-[#0b1019] p-1">
+            <button
+              type="button"
+              aria-pressed={!isAnimeScope}
+              onClick={() => {
+                userToggledScope.current = true;
+                setMediaScope('manga');
+              }}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-bold transition ${
+                !isAnimeScope
+                  ? 'bg-[#eab56b] text-[#140e06] shadow'
+                  : 'text-[#9eb0c7] hover:text-white'
+              }`}
+            >
+              <BookOpen className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Mangás</span>
+            </button>
+            <button
+              type="button"
+              aria-pressed={isAnimeScope}
+              onClick={() => {
+                userToggledScope.current = true;
+                setMediaScope('anime');
+              }}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-bold transition ${
+                isAnimeScope
+                  ? 'bg-[#43c9bf] text-[#071414] shadow'
+                  : 'text-[#9eb0c7] hover:text-white'
+              }`}
+            >
+              <Film className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Animes</span>
             </button>
           </div>
         </div>
 
         {/* Year & Pace Filters */}
-        <div className="mt-4 flex flex-col gap-3 border-t border-white/[0.06] pt-4 sm:flex-row sm:items-center sm:justify-between">
+        <div className="mt-3 flex flex-col gap-3 border-t border-white/[0.06] pt-3 sm:flex-row sm:items-center sm:justify-between">
           <div className="flex flex-wrap items-center gap-1.5">
             <span className="mr-1.5 text-[11px] font-semibold uppercase tracking-wider text-[#7e92ad]">
               Período
@@ -429,7 +556,9 @@ export function WrappedView({
                 onClick={() => setSelectedYear(yr)}
                 className={`rounded-lg px-2.5 py-1.5 text-xs font-semibold tabular-nums transition ${
                   selectedYear === yr
-                    ? 'bg-[#eab56b] text-[#140e06]'
+                    ? isAnimeScope
+                      ? 'bg-[#43c9bf] text-[#071414]'
+                      : 'bg-[#eab56b] text-[#140e06]'
                     : 'border border-white/[0.08] bg-[#0c121c] text-[#9eb0c7] hover:text-white'
                 }`}
               >
@@ -441,7 +570,9 @@ export function WrappedView({
               onClick={() => setSelectedYear('all')}
               className={`rounded-lg px-2.5 py-1.5 text-xs font-semibold transition ${
                 selectedYear === 'all'
-                  ? 'bg-[#eab56b] text-[#140e06]'
+                  ? isAnimeScope
+                    ? 'bg-[#43c9bf] text-[#071414]'
+                    : 'bg-[#eab56b] text-[#140e06]'
                   : 'border border-white/[0.08] bg-[#0c121c] text-[#9eb0c7] hover:text-white'
               }`}
             >
@@ -449,54 +580,84 @@ export function WrappedView({
             </button>
           </div>
 
-          <div className="flex flex-wrap items-center gap-1.5">
-            <span className="mr-1.5 text-[11px] font-semibold uppercase tracking-wider text-[#7e92ad]">
-              Ritmo de leitura
-            </span>
-            {(Object.keys(READING_PACE_PRESETS) as ReadingPaceKey[]).map((key) => {
-              const preset = READING_PACE_PRESETS[key];
-              return (
-                <button
-                  key={key}
-                  type="button"
-                  title={preset.description}
-                  onClick={() => setPace(key)}
-                  className={`rounded-lg px-2.5 py-1.5 text-xs font-semibold transition ${
-                    pace === key
-                      ? 'border border-[#43c9bf]/50 bg-[#12262b] text-[#7aeae0]'
-                      : 'border border-white/[0.08] bg-[#0c121c] text-[#9eb0c7] hover:text-white'
-                  }`}
-                >
-                  {preset.label}
-                </button>
-              );
-            })}
-          </div>
+          {!isAnimeScope && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="mr-1.5 text-[11px] font-semibold uppercase tracking-wider text-[#7e92ad]">
+                Ritmo de leitura
+              </span>
+              {(Object.keys(READING_PACE_PRESETS) as ReadingPaceKey[]).map((key) => {
+                const preset = READING_PACE_PRESETS[key];
+                return (
+                  <button
+                    key={key}
+                    type="button"
+                    title={preset.description}
+                    onClick={() => setPace(key)}
+                    className={`rounded-lg px-2.5 py-1.5 text-xs font-semibold transition ${
+                      pace === key
+                        ? 'border border-[#43c9bf]/50 bg-[#12262b] text-[#7aeae0]'
+                        : 'border border-white/[0.08] bg-[#0c121c] text-[#9eb0c7] hover:text-white'
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </div>
 
         {activityError && (
-          <p className="mt-3 rounded-lg border border-rose-500/30 bg-rose-950/30 px-3 py-2 text-xs text-rose-200">
+          <p
+            className={`mt-3 rounded-lg border px-3 py-2 text-xs ${
+              activities.length > 0
+                ? 'border-amber-400/30 bg-amber-950/25 text-amber-200'
+                : 'border-rose-500/30 bg-rose-950/30 text-rose-200'
+            }`}
+          >
             {activityError}
+            {activities.length > 0 ? ' Exibindo os dados já salvos em cache.' : ''}
           </p>
         )}
       </section>
 
-      {report.totalEvents === 0 && !activityLoading ? (
+      {!hasSectionData && !activityLoading ? (
         <section className="rounded-2xl border border-white/[0.08] bg-[#101622] p-8 text-center">
-          <CalendarRange className="mx-auto h-8 w-8 text-[#eab56b]" aria-hidden="true" />
+          <CalendarRange className={`mx-auto h-8 w-8 ${accentText}`} aria-hidden="true" />
           <h3 className="mt-3 font-display text-base font-bold text-white">
-            Sem atividades registradas em {periodLabel}
+            {isAnimeScope
+              ? `Sem episódios de anime registrados em ${periodLabel}`
+              : `Sem leituras de mangá registradas em ${periodLabel}`}
           </h3>
           <p className="mx-auto mt-1 max-w-md text-xs text-[#8d9fb6]">
-            Selecione outro ano disponível acima, alterne para Todo período ou atualize o histórico do AniList.
+            {isAnimeScope
+              ? 'Selecione outro ano disponível acima, alterne para Todo período ou importe seus históricos de Crunchyroll, Jellyfin ou AniList.'
+              : 'Selecione outro ano, veja o Todo período (com o progresso acumulado da biblioteca) ou clique em Atualizar histórico.'}
           </p>
+          <div className="mt-4 flex flex-wrap justify-center gap-2">
+            {selectedYear !== 'all' && (
+              <button
+                type="button"
+                onClick={() => setSelectedYear('all')}
+                className={`rounded-lg px-3.5 py-2 text-xs font-bold text-[#0c121a] ${accentBg}`}
+              >
+                Ver Todo período
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onRefreshActivity}
+              className="rounded-lg border border-white/15 bg-[#151e2e] px-3.5 py-2 text-xs font-semibold text-white hover:border-white/25"
+            >
+              Atualizar histórico AniList
+            </button>
+          </div>
         </section>
       ) : viewMode === 'slides' ? (
         /* INTERACTIVE WRAPPED SLIDES MODE */
         <section className="rounded-2xl border border-white/[0.08] bg-[#0d131f] p-6">
-          {/* Top story progress bars */}
-          <div className="grid grid-cols-7 gap-1.5">
-            {SLIDE_TITLES.map((title, idx) => (
+          <div className="grid grid-cols-6 gap-1.5">
+            {slideTitles.map((title, idx) => (
               <button
                 key={title}
                 type="button"
@@ -507,13 +668,13 @@ export function WrappedView({
                 <div className="h-1.5 overflow-hidden rounded-full bg-white/10">
                   <div
                     className={`h-full transition-all ${
-                      idx <= slideIndex ? 'w-full bg-[#eab56b]' : 'w-0'
+                      idx <= slideIndex ? `w-full ${accentBg}` : 'w-0'
                     }`}
                   />
                 </div>
                 <span
                   className={`mt-1 hidden truncate text-[10px] font-medium sm:block ${
-                    idx === slideIndex ? 'text-[#eab56b]' : 'text-[#6d8099] group-hover:text-[#9eb0c7]'
+                    idx === slideIndex ? accentText : 'text-[#6d8099] group-hover:text-[#9eb0c7]'
                   }`}
                 >
                   {title}
@@ -525,8 +686,8 @@ export function WrappedView({
           <div className="mt-6 flex min-h-[360px] flex-col justify-between rounded-2xl border border-white/[0.07] bg-gradient-to-br from-[#131c2e] via-[#0e1522] to-[#0a1019] p-6 sm:p-8">
             {slideIndex === 0 && (
               <div className="space-y-5">
-                <p className="text-xs font-semibold uppercase tracking-[0.18em] text-[#eab56b]">
-                  Retrospectiva {periodLabel} · {username || 'Leitor Atlas'}
+                <p className={`text-xs font-semibold uppercase tracking-[0.18em] ${accentText}`}>
+                  Retrospectiva {isAnimeScope ? 'Animes' : 'Mangás'} · {periodLabel} · {username || 'Atlas'}
                 </p>
                 <h3 className="font-display text-3xl font-extrabold tracking-tight text-white sm:text-4xl">
                   {report.archetype.title}
@@ -534,15 +695,24 @@ export function WrappedView({
                 <p className="max-w-2xl text-sm text-[#b9c7da]">{report.archetype.subtitle}</p>
                 <div className="grid gap-3 pt-2 sm:grid-cols-3">
                   <div className="rounded-xl border border-white/[0.08] bg-[#0a0f18]/80 p-4">
-                    <p className="text-[11px] text-[#8d9fb6]">Capítulos lidos</p>
-                    <p className="mt-1 font-display text-2xl font-bold tabular-nums text-[#eab56b]">
-                      {report.totalChaptersRead.toLocaleString('pt-BR')}
+                    <p className="text-[11px] text-[#8d9fb6]">
+                      {isAnimeScope ? 'Episódios assistidos' : 'Capítulos lidos'}
+                    </p>
+                    <p className={`mt-1 font-display text-2xl font-bold tabular-nums ${accentText}`}>
+                      {(isAnimeScope
+                        ? report.totalAnimeEpisodesWatched
+                        : report.totalChaptersRead
+                      ).toLocaleString('pt-BR')}
                     </p>
                   </div>
                   <div className="rounded-xl border border-white/[0.08] bg-[#0a0f18]/80 p-4">
-                    <p className="text-[11px] text-[#8d9fb6]">Tempo estimado</p>
+                    <p className="text-[11px] text-[#8d9fb6]">
+                      {isAnimeScope ? 'Tempo de tela' : 'Tempo estimado'}
+                    </p>
                     <p className="mt-1 font-display text-2xl font-bold tabular-nums text-[#43c9bf]">
-                      {formatDurationPt(report.estimatedReadingMinutes)}
+                      {formatDurationPt(
+                        isAnimeScope ? report.totalAnimeWatchMinutes : report.estimatedReadingMinutes,
+                      )}
                     </p>
                   </div>
                   <div className="rounded-xl border border-white/[0.08] bg-[#0a0f18]/80 p-4">
@@ -558,30 +728,45 @@ export function WrappedView({
             {slideIndex === 1 && (
               <div className="space-y-5">
                 <p className="text-xs font-semibold uppercase tracking-[0.18em] text-[#43c9bf]">
-                  Tempo & Volume
+                  {isAnimeScope ? 'Tempo & Episódios' : 'Tempo & Volume'}
                 </p>
                 <h3 className="font-display text-3xl font-extrabold tracking-tight text-white">
-                  {formatDurationPt(report.estimatedReadingMinutes)} imerso em leitura
+                  {isAnimeScope
+                    ? `${formatDurationPt(report.totalAnimeWatchMinutes)} assistindo animes`
+                    : `${formatDurationPt(report.estimatedReadingMinutes)} imerso em leitura`}
                 </h3>
-                <p className="max-w-2xl text-sm text-[#b9c7da]">
-                  Você leu {report.totalChaptersRead.toLocaleString('pt-BR')} capítulos em{' '}
-                  {report.totalMangaTitlesActive} obras — equivalente a cerca de{' '}
-                  <span className="font-semibold text-white">
-                    {formatDaysEquivalent(report.estimatedReadingMinutes)}
-                  </span>{' '}
-                  no ritmo {READING_PACE_PRESETS[report.pace].label.toLowerCase()} (
-                  {READING_PACE_PRESETS[report.pace].description}).
-                </p>
+                {isAnimeScope ? (
+                  <p className="max-w-2xl text-sm text-[#b9c7da]">
+                    Você acompanhou {report.totalAnimeEpisodesWatched.toLocaleString('pt-BR')} episódios em{' '}
+                    {report.topAnimes.length} {report.topAnimes.length === 1 ? 'série' : 'séries'} — equivalente a cerca de{' '}
+                    <span className="font-semibold text-white">
+                      {formatDaysEquivalent(report.totalAnimeWatchMinutes)}
+                    </span>
+                    {report.confirmedAnimeMinutes > 0 ? ' com duração real registrada.' : '.'}
+                  </p>
+                ) : (
+                  <p className="max-w-2xl text-sm text-[#b9c7da]">
+                    Você leu {report.totalChaptersRead.toLocaleString('pt-BR')} capítulos em{' '}
+                    {report.totalMangaTitlesActive} obras — equivalente a cerca de{' '}
+                    <span className="font-semibold text-white">
+                      {formatDaysEquivalent(report.estimatedReadingMinutes)}
+                    </span>{' '}
+                    no ritmo {READING_PACE_PRESETS[report.pace].label.toLowerCase()} (
+                    {READING_PACE_PRESETS[report.pace].description}).
+                  </p>
+                )}
                 <div className="grid gap-3 sm:grid-cols-2">
                   <div className="rounded-xl border border-white/[0.08] bg-[#0a0f18]/80 p-4">
-                    <p className="text-[11px] text-[#8d9fb6]">Obras finalizadas no período</p>
+                    <p className="text-[11px] text-[#8d9fb6]">
+                      {isAnimeScope ? 'Séries em destaque' : 'Obras finalizadas no período'}
+                    </p>
                     <p className="mt-1 font-display text-2xl font-bold tabular-nums text-emerald-300">
-                      {report.totalCompletedWorks}
+                      {isAnimeScope ? report.topAnimes.length : report.totalCompletedWorks}
                     </p>
                   </div>
                   <div className="rounded-xl border border-white/[0.08] bg-[#0a0f18]/80 p-4">
                     <p className="text-[11px] text-[#8d9fb6]">Maior sequência ativa</p>
-                    <p className="mt-1 font-display text-2xl font-bold tabular-nums text-[#eab56b]">
+                    <p className={`mt-1 font-display text-2xl font-bold tabular-nums ${accentText}`}>
                       {report.longestStreakDays} dias seguidos
                     </p>
                   </div>
@@ -591,29 +776,29 @@ export function WrappedView({
 
             {slideIndex === 2 && (
               <div className="space-y-5">
-                <p className="text-xs font-semibold uppercase tracking-[0.18em] text-[#eab56b]">
-                  {animeOnlyPeriod ? 'Mês mais ativo' : 'Mês que você mais leu'}
+                <p className={`text-xs font-semibold uppercase tracking-[0.18em] ${accentText}`}>
+                  {isAnimeScope ? 'Mês mais ativo' : 'Mês que você mais leu'}
                 </p>
                 {report.peakMonth ? (
                   <>
                     <h3 className="font-display text-3xl font-extrabold tracking-tight text-white sm:text-4xl">
                       {report.peakMonth.fullLabel}
                     </h3>
-                    {report.peakMonth.chapters > 0 ? (
-                      <p className="text-sm text-[#b9c7da]">
-                        Seu pico absoluto: {report.peakMonth.chapters.toLocaleString('pt-BR')} capítulos lidos (
-                        {formatDurationPt(report.peakMonth.readingMinutes)}) em {report.peakMonth.activeDays}{' '}
-                        dias ativos.
-                        {report.peakMonth.topWorkTitle &&
-                          ` O destaque do mês foi ${report.peakMonth.topWorkTitle} (${report.peakMonth.topWorkChapters} caps.).`}
-                      </p>
-                    ) : (
+                    {isAnimeScope ? (
                       <p className="text-sm text-[#b9c7da]">
                         Seu pico em animes: {report.peakMonth.episodes.toLocaleString('pt-BR')} episódios assistidos (
                         {formatDurationPt(report.peakMonth.watchMinutes)}) em {report.peakMonth.activeDays}{' '}
                         dias ativos.
                         {report.peakMonth.topAnimeTitle &&
                           ` O destaque do mês foi ${report.peakMonth.topAnimeTitle} (${report.peakMonth.topAnimeEpisodes} eps.).`}
+                      </p>
+                    ) : (
+                      <p className="text-sm text-[#b9c7da]">
+                        Seu pico absoluto: {report.peakMonth.chapters.toLocaleString('pt-BR')} capítulos lidos (
+                        {formatDurationPt(report.peakMonth.readingMinutes)}) em {report.peakMonth.activeDays}{' '}
+                        dias ativos.
+                        {report.peakMonth.topWorkTitle &&
+                          ` O destaque do mês foi ${report.peakMonth.topWorkTitle} (${report.peakMonth.topWorkChapters} caps.).`}
                       </p>
                     )}
                   </>
@@ -624,23 +809,26 @@ export function WrappedView({
                 )}
                 <div className="grid grid-cols-6 gap-2 pt-2 sm:grid-cols-12">
                   {report.months.slice(-12).map((m) => {
-                    const pct = Math.max(8, Math.round((Math.max(m.chapters, m.episodes) / maxMonthUnits) * 100));
+                    const val = isAnimeScope ? m.episodes : m.chapters;
+                    const pct = val > 0 ? Math.max(8, Math.round((val / maxMonthUnits) * 100)) : 0;
                     const isPeak = report.peakMonth?.key === m.key;
                     return (
                       <div key={m.key} className="flex flex-col items-center gap-1.5">
                         <div className="flex h-24 w-full items-end rounded-md bg-white/[0.04] p-0.5">
                           <div
-                            style={{ height: `${m.chapters || m.episodes ? pct : 0}%` }}
+                            style={{ height: `${pct}%` }}
                             className={`w-full rounded-sm ${
-                              m.chapters > 0
+                              isAnimeScope
                                 ? isPeak
+                                  ? 'bg-[#43c9bf]'
+                                  : 'bg-[#43c9bf]/75'
+                                : isPeak
                                   ? 'bg-[#eab56b]'
                                   : 'bg-[#eab56b]/75'
-                                : 'bg-[#43c9bf]'
                             }`}
                           />
                         </div>
-                        <span className={`text-[10px] ${isPeak ? 'font-bold text-[#eab56b]' : 'text-[#8d9fb6]'}`}>
+                        <span className={`text-[10px] ${isPeak ? `font-bold ${accentText}` : 'text-[#8d9fb6]'}`}>
                           {m.shortLabel}
                         </span>
                       </div>
@@ -652,10 +840,10 @@ export function WrappedView({
 
             {slideIndex === 3 && (
               <div className="space-y-5">
-                <p className="text-xs font-semibold uppercase tracking-[0.18em] text-[#eab56b]">
-                  {animeOnlyPeriod ? 'Anime mais assistido' : 'Obra que você mais leu capítulos'}
+                <p className={`text-xs font-semibold uppercase tracking-[0.18em] ${accentText}`}>
+                  {isAnimeScope ? 'Anime mais assistido' : 'Obra que você mais leu capítulos'}
                 </p>
-                {report.topMangas[0] ? (
+                {!isAnimeScope && report.topMangas[0] ? (
                   <div className="flex flex-col gap-5 sm:flex-row sm:items-center">
                     {report.topMangas[0].coverUrl && (
                       <img
@@ -687,7 +875,7 @@ export function WrappedView({
                       </button>
                     </div>
                   </div>
-                ) : report.topAnimes[0] ? (
+                ) : isAnimeScope && report.topAnimes[0] ? (
                   <div className="flex flex-col gap-5 sm:flex-row sm:items-center">
                     {report.topAnimes[0].coverUrl && (
                       <img
@@ -706,99 +894,124 @@ export function WrappedView({
                         </span>{' '}
                         assistidos ({formatDurationPt(report.topAnimes[0].watchMinutes)}).
                       </p>
+                      {(report.topAnimes[0].seriesId || report.topAnimes[0].anilistId) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (report.topAnimes[0].seriesId) onOpenAnimeSeries(report.topAnimes[0].seriesId);
+                            else if (report.topAnimes[0].anilistId) onOpenAnimeAniList(report.topAnimes[0].anilistId);
+                          }}
+                          className="mt-2 inline-flex items-center gap-1.5 rounded-lg border border-[#43c9bf]/40 bg-[#11242b] px-3 py-1.5 text-xs font-semibold text-[#43c9bf] hover:bg-[#16313a]"
+                        >
+                          Abrir dossiê do anime
+                        </button>
+                      )}
                     </div>
                   </div>
                 ) : (
-                  <p className="text-sm text-[#8d9fb6]">Sem capítulos registrados neste período.</p>
+                  <p className="text-sm text-[#8d9fb6]">Sem registros detalhados neste período.</p>
                 )}
               </div>
             )}
 
             {slideIndex === 4 && (
               <div className="space-y-5">
-                <p className="text-xs font-semibold uppercase tracking-[0.18em] text-[#43c9bf]">
-                  Seu Autor Favorito
-                </p>
-                {report.topAuthors[0] ? (
+                {isAnimeScope ? (
                   <>
-                    <h3 className="font-display text-3xl font-extrabold text-white sm:text-4xl">
-                      {report.topAuthors[0].name}
-                    </h3>
-                    <p className="text-sm text-[#b9c7da]">
-                      {report.topAuthors[0].chaptersRead.toLocaleString('pt-BR')} capítulos lidos em{' '}
-                      {report.topAuthors[0].worksCount}{' '}
-                      {report.topAuthors[0].worksCount === 1 ? 'obra' : 'obras'} — liderado por{' '}
-                      <span className="font-semibold text-white">{report.topAuthors[0].topWorkTitle}</span>.
+                    <p className="text-xs font-semibold uppercase tracking-[0.18em] text-[#43c9bf]">
+                      Gêneros & Plataformas
                     </p>
-                    {report.highestRatedAuthor &&
-                      report.highestRatedAuthor.name !== report.topAuthors[0].name && (
-                        <div className="rounded-xl border border-white/[0.08] bg-[#0a0f18]/80 p-4 text-xs text-[#cbd5e1]">
-                          Maior nota média pessoal:{' '}
-                          <span className="font-bold text-[#eab56b]">
-                            {report.highestRatedAuthor.name}
-                          </span>{' '}
-                          ({report.highestRatedAuthor.averageScore?.toFixed(2)} / 10).
-                        </div>
-                      )}
+                    <div className="grid gap-4 sm:grid-cols-2">
+                      <div className="rounded-xl border border-white/[0.08] bg-[#0a0f18]/80 p-4">
+                        <p className="text-[11px] text-[#8d9fb6]">Gêneros dominantes</p>
+                        <p className="mt-1 font-display text-lg font-bold text-white">
+                          {report.topGenres.length
+                            ? report.topGenres.slice(0, 3).map((g) => translateGenre(g.name)).join(' · ')
+                            : 'Catálogo variado'}
+                        </p>
+                        {report.topGenres[0] && (
+                          <p className="mt-1 text-xs text-[#43c9bf]">
+                            #1 {translateGenre(report.topGenres[0].name)} ({report.topGenres[0].chapters} eps.)
+                          </p>
+                        )}
+                      </div>
+                      <div className="rounded-xl border border-white/[0.08] bg-[#0a0f18]/80 p-4">
+                        <p className="text-[11px] text-[#8d9fb6]">Relógio & Fontes</p>
+                        <p className="mt-1 font-display text-lg font-bold text-white">
+                          {report.peakWeekday ? report.peakWeekday.label : 'Rotina variada'}
+                          {report.peakHour ? ` · ${String(report.peakHour.hour).padStart(2, '0')}h` : ''}
+                        </p>
+                        <p className="mt-1 text-xs text-[#8d9fb6]">
+                          {report.animeSources.map((s) => `${s.label} (${s.episodes} eps.)`).join(' · ') || 'Reproduções registradas'}
+                        </p>
+                      </div>
+                    </div>
                   </>
                 ) : (
-                  <p className="text-sm text-[#8d9fb6]">
-                    Use Atualizar Autoria no Perfil ou Auditoria para enriquecer os créditos dos autores.
-                  </p>
+                  <>
+                    <p className="text-xs font-semibold uppercase tracking-[0.18em] text-[#43c9bf]">
+                      Seu Autor Favorito
+                    </p>
+                    {report.topAuthors[0] ? (
+                      <>
+                        <h3 className="font-display text-3xl font-extrabold text-white sm:text-4xl">
+                          {report.topAuthors[0].name}
+                        </h3>
+                        <p className="text-sm text-[#b9c7da]">
+                          {report.topAuthors[0].chaptersRead.toLocaleString('pt-BR')} capítulos lidos em{' '}
+                          {report.topAuthors[0].worksCount}{' '}
+                          {report.topAuthors[0].worksCount === 1 ? 'obra' : 'obras'} — liderado por{' '}
+                          <span className="font-semibold text-white">{report.topAuthors[0].topWorkTitle}</span>.
+                        </p>
+                        {report.highestRatedAuthor &&
+                          report.highestRatedAuthor.name !== report.topAuthors[0].name && (
+                            <div className="rounded-xl border border-white/[0.08] bg-[#0a0f18]/80 p-4 text-xs text-[#cbd5e1]">
+                              Maior nota média pessoal:{' '}
+                              <span className="font-bold text-[#eab56b]">
+                                {report.highestRatedAuthor.name}
+                              </span>{' '}
+                              ({report.highestRatedAuthor.averageScore?.toFixed(2)} / 10).
+                            </div>
+                          )}
+                      </>
+                    ) : (
+                      <p className="text-sm text-[#8d9fb6]">
+                        Use Atualizar Autoria no Perfil ou Auditoria para enriquecer os créditos dos autores.
+                      </p>
+                    )}
+                  </>
                 )}
               </div>
             )}
 
             {slideIndex === 5 && (
               <div className="space-y-5">
-                <p className="text-xs font-semibold uppercase tracking-[0.18em] text-[#43c9bf]">
-                  Animes & Hábitos de Consumo
-                </p>
-                <div className="grid gap-4 sm:grid-cols-2">
-                  <div className="rounded-xl border border-white/[0.08] bg-[#0a0f18]/80 p-4">
-                    <p className="text-[11px] text-[#8d9fb6]">Animes no período</p>
-                    <p className="mt-1 font-display text-2xl font-bold tabular-nums text-white">
-                      {report.totalAnimeEpisodesWatched.toLocaleString('pt-BR')} episódios
-                    </p>
-                    <p className="mt-1 text-xs text-[#43c9bf]">
-                      {formatDurationPt(report.totalAnimeWatchMinutes)} assistidos
-                      {report.topAnimes[0] ? ` · #1 ${report.topAnimes[0].title}` : ''}
-                    </p>
-                  </div>
-                  <div className="rounded-xl border border-white/[0.08] bg-[#0a0f18]/80 p-4">
-                    <p className="text-[11px] text-[#8d9fb6]">Relógio de leitura</p>
-                    <p className="mt-1 font-display text-xl font-bold text-white">
-                      {report.peakWeekday ? report.peakWeekday.label : 'Rotina variada'}
-                      {report.peakHour ? ` · ${String(report.peakHour.hour).padStart(2, '0')}h` : ''}
-                    </p>
-                    <p className="mt-1 text-xs text-[#8d9fb6]">
-                      {report.peakHour ? `Turno favorito: ${report.peakHour.periodLabel}` : 'Sem horário predominante'}
-                      {topOrigin ? ` · Foco em ${topOrigin.label}` : ''}
-                    </p>
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {slideIndex === 6 && (
-              <div className="space-y-5">
-                <p className="text-xs font-semibold uppercase tracking-[0.18em] text-[#eab56b]">
-                  Cartão Resumo · {periodLabel}
+                <p className={`text-xs font-semibold uppercase tracking-[0.18em] ${accentText}`}>
+                  Cartão Resumo · {isAnimeScope ? 'Animes' : 'Mangás'} · {periodLabel}
                 </p>
                 <h3 className="font-display text-2xl font-extrabold text-white">
                   {report.archetype.title}
                 </h3>
                 <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
                   <div className="rounded-xl border border-white/[0.08] bg-[#0a0f18]/80 p-3.5">
-                    <p className="text-[11px] text-[#8d9fb6]">Capítulos lidos</p>
-                    <p className="mt-1 text-lg font-bold tabular-nums text-[#eab56b]">
-                      {report.totalChaptersRead.toLocaleString('pt-BR')}
+                    <p className="text-[11px] text-[#8d9fb6]">
+                      {isAnimeScope ? 'Episódios assistidos' : 'Capítulos lidos'}
+                    </p>
+                    <p className={`mt-1 text-lg font-bold tabular-nums ${accentText}`}>
+                      {(isAnimeScope
+                        ? report.totalAnimeEpisodesWatched
+                        : report.totalChaptersRead
+                      ).toLocaleString('pt-BR')}
                     </p>
                   </div>
                   <div className="rounded-xl border border-white/[0.08] bg-[#0a0f18]/80 p-3.5">
-                    <p className="text-[11px] text-[#8d9fb6]">Tempo de leitura</p>
+                    <p className="text-[11px] text-[#8d9fb6]">
+                      {isAnimeScope ? 'Tempo de tela' : 'Tempo de leitura'}
+                    </p>
                     <p className="mt-1 text-lg font-bold tabular-nums text-[#43c9bf]">
-                      {formatDurationPt(report.estimatedReadingMinutes)}
+                      {formatDurationPt(
+                        isAnimeScope ? report.totalAnimeWatchMinutes : report.estimatedReadingMinutes,
+                      )}
                     </p>
                   </div>
                   <div className="rounded-xl border border-white/[0.08] bg-[#0a0f18]/80 p-3.5">
@@ -809,10 +1022,10 @@ export function WrappedView({
                   </div>
                   <div className="rounded-xl border border-white/[0.08] bg-[#0a0f18]/80 p-3.5">
                     <p className="text-[11px] text-[#8d9fb6]">
-                      {animeOnlyPeriod ? 'Anime #1' : 'Obra #1'}
+                      {isAnimeScope ? 'Anime #1' : 'Obra #1'}
                     </p>
                     <p className="mt-1 truncate text-sm font-bold text-white">
-                      {report.topMangas[0]?.title || report.topAnimes[0]?.title || '—'}
+                      {(isAnimeScope ? report.topAnimes[0]?.title : report.topMangas[0]?.title) || '—'}
                     </p>
                   </div>
                 </div>
@@ -820,7 +1033,7 @@ export function WrappedView({
                   <button
                     type="button"
                     onClick={handleGenerateCard}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#eab56b] px-4 py-2 text-xs font-bold text-[#140e06]"
+                    className={`inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-xs font-bold text-[#0c121a] ${accentBg}`}
                   >
                     <ImageIcon className="h-3.5 w-3.5" aria-hidden="true" />
                     <span>Gerar card (imagem)</span>
@@ -857,14 +1070,14 @@ export function WrappedView({
               </button>
 
               <span className="text-xs tabular-nums text-[#8d9fb6]">
-                {slideIndex + 1} / {SLIDE_TITLES.length}
+                {slideIndex + 1} / {slideTitles.length}
               </span>
 
               <button
                 type="button"
-                disabled={slideIndex === SLIDE_TITLES.length - 1}
-                onClick={() => setSlideIndex((i) => Math.min(SLIDE_TITLES.length - 1, i + 1))}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[#eab56b] px-3 py-1.5 text-xs font-bold text-[#140e06] transition hover:brightness-105 disabled:opacity-35"
+                disabled={slideIndex === slideTitles.length - 1}
+                onClick={() => setSlideIndex((i) => Math.min(slideTitles.length - 1, i + 1))}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold text-[#0c121a] transition hover:brightness-105 disabled:opacity-35 ${accentBg}`}
               >
                 <span>Próximo</span>
                 <ChevronRight className="h-4 w-4" aria-hidden="true" />
@@ -873,16 +1086,16 @@ export function WrappedView({
           </div>
         </section>
       ) : (
-        /* FULL YGP-STYLE WRAPPED DASHBOARD */
+        /* FULL WRAPPED DASHBOARD (SCOPED TO MANGÁS OR ANIMES) */
         <div className="space-y-6">
           {/* Hero Poster & Core KPIs */}
           <section className="overflow-hidden rounded-2xl border border-white/[0.08] bg-gradient-to-br from-[#141d2e] via-[#0f1623] to-[#0a0f18] p-6">
             <div className="grid gap-6 lg:grid-cols-[1.5fr_1fr] lg:items-center">
               <div className="space-y-3">
-                <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-[#eab56b]">
+                <div className={`flex flex-wrap items-center gap-2 text-xs font-semibold ${accentText}`}>
                   <Sparkles className="h-4 w-4" aria-hidden="true" />
                   <span>
-                    {username ? `@${username}` : 'Leitor Atlas'} · {periodLabel}
+                    {username ? `@${username}` : 'Atlas'} · {isAnimeScope ? 'Animes' : 'Mangás'} · {periodLabel}
                   </span>
                 </div>
                 <h3 className="font-display text-3xl font-extrabold tracking-tight text-white sm:text-4xl">
@@ -893,58 +1106,116 @@ export function WrappedView({
                 </p>
 
                 <div className="grid grid-cols-2 gap-3 pt-3 sm:grid-cols-4">
-                  <div className="rounded-xl border border-white/[0.08] bg-[#0a0f18]/75 p-3.5">
-                    <div className="flex items-center gap-1.5 text-[11px] text-[#8d9fb6]">
-                      <BookOpen className="h-3.5 w-3.5 text-[#eab56b]" aria-hidden="true" />
-                      <span>Capítulos lidos</span>
-                    </div>
-                    <p className="mt-1.5 font-display text-2xl font-bold tabular-nums text-white">
-                      {report.totalChaptersRead.toLocaleString('pt-BR')}
-                    </p>
-                    <p className="text-[11px] text-[#7e92ad]">
-                      em {report.totalMangaTitlesActive} obras
-                    </p>
-                  </div>
+                  {!isAnimeScope ? (
+                    <>
+                      <div className="rounded-xl border border-white/[0.08] bg-[#0a0f18]/75 p-3.5">
+                        <div className="flex items-center gap-1.5 text-[11px] text-[#8d9fb6]">
+                          <BookOpen className="h-3.5 w-3.5 text-[#eab56b]" aria-hidden="true" />
+                          <span>Capítulos lidos</span>
+                        </div>
+                        <p className="mt-1.5 font-display text-2xl font-bold tabular-nums text-white">
+                          {report.totalChaptersRead.toLocaleString('pt-BR')}
+                        </p>
+                        <p className="text-[11px] text-[#7e92ad]">
+                          em {report.totalMangaTitlesActive} obras
+                        </p>
+                      </div>
 
-                  <div className="rounded-xl border border-white/[0.08] bg-[#0a0f18]/75 p-3.5">
-                    <div className="flex items-center gap-1.5 text-[11px] text-[#8d9fb6]">
-                      <Clock className="h-3.5 w-3.5 text-[#43c9bf]" aria-hidden="true" />
-                      <span>Tempo de leitura</span>
-                    </div>
-                    <p className="mt-1.5 font-display text-2xl font-bold tabular-nums text-[#43c9bf]">
-                      {formatDurationPt(report.estimatedReadingMinutes)}
-                    </p>
-                    <p className="text-[11px] text-[#7e92ad]">
-                      {formatDaysEquivalent(report.estimatedReadingMinutes)}
-                    </p>
-                  </div>
+                      <div className="rounded-xl border border-white/[0.08] bg-[#0a0f18]/75 p-3.5">
+                        <div className="flex items-center gap-1.5 text-[11px] text-[#8d9fb6]">
+                          <Clock className="h-3.5 w-3.5 text-[#43c9bf]" aria-hidden="true" />
+                          <span>Tempo de leitura</span>
+                        </div>
+                        <p className="mt-1.5 font-display text-2xl font-bold tabular-nums text-[#43c9bf]">
+                          {formatDurationPt(report.estimatedReadingMinutes)}
+                        </p>
+                        <p className="text-[11px] text-[#7e92ad]">
+                          {formatDaysEquivalent(report.estimatedReadingMinutes)}
+                        </p>
+                      </div>
 
-                  <div className="rounded-xl border border-white/[0.08] bg-[#0a0f18]/75 p-3.5">
-                    <div className="flex items-center gap-1.5 text-[11px] text-[#8d9fb6]">
-                      <Film className="h-3.5 w-3.5 text-[#eab56b]" aria-hidden="true" />
-                      <span>Animes assistidos</span>
-                    </div>
-                    <p className="mt-1.5 font-display text-2xl font-bold tabular-nums text-white">
-                      {report.totalAnimeEpisodesWatched.toLocaleString('pt-BR')}
-                    </p>
-                    <p className="text-[11px] text-[#7e92ad]">
-                      {formatDurationPt(report.totalAnimeWatchMinutes)}
-                      {report.confirmedAnimeMinutes > 0 ? ' · duração real' : ''}
-                    </p>
-                  </div>
+                      <div className="rounded-xl border border-white/[0.08] bg-[#0a0f18]/75 p-3.5">
+                        <div className="flex items-center gap-1.5 text-[11px] text-[#8d9fb6]">
+                          <Award className="h-3.5 w-3.5 text-[#eab56b]" aria-hidden="true" />
+                          <span>Mês que mais li</span>
+                        </div>
+                        <p className="mt-1.5 truncate font-display text-xl font-bold text-white">
+                          {report.peakMonth?.fullLabel || '—'}
+                        </p>
+                        <p className="text-[11px] text-[#7e92ad]">
+                          {report.peakMonth ? `${report.peakMonth.chapters.toLocaleString('pt-BR')} caps.` : 'Sem pico'}
+                        </p>
+                      </div>
 
-                  <div className="rounded-xl border border-white/[0.08] bg-[#0a0f18]/75 p-3.5">
-                    <div className="flex items-center gap-1.5 text-[11px] text-[#8d9fb6]">
-                      <Flame className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
-                      <span>Constância</span>
-                    </div>
-                    <p className="mt-1.5 font-display text-2xl font-bold tabular-nums text-emerald-300">
-                      {report.activeDaysCount} dias
-                    </p>
-                    <p className="text-[11px] text-[#7e92ad]">
-                      máx. {report.longestStreakDays} dias seguidos
-                    </p>
-                  </div>
+                      <div className="rounded-xl border border-white/[0.08] bg-[#0a0f18]/75 p-3.5">
+                        <div className="flex items-center gap-1.5 text-[11px] text-[#8d9fb6]">
+                          <Flame className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
+                          <span>Constância</span>
+                        </div>
+                        <p className="mt-1.5 font-display text-2xl font-bold tabular-nums text-emerald-300">
+                          {report.activeDaysCount} dias
+                        </p>
+                        <p className="text-[11px] text-[#7e92ad]">
+                          máx. {report.longestStreakDays} dias seguidos
+                        </p>
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <div className="rounded-xl border border-white/[0.08] bg-[#0a0f18]/75 p-3.5">
+                        <div className="flex items-center gap-1.5 text-[11px] text-[#8d9fb6]">
+                          <Film className="h-3.5 w-3.5 text-[#43c9bf]" aria-hidden="true" />
+                          <span>Episódios assistidos</span>
+                        </div>
+                        <p className="mt-1.5 font-display text-2xl font-bold tabular-nums text-white">
+                          {report.totalAnimeEpisodesWatched.toLocaleString('pt-BR')}
+                        </p>
+                        <p className="text-[11px] text-[#7e92ad]">
+                          em {report.topAnimes.length} séries
+                        </p>
+                      </div>
+
+                      <div className="rounded-xl border border-white/[0.08] bg-[#0a0f18]/75 p-3.5">
+                        <div className="flex items-center gap-1.5 text-[11px] text-[#8d9fb6]">
+                          <Clock className="h-3.5 w-3.5 text-[#43c9bf]" aria-hidden="true" />
+                          <span>Tempo de tela</span>
+                        </div>
+                        <p className="mt-1.5 font-display text-2xl font-bold tabular-nums text-[#43c9bf]">
+                          {formatDurationPt(report.totalAnimeWatchMinutes)}
+                        </p>
+                        <p className="text-[11px] text-[#7e92ad]">
+                          {formatDaysEquivalent(report.totalAnimeWatchMinutes)}
+                          {report.confirmedAnimeMinutes > 0 ? ' · real' : ''}
+                        </p>
+                      </div>
+
+                      <div className="rounded-xl border border-white/[0.08] bg-[#0a0f18]/75 p-3.5">
+                        <div className="flex items-center gap-1.5 text-[11px] text-[#8d9fb6]">
+                          <Award className="h-3.5 w-3.5 text-[#eab56b]" aria-hidden="true" />
+                          <span>Mês mais ativo</span>
+                        </div>
+                        <p className="mt-1.5 truncate font-display text-xl font-bold text-white">
+                          {report.peakMonth?.fullLabel || '—'}
+                        </p>
+                        <p className="text-[11px] text-[#7e92ad]">
+                          {report.peakMonth ? `${report.peakMonth.episodes.toLocaleString('pt-BR')} eps.` : 'Sem pico'}
+                        </p>
+                      </div>
+
+                      <div className="rounded-xl border border-white/[0.08] bg-[#0a0f18]/75 p-3.5">
+                        <div className="flex items-center gap-1.5 text-[11px] text-[#8d9fb6]">
+                          <Flame className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
+                          <span>Constância</span>
+                        </div>
+                        <p className="mt-1.5 font-display text-2xl font-bold tabular-nums text-emerald-300">
+                          {report.activeDaysCount} dias
+                        </p>
+                        <p className="text-[11px] text-[#7e92ad]">
+                          máx. {report.longestStreakDays} dias seguidos
+                        </p>
+                      </div>
+                    </>
+                  )}
                 </div>
               </div>
 
@@ -1021,35 +1292,36 @@ export function WrappedView({
             <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
               <div>
                 <h3 className="font-display text-base font-bold text-white">
-                  Ritmo mês a mês ({periodLabel})
+                  Ritmo mês a mês · {isAnimeScope ? 'Animes' : 'Mangás'} ({periodLabel})
                 </h3>
                 <p className="text-xs text-[#8d9fb6]">
-                  Clique em qualquer mês para detalhar capítulos, episódios, tempo e destaque.
+                  {isAnimeScope
+                    ? 'Clique em qualquer mês para detalhar episódios assistidos, duração e anime líder.'
+                    : 'Clique em qualquer mês para detalhar capítulos lidos, horas estimadas e obra líder.'}
                 </p>
                 <div className="mt-2 flex flex-wrap items-center gap-4 text-[11px] text-[#9eb0c7]">
                   <span className="inline-flex items-center gap-1.5">
-                    <span className="h-2.5 w-2.5 rounded-xs bg-[#eab56b]" aria-hidden="true" />
-                    <span>Capítulos lidos (caps.)</span>
-                  </span>
-                  <span className="inline-flex items-center gap-1.5">
-                    <span className="h-2.5 w-2.5 rounded-xs bg-[#43c9bf]" aria-hidden="true" />
-                    <span>Episódios assistidos (eps.)</span>
+                    <span
+                      className={`h-2.5 w-2.5 rounded-xs ${isAnimeScope ? 'bg-[#43c9bf]' : 'bg-[#eab56b]'}`}
+                      aria-hidden="true"
+                    />
+                    <span>
+                      {isAnimeScope ? 'Episódios assistidos (eps.)' : 'Capítulos lidos (caps.)'}
+                    </span>
                   </span>
                 </div>
               </div>
               {report.peakMonth && (
-                <div className="text-xs font-medium text-[#eab56b]">
-                  {report.peakMonth.chapters > 0 ? (
+                <div className={`text-xs font-medium ${accentText}`}>
+                  {isAnimeScope ? (
                     <>
-                      Mês que mais li: <span className="font-bold">{report.peakMonth.fullLabel}</span> ·{' '}
-                      {report.peakMonth.chapters.toLocaleString('pt-BR')} caps.
+                      Mês mais ativo: <span className="font-bold">{report.peakMonth.fullLabel}</span> ·{' '}
+                      {report.peakMonth.episodes.toLocaleString('pt-BR')} eps.
                     </>
                   ) : (
                     <>
-                      Mês mais ativo: <span className="font-bold text-[#43c9bf]">{report.peakMonth.fullLabel}</span> ·{' '}
-                      <span className="text-[#43c9bf]">
-                        {report.peakMonth.episodes.toLocaleString('pt-BR')} eps.
-                      </span>
+                      Mês que mais li: <span className="font-bold">{report.peakMonth.fullLabel}</span> ·{' '}
+                      {report.peakMonth.chapters.toLocaleString('pt-BR')} caps.
                     </>
                   )}
                 </div>
@@ -1057,7 +1329,11 @@ export function WrappedView({
             </div>
 
             {report.year === 'all' && selectedMonth && (
-              <div className="mt-4 grid gap-3 rounded-xl border border-[#eab56b]/25 bg-[#0c121c] p-4 sm:grid-cols-4">
+              <div
+                className={`mt-4 grid gap-3 rounded-xl border bg-[#0c121c] p-4 sm:grid-cols-3 ${
+                  isAnimeScope ? 'border-[#43c9bf]/25' : 'border-[#eab56b]/25'
+                }`}
+              >
                 <div>
                   <p className="text-[11px] uppercase tracking-wider text-[#7e92ad]">Mês selecionado</p>
                   <p className="mt-0.5 font-display text-base font-bold text-white">
@@ -1066,43 +1342,38 @@ export function WrappedView({
                   <p className="text-xs text-[#8d9fb6]">{selectedMonth.activeDays} dias ativos</p>
                 </div>
                 <div>
-                  <p className="text-[11px] uppercase tracking-wider text-[#7e92ad]">Capítulos & tempo</p>
-                  <p className="mt-0.5 font-display text-base font-bold tabular-nums text-[#eab56b]">
-                    {selectedMonth.chapters.toLocaleString('pt-BR')} caps.
+                  <p className="text-[11px] uppercase tracking-wider text-[#7e92ad]">
+                    {isAnimeScope ? 'Episódios & duração' : 'Capítulos & tempo'}
+                  </p>
+                  <p className={`mt-0.5 font-display text-base font-bold tabular-nums ${accentText}`}>
+                    {isAnimeScope
+                      ? `${selectedMonth.episodes.toLocaleString('pt-BR')} eps.`
+                      : `${selectedMonth.chapters.toLocaleString('pt-BR')} caps.`}
                   </p>
                   <p className="text-xs text-[#8d9fb6]">
-                    {selectedMonth.chapters > 0
-                      ? `~${formatDurationPt(selectedMonth.readingMinutes)} de leitura`
-                      : 'Sem leitura de mangás no mês'}
-                  </p>
-                </div>
-                <div>
-                  <p className="text-[11px] uppercase tracking-wider text-[#7e92ad]">Animes</p>
-                  <p className="mt-0.5 font-display text-base font-bold tabular-nums text-[#43c9bf]">
-                    {selectedMonth.episodes} eps.
-                  </p>
-                  <p className="text-xs text-[#8d9fb6]">
-                    {formatDurationPt(selectedMonth.watchMinutes)} assistidos
+                    {isAnimeScope
+                      ? `${formatDurationPt(selectedMonth.watchMinutes)} assistidos`
+                      : selectedMonth.chapters > 0
+                        ? `~${formatDurationPt(selectedMonth.readingMinutes)} de leitura`
+                        : 'Sem leitura de mangás no mês'}
                   </p>
                 </div>
                 <div>
                   <p className="text-[11px] uppercase tracking-wider text-[#7e92ad]">
-                    {selectedMonth.topWorkTitle
-                      ? 'Obra mais lida no mês'
-                      : selectedMonth.topAnimeTitle
-                        ? 'Anime mais assistido no mês'
-                        : 'Destaque do mês'}
+                    {isAnimeScope ? 'Anime mais assistido no mês' : 'Obra mais lida no mês'}
                   </p>
                   <p className="mt-0.5 truncate text-sm font-semibold text-white">
-                    {selectedMonth.topWorkTitle || selectedMonth.topAnimeTitle || 'Sem registros detalhados'}
+                    {isAnimeScope
+                      ? selectedMonth.topAnimeTitle || 'Sem registros detalhados'
+                      : selectedMonth.topWorkTitle || 'Sem registros detalhados'}
                   </p>
-                  {selectedMonth.topWorkChapters > 0 ? (
-                    <p className="text-xs tabular-nums text-[#8d9fb6]">
-                      {selectedMonth.topWorkChapters} capítulos neste mês
-                    </p>
-                  ) : selectedMonth.topAnimeEpisodes > 0 ? (
+                  {isAnimeScope && selectedMonth.topAnimeEpisodes > 0 ? (
                     <p className="text-xs tabular-nums text-[#8d9fb6]">
                       {selectedMonth.topAnimeEpisodes} episódios neste mês
+                    </p>
+                  ) : !isAnimeScope && selectedMonth.topWorkChapters > 0 ? (
+                    <p className="text-xs tabular-nums text-[#8d9fb6]">
+                      {selectedMonth.topWorkChapters} capítulos neste mês
                     </p>
                   ) : null}
                 </div>
@@ -1113,60 +1384,51 @@ export function WrappedView({
               /* Clean 12-column unified vertical bar chart for single year */
               <div className="mt-5 grid grid-cols-6 gap-1.5 border-b border-white/[0.08] pb-3 sm:grid-cols-12 sm:gap-2">
                 {report.months.map((m) => {
+                  const val = isAnimeScope ? m.episodes : m.chapters;
                   const isPeak = report.peakMonth?.key === m.key;
                   const isSelected = selectedMonth?.key === m.key;
-                  const chapHeight =
-                    m.chapters > 0 ? Math.max(10, Math.round((m.chapters / maxMonthUnits) * 100)) : 0;
-                  const epHeight =
-                    m.episodes > 0 ? Math.max(10, Math.round((m.episodes / maxMonthUnits) * 100)) : 0;
-                  const hasBoth = m.chapters > 0 && m.episodes > 0;
+                  const barHeight =
+                    val > 0 ? Math.max(10, Math.round((val / maxMonthUnits) * 100)) : 0;
                   const valueLabel =
-                    m.chapters > 0
-                      ? `${m.chapters} caps.`
-                      : m.episodes > 0
-                        ? `${m.episodes} eps.`
-                        : '—';
+                    val > 0 ? `${val} ${isAnimeScope ? 'eps.' : 'caps.'}` : '—';
 
                   return (
                     <button
                       key={m.key}
                       type="button"
                       onClick={() => setSelectedMonthKey(m.key)}
-                      title={`${m.fullLabel}: ${m.chapters} caps., ${m.episodes} eps.`}
+                      title={`${m.fullLabel}: ${valueLabel}`}
                       className={`group flex flex-col items-center rounded-xl px-1.5 py-2 transition ${
                         isSelected
-                          ? 'bg-[#172135] ring-1 ring-[#eab56b]/70'
+                          ? isAnimeScope
+                            ? 'bg-[#12262b] ring-1 ring-[#43c9bf]/70'
+                            : 'bg-[#172135] ring-1 ring-[#eab56b]/70'
                           : 'hover:bg-white/[0.04]'
                       }`}
                     >
                       <span
                         className={`text-[10px] font-semibold tabular-nums whitespace-nowrap ${
-                          m.chapters > 0
-                            ? 'text-[#eab56b]'
-                            : m.episodes > 0
-                              ? 'text-[#43c9bf]'
-                              : 'text-[#61748e]'
+                          val > 0 ? accentText : 'text-[#61748e]'
                         }`}
                       >
                         {valueLabel}
                       </span>
 
-                      <div className="mt-2 flex h-28 w-full items-end justify-center gap-1 px-1">
-                        {m.chapters > 0 && (
+                      <div className="mt-2 flex h-28 w-full items-end justify-center px-1">
+                        {val > 0 ? (
                           <div
-                            style={{ height: `${chapHeight}%` }}
-                            className={`${hasBoth ? 'w-1/2' : 'w-3/4 max-w-[26px]'} rounded-t-sm transition-all ${
-                              isPeak ? 'bg-[#eab56b]' : 'bg-[#eab56b]/80 group-hover:bg-[#eab56b]'
+                            style={{ height: `${barHeight}%` }}
+                            className={`w-3/4 max-w-[26px] rounded-t-sm transition-all ${
+                              isAnimeScope
+                                ? isPeak
+                                  ? 'bg-[#43c9bf]'
+                                  : 'bg-[#43c9bf]/80 group-hover:bg-[#43c9bf]'
+                                : isPeak
+                                  ? 'bg-[#eab56b]'
+                                  : 'bg-[#eab56b]/80 group-hover:bg-[#eab56b]'
                             }`}
                           />
-                        )}
-                        {m.episodes > 0 && (
-                          <div
-                            style={{ height: `${epHeight}%` }}
-                            className={`${hasBoth ? 'w-1/2' : 'w-3/4 max-w-[26px]'} rounded-t-sm bg-[#43c9bf]/85 transition-all group-hover:bg-[#43c9bf]`}
-                          />
-                        )}
-                        {m.chapters === 0 && m.episodes === 0 && (
+                        ) : (
                           <div className="h-[2px] w-3/4 rounded-full bg-white/[0.07]" />
                         )}
                       </div>
@@ -1195,14 +1457,12 @@ export function WrappedView({
                         {row.year}
                       </span>
                       <span className="text-[11px] tabular-nums text-[#8d9fb6]">
-                        {row.totalCaps > 0 && (
-                          <span className="text-[#eab56b]">{row.totalCaps.toLocaleString('pt-BR')} caps.</span>
-                        )}
-                        {row.totalCaps > 0 && row.totalEps > 0 && ' · '}
-                        {row.totalEps > 0 && (
-                          <span className="text-[#43c9bf]">{row.totalEps.toLocaleString('pt-BR')} eps.</span>
-                        )}
-                        {row.totalCaps === 0 && row.totalEps === 0 && (
+                        {row.totalUnits > 0 ? (
+                          <span className={accentText}>
+                            {row.totalUnits.toLocaleString('pt-BR')}{' '}
+                            {isAnimeScope ? 'eps.' : 'caps.'}
+                          </span>
+                        ) : (
                           <span>Sem avanços</span>
                         )}
                       </span>
@@ -1210,7 +1470,8 @@ export function WrappedView({
 
                     <div className="grid flex-1 grid-cols-4 gap-1.5 sm:grid-cols-6 md:grid-cols-12">
                       {row.months.map((m, idx) => {
-                        if (!m || (m.chapters === 0 && m.episodes === 0)) {
+                        const val = m ? (isAnimeScope ? m.episodes : m.chapters) : 0;
+                        if (!m || val === 0) {
                           return (
                             <div
                               key={`${row.year}-${idx}`}
@@ -1224,37 +1485,34 @@ export function WrappedView({
 
                         const isSelected = selectedMonth?.key === m.key;
                         const isPeak = report.peakMonth?.key === m.key;
-                        const pct =
-                          m.chapters > 0
-                            ? Math.max(14, Math.round((m.chapters / maxMonthChapters) * 100))
-                            : Math.max(14, Math.round((m.episodes / maxMonthEpisodes) * 100));
+                        const pct = Math.max(14, Math.round((val / maxMonthUnits) * 100));
 
                         return (
                           <button
                             key={m.key}
                             type="button"
                             onClick={() => setSelectedMonthKey(m.key)}
-                            title={`${m.fullLabel}: ${m.chapters} caps., ${m.episodes} eps.`}
+                            title={`${m.fullLabel}: ${val} ${isAnimeScope ? 'eps.' : 'caps.'}`}
                             className={`flex h-12 flex-col justify-between rounded-lg border px-2 py-1.5 text-left transition ${
                               isSelected
-                                ? 'border-[#eab56b] bg-[#1a253b]'
+                                ? isAnimeScope
+                                  ? 'border-[#43c9bf] bg-[#12262b]'
+                                  : 'border-[#eab56b] bg-[#1a253b]'
                                 : 'border-white/[0.07] bg-[#101827] hover:border-white/25'
                             }`}
                           >
                             <div className="flex items-center justify-between gap-1 text-[10px]">
-                              <span className={isPeak ? 'font-bold text-[#eab56b]' : 'font-medium text-[#cbd5e1]'}>
+                              <span className={isPeak ? `font-bold ${accentText}` : 'font-medium text-[#cbd5e1]'}>
                                 {MONTH_SHORT_COLS[idx]}
                               </span>
                               <span className="truncate font-semibold tabular-nums text-white">
-                                {m.chapters > 0 ? m.chapters : m.episodes}
+                                {val}
                               </span>
                             </div>
                             <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/[0.07]">
                               <div
                                 style={{ width: `${pct}%` }}
-                                className={`h-full rounded-full ${
-                                  m.chapters > 0 ? 'bg-[#eab56b]' : 'bg-[#43c9bf]'
-                                }`}
+                                className={`h-full rounded-full ${accentBg}`}
                               />
                             </div>
                           </button>
@@ -1268,7 +1526,7 @@ export function WrappedView({
 
             {/* Selected month breakdown (for single year) */}
             {report.year !== 'all' && selectedMonth && (
-              <div className="mt-4 grid gap-3 rounded-xl border border-white/[0.07] bg-[#0c121c] p-4 sm:grid-cols-4">
+              <div className="mt-4 grid gap-3 rounded-xl border border-white/[0.07] bg-[#0c121c] p-4 sm:grid-cols-3">
                 <div>
                   <p className="text-[11px] uppercase tracking-wider text-[#7e92ad]">Mês selecionado</p>
                   <p className="mt-0.5 font-display text-base font-bold text-white">
@@ -1278,53 +1536,37 @@ export function WrappedView({
                 </div>
                 <div>
                   <p className="text-[11px] uppercase tracking-wider text-[#7e92ad]">
-                    {animeOnlyPeriod && selectedMonth.chapters === 0 ? 'Leitura de mangás' : 'Capítulos & tempo'}
+                    {isAnimeScope ? 'Episódios & duração' : 'Capítulos & tempo'}
                   </p>
-                  {animeOnlyPeriod && selectedMonth.chapters === 0 ? (
-                    <>
-                      <p className="mt-0.5 text-sm font-semibold text-[#cbd5e1]">Sem capítulos</p>
-                      <p className="text-xs text-[#8d9fb6]">Período focado em animes</p>
-                    </>
-                  ) : (
-                    <>
-                      <p className="mt-0.5 font-display text-base font-bold tabular-nums text-[#eab56b]">
-                        {selectedMonth.chapters.toLocaleString('pt-BR')} caps.
-                      </p>
-                      <p className="text-xs text-[#8d9fb6]">
-                        {selectedMonth.chapters > 0
-                          ? `~${formatDurationPt(selectedMonth.readingMinutes)} de leitura`
-                          : 'Sem leitura neste mês'}
-                      </p>
-                    </>
-                  )}
-                </div>
-                <div>
-                  <p className="text-[11px] uppercase tracking-wider text-[#7e92ad]">Animes</p>
-                  <p className="mt-0.5 font-display text-base font-bold tabular-nums text-[#43c9bf]">
-                    {selectedMonth.episodes} eps.
+                  <p className={`mt-0.5 font-display text-base font-bold tabular-nums ${accentText}`}>
+                    {isAnimeScope
+                      ? `${selectedMonth.episodes.toLocaleString('pt-BR')} eps.`
+                      : `${selectedMonth.chapters.toLocaleString('pt-BR')} caps.`}
                   </p>
                   <p className="text-xs text-[#8d9fb6]">
-                    {formatDurationPt(selectedMonth.watchMinutes)} assistidos
+                    {isAnimeScope
+                      ? `${formatDurationPt(selectedMonth.watchMinutes)} assistidos`
+                      : selectedMonth.chapters > 0
+                        ? `~${formatDurationPt(selectedMonth.readingMinutes)} de leitura`
+                        : 'Sem leitura neste mês'}
                   </p>
                 </div>
                 <div>
                   <p className="text-[11px] uppercase tracking-wider text-[#7e92ad]">
-                    {selectedMonth.topWorkTitle
-                      ? 'Obra mais lida no mês'
-                      : selectedMonth.topAnimeTitle
-                        ? 'Anime mais assistido no mês'
-                        : 'Destaque do mês'}
+                    {isAnimeScope ? 'Anime mais assistido no mês' : 'Obra mais lida no mês'}
                   </p>
                   <p className="mt-0.5 truncate text-sm font-semibold text-white">
-                    {selectedMonth.topWorkTitle || selectedMonth.topAnimeTitle || 'Sem registros detalhados'}
+                    {isAnimeScope
+                      ? selectedMonth.topAnimeTitle || 'Sem registros detalhados'
+                      : selectedMonth.topWorkTitle || 'Sem registros detalhados'}
                   </p>
-                  {selectedMonth.topWorkChapters > 0 ? (
-                    <p className="text-xs tabular-nums text-[#8d9fb6]">
-                      {selectedMonth.topWorkChapters} capítulos neste mês
-                    </p>
-                  ) : selectedMonth.topAnimeEpisodes > 0 ? (
+                  {isAnimeScope && selectedMonth.topAnimeEpisodes > 0 ? (
                     <p className="text-xs tabular-nums text-[#8d9fb6]">
                       {selectedMonth.topAnimeEpisodes} episódios neste mês
+                    </p>
+                  ) : !isAnimeScope && selectedMonth.topWorkChapters > 0 ? (
+                    <p className="text-xs tabular-nums text-[#8d9fb6]">
+                      {selectedMonth.topWorkChapters} capítulos neste mês
                     </p>
                   ) : null}
                 </div>
@@ -1332,67 +1574,67 @@ export function WrappedView({
             )}
           </section>
 
-          {/* Top Mangás & Top Authors */}
-          <div className="grid gap-6 lg:grid-cols-2">
-            {/* Top Mangás */}
-            <section className="rounded-2xl border border-white/[0.08] bg-[#101622] p-5">
-              <div className="flex items-center justify-between">
-                <h3 className="font-display text-base font-bold text-white">
-                  Obras com mais capítulos lidos
-                </h3>
-                <span className="text-xs text-[#7e92ad]">Top {report.topMangas.length}</span>
-              </div>
-
-              {report.topMangas.length === 0 ? (
-                <p className="mt-4 text-xs text-[#8d9fb6]">
-                  Nenhum avanço de capítulo registrado no período selecionado.
-                </p>
-              ) : (
-                <div className="mt-4 space-y-2.5">
-                  {report.topMangas.map((item, idx) => (
-                    <button
-                      key={item.mediaId}
-                      type="button"
-                      onClick={() => onOpenManga(item.mediaId)}
-                      className="flex w-full items-center gap-3 rounded-xl border border-white/[0.06] bg-[#0c121c] p-2.5 text-left transition hover:border-[#eab56b]/45"
-                    >
-                      <span
-                        className={`w-6 shrink-0 text-center font-display text-sm font-extrabold tabular-nums ${
-                          idx === 0 ? 'text-[#eab56b]' : 'text-[#7e92ad]'
-                        }`}
-                      >
-                        #{idx + 1}
-                      </span>
-                      {item.coverUrl && (
-                        <img
-                          src={item.coverUrl}
-                          alt={item.title}
-                          className="h-12 w-9 shrink-0 rounded-md object-cover"
-                        />
-                      )}
-                      <div className="min-w-0 flex-1">
-                        <p className="truncate text-sm font-semibold text-white">{item.title}</p>
-                        <p className="truncate text-[11px] text-[#8d9fb6]">
-                          {item.origin}
-                          {item.creators ? ` · ${item.creators}` : ''}
-                        </p>
-                      </div>
-                      <div className="shrink-0 text-right">
-                        <p className="text-xs font-bold tabular-nums text-[#eab56b]">
-                          {item.chaptersRead} caps.
-                        </p>
-                        <p className="text-[11px] tabular-nums text-[#7e92ad]">
-                          ~{formatDurationPt(item.estimatedMinutes)}
-                        </p>
-                      </div>
-                    </button>
-                  ))}
+          {/* Primary Ranking + Secondary Highlight */}
+          {!isAnimeScope ? (
+            <div className="grid gap-6 lg:grid-cols-2">
+              {/* Top Mangás */}
+              <section className="rounded-2xl border border-white/[0.08] bg-[#101622] p-5">
+                <div className="flex items-center justify-between">
+                  <h3 className="font-display text-base font-bold text-white">
+                    Obras com mais capítulos lidos
+                  </h3>
+                  <span className="text-xs text-[#7e92ad]">Top {report.topMangas.length}</span>
                 </div>
-              )}
-            </section>
 
-            {/* Favorite Authors + Top Animes */}
-            <div className="space-y-6">
+                {report.topMangas.length === 0 ? (
+                  <p className="mt-4 text-xs text-[#8d9fb6]">
+                    Nenhum avanço de capítulo registrado no período selecionado.
+                  </p>
+                ) : (
+                  <div className="mt-4 space-y-2.5">
+                    {report.topMangas.map((item, idx) => (
+                      <button
+                        key={item.mediaId}
+                        type="button"
+                        onClick={() => onOpenManga(item.mediaId)}
+                        className="flex w-full items-center gap-3 rounded-xl border border-white/[0.06] bg-[#0c121c] p-2.5 text-left transition hover:border-[#eab56b]/45"
+                      >
+                        <span
+                          className={`w-6 shrink-0 text-center font-display text-sm font-extrabold tabular-nums ${
+                            idx === 0 ? 'text-[#eab56b]' : 'text-[#7e92ad]'
+                          }`}
+                        >
+                          #{idx + 1}
+                        </span>
+                        {item.coverUrl && (
+                          <img
+                            src={item.coverUrl}
+                            alt={item.title}
+                            className="h-12 w-9 shrink-0 rounded-md object-cover"
+                          />
+                        )}
+                        <div className="min-w-0 flex-1">
+                          <p className="truncate text-sm font-semibold text-white">{item.title}</p>
+                          <p className="truncate text-[11px] text-[#8d9fb6]">
+                            {item.origin}
+                            {item.creators ? ` · ${item.creators}` : ''}
+                          </p>
+                        </div>
+                        <div className="shrink-0 text-right">
+                          <p className="text-xs font-bold tabular-nums text-[#eab56b]">
+                            {item.chaptersRead} caps.
+                          </p>
+                          <p className="text-[11px] tabular-nums text-[#7e92ad]">
+                            ~{formatDurationPt(item.estimatedMinutes)}
+                          </p>
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </section>
+
+              {/* Favorite Authors */}
               <section className="rounded-2xl border border-white/[0.08] bg-[#101622] p-5">
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-2">
@@ -1414,7 +1656,7 @@ export function WrappedView({
                     Sem metadados de autores disponíveis para o recorte.
                   </p>
                 ) : (
-                  <div className="mt-4 space-y-2">
+                  <div className="mt-4 space-y-2.5">
                     {report.topAuthors.map((author, idx) => (
                       <div
                         key={author.name}
@@ -1447,89 +1689,136 @@ export function WrappedView({
                   </div>
                 )}
               </section>
-
-              {/* Top Animes */}
-              <section className="rounded-2xl border border-white/[0.08] bg-[#101622] p-5">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2">
-                    <Award className="h-4 w-4 text-[#eab56b]" aria-hidden="true" />
-                    <h3 className="font-display text-base font-bold text-white">
-                      Animes mais assistidos
-                    </h3>
-                  </div>
-                  <span className="text-xs tabular-nums text-[#7e92ad]">
-                    {report.totalAnimeEpisodesWatched} eps.
-                  </span>
-                </div>
-
-                {report.topAnimes.length === 0 ? (
-                  <p className="mt-4 text-xs text-[#8d9fb6]">
-                    Sem episódios de anime registrados neste período.
-                  </p>
-                ) : (
-                  <div className="mt-4 space-y-2">
-                    {report.topAnimes.map((anime, idx) => (
-                      <button
-                        key={anime.key}
-                        type="button"
-                        onClick={() => {
-                          if (anime.seriesId) onOpenAnimeSeries(anime.seriesId);
-                          else if (anime.anilistId) onOpenAnimeAniList(anime.anilistId);
-                        }}
-                        className="flex w-full items-center justify-between gap-3 rounded-xl border border-white/[0.06] bg-[#0c121c] px-3.5 py-2.5 text-left transition hover:border-[#43c9bf]/45"
-                      >
-                        <div className="min-w-0">
-                          <p className="truncate text-sm font-semibold text-white">
-                            <span className="mr-2 text-[#43c9bf]">#{idx + 1}</span>
-                            {anime.title}
-                          </p>
-                          <p className="text-[11px] text-[#8d9fb6]">
-                            {formatDurationPt(anime.watchMinutes)} assistidos
-                          </p>
-                        </div>
-                        <span className="shrink-0 text-xs font-bold tabular-nums text-[#43c9bf]">
-                          {anime.episodesWatched} eps.
-                        </span>
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </section>
             </div>
-          </div>
+          ) : (
+            <section className="rounded-2xl border border-white/[0.08] bg-[#101622] p-5">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <Award className="h-4 w-4 text-[#43c9bf]" aria-hidden="true" />
+                  <h3 className="font-display text-base font-bold text-white">
+                    Animes mais assistidos
+                  </h3>
+                </div>
+                <span className="text-xs tabular-nums text-[#7e92ad]">
+                  {report.totalAnimeEpisodesWatched.toLocaleString('pt-BR')} eps. ·{' '}
+                  {formatDurationPt(report.totalAnimeWatchMinutes)}
+                </span>
+              </div>
 
-          {/* Origins, Genres & Reading Clock */}
-          <section className="grid gap-6 md:grid-cols-3">
-            <div className="rounded-2xl border border-white/[0.08] bg-[#101622] p-5">
-              <h3 className="font-display text-sm font-bold text-white">Origens predominantes</h3>
-              {report.origins.length === 0 ? (
-                <p className="mt-3 text-xs text-[#8d9fb6]">
-                  Nenhuma leitura de mangá registrada neste período.
+              {report.topAnimes.length === 0 ? (
+                <p className="mt-4 text-xs text-[#8d9fb6]">
+                  Sem episódios de anime registrados neste período.
                 </p>
               ) : (
-                <div className="mt-3 space-y-2.5">
-                  {report.origins.map((o) => {
-                    const pct = Math.round((o.chapters / originsTotal) * 100);
-                    return (
-                      <div key={o.label} className="space-y-1">
-                        <div className="flex justify-between text-xs">
-                          <span className="font-medium text-[#e2e8f0]">{o.label}</span>
-                          <span className="tabular-nums text-[#8d9fb6]">
-                            {o.chapters.toLocaleString('pt-BR')} caps. ({pct}%)
-                          </span>
-                        </div>
-                        <div className="h-1.5 overflow-hidden rounded-full bg-white/[0.06]">
-                          <div
-                            style={{ width: `${Math.max(4, pct)}%` }}
-                            className="h-full rounded-full bg-[#eab56b]"
-                          />
-                        </div>
+                <div className="mt-4 grid gap-2.5 md:grid-cols-2">
+                  {report.topAnimes.map((anime, idx) => (
+                    <button
+                      key={anime.key}
+                      type="button"
+                      onClick={() => {
+                        if (anime.seriesId) onOpenAnimeSeries(anime.seriesId);
+                        else if (anime.anilistId) onOpenAnimeAniList(anime.anilistId);
+                      }}
+                      className="flex w-full items-center gap-3 rounded-xl border border-white/[0.06] bg-[#0c121c] p-2.5 text-left transition hover:border-[#43c9bf]/45"
+                    >
+                      <span
+                        className={`w-6 shrink-0 text-center font-display text-sm font-extrabold tabular-nums ${
+                          idx === 0 ? 'text-[#43c9bf]' : 'text-[#7e92ad]'
+                        }`}
+                      >
+                        #{idx + 1}
+                      </span>
+                      {anime.coverUrl && (
+                        <img
+                          src={anime.coverUrl}
+                          alt={anime.title}
+                          className="h-12 w-9 shrink-0 rounded-md object-cover"
+                        />
+                      )}
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate text-sm font-semibold text-white">{anime.title}</p>
+                        <p className="text-[11px] text-[#8d9fb6]">
+                          {formatDurationPt(anime.watchMinutes)} assistidos
+                        </p>
                       </div>
-                    );
-                  })}
+                      <span className="shrink-0 text-xs font-bold tabular-nums text-[#43c9bf]">
+                        {anime.episodesWatched} eps.
+                      </span>
+                    </button>
+                  ))}
                 </div>
               )}
-            </div>
+            </section>
+          )}
+
+          {/* Origins/Sources, Genres & Reading Clock */}
+          <section className="grid gap-6 md:grid-cols-3">
+            {!isAnimeScope ? (
+              <div className="rounded-2xl border border-white/[0.08] bg-[#101622] p-5">
+                <h3 className="font-display text-sm font-bold text-white">Origens predominantes</h3>
+                {report.origins.length === 0 ? (
+                  <p className="mt-3 text-xs text-[#8d9fb6]">
+                    Nenhuma leitura de mangá registrada neste período.
+                  </p>
+                ) : (
+                  <div className="mt-3 space-y-2.5">
+                    {report.origins.map((o) => {
+                      const pct = Math.round((o.chapters / originsTotal) * 100);
+                      return (
+                        <div key={o.label} className="space-y-1">
+                          <div className="flex justify-between text-xs">
+                            <span className="font-medium text-[#e2e8f0]">{o.label}</span>
+                            <span className="tabular-nums text-[#8d9fb6]">
+                              {o.chapters.toLocaleString('pt-BR')} caps. ({pct}%)
+                            </span>
+                          </div>
+                          <div className="h-1.5 overflow-hidden rounded-full bg-white/[0.06]">
+                            <div
+                              style={{ width: `${Math.max(4, pct)}%` }}
+                              className="h-full rounded-full bg-[#eab56b]"
+                            />
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="rounded-2xl border border-white/[0.08] bg-[#101622] p-5">
+                <div className="flex items-center gap-2">
+                  <Tv className="h-4 w-4 text-[#43c9bf]" aria-hidden="true" />
+                  <h3 className="font-display text-sm font-bold text-white">Fontes de reprodução</h3>
+                </div>
+                {report.animeSources.length === 0 ? (
+                  <p className="mt-3 text-xs text-[#8d9fb6]">
+                    Nenhuma fonte de anime detalhada neste período.
+                  </p>
+                ) : (
+                  <div className="mt-3 space-y-2.5">
+                    {report.animeSources.map((src) => {
+                      const pct = Math.round((src.episodes / animeSourcesTotal) * 100);
+                      return (
+                        <div key={src.label} className="space-y-1">
+                          <div className="flex justify-between text-xs">
+                            <span className="font-medium text-[#e2e8f0]">{src.label}</span>
+                            <span className="tabular-nums text-[#8d9fb6]">
+                              {src.episodes.toLocaleString('pt-BR')} eps. ({pct}%)
+                            </span>
+                          </div>
+                          <div className="h-1.5 overflow-hidden rounded-full bg-white/[0.06]">
+                            <div
+                              style={{ width: `${Math.max(4, pct)}%` }}
+                              className="h-full rounded-full bg-[#43c9bf]"
+                            />
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
 
             <div className="rounded-2xl border border-white/[0.08] bg-[#101622] p-5">
               <h3 className="font-display text-sm font-bold text-white">Gêneros que dominaram</h3>
@@ -1545,12 +1834,12 @@ export function WrappedView({
                       className="flex items-center justify-between rounded-lg bg-[#0c121c] px-3 py-2 text-xs"
                     >
                       <span className="font-medium text-[#e2e8f0]">
-                        <span className="mr-2 text-[#43c9bf]">#{idx + 1}</span>
+                        <span className={`mr-2 ${accentText}`}>#{idx + 1}</span>
                         {translateGenre(g.name)}
                       </span>
                       <span className="tabular-nums text-[#8d9fb6]">
                         {g.chapters.toLocaleString('pt-BR')}{' '}
-                        {report.genreMetric === 'episodes' ? 'eps.' : 'caps.'}
+                        {isAnimeScope ? 'eps.' : 'caps.'}
                       </span>
                     </div>
                   ))}
@@ -1560,7 +1849,9 @@ export function WrappedView({
 
             <div className="flex flex-col justify-between rounded-2xl border border-white/[0.08] bg-[#101622] p-5">
               <div>
-                <h3 className="font-display text-sm font-bold text-white">Relógio & Metodologia</h3>
+                <h3 className="font-display text-sm font-bold text-white">
+                  {isAnimeScope ? 'Relógio de reprodução' : 'Relógio & Metodologia'}
+                </h3>
                 <div className="mt-3 space-y-2 text-xs text-[#cbd5e1]">
                   <p>
                     Dia mais forte:{' '}
@@ -1577,9 +1868,15 @@ export function WrappedView({
                     </span>
                   </p>
                   <p className="pt-1 text-[11px] leading-relaxed text-[#7e92ad]">
-                    Tempo de leitura estimado multiplicando cada capítulo lido pelo ritmo{' '}
-                    <strong className="text-[#cbd5e1]">{READING_PACE_PRESETS[pace].label}</strong> (
-                    {READING_PACE_PRESETS[pace].description}).
+                    {isAnimeScope
+                      ? 'Duração calculada a partir da minutagem real dos episódios reproduzidos na Crunchyroll/Jellyfin (ou 24 min padrão por episódio).'
+                      : (
+                        <>
+                          Tempo de leitura estimado multiplicando cada capítulo lido pelo ritmo{' '}
+                          <strong className="text-[#cbd5e1]">{READING_PACE_PRESETS[pace].label}</strong> (
+                          {READING_PACE_PRESETS[pace].description}).
+                        </>
+                      )}
                   </p>
                 </div>
               </div>
@@ -1588,7 +1885,7 @@ export function WrappedView({
                 <button
                   type="button"
                   onClick={handleGenerateCard}
-                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-[#eab56b] px-3 py-2.5 text-xs font-bold text-[#140e06] transition hover:brightness-105"
+                  className={`inline-flex w-full items-center justify-center gap-1.5 rounded-xl px-3 py-2.5 text-xs font-bold text-[#0c121a] transition hover:brightness-105 ${accentBg}`}
                 >
                   <ImageIcon className="h-3.5 w-3.5" aria-hidden="true" />
                   <span>Gerar card visual (PNG)</span>
@@ -1623,7 +1920,7 @@ export function WrappedView({
             <div className="flex items-center justify-between border-b border-white/[0.08] px-5 py-3.5">
               <div>
                 <h3 className="font-display text-sm font-bold text-white">
-                  Card Retrospectiva · {periodLabel}
+                  Card Retrospectiva · {isAnimeScope ? 'Animes' : 'Mangás'} · {periodLabel}
                 </h3>
                 <p className="text-[11px] text-[#8d9fb6]">
                   Pronto para baixar em alta resolução (1080 × 1350 px) ou compartilhar.
@@ -1654,7 +1951,7 @@ export function WrappedView({
               ) : renderedCard ? (
                 <img
                   src={renderedCard.dataUrl}
-                  alt={`Card Retrospectiva Atlas ${periodLabel}`}
+                  alt={`Card Retrospectiva Atlas ${isAnimeScope ? 'Animes' : 'Mangás'} ${periodLabel}`}
                   className="mx-auto w-full rounded-xl border border-white/10 shadow-xl"
                 />
               ) : null}
@@ -1686,7 +1983,7 @@ export function WrappedView({
                 type="button"
                 disabled={!renderedCard || cardRendering}
                 onClick={handleDownloadCard}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[#eab56b] px-4 py-2 text-xs font-bold text-[#140e06] hover:brightness-105 disabled:opacity-50"
+                className={`inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-xs font-bold text-[#0c121a] hover:brightness-105 disabled:opacity-50 ${accentBg}`}
               >
                 <Download className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>Baixar PNG</span>

@@ -92,7 +92,10 @@ export interface AniListMedia {
   popularity?: number | null;
   siteUrl?: string | null;
   studios?: { nodes?: Array<{ name: string; isAnimationStudio?: boolean }> } | null;
-  staff?: { edges?: AniListStaffEdge[] } | null;
+  staff?: {
+    pageInfo?: { hasNextPage?: boolean; total?: number } | null;
+    edges?: AniListStaffEdge[];
+  } | null;
   characters?: { edges?: AniListCharacterEdge[] } | null;
   relations?: { edges?: AniListRelationEdge[] } | null;
   recommendations?: {

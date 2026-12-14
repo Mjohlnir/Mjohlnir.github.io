@@ -2,36 +2,168 @@ import type { ActivityItem, AniListMedia, MediaType } from '@/src/types/atlas';
 
 const ANILIST_ENDPOINT = 'https://graphql.anilist.co';
 
-// Fila serializada com espaçamento mínimo e backoff para evitar HTTP 429 no AniList
+export const ANILIST_DAILY_TTL_MS = 24 * 60 * 60 * 1000;
+const ANILIST_QUERY_CACHE_KEY = 'atlas-anilist-qcache-v1';
+const ANILIST_COOLDOWN_KEY = 'atlas-anilist-cooldown-v1';
+const ANILIST_ACTIVITY_CACHE_PREFIX = 'atlas-anilist-activities-v1:';
+const ANILIST_ACTIVITY_ATTEMPT_PREFIX = 'atlas-anilist-activity-attempt-v1:';
+const MAX_PERSISTED_QUERY_ENTRIES = 140;
+
+// Fila serializada com espaçamento mínimo (~30 req/min) e cooldown global para evitar HTTP 429 no AniList
 let queueTail: Promise<unknown> = Promise.resolve();
 let lastRequestAt = 0;
-const MIN_SPACING_MS = 380;
+let memoryCooldownUntil = 0;
+const MIN_SPACING_MS = 1950;
 
 const responseCache = new Map<string, { expiresAt: number; data: unknown }>();
-const CACHE_TTL_MS = 5 * 60 * 1000;
+const CACHE_TTL_MS = 15 * 60 * 1000;
+
+export interface CachedActivityStore {
+  activities: ActivityItem[];
+  fetchedAt: number;
+  partial: boolean;
+}
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function hasLocalStorage(): boolean {
+  try {
+    return typeof localStorage !== 'undefined';
+  } catch {
+    return false;
+  }
+}
+
+export function getAniListCooldownRemainingMs(nowMs = Date.now()): number {
+  let until = memoryCooldownUntil;
+  if (hasLocalStorage()) {
+    try {
+      const stored = Number(localStorage.getItem(ANILIST_COOLDOWN_KEY) || 0);
+      if (Number.isFinite(stored) && stored > until) until = stored;
+    } catch {
+      // ignore storage errors
+    }
+  }
+  return Math.max(0, until - nowMs);
+}
+
+function recordAniListCooldown(seconds: number, nowMs = Date.now()): void {
+  const safeSeconds = Math.min(180, Math.max(20, Math.ceil(seconds || 60)));
+  const until = Math.max(memoryCooldownUntil, nowMs + safeSeconds * 1000);
+  memoryCooldownUntil = until;
+  if (hasLocalStorage()) {
+    try {
+      localStorage.setItem(ANILIST_COOLDOWN_KEY, String(until));
+    } catch {
+      // ignore storage errors
+    }
+  }
+}
+
+function readPersistedQueryCache(): Record<string, { expiresAt: number; data: unknown }> {
+  if (!hasLocalStorage()) return {};
+  try {
+    const raw = JSON.parse(localStorage.getItem(ANILIST_QUERY_CACHE_KEY) || '{}');
+    return raw && typeof raw === 'object' ? raw : {};
+  } catch {
+    return {};
+  }
+}
+
+function readPersistedQueryEntry<T>(persistKey: string, nowMs = Date.now()): T | null {
+  const store = readPersistedQueryCache();
+  const entry = store[persistKey];
+  if (!entry || typeof entry !== 'object') return null;
+  if (!Number.isFinite(entry.expiresAt) || entry.expiresAt <= nowMs) return null;
+  return entry.data as T;
+}
+
+function writePersistedQueryEntry(
+  persistKey: string,
+  data: unknown,
+  expiresAt: number,
+  nowMs = Date.now(),
+): void {
+  if (!hasLocalStorage()) return;
+  try {
+    const store = readPersistedQueryCache();
+    store[persistKey] = { expiresAt, data };
+
+    const entries = Object.entries(store).filter(
+      ([, v]) => v && typeof v === 'object' && Number(v.expiresAt) > nowMs,
+    );
+    if (entries.length > MAX_PERSISTED_QUERY_ENTRIES) {
+      entries.sort((a, b) => Number(b[1].expiresAt) - Number(a[1].expiresAt));
+    }
+    const trimmed = Object.fromEntries(entries.slice(0, MAX_PERSISTED_QUERY_ENTRIES));
+    localStorage.setItem(ANILIST_QUERY_CACHE_KEY, JSON.stringify(trimmed));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function isRateLimitError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return /\b429\b|limite temporário|too many requests|rate limit/i.test(msg);
+}
+
 export async function anilistQuery<T = Record<string, unknown>>(
   query: string,
   variables: Record<string, unknown> = {},
-  options: { cacheKey?: string; ttlMs?: number; skipCache?: boolean } = {},
+  options: {
+    cacheKey?: string;
+    persistKey?: string;
+    ttlMs?: number;
+    skipCache?: boolean;
+  } = {},
 ): Promise<T> {
-  const key = options.cacheKey ?? JSON.stringify({ query, variables });
+  const key = options.cacheKey ?? options.persistKey ?? JSON.stringify({ query, variables });
+  const ttlMs = options.ttlMs ?? (options.persistKey ? ANILIST_DAILY_TTL_MS : CACHE_TTL_MS);
+
   if (!options.skipCache) {
     const hit = responseCache.get(key);
     if (hit && hit.expiresAt > Date.now()) {
       return hit.data as T;
     }
+    if (options.persistKey) {
+      const persisted = readPersistedQueryEntry<T>(options.persistKey);
+      if (persisted !== null) {
+        responseCache.set(key, { expiresAt: Date.now() + Math.min(ttlMs, CACHE_TTL_MS), data: persisted });
+        return persisted;
+      }
+    }
   }
 
   const run = async (): Promise<T> => {
+    // Re-check caches inside serialized queue in case an earlier queued call populated it
+    if (!options.skipCache) {
+      const hit = responseCache.get(key);
+      if (hit && hit.expiresAt > Date.now()) {
+        return hit.data as T;
+      }
+      if (options.persistKey) {
+        const persisted = readPersistedQueryEntry<T>(options.persistKey);
+        if (persisted !== null) {
+          responseCache.set(key, { expiresAt: Date.now() + Math.min(ttlMs, CACHE_TTL_MS), data: persisted });
+          return persisted;
+        }
+      }
+    }
+
+    const cooldownLeft = getAniListCooldownRemainingMs();
+    if (cooldownLeft > 0) {
+      const secs = Math.max(1, Math.ceil(cooldownLeft / 1000));
+      throw new Error(
+        `Limite temporário do AniList (429). Aguarde cerca de ${secs}s e tente novamente.`,
+      );
+    }
+
     const wait = Math.max(0, MIN_SPACING_MS - (Date.now() - lastRequestAt));
     if (wait > 0) await sleep(wait);
 
-    for (let attempt = 0; attempt < 3; attempt++) {
+    for (let attempt = 0; attempt < 2; attempt++) {
       lastRequestAt = Date.now();
       const res = await fetch(ANILIST_ENDPOINT, {
         method: 'POST',
@@ -43,12 +175,16 @@ export async function anilistQuery<T = Record<string, unknown>>(
       });
 
       if (res.status === 429) {
-        const retryAfter = Number(res.headers.get('Retry-After')) || 3 * (attempt + 1);
-        if (attempt < 2) {
-          await sleep(Math.min(retryAfter, 15) * 1000);
+        const headerWait = Number(res.headers.get('Retry-After'));
+        const retryAfter = Number.isFinite(headerWait) && headerWait > 0 ? headerWait : 15;
+        if (attempt === 0 && retryAfter <= 12) {
+          await sleep(retryAfter * 1000);
           continue;
         }
-        throw new Error('Limite temporário do AniList (429). Aguarde alguns instantes e tente novamente.');
+        recordAniListCooldown(Math.max(retryAfter, 45));
+        throw new Error(
+          'Limite temporário do AniList (429). Aguarde cerca de 1 minuto antes de tentar novamente.',
+        );
       }
 
       const payload = await res.json().catch(() => null);
@@ -63,10 +199,11 @@ export async function anilistQuery<T = Record<string, unknown>>(
         throw new Error('O AniList não retornou dados válidos.');
       }
 
-      responseCache.set(key, {
-        expiresAt: Date.now() + (options.ttlMs ?? CACHE_TTL_MS),
-        data: payload.data,
-      });
+      const expiresAt = Date.now() + ttlMs;
+      responseCache.set(key, { expiresAt, data: payload.data });
+      if (options.persistKey) {
+        writePersistedQueryEntry(options.persistKey, payload.data, expiresAt);
+      }
 
       return payload.data as T;
     }
@@ -79,6 +216,149 @@ export async function anilistQuery<T = Record<string, unknown>>(
   return next;
 }
 
+export function compactActivityItem(item: ActivityItem): ActivityItem {
+  const m = item.media;
+  if (!m) return item;
+  return {
+    id: item.id,
+    createdAt: item.createdAt,
+    status: item.status ?? null,
+    progress: item.progress ?? null,
+    media: {
+      id: m.id,
+      type: m.type,
+      countryOfOrigin: m.countryOfOrigin ?? null,
+      format: m.format ?? null,
+      duration: m.duration ?? null,
+      chapters: m.chapters ?? null,
+      episodes: m.episodes ?? null,
+      genres: Array.isArray(m.genres) ? m.genres.slice(0, 6) : undefined,
+      title: m.title
+        ? {
+            romaji: m.title.romaji ?? null,
+            english: m.title.english ?? null,
+            native: m.title.native ?? null,
+          }
+        : undefined,
+      coverImage: m.coverImage
+        ? {
+            extraLarge: m.coverImage.extraLarge ?? null,
+            large: m.coverImage.large ?? null,
+            medium: m.coverImage.medium ?? null,
+          }
+        : undefined,
+      staff: m.staff?.edges?.length
+        ? {
+            edges: m.staff.edges.slice(0, 4).map((e) => ({
+              role: e.role,
+              node: e.node?.name?.full ? { id: e.node.id, name: { full: e.node.name.full } } : undefined,
+            })),
+          }
+        : undefined,
+    },
+  };
+}
+
+export function mergeAniListActivities(
+  existing: ActivityItem[],
+  incoming: ActivityItem[],
+): ActivityItem[] {
+  const byId = new Map<number, ActivityItem>();
+  for (const item of existing) {
+    if (item && Number.isFinite(Number(item.id)) && item.createdAt > 0) {
+      byId.set(Number(item.id), compactActivityItem(item));
+    }
+  }
+  for (const item of incoming) {
+    if (item && Number.isFinite(Number(item.id)) && item.createdAt > 0) {
+      byId.set(Number(item.id), compactActivityItem(item));
+    }
+  }
+  return [...byId.values()].sort((a, b) => b.createdAt - a.createdAt || b.id - a.id);
+}
+
+export function readCachedAniListActivities(username: string): CachedActivityStore | null {
+  if (!hasLocalStorage() || !username.trim()) return null;
+  try {
+    const raw = JSON.parse(
+      localStorage.getItem(`${ANILIST_ACTIVITY_CACHE_PREFIX}${username.trim().toLowerCase()}`) || 'null',
+    );
+    if (!raw || typeof raw !== 'object' || !Array.isArray(raw.activities)) return null;
+    return {
+      activities: raw.activities as ActivityItem[],
+      fetchedAt: Number(raw.fetchedAt) || 0,
+      partial: Boolean(raw.partial),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function writeCachedAniListActivities(username: string, data: CachedActivityStore): void {
+  if (!hasLocalStorage() || !username.trim()) return;
+  const compact: CachedActivityStore = {
+    activities: data.activities.map(compactActivityItem),
+    fetchedAt: data.fetchedAt,
+    partial: data.partial,
+  };
+  try {
+    localStorage.setItem(
+      `${ANILIST_ACTIVITY_CACHE_PREFIX}${username.trim().toLowerCase()}`,
+      JSON.stringify(compact),
+    );
+  } catch {
+    // Fallback keeping the latest 1000 items if localStorage quota is tight
+    try {
+      localStorage.setItem(
+        `${ANILIST_ACTIVITY_CACHE_PREFIX}${username.trim().toLowerCase()}`,
+        JSON.stringify({
+          ...compact,
+          activities: compact.activities.slice(0, 1000),
+        }),
+      );
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export function readLastAniListActivityAttempt(username: string): number {
+  if (!hasLocalStorage() || !username.trim()) return 0;
+  try {
+    const val = Number(
+      localStorage.getItem(`${ANILIST_ACTIVITY_ATTEMPT_PREFIX}${username.trim().toLowerCase()}`) || 0,
+    );
+    return Number.isFinite(val) ? val : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function markAniListActivityAttempt(username: string, nowMs = Date.now()): void {
+  if (!hasLocalStorage() || !username.trim()) return;
+  try {
+    localStorage.setItem(
+      `${ANILIST_ACTIVITY_ATTEMPT_PREFIX}${username.trim().toLowerCase()}`,
+      String(nowMs),
+    );
+  } catch {
+    // ignore
+  }
+}
+
+export function shouldAutoFetchAniListActivities(
+  cached: CachedActivityStore | null,
+  lastAttemptAt: number,
+  nowMs = Date.now(),
+): boolean {
+  if (getAniListCooldownRemainingMs(nowMs) > 0) return false;
+  if (lastAttemptAt > 0 && nowMs - lastAttemptAt < ANILIST_DAILY_TTL_MS) return false;
+  if (cached && cached.activities.length > 0 && !cached.partial) {
+    if (nowMs - cached.fetchedAt < ANILIST_DAILY_TTL_MS) return false;
+  }
+  return true;
+}
+
 const MANGA_FIELDS = `
   id type title{romaji english native} synonyms
   coverImage{extraLarge large medium} bannerImage
@@ -87,7 +367,7 @@ const MANGA_FIELDS = `
   startDate{year month day} endDate{year month day}
   chapters volumes genres tags{name rank}
   averageScore popularity siteUrl
-  staff(perPage:15){edges{role node{id name{full} image{medium}}}}
+  staff(perPage:25){pageInfo{hasNextPage total} edges{role node{id name{full} image{medium}}}}
 `;
 
 const ANIME_LIST_FIELDS = `
@@ -170,69 +450,123 @@ export async function fetchAniListCollection(
 export async function fetchAniListActivity(
   username: string,
   mediaType?: MediaType,
-  options: { daysBack?: number; maxPages?: number; skipCache?: boolean } = {},
-): Promise<{ activities: ActivityItem[]; partial: boolean }> {
+  options: {
+    daysBack?: number;
+    maxPages?: number;
+    skipCache?: boolean;
+    existingActivities?: ActivityItem[];
+    incremental?: boolean;
+  } = {},
+): Promise<{
+  activities: ActivityItem[];
+  partial: boolean;
+  rateLimited?: boolean;
+  fetchedAt: number;
+  errorMessage?: string;
+}> {
+  const cleanUser = username.trim();
   const u = await anilistQuery<{ User?: { id: number } }>(
     `query($name:String){User(name:$name){id name}}`,
-    { name: username },
-    { ttlMs: 10 * 60 * 1000 },
+    { name: cleanUser },
+    {
+      persistKey: `user:${cleanUser.toLowerCase()}`,
+      ttlMs: ANILIST_DAILY_TTL_MS,
+    },
   );
 
   const uid = u.User?.id;
   if (!uid) throw new Error('Usuário AniList não encontrado.');
 
-  const daysBack = options.daysBack ?? 3650;
-  const maxPages = options.maxPages ?? 32;
-  const cutoff = Math.floor((Date.now() - daysBack * 86400000) / 1000);
-  const found = new Map<number, ActivityItem>();
-  let complete = false;
+  const existing = (options.existingActivities || []).filter(
+    (item) => item && item.id && item.media && (!mediaType || item.media.type === mediaType),
+  );
+  const existingIds = new Set(existing.map((item) => Number(item.id)));
+  const knownNewestCreatedAt = existing.reduce((max, item) => Math.max(max, item.createdAt || 0), 0);
 
-  for (let page = 1; page <= maxPages; page++) {
-    const d = await anilistQuery<{
-      Page?: {
-        pageInfo?: { hasNextPage?: boolean };
-        activities?: Array<ActivityItem | null>;
-      };
-    }>(
-      `query($id:Int,$page:Int,$type:ActivityType){
-        Page(page:$page,perPage:50){
-          pageInfo{hasNextPage}
-          activities(userId:$id,type:$type,sort:ID_DESC){
-            ... on ListActivity{
-              id createdAt status progress
-              media{
-                id type countryOfOrigin format duration chapters episodes genres
-                title{romaji english native}
-                coverImage{extraLarge large medium}
-                staff(perPage:6){edges{role node{id name{full}}}}
+  const daysBack = options.daysBack ?? 3650;
+  const maxPages = options.maxPages ?? 25;
+  const incremental = options.incremental ?? existing.length > 0;
+  const cutoff = Math.floor((Date.now() - daysBack * 86400000) / 1000);
+  const incoming: ActivityItem[] = [];
+  let complete = false;
+  let rateLimited = false;
+  let errorMessage = '';
+
+  try {
+    for (let page = 1; page <= maxPages; page++) {
+      const d = await anilistQuery<{
+        Page?: {
+          pageInfo?: { hasNextPage?: boolean };
+          activities?: Array<ActivityItem | null>;
+        };
+      }>(
+        `query($id:Int,$page:Int,$type:ActivityType){
+          Page(page:$page,perPage:50){
+            pageInfo{hasNextPage}
+            activities(userId:$id,type:$type,sort:ID_DESC){
+              ... on ListActivity{
+                id createdAt status progress
+                media{
+                  id type countryOfOrigin format duration chapters episodes genres
+                  title{romaji english native}
+                  coverImage{extraLarge large medium}
+                  staff(perPage:6){edges{role node{id name{full}}}}
+                }
               }
             }
           }
-        }
-      }`,
-      {
-        id: uid,
-        page,
-        type: mediaType === 'MANGA' ? 'MANGA_LIST' : mediaType === 'ANIME' ? 'ANIME_LIST' : 'MEDIA_LIST',
-      },
-      { ttlMs: 5 * 60 * 1000, skipCache: options.skipCache },
-    );
+        }`,
+        {
+          id: uid,
+          page,
+          type: mediaType === 'MANGA' ? 'MANGA_LIST' : mediaType === 'ANIME' ? 'ANIME_LIST' : 'MEDIA_LIST',
+        },
+        { ttlMs: ANILIST_DAILY_TTL_MS, skipCache: options.skipCache },
+      );
 
-    const raw = d.Page?.activities || [];
-    for (const item of raw) {
-      if (item && item.id && item.media && (!mediaType || item.media.type === mediaType)) {
-        found.set(item.id, item);
+      const raw = d.Page?.activities || [];
+      let reachedKnownWatermark = false;
+      for (const item of raw) {
+        if (item && item.id && item.media && (!mediaType || item.media.type === mediaType)) {
+          if (incremental && existingIds.has(Number(item.id))) {
+            reachedKnownWatermark = true;
+          }
+          incoming.push(item);
+        }
+      }
+
+      const reachedCutoff = raw.some((item) => item?.createdAt && item.createdAt < cutoff);
+      const reachedTimestampOverlap =
+        incremental &&
+        knownNewestCreatedAt > 0 &&
+        raw.some((item) => item?.createdAt && item.createdAt < knownNewestCreatedAt - 3600);
+
+      if (!d.Page?.pageInfo?.hasNextPage || reachedCutoff || reachedKnownWatermark || reachedTimestampOverlap) {
+        complete = true;
+        break;
       }
     }
-    if (!d.Page?.pageInfo?.hasNextPage || raw.some((item) => item?.createdAt && item.createdAt < cutoff)) {
-      complete = true;
-      break;
+  } catch (err) {
+    if (isRateLimitError(err)) {
+      rateLimited = true;
+      errorMessage = err instanceof Error ? err.message : 'Limite temporário do AniList (429).';
+      if (existing.length === 0 && incoming.length === 0) {
+        throw err;
+      }
+    } else if (existing.length === 0 && incoming.length === 0) {
+      throw err;
+    } else {
+      errorMessage = err instanceof Error ? err.message : 'Falha temporária ao atualizar histórico.';
     }
   }
 
+  const merged = mergeAniListActivities(existing, incoming);
   return {
-    activities: [...found.values()].sort((a, b) => b.createdAt - a.createdAt),
+    activities: merged,
     partial: !complete,
+    rateLimited,
+    fetchedAt: Date.now(),
+    errorMessage: errorMessage || undefined,
   };
 }
 
@@ -249,7 +583,7 @@ export async function fetchMediaDossierDetails(id: number, type: MediaType): Pro
         genres tags{name rank}
         studios(isMain:true){nodes{name isAnimationStudio}}
         relations{edges{relationType node{id type format title{english romaji native} coverImage{medium large} siteUrl}}}
-        staff(perPage:18){edges{role node{id name{full} image{medium}}}}
+        staff(page:1,perPage:25){pageInfo{hasNextPage total} edges{role node{id name{full} image{medium}}}}
         characters(perPage:12,sort:[ROLE,FAVOURITES_DESC]){edges{role node{id name{full} image{medium}}}}
         recommendations(perPage:16,sort:[RATING_DESC]){nodes{rating mediaRecommendation{id type format title{english romaji native} coverImage{medium large} averageScore siteUrl}}}
         stats{scoreDistribution{score amount} statusDistribution{status amount}}
@@ -257,13 +591,48 @@ export async function fetchMediaDossierDetails(id: number, type: MediaType): Pro
       }
     }`,
     { id, type },
-    { ttlMs: 15 * 60 * 1000 },
+    { persistKey: `dossier:${type}:${id}`, ttlMs: ANILIST_DAILY_TTL_MS },
   );
   return data.Media ?? null;
 }
 
+export async function fetchRemainingStaffEdges(
+  id: number,
+  type: MediaType,
+  startPage = 2,
+  maxPages = 8,
+): Promise<NonNullable<NonNullable<AniListMedia['staff']>['edges']>> {
+  const collected: NonNullable<NonNullable<AniListMedia['staff']>['edges']> = [];
+  for (let page = startPage; page <= maxPages; page++) {
+    const data = await anilistQuery<{
+      Media?: {
+        staff?: {
+          pageInfo?: { hasNextPage?: boolean };
+          edges?: NonNullable<NonNullable<AniListMedia['staff']>['edges']>;
+        };
+      };
+    }>(
+      `query($id:Int,$type:MediaType,$page:Int){
+        Media(id:$id,type:$type){
+          staff(page:$page,perPage:25){
+            pageInfo{hasNextPage}
+            edges{role node{id name{full} image{medium}}}
+          }
+        }
+      }`,
+      { id, type, page },
+      { persistKey: `staff:${type}:${id}:p${page}`, ttlMs: ANILIST_DAILY_TTL_MS },
+    );
+    const edges = data.Media?.staff?.edges || [];
+    collected.push(...edges);
+    if (!data.Media?.staff?.pageInfo?.hasNextPage || !edges.length) break;
+  }
+  return collected;
+}
+
 export async function fetchDiscoverManga(genres: string[]): Promise<AniListMedia[]> {
   const all: AniListMedia[] = [];
+  const genreTag = genres.join(',');
   for (let page = 1; page <= 2; page++) {
     const data = await anilistQuery<{ Page?: { media?: AniListMedia[] } }>(
       `query($page:Int,$genres:[String]){
@@ -279,7 +648,7 @@ export async function fetchDiscoverManga(genres: string[]): Promise<AniListMedia
         }
       }`,
       { page, genres: genres.length ? genres : null },
-      { ttlMs: 10 * 60 * 1000 },
+      { persistKey: `discover:MANGA:p${page}:${genreTag}`, ttlMs: ANILIST_DAILY_TTL_MS },
     );
     all.push(...(data.Page?.media || []));
   }
@@ -287,6 +656,7 @@ export async function fetchDiscoverManga(genres: string[]): Promise<AniListMedia
 }
 
 export async function fetchDiscoverAnime(genres: string[]): Promise<AniListMedia[]> {
+  const genreTag = genres.join(',');
   const data = await anilistQuery<{ Page?: { media?: AniListMedia[] } }>(
     `query($genres:[String]){
       Page(page:1,perPage:40){
@@ -301,7 +671,7 @@ export async function fetchDiscoverAnime(genres: string[]): Promise<AniListMedia
       }
     }`,
     { genres: genres.length ? genres : null },
-    { ttlMs: 15 * 60 * 1000 },
+    { persistKey: `discover:ANIME:${genreTag}`, ttlMs: ANILIST_DAILY_TTL_MS },
   );
   return data.Page?.media || [];
 }
@@ -316,7 +686,7 @@ export async function fetchTopAnime(): Promise<AniListMedia[]> {
       }
     }`,
     {},
-    { ttlMs: 30 * 60 * 1000 },
+    { persistKey: 'top-anime:v1', ttlMs: ANILIST_DAILY_TTL_MS },
   );
   return data.Page?.media || [];
 }
@@ -331,7 +701,7 @@ export async function fetchSeasonAnime(year: number, season: string): Promise<An
       }
     }`,
     { year, season },
-    { ttlMs: 30 * 60 * 1000 },
+    { persistKey: `season-anime:${year}:${season}`, ttlMs: ANILIST_DAILY_TTL_MS },
   );
   return data.Page?.media || [];
 }
@@ -346,7 +716,7 @@ export async function searchAnimeOnAniList(search: string): Promise<AniListMedia
       }
     }`,
     { search },
-    { ttlMs: 10 * 60 * 1000 },
+    { persistKey: `search-anime:${search.trim().toLowerCase()}`, ttlMs: ANILIST_DAILY_TTL_MS },
   );
   return data.Page?.media || [];
 }
@@ -362,7 +732,11 @@ export async function batchLookupAnimeCovers(
     )
     .join(' ')} }`;
 
-  const data = await anilistQuery<Record<string, { media?: AniListMedia[] }>>(q, {}, { ttlMs: 20 * 60 * 1000 });
+  const sig = titles.map((t) => t.trim().toLowerCase()).join('|');
+  const data = await anilistQuery<Record<string, { media?: AniListMedia[] }>>(q, {}, {
+    persistKey: `anime-covers:${sig}`,
+    ttlMs: ANILIST_DAILY_TTL_MS,
+  });
   const out: Record<string, AniListMedia[]> = {};
   titles.forEach((t, idx) => {
     out[t] = data[`a${idx}`]?.media || [];
@@ -372,8 +746,9 @@ export async function batchLookupAnimeCovers(
 
 export async function batchRefreshAnimeAirings(ids: number[]): Promise<Map<number, AniListMedia>> {
   const result = new Map<number, AniListMedia>();
-  for (let i = 0; i < ids.length; i += 25) {
-    const slice = ids.slice(i, i + 25);
+  const sorted = [...new Set(ids)].filter((n) => Number.isSafeInteger(n) && n > 0).sort((a, b) => a - b);
+  for (let i = 0; i < sorted.length; i += 25) {
+    const slice = sorted.slice(i, i + 25);
     const data = await anilistQuery<{ Page?: { media?: AniListMedia[] } }>(
       `query($ids:[Int]){
         Page(perPage:25){
@@ -383,7 +758,7 @@ export async function batchRefreshAnimeAirings(ids: number[]): Promise<Map<numbe
         }
       }`,
       { ids: slice },
-      { ttlMs: 10 * 60 * 1000 },
+      { persistKey: `airings:${slice.join(',')}`, ttlMs: ANILIST_DAILY_TTL_MS },
     );
     for (const m of data.Page?.media || []) {
       result.set(m.id, m);
