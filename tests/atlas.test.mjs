@@ -1225,3 +1225,361 @@ test('mergeAniListActivities e shouldAutoFetchAniListActivities garantem consult
     true,
   );
 });
+
+test('buildAtlasWrapped resolve capas e gêneros de watchEvents via animeEntries e animeCoverCache sem duplicar atividades', () => {
+  const animeEntries = [
+    {
+      media_type: 'ANIME',
+      anilist_id: 9001,
+      status: 'CURRENT',
+      progress: 10,
+      score: 9,
+      media: {
+        id: 9001,
+        type: 'ANIME',
+        duration: 24,
+        title: { english: 'Sentenced to Be a Hero' },
+        coverImage: { extraLarge: 'https://s4.anilist.co/file/anilistcdn/media/anime/cover/large/sentenced.jpg' },
+        genres: ['Action', 'Fantasy'],
+      },
+    },
+  ];
+  const watchEvents = [
+    {
+      id: 'cr-1',
+      episode_id: 'ep-1',
+      series_id: 'cr-series-sentenced',
+      series: 'Sentenced to Be a Hero',
+      episode: 1,
+      season: 1,
+      completed: true,
+      duration_ms: 1440000,
+      thumbnail: 'https://imgsrv.crunchyroll.com/cdn-cgi/image/sentenced.jpg',
+      date: '2026-01-12T21:00:00',
+      provider: 'crunchyroll',
+    },
+    {
+      id: 'cr-2',
+      episode_id: 'ep-2',
+      series_id: 'cr-series-yomi',
+      series: 'Yomi no Tsugai',
+      episode: 1,
+      season: 1,
+      completed: true,
+      duration_ms: 1440000,
+      thumbnail: 'https://imgsrv.crunchyroll.com/cdn-cgi/image/yomi.jpg',
+      date: '2026-01-13T21:00:00',
+      provider: 'crunchyroll',
+    },
+  ];
+  const animeCoverCache = {
+    'cr-series-yomi': {
+      url: 'https://s4.anilist.co/file/anilistcdn/media/anime/cover/large/yomi.jpg',
+      genres: ['Action', 'Supernatural'],
+      id: 9002,
+    },
+  };
+
+  const report = analytics.buildAtlasWrapped({
+    activities: [],
+    mangaEntries: [],
+    animeEntries,
+    watchEvents,
+    animeCoverCache,
+    mangaRatings: {},
+    animeRatings: {},
+    aliases: {},
+    year: 2026,
+    pace: 'standard',
+    mediaScope: 'anime',
+    now: new Date('2026-12-01T12:00:00'),
+  });
+
+  const sentenced = report.topAnimes.find((a) => a.title === 'Sentenced to Be a Hero');
+  const yomi = report.topAnimes.find((a) => a.title === 'Yomi no Tsugai');
+  assert.equal(sentenced?.coverUrl, 'https://s4.anilist.co/file/anilistcdn/media/anime/cover/large/sentenced.jpg');
+  assert.equal(yomi?.coverUrl, 'https://s4.anilist.co/file/anilistcdn/media/anime/cover/large/yomi.jpg');
+  assert.equal(report.topGenres[0]?.name, 'Action');
+  assert.equal(report.topGenres[0]?.chapters, 2);
+});
+
+test('MangaWorkspace exibe botão Completar autoria quando há mangás sem staff e WrappedView exibe aviso de histórico parcial', async () => {
+  const React = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { MangaWorkspace } = loadTsModule('src/components/MangaWorkspace.tsx');
+  const { WrappedView } = loadTsModule('src/components/WrappedView.tsx');
+
+  const noStaffManga = {
+    media_type: 'MANGA',
+    anilist_id: 77,
+    status: 'CURRENT',
+    progress: 81,
+    score: 0,
+    media: {
+      id: 77,
+      type: 'MANGA',
+      status: 'RELEASING',
+      title: { english: 'Ichi the Witch' },
+      genres: ['Fantasy'],
+    },
+  };
+
+  const mangaHtml = renderToStaticMarkup(
+    React.createElement(MangaWorkspace, {
+      entries: [noStaffManga],
+      aliases: {},
+      chapterRefs: {},
+      chapterSources: {},
+      bannerPref: { mode: 'automatic' },
+      missingStaffCount: 1,
+      onSaveBanner: async () => {},
+      onUploadBanner: async () => {},
+      onRefreshChapterSources: async () => {},
+      onRefreshMissingStaff: async () => {},
+      onOpenManga: () => {},
+    }),
+  );
+  assert.match(mangaHtml, /Completar autoria \(1\)/);
+
+  const wrappedPartialHtml = renderToStaticMarkup(
+    React.createElement(WrappedView, {
+      username: 'Mjohlnir',
+      activities: [
+        {
+          id: 1,
+          status: 'read chapter',
+          progress: '1 - 5',
+          createdAt: Math.floor(new Date('2022-05-01T12:00:00').getTime() / 1000),
+          media: {
+            id: 77,
+            type: 'MANGA',
+            countryOfOrigin: 'JP',
+            title: { english: 'Ichi the Witch' },
+            genres: ['Fantasy'],
+          },
+        },
+      ],
+      activityLoading: false,
+      activityError: '',
+      activityPartial: true,
+      mangaEntries: [noStaffManga],
+      animeEntries: [],
+      watchEvents: [],
+      mangaRatings: {},
+      animeRatings: {},
+      aliases: {},
+      initialScope: 'manga',
+      onRefreshActivity: () => {},
+      onOpenManga: () => {},
+      onOpenAnimeAniList: () => {},
+      onOpenAnimeSeries: () => {},
+    }),
+  );
+  assert.match(wrappedPartialHtml, /Histórico carregado desde 2022/);
+  assert.match(wrappedPartialHtml, /buscar anos anteriores/);
+});
+
+test('matching inteligente de animes, totais publicados em Reproduções recentes e arte no Dossiê', async () => {
+  const React = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { ProfileView } = loadTsModule('src/components/ProfileView.tsx');
+  const { MediaDossier } = loadTsModule('src/components/MediaDossier.tsx');
+
+  assert.deepEqual(
+    mediaHelpers.extractAnimeSearchQueries('Yomi no Tsugai – Daemons do Reino das Sombras (Dublado)'),
+    [
+      'Yomi no Tsugai',
+      'Yomi no Tsugai – Daemons do Reino das Sombras',
+      'Daemons do Reino das Sombras',
+    ],
+  );
+
+  const animeEntries = [
+    {
+      media_type: 'ANIME',
+      anilist_id: 195600,
+      status: 'CURRENT',
+      progress: 9,
+      score: 8.5,
+      media: {
+        id: 195600,
+        type: 'ANIME',
+        format: 'TV',
+        status: 'FINISHED',
+        episodes: 24,
+        title: { romaji: 'Yomi no Tsugai', english: 'Daemons of the Shadow Realm' },
+        coverImage: { extraLarge: 'https://s4.anilist.co/file/anilistcdn/media/anime/cover/large/yomi.jpg' },
+        bannerImage: 'https://s4.anilist.co/file/anilistcdn/media/anime/banner/yomi.jpg',
+        description: 'Yuru vive em uma vila isolada nas montanhas até que os Daemons atacam.',
+        genres: ['Action', 'Supernatural'],
+        studios: { nodes: [{ name: 'BONES', isAnimationStudio: true }] },
+        staff: {
+          edges: [
+            { role: 'Director', node: { id: 1, name: { full: 'Masahiro Andou' } } },
+            { role: 'Original Creator', node: { id: 2, name: { full: 'Hiromu Arakawa' } } },
+          ],
+        },
+      },
+    },
+    {
+      media_type: 'ANIME',
+      anilist_id: 112301,
+      status: 'COMPLETED',
+      progress: 13,
+      score: 7.5,
+      media: {
+        id: 112301,
+        type: 'ANIME',
+        status: 'FINISHED',
+        episodes: 13,
+        title: { english: 'The Misfit of Demon King Academy' },
+      },
+    },
+    {
+      media_type: 'ANIME',
+      anilist_id: 131048,
+      status: 'CURRENT',
+      progress: 12,
+      score: 7,
+      media: {
+        id: 131048,
+        type: 'ANIME',
+        status: 'FINISHED',
+        episodes: 12,
+        title: { english: 'The Misfit of Demon King Academy II' },
+      },
+    },
+  ];
+
+  const yomiEvents = Array.from({ length: 9 }, (_, i) => ({
+    id: `ev-yomi-${i + 1}`,
+    episode_id: `ep-yomi-${i + 1}`,
+    series_id: 'cr-yomi',
+    series: 'Yomi no Tsugai – Daemons do Reino das Sombras',
+    season: 1,
+    episode: i + 1,
+    completed: true,
+    metadata: true,
+    thumbnail: 'https://imgsrv.crunchyroll.com/yomi-ep9.jpg',
+    date: `2026-06-0${Math.min(9, i + 1)}T20:00:00`,
+    provider: 'crunchyroll',
+  }));
+
+  const matchedYomi = mediaHelpers.findBestAnimeEntryForSeries(
+    'Yomi no Tsugai – Daemons do Reino das Sombras',
+    animeEntries,
+    {},
+    1,
+  );
+  assert.equal(matchedYomi?.anilist_id, 195600);
+
+  const matchedMisfitS1 = mediaHelpers.findBestAnimeEntryForSeries(
+    'The Misfit of Demon King Academy',
+    animeEntries,
+    {},
+    1,
+  );
+  assert.equal(matchedMisfitS1?.anilist_id, 112301);
+
+  const effMeta = mediaHelpers.resolveEffectiveAnimeMetadata(yomiEvents, undefined, matchedYomi?.media);
+  assert.equal(effMeta?.confirmed, true);
+  assert.equal(effMeta?.episodes, 24);
+  const prog = progress.computeAnimeWatchProgress(yomiEvents, effMeta);
+  assert.equal(prog.amount, 9);
+  assert.equal(prog.total, 24);
+
+  const yomiGroup = mediaHelpers.groupWatchEventsBySeries(yomiEvents)[0];
+  const profileHtml = renderToStaticMarkup(
+    React.createElement(ProfileView, {
+      username: 'Mjohlnir',
+      mangaEntries: [],
+      animeEntries,
+      watchEvents: yomiEvents,
+      animeGroups: [yomiGroup],
+      animeMetadata: {},
+      aliases: {},
+      chapterRefs: {},
+      chapterSources: {},
+      activities: [],
+      activityError: '',
+      activityLoading: false,
+      animeLastSync: null,
+      onRefreshActivity: () => {},
+      onRefreshChapterSources: async () => {},
+      onRefreshMissingStaff: async () => {},
+      bannerPref: { mode: 'automatic' },
+      onSaveBanner: async () => {},
+      onUploadBanner: async () => {},
+      onOpenManga: () => {},
+      onOpenAnimeSeries: () => {},
+      onOpenAnimeAniList: () => {},
+    }),
+  );
+  assert.match(profileHtml, /Reproduções recentes de animes/);
+  assert.match(profileHtml, /9\/24 episódios assistidos/);
+  assert.doesNotMatch(profileHtml, /sem total publicado/);
+  assert.match(profileHtml, /https:\/\/s4\.anilist\.co\/file\/anilistcdn\/media\/anime\/cover\/large\/yomi\.jpg/);
+
+  // MediaDossier para episódio/série do histórico sem vínculo manual prévio
+  const dossierHtml = renderToStaticMarkup(
+    React.createElement(MediaDossier, {
+      target: { kind: 'crunchyroll', group: yomiGroup },
+      allMangaEntries: [],
+      allAnimeEntries: animeEntries,
+      aliases: {},
+      chapterRefs: {},
+      chapterSources: {},
+      animeMetadata: {},
+      mangaRatings: {},
+      animeRatings: {},
+      onBack: () => {},
+      onEditModal: () => {},
+      onSaveCrunchyMetadata: async () => {},
+      onOpenManga: () => {},
+      onOpenAnimeAniList: () => {},
+    }),
+  );
+  assert.match(dossierHtml, /9\/24 episódios assistidos/);
+  assert.match(dossierHtml, /Masahiro Andou/);
+  assert.match(dossierHtml, /Yuru vive em uma vila isolada/);
+  assert.match(dossierHtml, /https:\/\/s4\.anilist\.co\/file\/anilistcdn\/media\/anime\/cover\/large\/yomi\.jpg/);
+  assert.doesNotMatch(dossierHtml, /Sinopse ainda não carregada/);
+
+  // Dossiê de série sem match no AniList ainda exibe a arte do episódio/temporada como capa
+  const unlinkedGroup = mediaHelpers.groupWatchEventsBySeries([
+    {
+      id: 'ep-local-1',
+      series_id: 'cr-unlinked',
+      series: 'Série Exclusiva Local',
+      season: 1,
+      episode: 3,
+      completed: true,
+      metadata: true,
+      thumbnail: 'https://jellyfin.porthunt.xyz/Items/ser-99/Images/Primary?maxWidth=400',
+      date: '2026-06-02T20:00:00',
+      provider: 'jellyfin',
+    },
+  ])[0];
+  const unlinkedHtml = renderToStaticMarkup(
+    React.createElement(MediaDossier, {
+      target: { kind: 'crunchyroll', group: unlinkedGroup },
+      allMangaEntries: [],
+      allAnimeEntries: animeEntries,
+      aliases: {},
+      chapterRefs: {},
+      chapterSources: {},
+      animeMetadata: {},
+      mangaRatings: {},
+      animeRatings: {},
+      onBack: () => {},
+      onEditModal: () => {},
+      onSaveCrunchyMetadata: async () => {},
+      onOpenManga: () => {},
+      onOpenAnimeAniList: () => {},
+    }),
+  );
+  assert.match(unlinkedHtml, /ANIME · JELLYFIN/);
+  assert.match(unlinkedHtml, /https:\/\/jellyfin\.porthunt\.xyz\/Items\/ser-99\/Images\/Primary\?maxWidth=400/);
+});
+
+

@@ -1,7 +1,9 @@
-import { countUniqueCompletedEpisodes } from '@/src/lib/progress';
+import { countUniqueCompletedEpisodes, normalizeSearchText, publishedAnimeCount } from '@/src/lib/progress';
 import type {
   AniListMedia,
+  AnimeCoverCacheItem,
   AnimeSeriesGroup,
+  AnimeSeriesMetadata,
   FuzzyDate,
   LibraryEntry,
   WatchEvent,
@@ -238,7 +240,9 @@ export function resolveCreators(media?: Partial<AniListMedia> | null): {
     for (const edge of artEdges.slice(0, 2)) {
       addPart(edge.node?.name?.full, 'Arte');
     }
-  } else if (directorEdges.length) {
+  }
+
+  if (directorEdges.length) {
     for (const edge of directorEdges.slice(0, 2)) {
       addPart(edge.node?.name?.full, 'Direção');
     }
@@ -492,3 +496,237 @@ export function currentAnimeSeason(): { year: number; season: 'WINTER' | 'SPRING
   if (m <= 9) return { year, season: 'SUMMER', label: 'Verão' };
   return { year, season: 'FALL', label: 'Outono' };
 }
+
+export const ANIME_COVER_CACHE_KEY = 'atlasAnimeCoversV20';
+export const ANIME_MATCHER_VERSION = 2;
+
+export function readAnimeCoverCache(): Record<string, AnimeCoverCacheItem> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = JSON.parse(localStorage.getItem(ANIME_COVER_CACHE_KEY) || '{}');
+    if (!raw || typeof raw !== 'object') return {};
+    const out: Record<string, AnimeCoverCacheItem> = {};
+    for (const [k, v] of Object.entries(raw as Record<string, AnimeCoverCacheItem>)) {
+      if (!v || typeof v !== 'object') continue;
+      // Invalidate stale unmatched placeholders from older strict matcher
+      if (v.unmatched && (v.matcherVersion ?? 1) < ANIME_MATCHER_VERSION) continue;
+      out[k] = v;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function writeAnimeCoverCache(cache: Record<string, AnimeCoverCacheItem>): void {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(ANIME_COVER_CACHE_KEY, JSON.stringify(cache));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function stripAnimeEditionSuffix(raw: string): string {
+  return String(raw || '')
+    .replace(/\s*\((?:dublado|legendado|dub|sub|pt-br|portugu[eê]s|portuguese\s+dub|\d{4})\)\s*/gi, ' ')
+    .replace(/\s*\[(?:dublado|legendado|dub|sub|pt-br)\]\s*/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function extractAnimeSearchQueries(rawTitle: string): string[] {
+  const cleaned = stripAnimeEditionSuffix(rawTitle);
+  const queries: string[] = [];
+  const push = (val: string) => {
+    const trimmed = val.trim();
+    if (trimmed.length >= 2 && !queries.includes(trimmed)) {
+      queries.push(trimmed);
+    }
+  };
+
+  // Split bilingual titles like "Yomi no Tsugai – Daemons do Reino das Sombras"
+  const parts = cleaned.split(/\s+[–—-]\s+/).map((p) => p.trim()).filter((p) => p.length >= 4);
+  if (parts.length >= 2) {
+    push(parts[0]);
+    push(cleaned);
+    push(parts[1]);
+  } else {
+    push(cleaned);
+  }
+  const colonIdx = cleaned.indexOf(':');
+  if (colonIdx >= 6) {
+    push(cleaned.slice(0, colonIdx));
+  }
+  return queries;
+}
+
+function scoreAnimeTitleMatch(
+  seriesTitle: string,
+  media: Partial<AniListMedia>,
+  aliases: Record<string, string> = {},
+  expectedSeason?: number | null,
+): number {
+  const variants = extractAnimeSearchQueries(seriesTitle).map(normalizeSearchText).filter(Boolean);
+  if (!variants.length) return 0;
+  const fullNorm = normalizeSearchText(stripAnimeEditionSuffix(seriesTitle));
+
+  const candidateTitles = [
+    media.id != null ? aliases[String(media.id)] : undefined,
+    media.title?.english,
+    media.title?.romaji,
+    media.title?.native,
+    ...(media.synonyms || []),
+  ]
+    .filter((t): t is string => Boolean(t))
+    .map((t) => normalizeSearchText(stripAnimeEditionSuffix(t)))
+    .filter(Boolean);
+
+  if (!candidateTitles.length) return 0;
+
+  let best = 0;
+  for (const cand of candidateTitles) {
+    if (fullNorm && cand === fullNorm) {
+      best = Math.max(best, 100);
+      continue;
+    }
+    for (let i = 0; i < variants.length; i++) {
+      const v = variants[i];
+      if (!v) continue;
+      if (cand === v) {
+        best = Math.max(best, i === 0 ? 94 : 88);
+      } else if (
+        v.length >= 10 &&
+        (cand.startsWith(`${v}:`) ||
+          cand.startsWith(`${v} -`) ||
+          v.startsWith(`${cand}:`) ||
+          v.startsWith(`${cand} -`))
+      ) {
+        best = Math.max(best, 80);
+      }
+    }
+  }
+
+  if (best <= 0) return 0;
+
+  const isSequelTitle = (t: string) =>
+    /(?:\bseason\s*[2-9]|\b[2-9](?:nd|rd|th)\s+season|\bpart\s*[2-9]|\bs[2-9]\b|\b(?:ii|iii|iv)\b)$/i.test(t) ||
+    /(?:season\s*[2-9]|[2-9](?:nd|rd|th)\s+season)/i.test(t);
+
+  const candCombined = candidateTitles.join(' | ');
+  if (expectedSeason != null && expectedSeason <= 1) {
+    if (isSequelTitle(candCombined) && !isSequelTitle(fullNorm)) {
+      best -= 25;
+    }
+    if (media.format === 'MOVIE' || media.format === 'SPECIAL' || media.format === 'OVA') {
+      best -= 8;
+    }
+  } else if (expectedSeason != null && expectedSeason >= 2) {
+    const seasonRe = new RegExp(
+      `(?:season\\s*${expectedSeason}|${expectedSeason}(?:nd|rd|th)\\s+season|part\\s*${expectedSeason})`,
+      'i',
+    );
+    if (seasonRe.test(candCombined)) {
+      best += 12;
+    }
+  }
+
+  return best;
+}
+
+export function findBestAniListCandidate(
+  seriesTitle: string,
+  candidates: AniListMedia[],
+  aliases: Record<string, string> = {},
+  expectedSeason?: number | null,
+): AniListMedia | null {
+  let bestMedia: AniListMedia | null = null;
+  let bestScore = 0;
+  for (const m of candidates) {
+    const score = scoreAnimeTitleMatch(seriesTitle, m, aliases, expectedSeason);
+    if (score > bestScore) {
+      bestScore = score;
+      bestMedia = m;
+    }
+  }
+  return bestScore >= 75 ? bestMedia : null;
+}
+
+export function findBestAnimeEntryForSeries(
+  seriesTitle: string,
+  animeEntries: LibraryEntry[],
+  aliases: Record<string, string> = {},
+  expectedSeason?: number | null,
+): LibraryEntry | null {
+  let bestEntry: LibraryEntry | null = null;
+  let bestScore = 0;
+  for (const entry of animeEntries) {
+    const score = scoreAnimeTitleMatch(seriesTitle, entry.media, aliases, expectedSeason);
+    if (score > bestScore) {
+      bestScore = score;
+      bestEntry = entry;
+    }
+  }
+  return bestScore >= 75 ? bestEntry : null;
+}
+
+export function inferGroupSingleSeason(rows: WatchEvent[]): number | null {
+  const seasons = new Set<number>();
+  for (const r of rows) {
+    if (r.season != null && Number.isFinite(Number(r.season))) {
+      seasons.add(Number(r.season));
+    } else {
+      return null;
+    }
+  }
+  if (seasons.size !== 1) return null;
+  const [only] = [...seasons];
+  return only >= 0 ? only : null;
+}
+
+export function getGroupLatestThumbnail(rows: WatchEvent[]): string {
+  let bestDate = '';
+  let bestThumb = '';
+  for (const r of rows) {
+    if (!isSafeHttpUrl(r.thumbnail)) continue;
+    const d = r.date || '';
+    if (!bestThumb || d > bestDate) {
+      bestDate = d;
+      bestThumb = r.thumbnail!;
+    }
+  }
+  return bestThumb;
+}
+
+export function resolveEffectiveAnimeMetadata(
+  rows: WatchEvent[],
+  savedMeta?: AnimeSeriesMetadata | null,
+  matchedMedia?: Partial<AniListMedia> | null,
+  cached?: AnimeCoverCacheItem | null,
+): AnimeSeriesMetadata | undefined {
+  if (savedMeta?.confirmed && savedMeta.episodes && savedMeta.episodes > 0) {
+    return savedMeta;
+  }
+  const singleSeason = inferGroupSingleSeason(rows);
+  if (singleSeason == null) return savedMeta ?? undefined;
+
+  const publishedFromMedia = publishedAnimeCount(matchedMedia);
+  const publishedFromCache = cached
+    ? publishedAnimeCount({
+        status: cached.status,
+        episodes: cached.episodes,
+        nextAiringEpisode: cached.nextAiringEpisode,
+      })
+    : null;
+  const published = publishedFromMedia ?? publishedFromCache;
+  if (!published || published <= 0) return savedMeta ?? undefined;
+
+  return {
+    userStatus: savedMeta?.userStatus ?? null,
+    confirmed: true,
+    season: singleSeason,
+    episodes: published,
+    anilistId: matchedMedia?.id ?? cached?.id ?? savedMeta?.anilistId,
+  };
+}
+

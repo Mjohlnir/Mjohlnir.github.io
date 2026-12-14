@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, ExternalLink, Search } from 'lucide-react';
 import { MediaImage } from '@/src/components/MediaImage';
 import type { ModalTarget } from '@/src/components/MediaModal';
@@ -9,24 +9,33 @@ import {
   searchAnimeOnAniList,
 } from '@/src/lib/anilist';
 import {
+  ANIME_MATCHER_VERSION,
   ANIME_STATUS_LABELS,
   classifyMangaOrigin,
   CRITICAL_DIMENSIONS,
+  extractAnimeSearchQueries,
+  findBestAniListCandidate,
+  findBestAnimeEntryForSeries,
   formatFuzzyDate,
   formatIsoDate,
   getCriticalMean,
+  getGroupLatestThumbnail,
+  inferGroupSingleSeason,
   isSafeHttpUrl,
   MANGA_STATUS_LABELS,
   normalizeCriticalDimensions,
   publicationLabel,
+  readAnimeCoverCache,
   RELATION_LABELS,
   resolveCoverUrl,
   resolveCreators,
+  resolveEffectiveAnimeMetadata,
   resolveEffectivePublicationStatus,
   resolveMediaTitle,
   stripHtml,
   translateGenre,
   translateStaffRole,
+  writeAnimeCoverCache,
 } from '@/src/lib/mediaHelpers';
 import {
   computeAnimeWatchProgress,
@@ -99,46 +108,114 @@ export function MediaDossier({
   const [editingChapterRef, setEditingChapterRef] = useState(false);
   const [chapterRefDraft, setChapterRefDraft] = useState('');
 
+  const [autoMatchedMedia, setAutoMatchedMedia] = useState<AniListMedia | null>(null);
+
+  const targetIdentity =
+    target.kind === 'anilist'
+      ? `anilist:${target.mediaType}:${target.entry.media.id}`
+      : `cr:${target.group.id}`;
+
+  const onHydrateStaffRef = useRef(onHydrateStaff);
+  onHydrateStaffRef.current = onHydrateStaff;
+  const existingEntryStaffCountRef = useRef(0);
+  existingEntryStaffCountRef.current =
+    target.kind === 'anilist' ? target.entry.media.staff?.edges?.length || 0 : 0;
+  const hydratedStaffCountsRef = useRef<Map<string, number>>(new Map());
+  const autoSearchAttemptedRef = useRef<Set<string>>(new Set());
+
+  const coverCache = useMemo(() => {
+    void targetIdentity;
+    return readAnimeCoverCache();
+  }, [targetIdentity]);
+
+  const singleSeason =
+    target.kind === 'crunchyroll' ? inferGroupSingleSeason(target.group.rows) : null;
+
+  const matchedLocalEntry = useMemo(() => {
+    if (target.kind !== 'crunchyroll') return null;
+    return findBestAnimeEntryForSeries(target.group.title, allAnimeEntries, aliases, singleSeason);
+  }, [target, allAnimeEntries, aliases, singleSeason]);
+
+  const cachedCrunchyCover =
+    target.kind === 'crunchyroll' ? coverCache[target.group.id] : undefined;
+
+  const resolvedCrunchyAniListId =
+    target.kind === 'crunchyroll'
+      ? animeMetadata[target.group.id]?.anilistId ??
+        matchedLocalEntry?.anilist_id ??
+        (!cachedCrunchyCover?.unmatched ? cachedCrunchyCover?.id : undefined) ??
+        autoMatchedMedia?.id
+      : undefined;
+
   useEffect(() => {
-    window.scrollTo(0, 0);
+    if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
+      window.scrollTo(0, 0);
+    }
     setDetails(null);
     setError('');
     setCandidates([]);
     setStatusMsg('');
     setLoadingMoreStaff(false);
+    setAutoMatchedMedia(null);
+    setConfirmSeason(
+      target.kind === 'crunchyroll' ? String(inferGroupSingleSeason(target.group.rows) ?? 1) : '1',
+    );
+    // Only reset scroll & view state when switching to a different media dossier
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [targetIdentity]);
 
-    const loadFullStaff = async (res: AniListMedia, mediaType: 'MANGA' | 'ANIME', isCancelled: () => boolean) => {
+  useEffect(() => {
+    let cancelled = false;
+
+    const notifyStaff = (
+      mediaType: 'MANGA' | 'ANIME',
+      mediaId: number,
+      staff: NonNullable<AniListMedia['staff']>,
+      skipEntryCountCheck = false,
+    ) => {
+      const count = staff.edges?.length || 0;
+      if (!count) return;
+      const key = `${mediaType}:${mediaId}`;
+      const sent = hydratedStaffCountsRef.current.get(key) || 0;
+      const minExisting = skipEntryCountCheck ? 0 : existingEntryStaffCountRef.current;
+      if (count <= sent || count <= minExisting) return;
+      hydratedStaffCountsRef.current.set(key, count);
+      onHydrateStaffRef.current?.(mediaType, mediaId, staff);
+    };
+
+    const loadFullStaff = async (res: AniListMedia, mediaType: 'MANGA' | 'ANIME') => {
       if (res.staff?.edges?.length) {
-        onHydrateStaff?.(mediaType, res.id, res.staff);
+        notifyStaff(mediaType, res.id, res.staff);
       }
       if (res.staff?.pageInfo?.hasNextPage) {
         setLoadingMoreStaff(true);
         try {
           const extra = await fetchRemainingStaffEdges(res.id, mediaType, 2);
-          if (isCancelled() || !extra.length) return;
+          if (cancelled || !extra.length) return;
           const mergedEdges = [...(res.staff?.edges || []), ...extra];
           const mergedStaff = {
             pageInfo: { ...res.staff?.pageInfo, hasNextPage: false },
             edges: mergedEdges,
           };
           setDetails((prev) => (prev && prev.id === res.id ? { ...prev, staff: mergedStaff } : prev));
-          onHydrateStaff?.(mediaType, res.id, mergedStaff);
+          notifyStaff(mediaType, res.id, mergedStaff, true);
         } catch {
           // keep initial page of staff if extra pages hit rate limit
         } finally {
-          if (!isCancelled()) setLoadingMoreStaff(false);
+          if (!cancelled) setLoadingMoreStaff(false);
         }
       }
     };
 
     if (target.kind === 'anilist') {
-      let cancelled = false;
+      const targetId = target.entry.media.id;
+      const mediaType = target.mediaType;
       setLoading(true);
-      fetchMediaDossierDetails(target.entry.media.id, target.mediaType)
+      fetchMediaDossierDetails(targetId, mediaType)
         .then((res) => {
           if (cancelled) return;
           setDetails(res);
-          if (res) void loadFullStaff(res, target.mediaType, () => cancelled);
+          if (res) void loadFullStaff(res, mediaType);
         })
         .catch((err) => {
           if (!cancelled) setError(err instanceof Error ? err.message : 'Falha ao consultar AniList.');
@@ -151,17 +228,17 @@ export function MediaDossier({
       };
     }
 
-    const linkedId = animeMetadata[target.group.id]?.anilistId;
-    if (linkedId) {
-      let cancelled = false;
+    if (resolvedCrunchyAniListId) {
       setLoading(true);
-      fetchMediaDossierDetails(linkedId, 'ANIME')
+      fetchMediaDossierDetails(resolvedCrunchyAniListId, 'ANIME')
         .then((res) => {
           if (cancelled) return;
           setDetails(res);
-          if (res) void loadFullStaff(res, 'ANIME', () => cancelled);
+          if (res) void loadFullStaff(res, 'ANIME');
         })
-        .catch(() => {})
+        .catch((err) => {
+          if (!cancelled) setError(err instanceof Error ? err.message : 'Falha ao consultar AniList.');
+        })
         .finally(() => {
           if (!cancelled) setLoading(false);
         });
@@ -169,7 +246,62 @@ export function MediaDossier({
         cancelled = true;
       };
     }
-  }, [target, animeMetadata, onHydrateStaff]);
+
+    if (!autoSearchAttemptedRef.current.has(targetIdentity) && !cachedCrunchyCover?.unmatched) {
+      autoSearchAttemptedRef.current.add(targetIdentity);
+      const searchTerm = extractAnimeSearchQueries(target.group.title)[0] || target.group.title;
+      if (searchTerm.trim().length >= 2) {
+        setLoading(true);
+        searchAnimeOnAniList(searchTerm)
+          .then((res) => {
+            if (cancelled) return;
+            const match = findBestAniListCandidate(
+              target.group.title,
+              res,
+              aliases,
+              singleSeason,
+            );
+            const currentCache = readAnimeCoverCache();
+            if (match) {
+              setAutoMatchedMedia(match);
+              currentCache[target.group.id] = {
+                url: match.coverImage?.extraLarge || match.coverImage?.large || null,
+                bannerImage: match.bannerImage || undefined,
+                id: match.id,
+                averageScore: match.averageScore ?? null,
+                genres: match.genres || undefined,
+                format: match.format || undefined,
+                seasonYear: match.seasonYear || undefined,
+                status: match.status || undefined,
+                episodes: match.episodes ?? null,
+                nextAiringEpisode: match.nextAiringEpisode ?? null,
+                popularity: match.popularity || undefined,
+                siteUrl: match.siteUrl || undefined,
+                matcherVersion: ANIME_MATCHER_VERSION,
+              };
+            } else {
+              currentCache[target.group.id] = {
+                url: null,
+                averageScore: null,
+                unmatched: true,
+                matcherVersion: ANIME_MATCHER_VERSION,
+              };
+              setLoading(false);
+            }
+            writeAnimeCoverCache(currentCache);
+          })
+          .catch(() => {
+            if (!cancelled) setLoading(false);
+          });
+      }
+    }
+
+    return () => {
+      cancelled = true;
+    };
+    // Depend only on scalar target identity and resolved AniList ID to prevent re-render loops
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [targetIdentity, resolvedCrunchyAniListId]);
 
   const similarLocal = useMemo(() => {
     if (target.kind !== 'anilist') return [];
@@ -230,12 +362,19 @@ export function MediaDossier({
     }
   }
 
+  const crunchyBaseMedia: AniListMedia | null =
+    target.kind === 'crunchyroll' ? matchedLocalEntry?.media ?? autoMatchedMedia ?? null : null;
+
   const primaryMedia: AniListMedia | null =
     target.kind === 'anilist'
       ? details
         ? { ...target.entry.media, ...details }
         : target.entry.media
-      : details;
+      : details
+        ? crunchyBaseMedia
+          ? { ...crunchyBaseMedia, ...details }
+          : details
+        : crunchyBaseMedia;
 
   const pageTitle =
     target.kind === 'anilist'
@@ -282,7 +421,22 @@ export function MediaDossier({
       ? resolveEffectivePublicationStatus(primaryMedia, chapterRefSource)
       : primaryMedia?.status ?? null;
 
-  const safeBanner = isSafeHttpUrl(primaryMedia?.bannerImage) ? primaryMedia!.bannerImage! : '';
+  const groupFallbackArt =
+    target.kind === 'crunchyroll' ? getGroupLatestThumbnail(target.group.rows) : '';
+  const heroCoverUrl =
+    resolveCoverUrl(primaryMedia) ||
+    (target.kind === 'crunchyroll'
+      ? (cachedCrunchyCover?.url && isSafeHttpUrl(cachedCrunchyCover.url)
+          ? cachedCrunchyCover.url
+          : '') || groupFallbackArt
+      : '');
+  const safeBanner = isSafeHttpUrl(primaryMedia?.bannerImage)
+    ? primaryMedia!.bannerImage!
+    : target.kind === 'crunchyroll' && isSafeHttpUrl(cachedCrunchyCover?.bannerImage)
+      ? cachedCrunchyCover!.bannerImage!
+      : isSafeHttpUrl(groupFallbackArt)
+        ? groupFallbackArt
+        : '';
 
   return (
     <div className="space-y-8">
@@ -320,7 +474,7 @@ export function MediaDossier({
         <div className="relative z-10 grid grid-cols-1 gap-6 p-6 sm:p-8 lg:grid-cols-[220px_1fr]">
           <div className="aspect-[2/3] w-44 overflow-hidden rounded-xl border border-white/15 bg-[#0b1019] shadow-xl lg:w-full">
             <MediaImage
-              src={resolveCoverUrl(primaryMedia)}
+              src={heroCoverUrl}
               alt={pageTitle}
               title={pageTitle}
               kind={target.kind === 'crunchyroll' || target.mediaType === 'ANIME' ? 'anime' : 'manga'}
@@ -331,7 +485,12 @@ export function MediaDossier({
             <div>
               <p className="text-xs font-medium text-[#eab56b]">
                 {target.kind === 'crunchyroll'
-                  ? 'ANIME · CRUNCHYROLL'
+                  ? target.group.rows.some((r) => r.provider === 'jellyfin') &&
+                    target.group.rows.some((r) => r.provider !== 'jellyfin')
+                    ? 'ANIME · CRUNCHYROLL & JELLYFIN'
+                    : target.group.rows.some((r) => r.provider === 'jellyfin')
+                      ? 'ANIME · JELLYFIN'
+                      : 'ANIME · CRUNCHYROLL'
                   : `${primaryMedia?.format || target.mediaType} · ${
                       (target.mediaType === 'MANGA'
                         ? MANGA_STATUS_LABELS[target.entry.status || '']
@@ -351,7 +510,9 @@ export function MediaDossier({
                 return (
                   <p className="mt-1 text-xs font-medium text-[#cbd5e1]">
                     {!creators.hasStaff && loading
-                      ? 'Consultando autor e artista no AniList…'
+                      ? target.kind === 'crunchyroll' || target.mediaType === 'ANIME'
+                        ? 'Consultando estúdio e equipe no AniList…'
+                        : 'Consultando autor e artista no AniList…'
                       : creators.summary}
                   </p>
                 );
@@ -439,7 +600,12 @@ export function MediaDossier({
                 <ProgressBar
                   model={computeAnimeWatchProgress(
                     target.group.rows,
-                    animeMetadata[target.group.id],
+                    resolveEffectiveAnimeMetadata(
+                      target.group.rows,
+                      animeMetadata[target.group.id],
+                      primaryMedia,
+                      cachedCrunchyCover,
+                    ),
                   )}
                   unit="episódios assistidos"
                 />
@@ -553,11 +719,19 @@ export function MediaDossier({
                 <button
                   type="button"
                   disabled={searchingMatch}
-                  onClick={() => handleSearchMatch(target.group.title)}
+                  onClick={() =>
+                    handleSearchMatch(
+                      extractAnimeSearchQueries(target.group.title)[0] || target.group.title,
+                    )
+                  }
                   className="inline-flex items-center gap-2 rounded-lg bg-[#43c9bf] px-4 py-2 text-xs font-bold text-[#081314] transition hover:brightness-105"
                 >
                   <Search className="h-3.5 w-3.5" aria-hidden="true" />
-                  {searchingMatch ? 'Buscando no AniList…' : 'Associar obra no AniList'}
+                  {searchingMatch
+                    ? 'Buscando no AniList…'
+                    : primaryMedia?.id
+                      ? 'Alterar correspondência no AniList'
+                      : 'Associar obra no AniList'}
                 </button>
               )}
 

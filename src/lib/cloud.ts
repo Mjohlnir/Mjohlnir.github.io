@@ -7,6 +7,7 @@ import { extractRestoreBatches } from '@/src/lib/backup';
 import { normalizeCriticalDimensions } from '@/src/lib/mediaHelpers';
 import { getAtlasConfig, getSupabase } from '@/src/lib/supabase';
 import type {
+  AniListMedia,
   AnimeSeriesMetadata,
   BackupPreview,
   BannerPreference,
@@ -379,11 +380,26 @@ export async function syncAniListToCloud(
     onStatus?.(`AniList: ${count} ${mediaType === 'MANGA' ? 'mangás' : 'animes'} encontrados…`);
   });
 
+  const existingRows = await fetchAllRows<RawDbLibraryRow>('library_entries', userId);
+  const existingStaffByKey = new Map<string, AniListMedia['staff']>();
+  for (const r of existingRows) {
+    const t = r.media_type === 'ANIME' ? 'ANIME' : 'MANGA';
+    const st = r.payload?.media?.staff;
+    if (st?.edges?.length) {
+      existingStaffByKey.set(`${t}:${Number(r.anilist_id)}`, st);
+    }
+  }
+
   const normalized = entries
     .filter((e) => Number.isSafeInteger(Number(e?.media?.id)) && Number(e.media.id) > 0)
     .map((e) => {
       const score = convertScoreToTen(e.score, scoreFormat);
       const progress = Math.max(0, Math.round(Number(e.progress) || 0));
+      const existingStaff = existingStaffByKey.get(`${mediaType}:${Number(e.media.id)}`);
+      const mergedMedia: AniListMedia =
+        e.media.staff?.edges?.length || !existingStaff
+          ? e.media
+          : { ...e.media, staff: existingStaff };
       return {
         user_id: userId,
         media_type: mediaType,
@@ -391,7 +407,7 @@ export async function syncAniListToCloud(
         status: e.status || null,
         progress,
         personal_score: score,
-        payload: { ...e, score: score ?? 0, media: e.media },
+        payload: { ...e, score: score ?? 0, media: mergedMedia },
         updated_at: new Date().toISOString(),
       };
     });
@@ -409,10 +425,6 @@ export async function syncAniListToCloud(
 
   // Remove entries that were deleted from AniList (ratings & preferences in separate tables are preserved)
   const db = getSupabase();
-  const existingRows = await fetchAllRows<{ media_type: MediaType; anilist_id: number }>(
-    'library_entries',
-    userId,
-  );
   const existingIds = existingRows
     .filter((r) => (r.media_type === 'ANIME' ? 'ANIME' : 'MANGA') === mediaType)
     .map((r) => Number(r.anilist_id));
@@ -503,12 +515,29 @@ export async function importAniListFileToCloud(
     throw new Error('Estrutura JSON AniList incompatível.');
   }
 
+  const existingRows = await fetchAllRows<RawDbLibraryRow>('library_entries', userId);
+  const existingMediaByKey = new Map<string, AniListMedia>();
+  for (const r of existingRows) {
+    const t = r.media_type === 'ANIME' ? 'ANIME' : 'MANGA';
+    if (r.payload?.media) {
+      existingMediaByKey.set(`${t}:${Number(r.anilist_id)}`, r.payload.media);
+    }
+  }
+
   const rawEntries = lists.flatMap((l: { entries?: RawAniListListEntry[] }) => l.entries || []);
   const values = rawEntries
     .filter((e) => Number.isSafeInteger(Number(e?.media?.id)) && Number(e.media.id) > 0)
     .map((e) => {
       const type: MediaType = e.media.type === 'ANIME' ? 'ANIME' : 'MANGA';
       const score = convertScoreToTen(e.score, null);
+      const prevMedia = existingMediaByKey.get(`${type}:${Number(e.media.id)}`);
+      const mergedMedia: AniListMedia = prevMedia
+        ? {
+            ...prevMedia,
+            ...e.media,
+            staff: e.media.staff?.edges?.length ? e.media.staff : prevMedia.staff,
+          }
+        : e.media;
       return {
         user_id: userId,
         media_type: type,
@@ -516,7 +545,7 @@ export async function importAniListFileToCloud(
         status: e.status || null,
         progress: Math.max(0, Math.round(Number(e.progress) || 0)),
         personal_score: score,
-        payload: { ...e, score: score ?? 0, media: e.media },
+        payload: { ...e, score: score ?? 0, media: mergedMedia },
         updated_at: new Date().toISOString(),
       };
     });
@@ -737,6 +766,7 @@ export async function refreshMissingMangaStaffInCloud(
   userId: string,
   entries: LibraryEntry[],
   onStatus?: (text: string) => void,
+  options: { maxItems?: number } = {},
 ): Promise<number> {
   const missing = entries.filter(
     (e) =>
@@ -744,7 +774,8 @@ export async function refreshMissingMangaStaffInCloud(
   );
   if (!missing.length) return 0;
 
-  const batchTarget = missing.slice(0, 400);
+  const limit = options.maxItems ?? 400;
+  const batchTarget = missing.slice(0, limit);
   const targetIds = batchTarget.map((e) => e.anilist_id);
   onStatus?.(`Consultando autoria de ${targetIds.length} mangás no AniList…`);
   const fetched = await batchRefreshMangaMetadata(targetIds);
@@ -753,6 +784,9 @@ export async function refreshMissingMangaStaffInCloud(
     .map((entry) => {
       const freshMedia = fetched.get(entry.anilist_id);
       if (!freshMedia) return null;
+      const mergedStaff = freshMedia.staff?.edges?.length
+        ? freshMedia.staff
+        : entry.media.staff;
       return {
         user_id: userId,
         media_type: 'MANGA' as const,
@@ -769,7 +803,7 @@ export async function refreshMissingMangaStaffInCloud(
           notes: entry.notes,
           startedAt: entry.startedAt,
           completedAt: entry.completedAt,
-          media: { ...entry.media, ...freshMedia },
+          media: { ...entry.media, ...freshMedia, staff: mergedStaff },
         },
         updated_at: new Date().toISOString(),
       };
@@ -782,6 +816,40 @@ export async function refreshMissingMangaStaffInCloud(
     });
   }
   return updates.length;
+}
+
+export async function updateLibraryEntryMediaStaffInCloud(
+  userId: string,
+  entry: LibraryEntry,
+  staff: NonNullable<AniListMedia['staff']>,
+): Promise<void> {
+  if (!staff.edges?.length) return;
+  await upsertBatched(
+    'library_entries',
+    [
+      {
+        user_id: userId,
+        media_type: entry.media_type,
+        anilist_id: entry.anilist_id,
+        status: entry.status,
+        progress: entry.progress,
+        personal_score: entry.score > 0 ? entry.score : null,
+        payload: {
+          status: entry.status,
+          progress: entry.progress,
+          progressVolumes: entry.progressVolumes,
+          score: entry.score,
+          updatedAt: entry.updatedAt,
+          notes: entry.notes,
+          startedAt: entry.startedAt,
+          completedAt: entry.completedAt,
+          media: { ...entry.media, staff },
+        },
+        updated_at: new Date().toISOString(),
+      },
+    ],
+    'user_id,media_type,anilist_id',
+  );
 }
 
 export async function readBanner(

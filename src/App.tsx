@@ -17,9 +17,12 @@ import { TrackingHubView } from '@/src/components/TrackingHubView';
 import { WrappedView } from '@/src/components/WrappedView';
 import { runAccountDataAudit } from '@/src/lib/analytics';
 import {
+  ANILIST_DAILY_TTL_MS,
   batchRefreshAnimeAirings,
   compactActivityItem,
+  extractCachedStaffByMediaId,
   fetchAniListActivity,
+  getAniListCooldownRemainingMs,
   markAniListActivityAttempt,
   mergeAniListActivities,
   readCachedAniListActivities,
@@ -51,6 +54,7 @@ import {
   saveCriticalRating,
   setPreference,
   syncAniListToCloud,
+  updateLibraryEntryMediaStaffInCloud,
   uploadBannerFile,
 } from '@/src/lib/cloud';
 import { enrichMissingMangaChapters, mergeChapterReferences } from '@/src/lib/chapterLookup';
@@ -134,6 +138,46 @@ function readChapterCache(): Record<string, ChapterReference> {
   }
 }
 
+function hasValidMediaStaff(media: AniListMedia | undefined): boolean {
+  return Boolean(
+    media?.staff?.edges?.some((edge) => Boolean(edge.role && edge.node?.name?.full)),
+  );
+}
+
+function hydrateEntriesWithLocalStaff(
+  entries: LibraryEntry[],
+  acts: ActivityItem[],
+): LibraryEntry[] {
+  if (!entries.length) return entries;
+  const staffMap = extractCachedStaffByMediaId();
+  for (const act of acts) {
+    const m = act?.media;
+    if (!m?.id || !hasValidMediaStaff(m)) continue;
+    const prev = staffMap.get(m.id);
+    if (!prev || (m.staff!.edges!.length > (prev.edges?.length || 0))) {
+      staffMap.set(m.id, m.staff!);
+    }
+  }
+  if (!staffMap.size) return entries;
+  let changed = false;
+  const next = entries.map((entry) => {
+    if (hasValidMediaStaff(entry.media)) return entry;
+    const cachedStaff = staffMap.get(entry.media.id);
+    if (!cachedStaff?.edges?.some((edge) => Boolean(edge.role && edge.node?.name?.full))) {
+      return entry;
+    }
+    changed = true;
+    return {
+      ...entry,
+      media: {
+        ...entry.media,
+        staff: cachedStaff,
+      },
+    };
+  });
+  return changed ? next : entries;
+}
+
 function downloadJsonFile(filename: string, payload: unknown) {
   const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
@@ -199,6 +243,11 @@ export default function App() {
   const toastCounter = useRef(0);
   const loadedUserId = useRef('');
   const autoActivityAttemptedKey = useRef('');
+  const autoStaffAttemptedKey = useRef('');
+  const mangaEntriesRef = useRef<LibraryEntry[]>([]);
+  mangaEntriesRef.current = mangaEntries;
+  const animeEntriesRef = useRef<LibraryEntry[]>([]);
+  animeEntriesRef.current = animeEntries;
   const activitiesRef = useRef<ActivityItem[]>([]);
   activitiesRef.current = activities;
   const activityPartialRef = useRef(false);
@@ -206,6 +255,56 @@ export default function App() {
   const chapterLookupAbort = useRef<AbortController | null>(null);
   const chapterSourcesRef = useRef(chapterSources);
   chapterSourcesRef.current = chapterSources;
+
+  const handleHydrateStaff = useCallback(
+    (
+      mediaType: 'MANGA' | 'ANIME',
+      anilistId: number,
+      staff: NonNullable<AniListMedia['staff']>,
+    ) => {
+      const newCount = staff.edges?.length || 0;
+      if (!newCount) return;
+      const patchList = (list: LibraryEntry[]) => {
+        let changed = false;
+        const next = list.map((entry) => {
+          if (entry.media.id !== anilistId) return entry;
+          const existingCount = entry.media.staff?.edges?.length || 0;
+          if (existingCount >= newCount) return entry;
+          changed = true;
+          return { ...entry, media: { ...entry.media, staff } };
+        });
+        return changed ? next : list;
+      };
+      if (mediaType === 'MANGA') {
+        const foundEntry = mangaEntriesRef.current.find(
+          (entry) => entry.media.id === anilistId,
+        );
+        const existingCount = foundEntry?.media.staff?.edges?.length || 0;
+        if (newCount > existingCount) {
+          setMangaEntries(patchList);
+          if (foundEntry && user) {
+            void updateLibraryEntryMediaStaffInCloud(user.id, foundEntry, staff).catch(
+              () => {},
+            );
+          }
+        }
+      } else {
+        const foundEntry = animeEntriesRef.current.find(
+          (entry) => entry.media.id === anilistId,
+        );
+        const existingCount = foundEntry?.media.staff?.edges?.length || 0;
+        if (newCount > existingCount) {
+          setAnimeEntries(patchList);
+          if (foundEntry && user) {
+            void updateLibraryEntryMediaStaffInCloud(user.id, foundEntry, staff).catch(
+              () => {},
+            );
+          }
+        }
+      }
+    },
+    [user],
+  );
 
   const pushToast = useCallback((text: string, tone: ToastMessage['tone'] = 'info') => {
     const id = ++toastCounter.current;
@@ -234,6 +333,11 @@ export default function App() {
     }
     return count;
   }, [mangaEntries, chapterRefs, chapterSources]);
+
+  const missingMangaStaffCount = useMemo(
+    () => mangaEntries.filter((e) => !hasValidMediaStaff(e.media)).length,
+    [mangaEntries],
+  );
 
   const auditIssues = useMemo(
     () =>
@@ -293,22 +397,7 @@ export default function App() {
           readBanner(uid, 'animes'),
         ]);
 
-        setUsername(savedName);
-        setMangaEntries(lib.mangas);
-        setAnimeEntries(lib.animes);
-        setAnimeLastSync(lib.animeLastSync);
-        setWatchEvents(watch);
-        setAliases(savedAliases || {});
-        setChapterRefs(savedChapterRefs || {});
-        setMangaRatings(ratings.manga);
-        setAnimeRatings(ratings.anime);
-        setAnimeMetadata(animeMeta);
-        setBanners({
-          profile: profileBanner,
-          mangas: mangasBanner,
-          animes: animesBanner,
-        });
-
+        let resolvedActivities: ActivityItem[] = [];
         if (savedName) {
           const localActCache = readCachedAniListActivities(savedName);
           const cloudMatchesUser = Boolean(
@@ -320,6 +409,7 @@ export default function App() {
             localActCache?.activities || [],
             cloudMatchesUser ? savedActivitiesCache!.activities : [],
           );
+          resolvedActivities = mergedActivities;
           const cachedFetchedAt = Math.max(
             localActCache?.fetchedAt || 0,
             cloudMatchesUser ? Number(savedActivitiesCache?.fetchedAt || 0) : 0,
@@ -354,6 +444,23 @@ export default function App() {
           setActivityLastSyncedAt(null);
           setActivityPartial(false);
         }
+
+        const hydratedMangas = hydrateEntriesWithLocalStaff(lib.mangas, resolvedActivities);
+        setUsername(savedName);
+        setMangaEntries(hydratedMangas);
+        setAnimeEntries(lib.animes);
+        setAnimeLastSync(lib.animeLastSync);
+        setWatchEvents(watch);
+        setAliases(savedAliases || {});
+        setChapterRefs(savedChapterRefs || {});
+        setMangaRatings(ratings.manga);
+        setAnimeRatings(ratings.anime);
+        setAnimeMetadata(animeMeta);
+        setBanners({
+          profile: profileBanner,
+          mangas: mangasBanner,
+          animes: animesBanner,
+        });
 
         if (!lib.mangas.length && !lib.animes.length && !watch.length) {
           setSection('importar');
@@ -488,6 +595,7 @@ export default function App() {
       if (event === 'SIGNED_OUT' || !nextUser) {
         loadedUserId.current = '';
         autoActivityAttemptedKey.current = '';
+        autoStaffAttemptedKey.current = '';
         setAccountHydratedForUid('');
         setMangaEntries([]);
         setAnimeEntries([]);
@@ -555,19 +663,20 @@ export default function App() {
       setActivityLoading(true);
       setActivityError('');
       try {
-        const shouldIncremental =
-          existingList.length > 0 && (!force || !activityPartialRef.current);
         const res = await fetchAniListActivity(activeName, undefined, {
           skipCache: force,
           existingActivities: existingList,
-          incremental: shouldIncremental,
-          maxPages: force ? 25 : 20,
+          incremental: existingList.length > 0,
+          existingPartial: activityPartialRef.current,
+          backfillOlder: force || activityPartialRef.current,
+          maxPages: force ? 28 : 18,
         });
 
         const merged = mergeAniListActivities(existingList, res.activities);
         setActivities(merged);
         setActivityLastSyncedAt(res.fetchedAt);
         setActivityPartial(res.partial);
+        setMangaEntries((prev) => hydrateEntriesWithLocalStaff(prev, merged));
 
         writeCachedAniListActivities(activeName, {
           activities: merged,
@@ -580,16 +689,37 @@ export default function App() {
             username: activeName,
             fetchedAt: res.fetchedAt,
             partial: res.partial,
-            activities: merged.slice(0, 4000).map(compactActivityItem),
+            activities: merged.slice(0, 10000).map(compactActivityItem),
           }).catch(() => {});
         }
 
         if (res.rateLimited && res.errorMessage) {
           setActivityError(res.errorMessage);
+          if (force) pushToast(res.errorMessage, 'error');
+        } else if (force) {
+          const oldestYear = merged.reduce(
+            (min, item) =>
+              item.createdAt > 0
+                ? Math.min(min, new Date(item.createdAt * 1000).getFullYear())
+                : min,
+            Number.POSITIVE_INFINITY,
+          );
+          const yearNote = Number.isFinite(oldestYear) ? ` (histórico desde ${oldestYear})` : '';
+          if (merged.length > existingList.length) {
+            pushToast(
+              res.partial
+                ? `Histórico atualizado${yearNote}. Clique novamente para buscar anos ainda mais antigos.`
+                : `Histórico completo sincronizado${yearNote}.`,
+              'success',
+            );
+          } else if (!res.partial) {
+            pushToast(`Histórico completo já está sincronizado${yearNote}.`, 'success');
+          }
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Feed indisponível.';
         setActivityError(msg);
+        if (force) pushToast(msg, 'error');
         if (existingList.length > 0 && activitiesRef.current.length === 0) {
           setActivities(existingList);
         }
@@ -597,7 +727,7 @@ export default function App() {
         setActivityLoading(false);
       }
     },
-    [username, activityLastSyncedAt, user?.id],
+    [username, activityLastSyncedAt, user?.id, pushToast],
   );
 
   useEffect(() => {
@@ -616,6 +746,57 @@ export default function App() {
     void refreshActivity(false);
   }, [user, loadingAccount, accountHydratedForUid, username, activityLoading, refreshActivity]);
 
+  // Daily background backfill for manga entries missing author/artist metadata (max 1x/day, respects 429 cooldown)
+  useEffect(() => {
+    if (
+      !user ||
+      loadingAccount ||
+      accountHydratedForUid !== user.id ||
+      activityLoading ||
+      missingMangaStaffCount === 0
+    ) {
+      return;
+    }
+    const attemptKey = user.id;
+    if (autoStaffAttemptedKey.current === attemptKey) return;
+
+    const storageKey = `atlas-manga-staff-auto-v1:${user.id}`;
+    try {
+      const lastAttempt = Number(localStorage.getItem(storageKey) || 0);
+      if (Number.isFinite(lastAttempt) && Date.now() - lastAttempt < ANILIST_DAILY_TTL_MS) {
+        return;
+      }
+    } catch {
+      // ignore storage errors
+    }
+
+    if (getAniListCooldownRemainingMs() > 0) return;
+
+    autoStaffAttemptedKey.current = attemptKey;
+    try {
+      localStorage.setItem(storageKey, String(Date.now()));
+    } catch {
+      // ignore
+    }
+
+    let cancelled = false;
+    void refreshMissingMangaStaffInCloud(user.id, mangaEntriesRef.current, undefined, {
+      maxItems: 125,
+    })
+      .then(async (updated) => {
+        if (cancelled || updated <= 0) return;
+        const lib = await loadLibraryEntries(user.id);
+        if (!cancelled) {
+          setMangaEntries(hydrateEntriesWithLocalStaff(lib.mangas, activitiesRef.current));
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+    };
+  }, [user, loadingAccount, accountHydratedForUid, activityLoading, missingMangaStaffCount]);
+
   async function handleSyncAniList(targetUsername?: string, mediaType: MediaType = 'MANGA') {
     if (!user) return;
     const nameToUse = (targetUsername ?? username).trim();
@@ -631,7 +812,7 @@ export default function App() {
       );
       setUsername(nameToUse);
       const lib = await loadLibraryEntries(user.id);
-      setMangaEntries(lib.mangas);
+      setMangaEntries(hydrateEntriesWithLocalStaff(lib.mangas, activitiesRef.current));
       setAnimeEntries(lib.animes);
       setAnimeLastSync(lib.animeLastSync);
       const label = mediaType === 'MANGA' ? 'mangás' : 'animes';
@@ -759,15 +940,22 @@ export default function App() {
 
   async function handleRefreshMissingStaff() {
     if (!user) return;
-    const updated = await refreshMissingMangaStaffInCloud(user.id, mangaEntries, (msg) =>
-      pushToast(msg, 'info'),
-    );
-    if (updated > 0) {
-      const lib = await loadLibraryEntries(user.id);
-      setMangaEntries(lib.mangas);
-      pushToast(`Autoria e metadados atualizados em ${updated} mangás.`, 'success');
-    } else {
-      pushToast('Todos os mangás sincronizados já possuem autoria registrada.', 'info');
+    try {
+      const updated = await refreshMissingMangaStaffInCloud(user.id, mangaEntries, (msg) =>
+        pushToast(msg, 'info'),
+      );
+      if (updated > 0) {
+        const lib = await loadLibraryEntries(user.id);
+        setMangaEntries(hydrateEntriesWithLocalStaff(lib.mangas, activitiesRef.current));
+        pushToast(`Autoria e metadados atualizados em ${updated} mangás.`, 'success');
+      } else {
+        pushToast('Todos os mangás sincronizados já possuem autoria registrada.', 'info');
+      }
+    } catch (err) {
+      pushToast(
+        err instanceof Error ? err.message : 'Não foi possível consultar autoria no AniList.',
+        'error',
+      );
     }
   }
 
@@ -969,19 +1157,7 @@ export default function App() {
               }}
               onOpenManga={(id) => openMangaDossier(id)}
               onOpenAnimeAniList={(id) => openAnimeAniListDossier(id)}
-              onHydrateStaff={(mediaType, anilistId, staff) => {
-                const patchList = (list: LibraryEntry[]) =>
-                  list.map((entry) =>
-                    entry.media.id === anilistId
-                      ? { ...entry, media: { ...entry.media, staff } }
-                      : entry,
-                  );
-                if (mediaType === 'MANGA') {
-                  setMangaEntries(patchList);
-                } else {
-                  setAnimeEntries(patchList);
-                }
-              }}
+              onHydrateStaff={handleHydrateStaff}
             />
           ) : section === 'perfil' ? (
             <ProfileView
@@ -1035,6 +1211,7 @@ export default function App() {
               chapterRefs={chapterRefs}
               chapterSources={chapterSources}
               bannerPref={banners.mangas}
+              missingStaffCount={missingMangaStaffCount}
               onSaveBanner={async (pref) => {
                 const updated = await saveBanner(user.id, 'mangas', pref);
                 setBanners((prev) => ({ ...prev, mangas: updated }));
@@ -1044,6 +1221,7 @@ export default function App() {
                 setBanners((prev) => ({ ...prev, mangas: updated }));
               }}
               onRefreshChapterSources={handleRefreshChapters}
+              onRefreshMissingStaff={handleRefreshMissingStaff}
               onOpenManga={(id) => openMangaDossier(id)}
             />
           ) : section === 'animes' ? (
@@ -1103,6 +1281,7 @@ export default function App() {
               activityLoading={activityLoading}
               activityError={activityError}
               activityLastSyncedAt={activityLastSyncedAt}
+              activityPartial={activityPartial}
               mangaEntries={mangaEntries}
               animeEntries={animeEntries}
               watchEvents={watchEvents}
@@ -1145,7 +1324,7 @@ export default function App() {
                   pushToast(msg, 'info'),
                 );
                 const lib = await loadLibraryEntries(user.id);
-                setMangaEntries(lib.mangas);
+                setMangaEntries(hydrateEntriesWithLocalStaff(lib.mangas, activitiesRef.current));
                 setAnimeEntries(lib.animes);
                 pushToast(`${count} registros importados do arquivo AniList.`, 'success');
               }}

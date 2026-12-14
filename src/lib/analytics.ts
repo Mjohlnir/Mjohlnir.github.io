@@ -1,5 +1,6 @@
 import {
   computeMean,
+  findBestAnimeEntryForSeries,
   fuzzyToDate,
   getCriticalMean,
   resolveCoverUrl,
@@ -15,6 +16,7 @@ import {
 } from '@/src/lib/progress';
 import type {
   ActivityItem,
+  AnimeCoverCacheItem,
   AnimeSeriesGroup,
   AnimeSeriesMetadata,
   AuditIssue,
@@ -637,6 +639,7 @@ export function buildAtlasWrapped(params: {
   animeEntries: LibraryEntry[];
   watchEvents: WatchEvent[];
   animeMetadata?: Record<string, AnimeSeriesMetadata>;
+  animeCoverCache?: Record<string, AnimeCoverCacheItem>;
   mangaRatings: Record<string, Record<string, number>>;
   animeRatings: Record<string, Record<string, number>>;
   aliases: Record<string, string>;
@@ -653,6 +656,7 @@ export function buildAtlasWrapped(params: {
   const mangaById = new Map<number, LibraryEntry>(params.mangaEntries.map((e) => [e.anilist_id, e]));
   const animeById = new Map<number, LibraryEntry>(params.animeEntries.map((e) => [e.anilist_id, e]));
   const animeMetadata = params.animeMetadata ?? {};
+  const animeCoverCache = params.animeCoverCache ?? {};
 
   const yearsSet = new Set<number>();
   const chronological = params.activities
@@ -889,6 +893,25 @@ export function buildAtlasWrapped(params: {
   }
 
   // Process Crunchyroll & Jellyfin watch events in selected year
+  const animeTitleLookup = new Map<string, LibraryEntry>();
+  if (includeAnime) {
+    for (const e of params.animeEntries) {
+      const candidates = [
+        resolveMediaTitle(e.media, params.aliases),
+        e.media.title?.english,
+        e.media.title?.romaji,
+        e.media.title?.native,
+        ...(e.media.synonyms || []),
+      ];
+      for (const c of candidates) {
+        if (!c) continue;
+        const norm = normalizeSearchText(c);
+        if (norm) animeTitleLookup.set(norm, e);
+        animeTitleLookup.set(c.trim().toLowerCase(), e);
+      }
+    }
+  }
+
   const crunchySeriesAccum = new Map<
     string,
     {
@@ -898,6 +921,7 @@ export function buildAtlasWrapped(params: {
       watchMinutes: number;
       confirmedMinutes: number;
       coverUrl: string;
+      matchedAnilistId?: number;
     }
   >();
   const watchProviderAccum = new Map<string, { episodes: number; minutes: number }>();
@@ -941,14 +965,25 @@ export function buildAtlasWrapped(params: {
 
       const sKey = w.series_id || `title:${w.series || w.id}`;
       const linkedMeta = w.series_id ? animeMetadata[w.series_id] : undefined;
-      const linkedMedia = linkedMeta?.anilistId ? animeById.get(linkedMeta.anilistId)?.media : undefined;
+      const matchedEntry =
+        (linkedMeta?.anilistId ? animeById.get(linkedMeta.anilistId) : undefined) ||
+        (w.series
+          ? animeTitleLookup.get(normalizeSearchText(w.series)) ||
+            animeTitleLookup.get(w.series.trim().toLowerCase()) ||
+            findBestAnimeEntryForSeries(w.series, params.animeEntries, params.aliases, w.season) ||
+            undefined
+          : undefined);
+      const linkedMedia = matchedEntry?.media;
+      const cachedCover = (w.series_id ? animeCoverCache[w.series_id]?.url : undefined) || '';
+      const resolvedAniCover = resolveCoverUrl(linkedMedia) || cachedCover;
       const slot = crunchySeriesAccum.get(sKey) || {
         seriesId: w.series_id || `sem-id-${w.id}`,
         title: w.series || 'Série',
         episodes: new Set<string>(),
         watchMinutes: 0,
         confirmedMinutes: 0,
-        coverUrl: resolveCoverUrl(linkedMedia) || w.thumbnail || '',
+        coverUrl: resolvedAniCover || w.thumbnail || '',
+        matchedAnilistId: linkedMeta?.anilistId || matchedEntry?.anilist_id || animeCoverCache[sKey]?.id,
       };
       const epId =
         w.season !== null && w.episode !== null
@@ -957,7 +992,11 @@ export function buildAtlasWrapped(params: {
       slot.episodes.add(epId);
       slot.watchMinutes += mins;
       if (hasDur) slot.confirmedMinutes += mins;
-      if (!slot.coverUrl && w.thumbnail) slot.coverUrl = w.thumbnail;
+      if (resolvedAniCover && !slot.coverUrl.includes('anilist.co')) {
+        slot.coverUrl = resolvedAniCover;
+      } else if (!slot.coverUrl && w.thumbnail) {
+        slot.coverUrl = w.thumbnail;
+      }
       crunchySeriesAccum.set(sKey, slot);
 
       const monthAnime = bucket.animeEpisodes.get(sKey) || { title: slot.title, episodes: 0 };
@@ -971,7 +1010,7 @@ export function buildAtlasWrapped(params: {
   );
   const watchedLinkedIds = new Set(
     [...crunchySeriesAccum.values()]
-      .map((s) => animeMetadata[s.seriesId]?.anilistId)
+      .map((s) => s.matchedAnilistId ?? animeMetadata[s.seriesId]?.anilistId)
       .filter((id): id is number => Boolean(id)),
   );
 
@@ -1203,7 +1242,7 @@ export function buildAtlasWrapped(params: {
     watchMinutes: Math.round(s.watchMinutes),
     confirmedMinutes: Math.round(s.confirmedMinutes),
     seriesId: s.seriesId,
-    anilistId: animeMetadata[s.seriesId]?.anilistId,
+    anilistId: s.matchedAnilistId ?? animeMetadata[s.seriesId]?.anilistId,
   }));
 
   const aniOnlyItems: WrappedAnimeRankItem[] = [...aniAnimeAccum.entries()]
@@ -1330,31 +1369,15 @@ export function buildAtlasWrapped(params: {
     }
   } else if (includeAnime && (crunchySeriesAccum.size > 0 || aniAnimeAccum.size > 0)) {
     genreMetric = 'episodes';
-    const animeTitleLookup = new Map<string, LibraryEntry>();
-    for (const e of params.animeEntries) {
-      const candidates = [
-        resolveMediaTitle(e.media, params.aliases),
-        e.media.title?.english,
-        e.media.title?.romaji,
-        e.media.title?.native,
-        ...(e.media.synonyms || []),
-      ];
-      for (const c of candidates) {
-        if (!c) continue;
-        const norm = normalizeSearchText(c);
-        if (norm) animeTitleLookup.set(norm, e);
-        animeTitleLookup.set(c.trim().toLowerCase(), e);
-      }
-    }
-
     if (crunchySeriesAccum.size > 0) {
       for (const s of crunchySeriesAccum.values()) {
-        const linkedId = animeMetadata[s.seriesId]?.anilistId;
+        const linkedId = s.matchedAnilistId ?? animeMetadata[s.seriesId]?.anilistId;
         const matched =
           (linkedId ? animeById.get(linkedId) : undefined) ||
           animeTitleLookup.get(normalizeSearchText(s.title)) ||
-          animeTitleLookup.get(s.title.trim().toLowerCase());
-        const genres = matched?.media.genres || [];
+          animeTitleLookup.get(s.title.trim().toLowerCase()) ||
+          findBestAnimeEntryForSeries(s.title, params.animeEntries, params.aliases);
+        const genres = matched?.media.genres || animeCoverCache[s.seriesId]?.genres || [];
         const eps = s.episodes.size;
         for (const g of genres) {
           const gSlot = genreMap.get(g) || { count: 0, chapters: 0 };

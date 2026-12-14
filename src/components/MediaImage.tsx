@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { BookOpen, Film } from 'lucide-react';
 import { isSafeHttpUrl } from '@/src/lib/mediaHelpers';
 
@@ -18,7 +18,13 @@ export function MediaImage({
   className = '',
 }: MediaImageProps) {
   const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    setFailed(false);
+  }, [src]);
+
   const validSrc = !failed && isSafeHttpUrl(src) ? src! : null;
+  const corsFriendly = Boolean(validSrc && /^https?:\/\/[^/]*anilist\.co\//i.test(validSrc));
 
   if (!validSrc) {
     return (
@@ -45,9 +51,11 @@ export function MediaImage({
       src={validSrc}
       alt={alt}
       loading="lazy"
+      crossOrigin={corsFriendly ? 'anonymous' : undefined}
       referrerPolicy="no-referrer"
       onError={() => setFailed(true)}
       className={`h-full w-full object-cover ${className}`}
     />
   );
 }
+

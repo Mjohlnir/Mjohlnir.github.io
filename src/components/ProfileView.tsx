@@ -1,26 +1,36 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Clock, RefreshCw } from 'lucide-react';
 import { ActivityCharts, ScoreHistogram } from '@/src/components/ActivityCharts';
 import { BannerHeader, type BannerOption } from '@/src/components/BannerHeader';
 import { MediaImage } from '@/src/components/MediaImage';
 import { ProgressBar } from '@/src/components/ProgressBar';
 import { collapseConsecutiveActivities } from '@/src/lib/analytics';
+import { batchLookupAnimeCovers } from '@/src/lib/anilist';
 import {
+  ANIME_MATCHER_VERSION,
   ANIME_STATUS_LABELS,
   classifyMangaOrigin,
   computeMean,
+  findBestAniListCandidate,
+  findBestAnimeEntryForSeries,
   formatFuzzyDate,
   formatIsoDate,
   fuzzyToDate,
   getCriticalMean,
+  getGroupLatestThumbnail,
+  inferGroupSingleSeason,
+  isSafeHttpUrl,
   MANGA_STATUS_LABELS,
   PUBLICATION_FILTER_OPTIONS,
   publicationLabel,
+  readAnimeCoverCache,
   resolveCoverUrl,
   resolveCreators,
+  resolveEffectiveAnimeMetadata,
   resolveEffectivePublicationStatus,
   resolveMediaTitle,
   translateGenre,
+  writeAnimeCoverCache,
 } from '@/src/lib/mediaHelpers';
 import {
   collator,
@@ -30,6 +40,7 @@ import {
 } from '@/src/lib/progress';
 import type {
   ActivityItem,
+  AnimeCoverCacheItem,
   AnimeSeriesGroup,
   AnimeSeriesMetadata,
   BannerPreference,
@@ -102,6 +113,8 @@ export function ProfileView({
   const [limit, setLimit] = useState(30);
   const [refreshingChapters, setRefreshingChapters] = useState(false);
   const [refreshingStaff, setRefreshingStaff] = useState(false);
+  const [coverCache, setCoverCache] = useState<Record<string, AnimeCoverCacheItem>>(readAnimeCoverCache);
+  const recentBatchLookupSigRef = useRef('');
 
   const activeCollection = useMemo(() => {
     if (scopeMode === 'manga') return mangaEntries;
@@ -304,6 +317,99 @@ export function ProfileView({
         group: groupMap.get(row.series_id || `sem-id-${row.id}`),
       }));
   }, [watchEvents, animeGroups]);
+
+  const recentAnimeMatches = useMemo(() => {
+    const out = new Map<string, LibraryEntry | null>();
+    for (const { row, group } of recentAnimes) {
+      const seriesId = row.series_id || `sem-id-${row.id}`;
+      if (out.has(seriesId)) continue;
+      const rows = group?.rows || [row];
+      const title = row.series || group?.title || '';
+      const season = inferGroupSingleSeason(rows);
+      out.set(seriesId, findBestAnimeEntryForSeries(title, animeEntries, aliases, season));
+    }
+    return out;
+  }, [recentAnimes, animeEntries, aliases]);
+
+  useEffect(() => {
+    if (!recentAnimes.length) return;
+    const missingBySeries = new Map<
+      string,
+      { seriesId: string; title: string; season: number | null }
+    >();
+    for (const { row, group } of recentAnimes) {
+      const seriesId = row.series_id || `sem-id-${row.id}`;
+      if (missingBySeries.has(seriesId)) continue;
+      if (recentAnimeMatches.get(seriesId)) continue;
+      if (coverCache[seriesId]) continue;
+      const saved = animeMetadata[seriesId];
+      if (saved?.confirmed && saved.episodes && saved.episodes > 0) continue;
+      const title = (row.series || group?.title || '').trim();
+      if (!title || title === 'Título não identificado') continue;
+      missingBySeries.set(seriesId, {
+        seriesId,
+        title,
+        season: inferGroupSingleSeason(group?.rows || [row]),
+      });
+    }
+    if (!missingBySeries.size) return;
+    const missingList = [...missingBySeries.values()];
+    const sig = missingList.map((m) => `${m.seriesId}:${m.title}`).join('|');
+    if (recentBatchLookupSigRef.current === sig) return;
+    recentBatchLookupSigRef.current = sig;
+
+    let cancelled = false;
+    const uniqueTitles = [...new Set(missingList.map((m) => m.title))];
+    batchLookupAnimeCovers(uniqueTitles)
+      .then((res) => {
+        if (cancelled) return;
+        setCoverCache((prev) => {
+          const next = { ...prev };
+          for (const item of missingList) {
+            const candidates = res[item.title] || [];
+            const match = findBestAniListCandidate(
+              item.title,
+              candidates,
+              aliases,
+              item.season,
+            );
+            if (match) {
+              next[item.seriesId] = {
+                url: match.coverImage?.extraLarge || match.coverImage?.large || null,
+                bannerImage: match.bannerImage || undefined,
+                id: match.id,
+                averageScore: match.averageScore ?? null,
+                genres: match.genres || undefined,
+                format: match.format || undefined,
+                seasonYear: match.seasonYear || undefined,
+                status: match.status || undefined,
+                episodes: match.episodes ?? null,
+                nextAiringEpisode: match.nextAiringEpisode ?? null,
+                popularity: match.popularity || undefined,
+                siteUrl: match.siteUrl || undefined,
+                matcherVersion: ANIME_MATCHER_VERSION,
+              };
+            } else {
+              next[item.seriesId] = {
+                url: null,
+                averageScore: null,
+                unmatched: true,
+                matcherVersion: ANIME_MATCHER_VERSION,
+              };
+            }
+          }
+          writeAnimeCoverCache(next);
+          return next;
+        });
+      })
+      .catch(() => {
+        // fallback gracefully to local metadata/thumbnails
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [recentAnimes, recentAnimeMatches, coverCache, animeMetadata, aliases]);
 
   const missingStaffCount = useMemo(
     () =>
@@ -871,28 +977,50 @@ export function ProfileView({
             <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
               {recentAnimes.map(({ row, group }) => {
                 const seriesId = row.series_id || `sem-id-${row.id}`;
-                const model = computeAnimeWatchProgress(
-                  group?.rows || [row],
+                const rows = group?.rows || [row];
+                const matchedEntry = recentAnimeMatches.get(seriesId) ?? null;
+                const cachedCover = coverCache[seriesId];
+                const effectiveMeta = resolveEffectiveAnimeMetadata(
+                  rows,
                   animeMetadata[seriesId],
+                  matchedEntry?.media,
+                  cachedCover,
                 );
+                const model = computeAnimeWatchProgress(rows, effectiveMeta);
+                const seriesTitle = row.series || 'Título não identificado';
+                const cardArt =
+                  resolveCoverUrl(matchedEntry?.media) ||
+                  (cachedCover?.url && isSafeHttpUrl(cachedCover.url) ? cachedCover.url : '') ||
+                  (isSafeHttpUrl(row.thumbnail) ? row.thumbnail! : '') ||
+                  getGroupLatestThumbnail(rows);
                 return (
                   <button
                     key={row.id}
                     type="button"
                     onClick={() => onOpenAnimeSeries(seriesId)}
-                    className="flex flex-col justify-between gap-2 rounded-xl border border-white/[0.08] bg-[#0c121c] p-4 text-left transition hover:border-[#43c9bf]/50"
+                    className="flex items-center gap-3.5 rounded-xl border border-white/[0.08] bg-[#0c121c] p-3.5 text-left transition hover:border-[#43c9bf]/50"
                   >
-                    <div>
-                      <p className="truncate text-sm font-semibold text-white">
-                        {row.series || 'Título não identificado'}
-                      </p>
-                      <p className="mt-0.5 text-xs text-[#8d9fb6]">
-                        {formatIsoDate(row.date)} ·{' '}
-                        {row.episode != null ? `Ep. ${row.episode}` : 'Episódio não informado'} ·{' '}
-                        {row.completed ? 'Concluída' : 'Parcial'}
-                      </p>
+                    <div className="aspect-[2/3] w-14 shrink-0 overflow-hidden rounded-lg border border-white/10 bg-[#090d14]">
+                      <MediaImage
+                        src={cardArt}
+                        alt={seriesTitle}
+                        title={seriesTitle}
+                        kind="anime"
+                      />
                     </div>
-                    <ProgressBar model={model} unit="episódios assistidos" compact />
+                    <div className="min-w-0 flex-1 space-y-2">
+                      <div>
+                        <p className="truncate text-sm font-semibold text-white">
+                          {seriesTitle}
+                        </p>
+                        <p className="mt-0.5 truncate text-xs text-[#8d9fb6]">
+                          {formatIsoDate(row.date)} ·{' '}
+                          {row.episode != null ? `Ep. ${row.episode}` : 'Episódio não informado'} ·{' '}
+                          {row.completed ? 'Concluída' : 'Parcial'}
+                        </p>
+                      </div>
+                      <ProgressBar model={model} unit="episódios assistidos" compact />
+                    </div>
                   </button>
                 );
               })}

@@ -234,9 +234,11 @@ export interface AnimeCoverCacheItem {
   seasonYear?: number;
   status?: string;
   episodes?: number | null;
+  nextAiringEpisode?: { episode?: number | null; airingAt?: number | null } | null;
   popularity?: number;
   siteUrl?: string;
   unmatched?: boolean;
+  matcherVersion?: number;
 }
 
 export interface ToastMessage {

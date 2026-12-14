@@ -103,12 +103,11 @@ function wrapTextLines(
   return lines;
 }
 
-async function loadCorsSafeImage(url: string): Promise<HTMLImageElement | null> {
-  if (!url || typeof window === 'undefined') return null;
+async function fetchImageViaCors(url: string, cacheMode: RequestCache): Promise<HTMLImageElement | null> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 4500);
   try {
-    const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), 3500);
-    const res = await fetch(url, { mode: 'cors', signal: controller.signal }).catch(() => null);
+    const res = await fetch(url, { mode: 'cors', cache: cacheMode, signal: controller.signal }).catch(() => null);
     window.clearTimeout(timer);
     if (res && res.ok) {
       const blob = await res.blob();
@@ -126,23 +125,81 @@ async function loadCorsSafeImage(url: string): Promise<HTMLImageElement | null> 
       }
     }
   } catch {
-    // Fallback below
+    window.clearTimeout(timer);
+  }
+  return null;
+}
+
+function findLoadedDomImage(url: string): HTMLImageElement | null {
+  if (typeof document === 'undefined' || !document.images) return null;
+  for (const el of Array.from(document.images)) {
+    if (!el.complete || el.naturalWidth <= 0) continue;
+    if (el.currentSrc !== url && el.src !== url) continue;
+    if (!el.crossOrigin) continue;
+    try {
+      const probe = document.createElement('canvas');
+      probe.width = 1;
+      probe.height = 1;
+      const pCtx = probe.getContext('2d');
+      if (!pCtx) continue;
+      pCtx.drawImage(el, 0, 0, 1, 1);
+      pCtx.getImageData(0, 0, 1, 1);
+      return el;
+    } catch {
+      // ignore tainted elements and fall through to CORS fetch
+    }
+  }
+  return null;
+}
+
+async function loadCorsSafeImage(url: string): Promise<HTMLImageElement | null> {
+  if (!url || typeof window === 'undefined') return null;
+  if (url.startsWith('data:') || url.startsWith('blob:')) {
+    return new Promise<HTMLImageElement | null>((resolve) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => resolve(null);
+      el.src = url;
+    });
   }
 
-  return new Promise<HTMLImageElement | null>((resolve) => {
-    const img = new Image();
-    img.crossOrigin = 'anonymous';
-    const timeout = window.setTimeout(() => resolve(null), 3000);
-    img.onload = () => {
-      window.clearTimeout(timeout);
-      resolve(img);
-    };
-    img.onerror = () => {
-      window.clearTimeout(timeout);
-      resolve(null);
-    };
-    img.src = url;
-  });
+  const reusedDomImg = findLoadedDomImage(url);
+  if (reusedDomImg) return reusedDomImg;
+
+  const viaForceCache = await fetchImageViaCors(url, 'force-cache');
+  if (viaForceCache) return viaForceCache;
+
+  const viaDefault = await fetchImageViaCors(url, 'default');
+  if (viaDefault) return viaDefault;
+
+  // AniList CDN uses Vary: Origin; if an earlier <img> tag cached a non-CORS response, bypass HTTP cache
+  const viaReload = await fetchImageViaCors(url, 'reload');
+  if (viaReload) return viaReload;
+
+  const tryDirect = (targetUrl: string) =>
+    new Promise<HTMLImageElement | null>((resolve) => {
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      const timeout = window.setTimeout(() => resolve(null), 3500);
+      img.onload = () => {
+        window.clearTimeout(timeout);
+        resolve(img);
+      };
+      img.onerror = () => {
+        window.clearTimeout(timeout);
+        resolve(null);
+      };
+      img.src = targetUrl;
+    });
+
+  const direct = await tryDirect(url);
+  if (direct) return direct;
+
+  if (/anilist\.co/i.test(url)) {
+    const sep = url.includes('?') ? '&' : '?';
+    return tryDirect(`${url}${sep}_atlas_cors=1`);
+  }
+  return null;
 }
 
 function drawCoverThumb(

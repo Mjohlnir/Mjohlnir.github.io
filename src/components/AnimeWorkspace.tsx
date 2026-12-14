@@ -1,25 +1,33 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, ChevronUp, Clock, Columns3, LayoutGrid, List, Rows3 } from 'lucide-react';
 import { BannerHeader, type BannerOption } from '@/src/components/BannerHeader';
 import { MediaImage } from '@/src/components/MediaImage';
 import { ProgressBar } from '@/src/components/ProgressBar';
 import { batchLookupAnimeCovers } from '@/src/lib/anilist';
 import {
+  ANIME_MATCHER_VERSION,
   ANIME_STATUS_LABELS,
   computeWatchStatus,
+  findBestAniListCandidate,
+  findBestAnimeEntryForSeries,
   formatIsoDate,
+  getGroupLatestThumbnail,
+  inferGroupSingleSeason,
+  isSafeHttpUrl,
   PUBLICATION_FILTER_OPTIONS,
   publicationLabel,
+  readAnimeCoverCache,
   resolveCoverUrl,
+  resolveEffectiveAnimeMetadata,
   resolveMediaTitle,
   translateGenre,
+  writeAnimeCoverCache,
 } from '@/src/lib/mediaHelpers';
 import {
   collator,
   computeAnimeWatchProgress,
   computeProgress,
   matchesSearch,
-  normalizeSearchText,
   publishedAnimeCount,
 } from '@/src/lib/progress';
 import type {
@@ -44,17 +52,6 @@ interface AnimeWorkspaceProps {
   onUploadBanner: (file: File) => Promise<void>;
   onOpenAnimeSeries: (seriesId: string) => void;
   onOpenAnimeAniList: (id: number) => void;
-}
-
-const COVER_CACHE_KEY = 'atlasAnimeCoversV20';
-
-function readCoverCache(): Record<string, AnimeCoverCacheItem> {
-  try {
-    const raw = JSON.parse(localStorage.getItem(COVER_CACHE_KEY) || '{}');
-    return raw && typeof raw === 'object' ? raw : {};
-  } catch {
-    return {};
-  }
 }
 
 export function AnimeWorkspace({
@@ -97,7 +94,19 @@ export function AnimeWorkspace({
   const [visibleLimit, setVisibleLimit] = useState(48);
   const [expandedSeries, setExpandedSeries] = useState<string | null>(null);
 
-  const [coverCache, setCoverCache] = useState<Record<string, AnimeCoverCacheItem>>(readCoverCache);
+  const [coverCache, setCoverCache] = useState<Record<string, AnimeCoverCacheItem>>(readAnimeCoverCache);
+  const attemptedGroupLookupRef = useRef<Set<string>>(new Set());
+
+  const matchedEntryByGroupId = useMemo(() => {
+    const map = new Map<string, LibraryEntry | null>();
+    for (const g of animeGroups) {
+      map.set(
+        g.id,
+        findBestAnimeEntryForSeries(g.title, animeEntries, aliases, inferGroupSingleSeason(g.rows)),
+      );
+    }
+    return map;
+  }, [animeGroups, animeEntries, aliases]);
 
   useEffect(() => {
     try {
@@ -107,30 +116,39 @@ export function AnimeWorkspace({
     }
   }, [layout]);
 
-  // Enrich Crunchyroll series covers & metadata progressively via queued AniList batch lookup
+  // Enrich Crunchyroll/Jellyfin series covers & metadata progressively, reusing local animeEntries first
   useEffect(() => {
     if (!animeGroups.length) return;
-    const missing = animeGroups.filter((g) => !coverCache[g.id]).slice(0, 12);
+    const missing = animeGroups
+      .filter(
+        (g) =>
+          !coverCache[g.id] &&
+          !matchedEntryByGroupId.get(g.id) &&
+          !attemptedGroupLookupRef.current.has(g.id),
+      )
+      .slice(0, 4);
     if (!missing.length) return;
+
+    for (const g of missing) attemptedGroupLookupRef.current.add(g.id);
 
     let cancelled = false;
     const titles = missing.map((g) => g.title);
-    batchLookupAnimeCovers(titles.slice(0, 4))
+    batchLookupAnimeCovers(titles)
       .then((res) => {
         if (cancelled) return;
         setCoverCache((prev) => {
           const next = { ...prev };
-          for (const g of missing.slice(0, 4)) {
+          for (const g of missing) {
             const candidates = res[g.title] || [];
-            const key = normalizeSearchText(g.title);
-            const match = candidates.find((m) =>
-              [m.title?.english, m.title?.romaji, m.title?.native, ...(m.synonyms || [])].some(
-                (t) => normalizeSearchText(t) === key,
-              ),
+            const match = findBestAniListCandidate(
+              g.title,
+              candidates,
+              aliases,
+              inferGroupSingleSeason(g.rows),
             );
             if (match) {
               next[g.id] = {
-                url: match.coverImage?.large || null,
+                url: match.coverImage?.extraLarge || match.coverImage?.large || null,
                 bannerImage: match.bannerImage || undefined,
                 id: match.id,
                 averageScore: match.averageScore ?? null,
@@ -139,18 +157,21 @@ export function AnimeWorkspace({
                 seasonYear: match.seasonYear || undefined,
                 status: match.status || undefined,
                 episodes: match.episodes ?? null,
+                nextAiringEpisode: match.nextAiringEpisode ?? null,
                 popularity: match.popularity || undefined,
                 siteUrl: match.siteUrl || undefined,
+                matcherVersion: ANIME_MATCHER_VERSION,
               };
             } else {
-              next[g.id] = { url: null, averageScore: null, unmatched: true };
+              next[g.id] = {
+                url: null,
+                averageScore: null,
+                unmatched: true,
+                matcherVersion: ANIME_MATCHER_VERSION,
+              };
             }
           }
-          try {
-            localStorage.setItem(COVER_CACHE_KEY, JSON.stringify(next));
-          } catch {
-            // ignore
-          }
+          writeAnimeCoverCache(next);
           return next;
         });
       })
@@ -161,7 +182,7 @@ export function AnimeWorkspace({
     return () => {
       cancelled = true;
     };
-  }, [animeGroups, coverCache]);
+  }, [animeGroups, coverCache, matchedEntryByGroupId, aliases]);
 
   const aniListFilterOptions = useMemo(() => {
     const sortAlpha = (arr: string[]) =>
@@ -197,18 +218,21 @@ export function AnimeWorkspace({
   );
 
   const filteredCrunchyGroups = useMemo(() => {
-    const scoreOf = (g: AnimeSeriesGroup) => Number(coverCache[g.id]?.averageScore) || 0;
+    const scoreOf = (g: AnimeSeriesGroup) =>
+      Number(matchedEntryByGroupId.get(g.id)?.media.averageScore ?? coverCache[g.id]?.averageScore) || 0;
     return animeGroups
       .filter((g) => {
+        const localMedia = matchedEntryByGroupId.get(g.id)?.media;
         const cached = coverCache[g.id];
+        const genres = localMedia?.genres || cached?.genres || [];
         const stateOk =
           statusFilter === 'all' ||
           (statusFilter === 'complete' && g.rows.every((r) => r.completed === true)) ||
           (statusFilter === 'partial' && g.rows.some((r) => r.completed !== true)) ||
           (statusFilter === 'unknown' && g.rows.some((r) => !r.metadata));
         const yearOk = yearFilter === 'all' || g.years.has(yearFilter);
-        const genreOk = !genreFilter || (cached?.genres || []).includes(genreFilter);
-        const queryOk = matchesSearch(query, [g.title, ...(cached?.genres || [])]);
+        const genreOk = !genreFilter || genres.includes(genreFilter);
+        const queryOk = matchesSearch(query, [g.title, ...genres]);
         return stateOk && yearOk && genreOk && queryOk;
       })
       .sort((a, b) => {
@@ -217,7 +241,7 @@ export function AnimeWorkspace({
         if (sort === 'count') return b.rows.length - a.rows.length || collator.compare(a.title, b.title);
         return collator.compare(a.title, b.title);
       });
-  }, [animeGroups, coverCache, statusFilter, yearFilter, genreFilter, query, sort]);
+  }, [animeGroups, matchedEntryByGroupId, coverCache, statusFilter, yearFilter, genreFilter, query, sort]);
 
   const filteredAniListAnimes = useMemo(() => {
     return animeEntries
@@ -305,14 +329,22 @@ export function AnimeWorkspace({
       image: e.media.bannerImage || resolveCoverUrl(e.media),
       score: e.score || e.media.averageScore || 0,
     }));
-    const fromCrunchy: BannerOption[] = animeGroups.slice(0, 25).map((g) => ({
-      id: g.id,
-      title: g.title,
-      image: coverCache[g.id]?.bannerImage || coverCache[g.id]?.url || g.rows[0]?.thumbnail || '',
-      score: Number(coverCache[g.id]?.averageScore) || 0,
-    }));
+    const fromCrunchy: BannerOption[] = animeGroups.slice(0, 25).map((g) => {
+      const localMedia = matchedEntryByGroupId.get(g.id)?.media;
+      return {
+        id: g.id,
+        title: g.title,
+        image:
+          localMedia?.bannerImage ||
+          resolveCoverUrl(localMedia) ||
+          coverCache[g.id]?.bannerImage ||
+          coverCache[g.id]?.url ||
+          getGroupLatestThumbnail(g.rows),
+        score: Number(localMedia?.averageScore ?? coverCache[g.id]?.averageScore) || 0,
+      };
+    });
     return [...fromAniList, ...fromCrunchy].sort((a, b) => b.score - a.score);
-  }, [animeEntries, animeGroups, coverCache, aliases]);
+  }, [animeEntries, animeGroups, matchedEntryByGroupId, coverCache, aliases]);
 
   const totalWatchDone = useMemo(() => watchEvents.filter((r) => r.completed).length, [watchEvents]);
 
@@ -802,9 +834,20 @@ export function AnimeWorkspace({
               (best, cur) => (!best || (cur.date || '') > (best.date || '') ? cur : best),
               null,
             );
-            const coverUrl = coverCache[g.id]?.url || latest?.thumbnail || '';
-            const aniScore = coverCache[g.id]?.averageScore;
-            const model = computeAnimeWatchProgress(g.rows, animeMetadata[g.id]);
+            const matchedMedia = matchedEntryByGroupId.get(g.id)?.media;
+            const cached = coverCache[g.id];
+            const coverUrl =
+              resolveCoverUrl(matchedMedia) ||
+              (cached?.url && isSafeHttpUrl(cached.url) ? cached.url : '') ||
+              getGroupLatestThumbnail(g.rows);
+            const aniScore = matchedMedia?.averageScore ?? cached?.averageScore;
+            const effectiveMeta = resolveEffectiveAnimeMetadata(
+              g.rows,
+              animeMetadata[g.id],
+              matchedMedia,
+              cached,
+            );
+            const model = computeAnimeWatchProgress(g.rows, effectiveMeta);
             const isExpanded = expandedSeries === g.id;
 
             return (

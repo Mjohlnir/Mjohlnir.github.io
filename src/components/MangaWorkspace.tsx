@@ -28,9 +28,11 @@ interface MangaWorkspaceProps {
   chapterRefs: Record<string, number>;
   chapterSources: Record<string, ChapterReference>;
   bannerPref: BannerPreference;
+  missingStaffCount?: number;
   onSaveBanner: (pref: BannerPreference) => Promise<void>;
   onUploadBanner: (file: File) => Promise<void>;
   onRefreshChapterSources: () => Promise<void>;
+  onRefreshMissingStaff?: () => Promise<void>;
   onOpenManga: (id: number) => void;
 }
 
@@ -40,9 +42,11 @@ export function MangaWorkspace({
   chapterRefs,
   chapterSources,
   bannerPref,
+  missingStaffCount = 0,
   onSaveBanner,
   onUploadBanner,
   onRefreshChapterSources,
+  onRefreshMissingStaff,
   onOpenManga,
 }: MangaWorkspaceProps) {
   const [layout, setLayout] = useState<LayoutMode>(() => {
@@ -71,6 +75,7 @@ export function MangaWorkspace({
   const [visibleLimit, setVisibleLimit] = useState(48);
 
   const [refreshingChapters, setRefreshingChapters] = useState(false);
+  const [refreshingStaff, setRefreshingStaff] = useState(false);
   const [chapterStatusMsg, setChapterStatusMsg] = useState('');
 
   useEffect(() => {
@@ -238,29 +243,57 @@ export function MangaWorkspace({
           ))}
         </div>
 
-        <button
-          type="button"
-          disabled={refreshingChapters}
-          onClick={async () => {
-            setRefreshingChapters(true);
-            setChapterStatusMsg('Consultando referências…');
-            try {
-              await onRefreshChapterSources();
-              setChapterStatusMsg('Referências atualizadas.');
-            } catch (err) {
-              setChapterStatusMsg(err instanceof Error ? err.message : 'Erro ao atualizar.');
-            } finally {
-              setRefreshingChapters(false);
-            }
-          }}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#111824] px-3 py-1.5 text-xs font-medium text-[#d7e0ec] transition hover:border-[#eab56b]/50 disabled:opacity-50"
-        >
-          <RefreshCw
-            className={`h-3.5 w-3.5 ${refreshingChapters ? 'animate-spin' : ''}`}
-            aria-hidden="true"
-          />
-          Atualizar capítulos publicados
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          {missingStaffCount > 0 && onRefreshMissingStaff && (
+            <button
+              type="button"
+              disabled={refreshingStaff}
+              onClick={async () => {
+                setRefreshingStaff(true);
+                setChapterStatusMsg('Consultando autor e artista no AniList…');
+                try {
+                  await onRefreshMissingStaff();
+                  setChapterStatusMsg('');
+                } catch (err) {
+                  setChapterStatusMsg(err instanceof Error ? err.message : 'Erro ao atualizar autoria.');
+                } finally {
+                  setRefreshingStaff(false);
+                }
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#eab56b]/35 bg-[#161e2e] px-3 py-1.5 text-xs font-medium text-[#eab56b] transition hover:bg-[#1e2940] disabled:opacity-50"
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${refreshingStaff ? 'animate-spin' : ''}`}
+                aria-hidden="true"
+              />
+              Completar autoria ({missingStaffCount})
+            </button>
+          )}
+
+          <button
+            type="button"
+            disabled={refreshingChapters}
+            onClick={async () => {
+              setRefreshingChapters(true);
+              setChapterStatusMsg('Consultando referências…');
+              try {
+                await onRefreshChapterSources();
+                setChapterStatusMsg('Referências atualizadas.');
+              } catch (err) {
+                setChapterStatusMsg(err instanceof Error ? err.message : 'Erro ao atualizar.');
+              } finally {
+                setRefreshingChapters(false);
+              }
+            }}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#111824] px-3 py-1.5 text-xs font-medium text-[#d7e0ec] transition hover:border-[#eab56b]/50 disabled:opacity-50"
+          >
+            <RefreshCw
+              className={`h-3.5 w-3.5 ${refreshingChapters ? 'animate-spin' : ''}`}
+              aria-hidden="true"
+            />
+            Atualizar capítulos publicados
+          </button>
+        </div>
       </div>
 
       {/* Standardized Filter Bar */}

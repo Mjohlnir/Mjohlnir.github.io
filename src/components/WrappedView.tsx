@@ -27,10 +27,18 @@ import {
   type ReadingPaceKey,
   type WrappedMonthBucket,
 } from '@/src/lib/analytics';
+import { batchLookupAnimeCovers } from '@/src/lib/anilist';
+import {
+  ANIME_MATCHER_VERSION,
+  findBestAniListCandidate,
+  readAnimeCoverCache,
+  translateGenre,
+  writeAnimeCoverCache,
+} from '@/src/lib/mediaHelpers';
 import { renderWrappedCardImage, type RenderedWrappedCard } from '@/src/lib/wrappedCardImage';
-import { translateGenre } from '@/src/lib/mediaHelpers';
 import type {
   ActivityItem,
+  AnimeCoverCacheItem,
   AnimeSeriesMetadata,
   LibraryEntry,
   WatchEvent,
@@ -42,6 +50,7 @@ interface WrappedViewProps {
   activityLoading: boolean;
   activityError: string;
   activityLastSyncedAt?: number | null;
+  activityPartial?: boolean;
   mangaEntries: LibraryEntry[];
   animeEntries: LibraryEntry[];
   watchEvents: WatchEvent[];
@@ -162,6 +171,7 @@ export function WrappedView({
   activityLoading,
   activityError,
   activityLastSyncedAt,
+  activityPartial,
   mangaEntries,
   animeEntries,
   watchEvents,
@@ -176,6 +186,9 @@ export function WrappedView({
   onOpenAnimeSeries,
 }: WrappedViewProps) {
   const currentYear = new Date().getFullYear();
+  const [animeCoverCache, setAnimeCoverCache] = useState<Record<string, AnimeCoverCacheItem>>(
+    readAnimeCoverCache,
+  );
 
   const [mediaScope, setMediaScope] = useState<'manga' | 'anime'>(() => {
     if (initialScope) return initialScope;
@@ -204,6 +217,7 @@ export function WrappedView({
         animeEntries,
         watchEvents,
         animeMetadata,
+        animeCoverCache,
         mangaRatings,
         animeRatings,
         aliases,
@@ -211,7 +225,18 @@ export function WrappedView({
         pace: 'standard',
         mediaScope,
       }),
-    [activities, mangaEntries, animeEntries, watchEvents, animeMetadata, mangaRatings, animeRatings, aliases, mediaScope],
+    [
+      activities,
+      mangaEntries,
+      animeEntries,
+      watchEvents,
+      animeMetadata,
+      animeCoverCache,
+      mangaRatings,
+      animeRatings,
+      aliases,
+      mediaScope,
+    ],
   );
 
   const [selectedYear, setSelectedYear] = useState<number | 'all'>(() =>
@@ -252,6 +277,7 @@ export function WrappedView({
         animeEntries,
         watchEvents,
         animeMetadata,
+        animeCoverCache,
         mangaRatings,
         animeRatings,
         aliases,
@@ -265,6 +291,7 @@ export function WrappedView({
       animeEntries,
       watchEvents,
       animeMetadata,
+      animeCoverCache,
       mangaRatings,
       animeRatings,
       aliases,
@@ -374,7 +401,65 @@ export function WrappedView({
     setCardError('');
     setCardImageCopied(false);
     try {
-      const card = await renderWrappedCardImage(report, username);
+      let reportForCard = report;
+      const topAnimesToResolve = isAnimeScope
+        ? report.topAnimes
+            .slice(0, 3)
+            .filter((a) => !a.coverUrl || !/anilist\.co/i.test(a.coverUrl))
+        : [];
+      if (topAnimesToResolve.length > 0) {
+        try {
+          const lookup = await batchLookupAnimeCovers(topAnimesToResolve.map((a) => a.title));
+          const patchedCoverByKey = new Map<string, string>();
+          const cacheUpdates: Record<string, AnimeCoverCacheItem> = {};
+          for (const item of topAnimesToResolve) {
+            const candidates = lookup[item.title] || [];
+            const match =
+              findBestAniListCandidate(item.title, candidates, aliases) || candidates[0];
+            const bestUrl = match?.coverImage?.extraLarge || match?.coverImage?.large || '';
+            if (bestUrl) {
+              patchedCoverByKey.set(item.key, bestUrl);
+              if (item.seriesId) {
+                cacheUpdates[item.seriesId] = {
+                  url: bestUrl,
+                  bannerImage: match?.bannerImage || undefined,
+                  id: match?.id,
+                  averageScore: match?.averageScore ?? null,
+                  genres: match?.genres || undefined,
+                  format: match?.format || undefined,
+                  seasonYear: match?.seasonYear || undefined,
+                  status: match?.status || undefined,
+                  episodes: match?.episodes ?? null,
+                  nextAiringEpisode: match?.nextAiringEpisode ?? null,
+                  popularity: match?.popularity || undefined,
+                  siteUrl: match?.siteUrl || undefined,
+                  matcherVersion: ANIME_MATCHER_VERSION,
+                };
+              }
+            }
+          }
+          if (Object.keys(cacheUpdates).length > 0) {
+            setAnimeCoverCache((prev) => {
+              const next = { ...prev, ...cacheUpdates };
+              writeAnimeCoverCache(next);
+              return next;
+            });
+          }
+          if (patchedCoverByKey.size > 0) {
+            reportForCard = {
+              ...report,
+              topAnimes: report.topAnimes.map((a) => ({
+                ...a,
+                coverUrl: patchedCoverByKey.get(a.key) || a.coverUrl,
+              })),
+            };
+          }
+        } catch {
+          // Non-fatal: continue with whatever covers are already available
+        }
+      }
+
+      const card = await renderWrappedCardImage(reportForCard, username);
       setRenderedCard(card);
     } catch (err) {
       setCardError(err instanceof Error ? err.message : 'Não foi possível gerar o card visual.');
@@ -438,6 +523,9 @@ export function WrappedView({
                 ? 'Baseado nas reproduções da Crunchyroll, Jellyfin e histórico de animes do AniList.'
                 : 'Baseado no histórico real de leitura e biblioteca do AniList.'}
               {lastSyncLabel ? ` · Última sincronização AniList: ${lastSyncLabel} (automática 1x/dia).` : ''}
+              {activityPartial && !isAnimeScope && report.availableYears.length > 0
+                ? ` · Histórico carregado desde ${report.availableYears[report.availableYears.length - 1]}; clique em Atualizar histórico para buscar anos anteriores.`
+                : ''}
             </p>
           </div>
 
