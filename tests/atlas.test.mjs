@@ -1016,5 +1016,17 @@ test('integração Jellyfin: mapeia itens da API, interpreta CSV do Jelly.sh e p
   assert.equal(normalizedCsv.provider, 'jellyfin');
 });
 
-
-
+test('index.html CSP permite requisições HTTPS externas para MangaBaka, Kitsu, Shikimori e Jellyfin', () => {
+  const { readFileSync } = require('node:fs');
+  const html = readFileSync(path.resolve('index.html'), 'utf8');
+  const match = html.match(/connect-src\s+([^;"]+)/i);
+  assert.ok(match, 'Meta CSP connect-src deve estar presente');
+  const directive = match[1];
+  assert.ok(
+    /(?:^|\s)https:(?:\s|$)/i.test(directive) ||
+      (directive.includes('api.mangabaka.org') &&
+        directive.includes('kitsu.io') &&
+        directive.includes('shikimori.one')),
+    `connect-src não pode bloquear fontes de capítulos: ${directive}`,
+  );
+});

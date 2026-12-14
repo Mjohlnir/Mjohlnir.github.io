@@ -287,7 +287,18 @@ export default function App() {
         }
 
         // Synchronize cached + remote chapter references and run direct catalog lookup immediately
-        const applyChapterPatch = (patch: Record<string, ChapterReference>) => {
+        let pendingCloudSaveTimer: number | null = null;
+        const scheduleCloudChapterSave = () => {
+          if (pendingCloudSaveTimer) return;
+          pendingCloudSaveTimer = window.setTimeout(() => {
+            pendingCloudSaveTimer = null;
+            void setPreference(uid, 'chapter_sources_cache', chapterSourcesRef.current).catch(
+              () => {},
+            );
+          }, 4000);
+        };
+
+        const applyChapterPatch = (patch: Record<string, ChapterReference>, persistCloud = false) => {
           if (!Object.keys(patch).length) return;
           const nextLocal = mergeChapterReferences(chapterSourcesRef.current, patch);
           chapterSourcesRef.current = nextLocal;
@@ -300,10 +311,11 @@ export default function App() {
             }
             return merged;
           });
+          if (persistCloud) scheduleCloudChapterSave();
         };
 
         if (savedChapterSources && Object.keys(savedChapterSources).length > 0) {
-          applyChapterPatch(savedChapterSources);
+          applyChapterPatch(savedChapterSources, false);
         }
 
         chapterLookupAbort.current?.abort();
@@ -315,10 +327,14 @@ export default function App() {
           chapterSourcesRef.current,
           savedChapterRefs || {},
           savedAliases || {},
-          applyChapterPatch,
+          (patch) => applyChapterPatch(patch, true),
           { maxItems: 400, signal: controller.signal },
         )
           .then((res) => {
+            if (pendingCloudSaveTimer) {
+              window.clearTimeout(pendingCloudSaveTimer);
+              pendingCloudSaveTimer = null;
+            }
             if (res.updated > 0 && !controller.signal.aborted) {
               void setPreference(uid, 'chapter_sources_cache', chapterSourcesRef.current).catch(
                 () => {},
@@ -329,7 +345,7 @@ export default function App() {
 
         void fetchChapterReferencesFromEdge()
           .then((res) => {
-            applyChapterPatch(res.references);
+            applyChapterPatch(res.references, false);
           })
           .catch(() => {
             // Optional secondary enrichment from Edge Function; ignore silently if unavailable
@@ -510,7 +526,8 @@ export default function App() {
     chapterLookupAbort.current = controller;
 
     let checked = 0;
-    const applyPatch = (patch: Record<string, ChapterReference>) => {
+    let saveTimer: number | null = null;
+    const applyPatch = (patch: Record<string, ChapterReference>, persistCloud = false) => {
       if (!Object.keys(patch).length) return;
       const nextLocal = mergeChapterReferences(chapterSourcesRef.current, patch);
       chapterSourcesRef.current = nextLocal;
@@ -523,6 +540,14 @@ export default function App() {
         }
         return merged;
       });
+      if (persistCloud && user && !saveTimer) {
+        saveTimer = window.setTimeout(() => {
+          saveTimer = null;
+          void setPreference(user.id, 'chapter_sources_cache', chapterSourcesRef.current).catch(
+            () => {},
+          );
+        }, 3500);
+      }
     };
 
     const mb = await enrichMissingMangaChapters(
@@ -530,9 +555,13 @@ export default function App() {
       chapterSourcesRef.current,
       chapterRefs,
       aliases,
-      applyPatch,
+      (patch) => applyPatch(patch, true),
       { forceRefresh: true, maxItems: 400, signal: controller.signal },
     );
+    if (saveTimer) {
+      window.clearTimeout(saveTimer);
+      saveTimer = null;
+    }
     checked += mb.updated;
 
     if (user && mb.updated > 0 && !controller.signal.aborted) {
@@ -543,10 +572,18 @@ export default function App() {
 
     try {
       const res = await fetchChapterReferencesFromEdge();
-      applyPatch(res.references);
+      applyPatch(res.references, false);
       checked += res.checked;
     } catch {
       // Optional secondary source
+    }
+
+    if (mb.networkBlocked && checked === 0) {
+      pushToast(
+        'As fontes externas de capítulos não responderam no navegador. Recarregue a página após atualizar o site e tente novamente.',
+        'error',
+      );
+      return;
     }
 
     pushToast(

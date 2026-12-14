@@ -393,27 +393,29 @@ export async function fetchMangaBakaReferenceForEntry(
   entry: LibraryEntry,
   aliases: Record<string, string> = {},
   signal?: AbortSignal,
-): Promise<ChapterReference | null> {
+): Promise<{ ref: ChapterReference | null; anyHttpResponse: boolean }> {
   const id = entry.media?.id || entry.anilist_id;
-  if (!id) return null;
+  if (!id) return { ref: null, anyHttpResponse: false };
 
   const allowNovel = entry.media?.format === 'NOVEL';
   const candidateTitles = buildCandidateTitles(entry, aliases);
 
   let bestPartial: ChapterReference | null = null;
+  let anyHttpResponse = false;
 
   // 1) Primary source: MangaBaka direct AniList ID mapping
   const byId = await fetchJsonWithBackoff(`${MANGABAKA_BASE}/source/anilist/${id}`, {
     signal,
     timeoutMs: 8000,
-    retries: 2,
+    retries: 3,
   });
+  if (byId.status > 0) anyHttpResponse = true;
   if (byId.json) {
     const seriesList = (byId.json as { data?: { series?: unknown[] } })?.data?.series || [];
     const picked = pickBestMangaBakaSeries(seriesList, id, candidateTitles, { allowNovel });
     if (picked) {
       const ref = buildChapterReferenceFromMangaBaka(picked);
-      if (ref.original_chapters) return ref;
+      if (ref.original_chapters) return { ref, anyHttpResponse };
       bestPartial = ref;
     }
   }
@@ -427,30 +429,31 @@ export async function fetchMangaBakaReferenceForEntry(
       `${MANGABAKA_BASE}/series/search?q=${encodeURIComponent(q)}${typeFilter}`,
       { signal, timeoutMs: 8000, retries: 2 },
     );
+    if (bySearch.status > 0) anyHttpResponse = true;
     if (!bySearch.json) continue;
     const list = (bySearch.json as { data?: unknown[] })?.data || [];
     const picked = pickBestMangaBakaSeries(list, id, candidateTitles, { allowNovel });
     if (picked) {
       const ref = buildChapterReferenceFromMangaBaka(picked);
-      if (ref.original_chapters) return ref;
+      if (ref.original_chapters) return { ref, anyHttpResponse };
       bestPartial ??= ref;
     }
   }
 
-  if (signal?.aborted) return bestPartial;
+  if (signal?.aborted) return { ref: bestPartial, anyHttpResponse };
 
   // 3) Kitsu fallback
   const kitsuRef = await fetchKitsuFallbackReference(candidateTitles, allowNovel);
-  if (kitsuRef?.original_chapters) return kitsuRef;
+  if (kitsuRef?.original_chapters) return { ref: kitsuRef, anyHttpResponse: true };
   bestPartial ??= kitsuRef;
 
-  if (signal?.aborted) return bestPartial;
+  if (signal?.aborted) return { ref: bestPartial, anyHttpResponse };
 
   // 4) Shikimori fallback
   const shikiRef = await fetchShikimoriFallbackReference(candidateTitles, allowNovel);
-  if (shikiRef?.original_chapters) return shikiRef;
+  if (shikiRef?.original_chapters) return { ref: shikiRef, anyHttpResponse: true };
 
-  return bestPartial ?? shikiRef;
+  return { ref: bestPartial ?? shikiRef, anyHttpResponse };
 }
 
 export function selectEntriesNeedingChapterLookup(
@@ -518,7 +521,7 @@ export async function enrichMissingMangaChapters(
   aliases: Record<string, string>,
   onBatchUpdate: (patch: Record<string, ChapterReference>) => void,
   options: { forceRefresh?: boolean; maxItems?: number; signal?: AbortSignal } = {},
-): Promise<{ checked: number; updated: number }> {
+): Promise<{ checked: number; updated: number; networkBlocked?: boolean }> {
   const queue = selectEntriesNeedingChapterLookup(entries, sources, chapterRefs, {
     forceRefresh: options.forceRefresh,
     maxItems: options.maxItems,
@@ -527,6 +530,7 @@ export async function enrichMissingMangaChapters(
 
   let checked = 0;
   let updated = 0;
+  let anyHttpResponse = false;
   const resolvedEntryIds = new Set<string>();
 
   // Phase 1: Batch-refresh all queued items that already have a cached MangaBaka ID (50 per call!)
@@ -544,6 +548,7 @@ export async function enrichMissingMangaChapters(
       withMbId.map((x) => x.mbId),
       options.signal,
     );
+    if (batchMap.size > 0) anyHttpResponse = true;
     const batchPatch: Record<string, ChapterReference> = {};
     for (const item of withMbId) {
       const series = batchMap.get(item.mbId);
@@ -563,7 +568,7 @@ export async function enrichMissingMangaChapters(
   // Phase 2: Resolve remaining unmapped entries cleanly with 2 polite workers & fast UI flushes
   const remaining = queue.filter((e) => !resolvedEntryIds.has(String(e.media?.id || e.anilist_id)));
   if (!remaining.length || options.signal?.aborted) {
-    return { checked, updated };
+    return { checked, updated, networkBlocked: checked > 0 && !anyHttpResponse };
   }
 
   let cursor = 0;
@@ -582,11 +587,12 @@ export async function enrichMissingMangaChapters(
       if (options.signal?.aborted) break;
       const entry = remaining[cursor++];
       const id = String(entry.media?.id || entry.anilist_id);
-      const ref = await fetchMangaBakaReferenceForEntry(entry, aliases, options.signal);
+      const result = await fetchMangaBakaReferenceForEntry(entry, aliases, options.signal);
+      if (result.anyHttpResponse) anyHttpResponse = true;
       checked++;
-      if (ref) {
-        pendingPatch[id] = ref;
-        if (ref.original_chapters || ref.publication_status) {
+      if (result.ref) {
+        pendingPatch[id] = result.ref;
+        if (result.ref.original_chapters || result.ref.publication_status) {
           updated++;
         }
       }
@@ -601,5 +607,5 @@ export async function enrichMissingMangaChapters(
   await Promise.all(Array.from({ length: workerCount }, () => worker()));
   flushPending();
 
-  return { checked, updated };
+  return { checked, updated, networkBlocked: checked > 0 && !anyHttpResponse };
 }

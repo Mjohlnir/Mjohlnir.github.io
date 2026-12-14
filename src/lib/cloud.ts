@@ -744,12 +744,12 @@ export async function refreshMissingMangaStaffInCloud(
   );
   if (!missing.length) return 0;
 
-  const targetIds = missing.slice(0, 75).map((e) => e.anilist_id);
+  const batchTarget = missing.slice(0, 400);
+  const targetIds = batchTarget.map((e) => e.anilist_id);
   onStatus?.(`Consultando autoria de ${targetIds.length} mangás no AniList…`);
   const fetched = await batchRefreshMangaMetadata(targetIds);
 
-  const updates = missing
-    .slice(0, 75)
+  const updates = batchTarget
     .map((entry) => {
       const freshMedia = fetched.get(entry.anilist_id);
       if (!freshMedia) return null;
