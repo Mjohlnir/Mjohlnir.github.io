@@ -19,10 +19,12 @@ import { runAccountDataAudit } from '@/src/lib/analytics';
 import {
   ANILIST_DAILY_TTL_MS,
   batchRefreshAnimeAirings,
-  compactActivityItem,
+  compactActivityForStorage,
   extractCachedStaffByMediaId,
   fetchAniListActivity,
+  fetchOldestAniListActivityTimestamp,
   getAniListCooldownRemainingMs,
+  isActivityHistoryIncomplete,
   markAniListActivityAttempt,
   mergeAniListActivities,
   readCachedAniListActivities,
@@ -42,6 +44,7 @@ import {
   loadCriticalRatings,
   loadLibraryEntries,
   loadSavedAniListUsername,
+  loadSyncedAnimeCoverCache,
   loadWatchEvents,
   readBanner,
   refreshMissingMangaStaffInCloud,
@@ -52,18 +55,27 @@ import {
   saveBanner,
   saveBatchCriticalRatings,
   saveCriticalRating,
+  saveSyncedAnimeCoverCache,
   setPreference,
+  syncAniListActivitiesCloudFirst,
   syncAniListToCloud,
   updateLibraryEntryMediaStaffInCloud,
   uploadBannerFile,
 } from '@/src/lib/cloud';
 import { enrichMissingMangaChapters, mergeChapterReferences } from '@/src/lib/chapterLookup';
-import { groupWatchEventsBySeries, normalizeCriticalDimensions } from '@/src/lib/mediaHelpers';
+import {
+  groupWatchEventsBySeries,
+  mergeAnimeCoverCaches,
+  normalizeCriticalDimensions,
+  readAnimeCoverCache,
+  writeAnimeCoverCache,
+} from '@/src/lib/mediaHelpers';
 import { computeMangaProgress, publishedAnimeCount } from '@/src/lib/progress';
 import { getSupabase } from '@/src/lib/supabase';
 import type {
   ActivityItem,
   AniListMedia,
+  AnimeCoverCacheItem,
   AnimeSeriesGroup,
   AnimeSeriesMetadata,
   BannerPreference,
@@ -83,6 +95,7 @@ interface CloudActivitiesCache {
   username: string;
   fetchedAt: number;
   partial: boolean;
+  oldestUserActivityAt?: number;
   activities: ActivityItem[];
 }
 
@@ -224,6 +237,7 @@ export default function App() {
   const [mangaRatings, setMangaRatings] = useState<Record<string, Record<string, number>>>({});
   const [animeRatings, setAnimeRatings] = useState<Record<string, Record<string, number>>>({});
   const [animeMetadata, setAnimeMetadata] = useState<Record<string, AnimeSeriesMetadata>>({});
+  const [animeCoverCache, setAnimeCoverCache] = useState<Record<string, AnimeCoverCacheItem>>(readAnimeCoverCache);
   const [banners, setBanners] = useState<Record<BannerScope, BannerPreference>>({
     profile: { mode: 'automatic' },
     mangas: { mode: 'automatic' },
@@ -252,9 +266,34 @@ export default function App() {
   activitiesRef.current = activities;
   const activityPartialRef = useRef(false);
   activityPartialRef.current = activityPartial;
+  const oldestExpectedActivityAtRef = useRef<number>(0);
   const chapterLookupAbort = useRef<AbortController | null>(null);
   const chapterSourcesRef = useRef(chapterSources);
   chapterSourcesRef.current = chapterSources;
+  const animeCoverCacheRef = useRef(animeCoverCache);
+  animeCoverCacheRef.current = animeCoverCache;
+  const coverSaveTimerRef = useRef<number | null>(null);
+
+  const handleUpdateAnimeCoverCache = useCallback(
+    (patch: Record<string, AnimeCoverCacheItem>) => {
+      if (!patch || !Object.keys(patch).length) return;
+      const merged = mergeAnimeCoverCaches(animeCoverCacheRef.current, patch);
+      animeCoverCacheRef.current = merged;
+      writeAnimeCoverCache(merged);
+      setAnimeCoverCache(merged);
+      if (user?.id) {
+        if (coverSaveTimerRef.current) {
+          window.clearTimeout(coverSaveTimerRef.current);
+        }
+        const uid = user.id;
+        coverSaveTimerRef.current = window.setTimeout(() => {
+          coverSaveTimerRef.current = null;
+          void saveSyncedAnimeCoverCache(uid, animeCoverCacheRef.current).catch(() => {});
+        }, 2500);
+      }
+    },
+    [user?.id],
+  );
 
   const handleHydrateStaff = useCallback(
     (
@@ -377,6 +416,7 @@ export default function App() {
           savedChapterRefs,
           savedChapterSources,
           savedActivitiesCache,
+          savedCoverCache,
           ratings,
           animeMeta,
           profileBanner,
@@ -390,12 +430,21 @@ export default function App() {
           getPreference<Record<string, number>>(uid, 'chapter_refs', {}),
           getPreference<Record<string, ChapterReference>>(uid, 'chapter_sources_cache', {}),
           getPreference<CloudActivitiesCache | null>(uid, 'anilist_activities_cache', null),
+          loadSyncedAnimeCoverCache(uid).catch(() => ({})),
           loadCriticalRatings(uid),
           loadAllAnimeSeriesMetadata(uid),
           readBanner(uid, 'profile'),
           readBanner(uid, 'mangas'),
           readBanner(uid, 'animes'),
         ]);
+
+        const mergedCovers = mergeAnimeCoverCaches(readAnimeCoverCache(), savedCoverCache);
+        animeCoverCacheRef.current = mergedCovers;
+        writeAnimeCoverCache(mergedCovers);
+        setAnimeCoverCache(mergedCovers);
+        if (Object.keys(mergedCovers).length > Object.keys(savedCoverCache).length) {
+          void saveSyncedAnimeCoverCache(uid, mergedCovers).catch(() => {});
+        }
 
         let resolvedActivities: ActivityItem[] = [];
         if (savedName) {
@@ -414,6 +463,13 @@ export default function App() {
             localActCache?.fetchedAt || 0,
             cloudMatchesUser ? Number(savedActivitiesCache?.fetchedAt || 0) : 0,
           );
+          const knownOldestAt = Math.max(
+            localActCache?.oldestUserActivityAt || 0,
+            cloudMatchesUser ? Number(savedActivitiesCache?.oldestUserActivityAt || 0) : 0,
+          );
+          if (knownOldestAt > 0) {
+            oldestExpectedActivityAtRef.current = knownOldestAt;
+          }
           const localComplete = Boolean(
             localActCache && !localActCache.partial && localActCache.activities.length > 0,
           );
@@ -422,7 +478,11 @@ export default function App() {
               !savedActivitiesCache?.partial &&
               (savedActivitiesCache?.activities?.length || 0) > 0,
           );
-          const isPartial = mergedActivities.length > 0 && !localComplete && !cloudComplete;
+          const isPartial = isActivityHistoryIncomplete(
+            mergedActivities,
+            knownOldestAt,
+            mergedActivities.length > 0 && !localComplete && !cloudComplete,
+          );
           setActivities(mergedActivities);
           setActivityLastSyncedAt(cachedFetchedAt || null);
           setActivityPartial(isPartial);
@@ -430,6 +490,7 @@ export default function App() {
             mergedActivities.length > 0 &&
             (!localActCache ||
               mergedActivities.length > localActCache.activities.length ||
+              isPartial !== localActCache.partial ||
               (cloudMatchesUser &&
                 Number(savedActivitiesCache?.fetchedAt || 0) > (localActCache.fetchedAt || 0)))
           ) {
@@ -437,7 +498,28 @@ export default function App() {
               activities: mergedActivities,
               fetchedAt: cachedFetchedAt || Date.now(),
               partial: isPartial,
+              oldestUserActivityAt: knownOldestAt || undefined,
             });
+          }
+
+          // Verify mathematically in 1 cached call (7d TTL) if older pre-2022 AniList years exist
+          if (!knownOldestAt) {
+            void fetchOldestAniListActivityTimestamp(savedName)
+              .then((oldestTs) => {
+                if (!oldestTs) return;
+                oldestExpectedActivityAtRef.current = oldestTs;
+                const missingOlder = isActivityHistoryIncomplete(mergedActivities, oldestTs, false);
+                if (missingOlder) {
+                  setActivityPartial(true);
+                  writeCachedAniListActivities(savedName, {
+                    activities: mergedActivities,
+                    fetchedAt: cachedFetchedAt || Date.now(),
+                    partial: true,
+                    oldestUserActivityAt: oldestTs,
+                  });
+                }
+              })
+              .catch(() => {});
           }
         } else {
           setActivities([]);
@@ -466,7 +548,7 @@ export default function App() {
           setSection('importar');
         }
 
-        // Synchronize cached + remote chapter references and run direct catalog lookup immediately
+        // Backend-first chapter references (Supabase Edge Function -> browser fallback only if needed)
         let pendingCloudSaveTimer: number | null = null;
         const scheduleCloudChapterSave = () => {
           if (pendingCloudSaveTimer) return;
@@ -502,34 +584,34 @@ export default function App() {
         const controller = new AbortController();
         chapterLookupAbort.current = controller;
 
-        void enrichMissingMangaChapters(
-          lib.mangas,
-          chapterSourcesRef.current,
-          savedChapterRefs || {},
-          savedAliases || {},
-          (patch) => applyChapterPatch(patch, true),
-          { maxItems: 400, signal: controller.signal },
-        )
-          .then((res) => {
-            if (pendingCloudSaveTimer) {
-              window.clearTimeout(pendingCloudSaveTimer);
-              pendingCloudSaveTimer = null;
-            }
-            if (res.updated > 0 && !controller.signal.aborted) {
-              void setPreference(uid, 'chapter_sources_cache', chapterSourcesRef.current).catch(
-                () => {},
-              );
-            }
-          })
-          .catch(() => {});
-
         void fetchChapterReferencesFromEdge()
           .then((res) => {
             applyChapterPatch(res.references, false);
+            return res.pending;
           })
-          .catch(() => {
-            // Optional secondary enrichment from Edge Function; ignore silently if unavailable
-          });
+          .catch(() => lib.mangas.length)
+          .then((remainingPending) => {
+            if (controller.signal.aborted || remainingPending === 0) return;
+            return enrichMissingMangaChapters(
+              lib.mangas,
+              chapterSourcesRef.current,
+              savedChapterRefs || {},
+              savedAliases || {},
+              (patch) => applyChapterPatch(patch, true),
+              { maxItems: 120, signal: controller.signal },
+            ).then((res) => {
+              if (pendingCloudSaveTimer) {
+                window.clearTimeout(pendingCloudSaveTimer);
+                pendingCloudSaveTimer = null;
+              }
+              if (res.updated > 0 && !controller.signal.aborted) {
+                void setPreference(uid, 'chapter_sources_cache', chapterSourcesRef.current).catch(
+                  () => {},
+                );
+              }
+            });
+          })
+          .catch(() => {});
 
         const linkedIds = Object.values(animeMeta)
           .filter((v) => v?.confirmed && Number.isSafeInteger(v.anilistId))
@@ -617,7 +699,7 @@ export default function App() {
     };
   }, [loadAccountData]);
 
-  // Load AniList reading & anime activity feed when username is present (cached, max 1x/day auto)
+  // Load AniList reading & anime activity feed when username is present (backend-first, cached 1x/day auto)
   const refreshActivity = useCallback(
     async (force = false, explicitUsername?: string) => {
       const activeName = (explicitUsername ?? username).trim();
@@ -636,7 +718,12 @@ export default function App() {
         ? localCache?.activities || []
         : mergeAniListActivities(activitiesRef.current, localCache?.activities || []);
 
-      if (!force) {
+      const knownOldestAt =
+        oldestExpectedActivityAtRef.current || localCache?.oldestUserActivityAt || 0;
+      const missingOlderHistory =
+        knownOldestAt > 0 && isActivityHistoryIncomplete(existingList, knownOldestAt, false);
+
+      if (!force && !missingOlderHistory) {
         const cacheForCheck =
           localCache ??
           (existingList.length > 0
@@ -644,6 +731,7 @@ export default function App() {
                 activities: existingList,
                 fetchedAt: activityLastSyncedAt || 0,
                 partial: activityPartialRef.current,
+                oldestUserActivityAt: knownOldestAt || undefined,
               }
             : null);
         if (
@@ -663,41 +751,85 @@ export default function App() {
       setActivityLoading(true);
       setActivityError('');
       try {
-        const res = await fetchAniListActivity(activeName, undefined, {
-          skipCache: force,
-          existingActivities: existingList,
-          incremental: existingList.length > 0,
-          existingPartial: activityPartialRef.current,
-          backfillOlder: force || activityPartialRef.current,
-          maxPages: force ? 28 : 18,
+        // 1) Try Supabase Edge Function (server-side, avoids browser rate limits)
+        const edgeRes = await syncAniListActivitiesCloudFirst(activeName, {
+          force,
+          maxPages: force ? 28 : 22,
         });
 
-        const merged = mergeAniListActivities(existingList, res.activities);
-        setActivities(merged);
-        setActivityLastSyncedAt(res.fetchedAt);
-        setActivityPartial(res.partial);
-        setMangaEntries((prev) => hydrateEntriesWithLocalStaff(prev, merged));
+        let finalMerged: ActivityItem[];
+        let finalPartial: boolean;
+        let finalFetchedAt: number;
+        let finalOldestExpected = knownOldestAt;
+        let rateLimited = false;
+        let errorMessage = '';
+
+        if (edgeRes.supported) {
+          finalMerged = mergeAniListActivities(existingList, edgeRes.activities);
+          finalPartial = edgeRes.partial;
+          finalFetchedAt = edgeRes.fetchedAt;
+          // If Edge finished 1 batch and still has older pre-2022 years on force refresh, pull 1 more batch cleanly
+          if (force && finalPartial) {
+            const nextEdge = await syncAniListActivitiesCloudFirst(activeName, {
+              force: true,
+              maxPages: 28,
+            });
+            if (nextEdge.supported) {
+              finalMerged = mergeAniListActivities(finalMerged, nextEdge.activities);
+              finalPartial = nextEdge.partial;
+              finalFetchedAt = nextEdge.fetchedAt;
+            }
+          }
+        } else {
+          // 2) Graceful browser fallback with 2250ms spacing & full pre-2022 cursor backfill
+          const res = await fetchAniListActivity(activeName, undefined, {
+            skipCache: force,
+            existingActivities: existingList,
+            incremental: existingList.length > 0,
+            existingPartial: activityPartialRef.current || missingOlderHistory,
+            backfillOlder: force || activityPartialRef.current || missingOlderHistory,
+            oldestExpectedAt: knownOldestAt || undefined,
+            maxPages: force ? 45 : 22,
+          });
+          finalMerged = mergeAniListActivities(existingList, res.activities);
+          finalPartial = res.partial;
+          finalFetchedAt = res.fetchedAt;
+          finalOldestExpected = res.oldestUserActivityAt || finalOldestExpected;
+          rateLimited = Boolean(res.rateLimited);
+          errorMessage = res.errorMessage || '';
+        }
+
+        if (finalOldestExpected > 0) {
+          oldestExpectedActivityAtRef.current = finalOldestExpected;
+        }
+
+        setActivities(finalMerged);
+        setActivityLastSyncedAt(finalFetchedAt);
+        setActivityPartial(finalPartial);
+        setMangaEntries((prev) => hydrateEntriesWithLocalStaff(prev, finalMerged));
 
         writeCachedAniListActivities(activeName, {
-          activities: merged,
-          fetchedAt: res.fetchedAt,
-          partial: res.partial,
+          activities: finalMerged,
+          fetchedAt: finalFetchedAt,
+          partial: finalPartial,
+          oldestUserActivityAt: finalOldestExpected || undefined,
         });
 
-        if (user?.id) {
+        if (user?.id && !edgeRes.supported) {
           void setPreference(user.id, 'anilist_activities_cache', {
             username: activeName,
-            fetchedAt: res.fetchedAt,
-            partial: res.partial,
-            activities: merged.slice(0, 10000).map(compactActivityItem),
+            fetchedAt: finalFetchedAt,
+            partial: finalPartial,
+            oldestUserActivityAt: finalOldestExpected || undefined,
+            activities: finalMerged.slice(0, 15000).map(compactActivityForStorage),
           }).catch(() => {});
         }
 
-        if (res.rateLimited && res.errorMessage) {
-          setActivityError(res.errorMessage);
-          if (force) pushToast(res.errorMessage, 'error');
+        if (rateLimited && errorMessage) {
+          setActivityError(errorMessage);
+          if (force) pushToast(errorMessage, 'error');
         } else if (force) {
-          const oldestYear = merged.reduce(
+          const oldestYear = finalMerged.reduce(
             (min, item) =>
               item.createdAt > 0
                 ? Math.min(min, new Date(item.createdAt * 1000).getFullYear())
@@ -705,14 +837,14 @@ export default function App() {
             Number.POSITIVE_INFINITY,
           );
           const yearNote = Number.isFinite(oldestYear) ? ` (histórico desde ${oldestYear})` : '';
-          if (merged.length > existingList.length) {
+          if (finalMerged.length > existingList.length) {
             pushToast(
-              res.partial
+              finalPartial
                 ? `Histórico atualizado${yearNote}. Clique novamente para buscar anos ainda mais antigos.`
                 : `Histórico completo sincronizado${yearNote}.`,
               'success',
             );
-          } else if (!res.partial) {
+          } else if (!finalPartial) {
             pushToast(`Histórico completo já está sincronizado${yearNote}.`, 'success');
           }
         }
@@ -870,6 +1002,28 @@ export default function App() {
     chapterLookupAbort.current = controller;
 
     let checked = 0;
+    let pendingFromEdge = mangaEntries.length;
+    try {
+      const res = await fetchChapterReferencesFromEdge();
+      if (Object.keys(res.references).length) {
+        const nextLocal = mergeChapterReferences(chapterSourcesRef.current, res.references);
+        chapterSourcesRef.current = nextLocal;
+        setChapterSources((prev) => {
+          const merged = mergeChapterReferences(prev, res.references);
+          try {
+            localStorage.setItem(CHAPTER_CACHE_KEY, JSON.stringify(merged));
+          } catch {
+            // ignore
+          }
+          return merged;
+        });
+      }
+      checked += res.checked;
+      pendingFromEdge = res.pending;
+    } catch {
+      // Fall back to browser catalog lookup if Edge Function is not deployed yet
+    }
+
     let saveTimer: number | null = null;
     const applyPatch = (patch: Record<string, ChapterReference>, persistCloud = false) => {
       if (!Object.keys(patch).length) return;
@@ -894,32 +1048,31 @@ export default function App() {
       }
     };
 
-    const mb = await enrichMissingMangaChapters(
-      mangaEntries,
-      chapterSourcesRef.current,
-      chapterRefs,
-      aliases,
-      (patch) => applyPatch(patch, true),
-      { forceRefresh: true, maxItems: 400, signal: controller.signal },
-    );
-    if (saveTimer) {
-      window.clearTimeout(saveTimer);
-      saveTimer = null;
-    }
-    checked += mb.updated;
-
-    if (user && mb.updated > 0 && !controller.signal.aborted) {
-      void setPreference(user.id, 'chapter_sources_cache', chapterSourcesRef.current).catch(
-        () => {},
+    let mb: { checked: number; updated: number; networkBlocked?: boolean } = {
+      checked: 0,
+      updated: 0,
+      networkBlocked: false,
+    };
+    if (pendingFromEdge > 0 || checked === 0) {
+      mb = await enrichMissingMangaChapters(
+        mangaEntries,
+        chapterSourcesRef.current,
+        chapterRefs,
+        aliases,
+        (patch) => applyPatch(patch, true),
+        { forceRefresh: true, maxItems: 200, signal: controller.signal },
       );
-    }
+      if (saveTimer) {
+        window.clearTimeout(saveTimer);
+        saveTimer = null;
+      }
+      checked += mb.updated;
 
-    try {
-      const res = await fetchChapterReferencesFromEdge();
-      applyPatch(res.references, false);
-      checked += res.checked;
-    } catch {
-      // Optional secondary source
+      if (user && mb.updated > 0 && !controller.signal.aborted) {
+        void setPreference(user.id, 'chapter_sources_cache', chapterSourcesRef.current).catch(
+          () => {},
+        );
+      }
     }
 
     if (mb.networkBlocked && checked === 0) {
@@ -1138,6 +1291,7 @@ export default function App() {
               chapterRefs={chapterRefs}
               chapterSources={chapterSources}
               animeMetadata={animeMetadata}
+              animeCoverCache={animeCoverCache}
               mangaRatings={mangaRatings}
               animeRatings={animeRatings}
               onBack={() => setDossierTarget(null)}
@@ -1146,6 +1300,7 @@ export default function App() {
                 const saved = await saveAnimeSeriesMetadata(user.id, seriesId, patch);
                 setAnimeMetadata((prev) => ({ ...prev, [seriesId]: saved }));
               }}
+              onUpdateAnimeCoverCache={handleUpdateAnimeCoverCache}
               onSaveChapterRef={handleSaveChapterRef}
               onRemoveFromLibrary={async (mediaType, anilistId) => {
                 await removeSingleLibraryEntry(user.id, mediaType, anilistId);
@@ -1155,8 +1310,8 @@ export default function App() {
                 setDossierTarget(null);
                 pushToast('Obra removida da biblioteca local.', 'success');
               }}
-              onOpenManga={(id) => openMangaDossier(id)}
-              onOpenAnimeAniList={(id) => openAnimeAniListDossier(id)}
+              onOpenManga={(id, discoverMedia) => openMangaDossier(id, discoverMedia)}
+              onOpenAnimeAniList={(id, discoverMedia) => openAnimeAniListDossier(id, discoverMedia)}
               onHydrateStaff={handleHydrateStaff}
             />
           ) : section === 'perfil' ? (
@@ -1167,6 +1322,8 @@ export default function App() {
               watchEvents={watchEvents}
               animeGroups={animeGroups}
               animeMetadata={animeMetadata}
+              animeCoverCache={animeCoverCache}
+              onUpdateAnimeCoverCache={handleUpdateAnimeCoverCache}
               aliases={aliases}
               chapterRefs={chapterRefs}
               chapterSources={chapterSources}
@@ -1231,6 +1388,8 @@ export default function App() {
               watchEvents={watchEvents}
               animeGroups={animeGroups}
               animeMetadata={animeMetadata}
+              animeCoverCache={animeCoverCache}
+              onUpdateAnimeCoverCache={handleUpdateAnimeCoverCache}
               aliases={aliases}
               bannerPref={banners.animes}
               onSaveBanner={async (pref) => {
@@ -1286,6 +1445,8 @@ export default function App() {
               animeEntries={animeEntries}
               watchEvents={watchEvents}
               animeMetadata={animeMetadata}
+              animeCoverCache={animeCoverCache}
+              onUpdateAnimeCoverCache={handleUpdateAnimeCoverCache}
               mangaRatings={mangaRatings}
               animeRatings={animeRatings}
               aliases={aliases}

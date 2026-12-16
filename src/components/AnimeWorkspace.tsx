@@ -46,6 +46,8 @@ interface AnimeWorkspaceProps {
   watchEvents: WatchEvent[];
   animeGroups: AnimeSeriesGroup[];
   animeMetadata: Record<string, AnimeSeriesMetadata>;
+  animeCoverCache?: Record<string, AnimeCoverCacheItem>;
+  onUpdateAnimeCoverCache?: (patch: Record<string, AnimeCoverCacheItem>) => void;
   aliases: Record<string, string>;
   bannerPref: BannerPreference;
   onSaveBanner: (pref: BannerPreference) => Promise<void>;
@@ -60,6 +62,8 @@ export function AnimeWorkspace({
   watchEvents,
   animeGroups,
   animeMetadata,
+  animeCoverCache: syncedCoverCache,
+  onUpdateAnimeCoverCache,
   aliases,
   bannerPref,
   onSaveBanner,
@@ -94,7 +98,8 @@ export function AnimeWorkspace({
   const [visibleLimit, setVisibleLimit] = useState(48);
   const [expandedSeries, setExpandedSeries] = useState<string | null>(null);
 
-  const [coverCache, setCoverCache] = useState<Record<string, AnimeCoverCacheItem>>(readAnimeCoverCache);
+  const [localCoverCache, setLocalCoverCache] = useState<Record<string, AnimeCoverCacheItem>>(readAnimeCoverCache);
+  const coverCache = syncedCoverCache ?? localCoverCache;
   const attemptedGroupLookupRef = useRef<Set<string>>(new Set());
 
   const matchedEntryByGroupId = useMemo(() => {
@@ -136,44 +141,49 @@ export function AnimeWorkspace({
     batchLookupAnimeCovers(titles)
       .then((res) => {
         if (cancelled) return;
-        setCoverCache((prev) => {
-          const next = { ...prev };
-          for (const g of missing) {
-            const candidates = res[g.title] || [];
-            const match = findBestAniListCandidate(
-              g.title,
-              candidates,
-              aliases,
-              inferGroupSingleSeason(g.rows),
-            );
-            if (match) {
-              next[g.id] = {
-                url: match.coverImage?.extraLarge || match.coverImage?.large || null,
-                bannerImage: match.bannerImage || undefined,
-                id: match.id,
-                averageScore: match.averageScore ?? null,
-                genres: match.genres || undefined,
-                format: match.format || undefined,
-                seasonYear: match.seasonYear || undefined,
-                status: match.status || undefined,
-                episodes: match.episodes ?? null,
-                nextAiringEpisode: match.nextAiringEpisode ?? null,
-                popularity: match.popularity || undefined,
-                siteUrl: match.siteUrl || undefined,
-                matcherVersion: ANIME_MATCHER_VERSION,
-              };
-            } else {
-              next[g.id] = {
-                url: null,
-                averageScore: null,
-                unmatched: true,
-                matcherVersion: ANIME_MATCHER_VERSION,
-              };
-            }
+        const patch: Record<string, AnimeCoverCacheItem> = {};
+        for (const g of missing) {
+          const candidates = res[g.title] || [];
+          const match = findBestAniListCandidate(
+            g.title,
+            candidates,
+            aliases,
+            inferGroupSingleSeason(g.rows),
+          );
+          if (match) {
+            patch[g.id] = {
+              url: match.coverImage?.extraLarge || match.coverImage?.large || null,
+              bannerImage: match.bannerImage || undefined,
+              id: match.id,
+              averageScore: match.averageScore ?? null,
+              genres: match.genres || undefined,
+              format: match.format || undefined,
+              seasonYear: match.seasonYear || undefined,
+              status: match.status || undefined,
+              episodes: match.episodes ?? null,
+              nextAiringEpisode: match.nextAiringEpisode ?? null,
+              popularity: match.popularity || undefined,
+              siteUrl: match.siteUrl || undefined,
+              matcherVersion: ANIME_MATCHER_VERSION,
+            };
+          } else {
+            patch[g.id] = {
+              url: null,
+              averageScore: null,
+              unmatched: true,
+              matcherVersion: ANIME_MATCHER_VERSION,
+            };
           }
-          writeAnimeCoverCache(next);
-          return next;
-        });
+        }
+        if (onUpdateAnimeCoverCache) {
+          onUpdateAnimeCoverCache(patch);
+        } else {
+          setLocalCoverCache((prev) => {
+            const next = { ...prev, ...patch };
+            writeAnimeCoverCache(next);
+            return next;
+          });
+        }
       })
       .catch(() => {
         // silent fallback to episode thumbnails
@@ -182,7 +192,7 @@ export function AnimeWorkspace({
     return () => {
       cancelled = true;
     };
-  }, [animeGroups, coverCache, matchedEntryByGroupId, aliases]);
+  }, [animeGroups, coverCache, matchedEntryByGroupId, aliases, onUpdateAnimeCoverCache]);
 
   const aniListFilterOptions = useMemo(() => {
     const sortAlpha = (arr: string[]) =>

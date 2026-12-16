@@ -1,0 +1,7 @@
+project_id = "wxvbhgjjhxvunhagwliy"
+
+[functions.atlas-chapters]
+verify_jwt = false
+
+[functions.atlas-sync]
+verify_jwt = false

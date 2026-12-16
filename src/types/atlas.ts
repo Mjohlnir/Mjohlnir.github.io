@@ -61,6 +61,12 @@ export interface AniListRelationEdge {
     id: number;
     type?: 'MANGA' | 'ANIME';
     format?: string | null;
+    status?: string | null;
+    episodes?: number | null;
+    chapters?: number | null;
+    seasonYear?: number | null;
+    averageScore?: number | null;
+    startDate?: FuzzyDate | null;
     title?: AniListTitle | null;
     coverImage?: AniListCoverImage | null;
     siteUrl?: string | null;

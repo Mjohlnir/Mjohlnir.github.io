@@ -527,6 +527,43 @@ export function writeAnimeCoverCache(cache: Record<string, AnimeCoverCacheItem>)
   }
 }
 
+export function mergeAnimeCoverCaches(
+  local: Record<string, AnimeCoverCacheItem>,
+  remote: Record<string, AnimeCoverCacheItem>,
+): Record<string, AnimeCoverCacheItem> {
+  const merged: Record<string, AnimeCoverCacheItem> = {};
+  const allKeys = new Set([...Object.keys(local || {}), ...Object.keys(remote || {})]);
+  for (const key of allKeys) {
+    const a = local?.[key];
+    const b = remote?.[key];
+    if (!a && !b) continue;
+    if (!a) {
+      if (!(b!.unmatched && (b!.matcherVersion ?? 1) < ANIME_MATCHER_VERSION)) {
+        merged[key] = b!;
+      }
+      continue;
+    }
+    if (!b) {
+      if (!(a.unmatched && (a.matcherVersion ?? 1) < ANIME_MATCHER_VERSION)) {
+        merged[key] = a;
+      }
+      continue;
+    }
+    const aMatched = !a.unmatched && Boolean(a.url || a.id);
+    const bMatched = !b.unmatched && Boolean(b.url || b.id);
+    if (aMatched && !bMatched) {
+      merged[key] = a;
+    } else if (bMatched && !aMatched) {
+      merged[key] = b;
+    } else if ((b.matcherVersion ?? 1) > (a.matcherVersion ?? 1)) {
+      merged[key] = b;
+    } else {
+      merged[key] = { ...b, ...a };
+    }
+  }
+  return merged;
+}
+
 function stripAnimeEditionSuffix(raw: string): string {
   return String(raw || '')
     .replace(/\s*\((?:dublado|legendado|dub|sub|pt-br|portugu[eê]s|portuguese\s+dub|\d{4})\)\s*/gi, ' ')

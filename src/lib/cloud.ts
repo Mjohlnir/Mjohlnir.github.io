@@ -1,13 +1,17 @@
 import {
+  batchFetchMediaRelations,
   batchRefreshMangaMetadata,
   fetchAniListCollection,
+  fetchMediaDossierDetails,
   type RawAniListListEntry,
 } from '@/src/lib/anilist';
 import { extractRestoreBatches } from '@/src/lib/backup';
-import { normalizeCriticalDimensions } from '@/src/lib/mediaHelpers';
+import { mergeAnimeCoverCaches, normalizeCriticalDimensions } from '@/src/lib/mediaHelpers';
 import { getAtlasConfig, getSupabase } from '@/src/lib/supabase';
 import type {
+  ActivityItem,
   AniListMedia,
+  AnimeCoverCacheItem,
   AnimeSeriesMetadata,
   BackupPreview,
   BannerPreference,
@@ -367,6 +371,68 @@ export function computeStaleLibraryIds(
   return existingIds.filter((id) => Number.isFinite(id) && !currentSet.has(id));
 }
 
+export async function invokeAtlasSyncEdge<T = Record<string, unknown>>(
+  action: 'sync_library' | 'sync_activities' | 'media_dossier' | 'franchise_relations',
+  payload: Record<string, unknown>,
+): Promise<{ supported: true; data: T } | { supported: false; error?: string }> {
+  try {
+    const db = getSupabase();
+    const cfg = getAtlasConfig();
+    if (!cfg.supabaseUrl || !cfg.supabaseAnonKey) {
+      return { supported: false };
+    }
+    const {
+      data: { session },
+    } = await db.auth.getSession();
+    if (!session?.access_token) {
+      return { supported: false };
+    }
+
+    const res = await fetch(`${cfg.supabaseUrl}/functions/v1/atlas-sync`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${session.access_token}`,
+        apikey: cfg.supabaseAnonKey,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ action, ...payload }),
+    });
+
+    if (res.status === 404 || res.status === 401 || res.status >= 500) {
+      const body = await res.json().catch(() => null);
+      return { supported: false, error: body?.error };
+    }
+
+    const data = (await res.json().catch(() => null)) as (T & { error?: string }) | null;
+    if (!res.ok || !data) {
+      return { supported: false, error: data?.error };
+    }
+    return { supported: true, data };
+  } catch (err) {
+    return { supported: false, error: err instanceof Error ? err.message : undefined };
+  }
+}
+
+export async function loadSyncedAnimeCoverCache(
+  userId: string,
+): Promise<Record<string, AnimeCoverCacheItem>> {
+  const saved = await getPreference<Record<string, AnimeCoverCacheItem> | null>(
+    userId,
+    'anime_covers_cache',
+    null,
+  );
+  if (!saved || typeof saved !== 'object' || Array.isArray(saved)) return {};
+  return mergeAnimeCoverCaches({}, saved);
+}
+
+export async function saveSyncedAnimeCoverCache(
+  userId: string,
+  cache: Record<string, AnimeCoverCacheItem>,
+): Promise<void> {
+  const entries = Object.entries(cache || {}).slice(0, 600);
+  await setPreference(userId, 'anime_covers_cache', Object.fromEntries(entries));
+}
+
 export async function syncAniListToCloud(
   userId: string,
   rawUsername: string,
@@ -374,6 +440,21 @@ export async function syncAniListToCloud(
   onStatus?: (text: string) => void,
 ): Promise<{ synced: number; removed: number }> {
   const username = await saveAniListUsername(userId, rawUsername);
+  onStatus?.(
+    `Sincronizando ${mediaType === 'MANGA' ? 'mangás' : 'animes'} de ${username} no servidor…`,
+  );
+
+  const edgeRes = await invokeAtlasSyncEdge<{ synced?: number; removed?: number }>('sync_library', {
+    username,
+    mediaType,
+  });
+  if (edgeRes.supported && Number(edgeRes.data?.synced) > 0) {
+    return {
+      synced: Number(edgeRes.data.synced) || 0,
+      removed: Number(edgeRes.data.removed) || 0,
+    };
+  }
+
   onStatus?.(`Consultando ${mediaType === 'MANGA' ? 'mangás' : 'animes'} públicos de ${username}…`);
 
   const { scoreFormat, entries } = await fetchAniListCollection(username, mediaType, (count) => {
@@ -748,6 +829,8 @@ export async function fetchChapterReferencesFromEdge(): Promise<{
       original_source: (r.original_source as string | null) ?? null,
       translation_source: (r.translation_source as string | null) ?? null,
       translation_url: (r.translation_url as string | null) ?? null,
+      publication_status: (r.publication_status as string | null) ?? null,
+      mangabaka_id: Number(r.mangabaka_id) || null,
       source: orig ? String(r.original_source || 'Fonte original') : 'Publicação original não confirmada',
       confidence: orig ? 'Referência da publicação original' : 'Publicação original não confirmada',
       checkedAt: (r.checked_at as string | null) ?? null,
@@ -760,6 +843,69 @@ export async function fetchChapterReferencesFromEdge(): Promise<{
     checked: Number(payload.updated) || 0,
     pending: Number(payload.pending) || 0,
   };
+}
+
+export async function syncAniListActivitiesCloudFirst(
+  username: string,
+  options: { force?: boolean; maxPages?: number } = {},
+): Promise<
+  | {
+      supported: true;
+      activities: ActivityItem[];
+      partial: boolean;
+      fetchedAt: number;
+      oldestCreatedAt: number | null;
+    }
+  | { supported: false; error?: string }
+> {
+  const res = await invokeAtlasSyncEdge<{
+    activities?: ActivityItem[];
+    partial?: boolean;
+    fetchedAt?: number;
+    oldestCreatedAt?: number | null;
+  }>('sync_activities', {
+    username,
+    force: options.force === true,
+    maxPages: options.maxPages ?? 26,
+  });
+  if (!res.supported || !Array.isArray(res.data?.activities)) {
+    return { supported: false, error: res.supported ? undefined : res.error };
+  }
+  return {
+    supported: true,
+    activities: res.data.activities,
+    partial: Boolean(res.data.partial),
+    fetchedAt: Number(res.data.fetchedAt) || Date.now(),
+    oldestCreatedAt: res.data.oldestCreatedAt ?? null,
+  };
+}
+
+export async function fetchMediaDossierCloudFirst(
+  mediaId: number,
+  mediaType: MediaType,
+): Promise<AniListMedia | null> {
+  const edgeRes = await invokeAtlasSyncEdge<{ media?: AniListMedia | null }>('media_dossier', {
+    mediaId,
+    mediaType,
+  });
+  if (edgeRes.supported && edgeRes.data?.media) {
+    return edgeRes.data.media;
+  }
+  return fetchMediaDossierDetails(mediaId, mediaType);
+}
+
+export async function fetchFranchiseRelationsCloudFirst(mediaIds: number[]): Promise<AniListMedia[]> {
+  const cleanIds = [...new Set(mediaIds)]
+    .filter((id) => Number.isSafeInteger(id) && id > 0)
+    .slice(0, 12);
+  if (!cleanIds.length) return [];
+  const edgeRes = await invokeAtlasSyncEdge<{ items?: AniListMedia[] }>('franchise_relations', {
+    mediaIds: cleanIds,
+  });
+  if (edgeRes.supported && Array.isArray(edgeRes.data?.items)) {
+    return edgeRes.data.items;
+  }
+  return batchFetchMediaRelations(cleanIds);
 }
 
 export async function refreshMissingMangaStaffInCloud(

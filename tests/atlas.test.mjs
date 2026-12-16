@@ -1582,4 +1582,333 @@ test('matching inteligente de animes, totais publicados em Reproduções recente
   assert.match(unlinkedHtml, /https:\/\/jellyfin\.porthunt\.xyz\/Items\/ser-99\/Images\/Primary\?maxWidth=400/);
 });
 
+test('histórico pré-2022: isActivityHistoryIncomplete, compactActivityForStorage e mergeAniListActivities preservam anos antigos', () => {
+  const ts2021 = Math.floor(Date.parse('2021-03-11T12:00:00Z') / 1000);
+  const ts2022 = Math.floor(Date.parse('2022-06-15T12:00:00Z') / 1000);
+  const ts2026 = Math.floor(Date.parse('2026-06-01T12:00:00Z') / 1000);
+
+  const act2022 = {
+    id: 202201,
+    createdAt: ts2022,
+    status: 'read chapter',
+    progress: '10',
+    media: {
+      id: 3001,
+      type: 'MANGA',
+      title: { romaji: 'Old Manga 2022' },
+      staff: { edges: [{ role: 'Story', node: { id: 9, name: { full: 'Author' } } }] },
+    },
+  };
+  const act2021 = {
+    id: 202101,
+    createdAt: ts2021,
+    status: 'watched episode',
+    progress: '1',
+    media: {
+      id: 1001,
+      type: 'ANIME',
+      title: { romaji: 'Classic 2021 Anime' },
+    },
+  };
+  const act2026 = {
+    id: 202601,
+    createdAt: ts2026,
+    status: 'read chapter',
+    progress: '100',
+    media: {
+      id: 3002,
+      type: 'MANGA',
+      title: { romaji: 'Current Manga' },
+    },
+  };
+
+  // Detecta histórico incompleto em 2022 mesmo com flaggedPartial = false quando expectedOldest está em 2021
+  assert.equal(anilist.isActivityHistoryIncomplete([act2026, act2022], ts2021, false), true);
+  // Histórico completo quando contém atividade de 2021 dentro da tolerância
+  assert.equal(anilist.isActivityHistoryIncomplete([act2026, act2022, act2021], ts2021, false), false);
+  // compactActivityForStorage remove staff para caber todo histórico sem truncamento
+  const compacted = anilist.compactActivityForStorage(act2022);
+  assert.equal(compacted.media.staff, undefined);
+  assert.equal(compacted.createdAt, ts2022);
+  // mergeAniListActivities preserva e ordena cronologicamente do mais recente para 2021
+  const merged = anilist.mergeAniListActivities([act2026, act2022], [act2021]);
+  assert.deepEqual(
+    merged.map((a) => a.id),
+    [202601, 202201, 202101],
+  );
+});
+
+test('mergeAnimeCoverCaches prioriza correspondências válidas e versões mais recentes', () => {
+  const merged = mediaHelpers.mergeAnimeCoverCaches(
+    {
+      'cr-1': { url: 'https://cdn/old.jpg', id: 10, averageScore: 80, matcherVersion: 1 },
+      'cr-2': { url: null, averageScore: null, unmatched: true, matcherVersion: 1 },
+      'cr-3': { url: null, averageScore: null, unmatched: true, matcherVersion: 2 },
+    },
+    {
+      'cr-1': { url: 'https://cdn/new.jpg', id: 10, averageScore: 82, matcherVersion: 2 },
+      'cr-2': { url: 'https://cdn/found.jpg', id: 20, averageScore: 85, matcherVersion: 2 },
+      'cr-4': { url: null, averageScore: null, unmatched: true, matcherVersion: 1 },
+    },
+  );
+  // cr-1: versão mais nova do remoto vence
+  assert.equal(merged['cr-1'].url, 'https://cdn/new.jpg');
+  // cr-2: match válido vence unmatched
+  assert.equal(merged['cr-2'].id, 20);
+  // cr-3: unmatched na versão atual é mantido
+  assert.equal(merged['cr-3'].unmatched, true);
+  // cr-4: unmatched obsoleto (< ANIME_MATCHER_VERSION) é descartado para nova busca
+  assert.equal(merged['cr-4'], undefined);
+});
+
+test('buildFranchiseTimeline organiza temporadas, filmes, OVAs, ONAs e spin-offs cronologicamente sem duplicatas', () => {
+  const rootAnime = {
+    id: 100,
+    type: 'ANIME',
+    format: 'TV',
+    title: { english: 'Franchise S1' },
+    relations: {
+      edges: [
+        {
+          relationType: 'SEQUEL',
+          node: {
+            id: 200,
+            type: 'ANIME',
+            format: 'TV',
+            seasonYear: 2023,
+            episodes: 12,
+            title: { english: 'Franchise S2' },
+          },
+        },
+        {
+          relationType: 'SOURCE',
+          node: {
+            id: 500,
+            type: 'MANGA',
+            format: 'MANGA',
+            startDate: { year: 2019 },
+            chapters: 140,
+            title: { english: 'Franchise Manga' },
+          },
+        },
+        {
+          relationType: 'CHARACTER',
+          node: {
+            id: 999,
+            type: 'ANIME',
+            format: 'TV',
+            seasonYear: 2018,
+            title: { english: 'Shared Character Cameo' },
+          },
+        },
+      ],
+    },
+  };
+
+  const hop2Extra = [
+    {
+      id: 200,
+      type: 'ANIME',
+      relations: {
+        edges: [
+          {
+            relationType: 'SIDE_STORY',
+            node: {
+              id: 300,
+              type: 'ANIME',
+              format: 'MOVIE',
+              seasonYear: 2024,
+              episodes: 1,
+              title: { english: 'Franchise Movie' },
+            },
+          },
+          {
+            relationType: 'SPIN_OFF',
+            node: {
+              id: 301,
+              type: 'ANIME',
+              format: 'OVA',
+              seasonYear: 2022,
+              episodes: 2,
+              title: { english: 'Franchise OVA' },
+            },
+          },
+          {
+            relationType: 'OTHER',
+            node: {
+              id: 302,
+              type: 'ANIME',
+              format: 'ONA',
+              seasonYear: 2024,
+              episodes: 4,
+              title: { english: 'Franchise ONA' },
+            },
+          },
+          {
+            relationType: 'SEQUEL',
+            node: {
+              id: 200,
+              type: 'ANIME',
+              format: 'TV',
+              seasonYear: 2023,
+              title: { english: 'Franchise S2' },
+            },
+          },
+          {
+            relationType: 'PREQUEL',
+            node: {
+              id: 100,
+              type: 'ANIME',
+              format: 'TV',
+              seasonYear: 2021,
+              title: { english: 'Franchise S1' },
+            },
+          },
+        ],
+      },
+    },
+  ];
+
+  const timeline = anilist.buildFranchiseTimeline(rootAnime, hop2Extra);
+  // Exclui raiz (100) e relações CHARACTER (999), sem duplicar 200
+  assert.deepEqual(
+    timeline.animeEntries.map((x) => x.media.id),
+    [301, 200, 302, 300],
+  );
+  assert.deepEqual(
+    timeline.sourceEntries.map((x) => x.media.id),
+    [500],
+  );
+});
+
+test('MediaDossier exibe série unificada e Universo da Franquia completo com temporadas, filmes, OVAs e mangá original', async () => {
+  const React = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { MediaDossier } = loadTsModule('src/components/MediaDossier.tsx');
+  const unifiedEvents = [
+    {
+      id: 'u-1',
+      episode_id: 'ue-1',
+      series_id: 'cr-franchise',
+      series: 'Franchise Saga',
+      season: 1,
+      episode: 1,
+      completed: true,
+      metadata: true,
+      thumbnail: 'https://imgsrv.crunchyroll.com/f1.jpg',
+      date: '2025-01-10T20:00:00',
+      provider: 'crunchyroll',
+    },
+    {
+      id: 'u-2',
+      episode_id: 'ue-2',
+      series_id: 'cr-franchise',
+      series: 'Franchise Saga',
+      season: 2,
+      episode: 1,
+      completed: true,
+      metadata: true,
+      thumbnail: 'https://imgsrv.crunchyroll.com/f2.jpg',
+      date: '2025-02-10T20:00:00',
+      provider: 'jellyfin',
+    },
+  ];
+  const unifiedGroup = mediaHelpers.groupWatchEventsBySeries(unifiedEvents)[0];
+  const animeEntries = [
+    {
+      media_type: 'ANIME',
+      anilist_id: 701,
+      status: 'CURRENT',
+      progress: 12,
+      score: 9,
+      media: {
+        id: 701,
+        type: 'ANIME',
+        format: 'TV',
+        status: 'FINISHED',
+        episodes: 12,
+        title: { english: 'Franchise Saga' },
+        relations: {
+          edges: [
+            {
+              relationType: 'SEQUEL',
+              node: {
+                id: 702,
+                type: 'ANIME',
+                format: 'TV',
+                seasonYear: 2025,
+                episodes: 12,
+                averageScore: 86,
+                title: { english: 'Franchise Saga Season 2' },
+              },
+            },
+            {
+              relationType: 'SPIN_OFF',
+              node: {
+                id: 703,
+                type: 'ANIME',
+                format: 'MOVIE',
+                seasonYear: 2026,
+                episodes: 1,
+                title: { english: 'Franchise Saga: The Movie' },
+              },
+            },
+            {
+              relationType: 'SIDE_STORY',
+              node: {
+                id: 704,
+                type: 'ANIME',
+                format: 'OVA',
+                seasonYear: 2024,
+                episodes: 2,
+                title: { english: 'Franchise Saga OVA' },
+              },
+            },
+            {
+              relationType: 'SOURCE',
+              node: {
+                id: 801,
+                type: 'MANGA',
+                format: 'MANGA',
+                startDate: { year: 2020 },
+                chapters: 95,
+                title: { english: 'Franchise Saga Original Manga' },
+              },
+            },
+          ],
+        },
+      },
+    },
+  ];
+
+  const html = renderToStaticMarkup(
+    React.createElement(MediaDossier, {
+      target: { kind: 'crunchyroll', group: unifiedGroup },
+      allMangaEntries: [],
+      allAnimeEntries: animeEntries,
+      aliases: {},
+      chapterRefs: {},
+      chapterSources: {},
+      animeMetadata: {},
+      mangaRatings: {},
+      animeRatings: {},
+      onBack: () => {},
+      onEditModal: () => {},
+      onSaveCrunchyMetadata: async () => {},
+      onOpenManga: () => {},
+      onOpenAnimeAniList: () => {},
+    }),
+  );
+
+  assert.match(html, /ANIME · CRUNCHYROLL &amp; JELLYFIN/);
+  assert.match(html, /Série unificada no Atlas \(2 temporadas no histórico: T1, T2\)/);
+  assert.match(html, /Universo da Franquia: Temporadas, Filmes, OVAs, ONAs e Spin-offs/);
+  assert.match(html, /Franchise Saga Season 2/);
+  assert.match(html, /Franchise Saga: The Movie/);
+  assert.match(html, /Franchise Saga OVA/);
+  assert.match(html, /Obra Original e Adaptações \(Mangá \/ Light Novel\)/);
+  assert.match(html, /Franchise Saga Original Manga/);
+});
+
+
 

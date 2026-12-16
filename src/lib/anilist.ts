@@ -10,11 +10,11 @@ const ANILIST_ACTIVITY_CACHE_PREFIX = 'atlas-anilist-activities-v1:';
 const ANILIST_ACTIVITY_ATTEMPT_PREFIX = 'atlas-anilist-activity-attempt-v1:';
 const MAX_PERSISTED_QUERY_ENTRIES = 140;
 
-// Fila serializada com espaçamento mínimo (~30 req/min) e cooldown global para evitar HTTP 429 no AniList
+// Fila serializada com espaçamento mínimo (~26 req/min) e cooldown global para evitar HTTP 429 no AniList
 let queueTail: Promise<unknown> = Promise.resolve();
 let lastRequestAt = 0;
 let memoryCooldownUntil = 0;
-const MIN_SPACING_MS = 1950;
+const MIN_SPACING_MS = 2250;
 
 const responseCache = new Map<string, { expiresAt: number; data: unknown }>();
 const CACHE_TTL_MS = 15 * 60 * 1000;
@@ -23,6 +23,7 @@ export interface CachedActivityStore {
   activities: ActivityItem[];
   fetchedAt: number;
   partial: boolean;
+  oldestUserActivityAt?: number;
 }
 
 function sleep(ms: number): Promise<void> {
@@ -260,6 +261,41 @@ export function compactActivityItem(item: ActivityItem): ActivityItem {
   };
 }
 
+export function compactActivityForStorage(item: ActivityItem): ActivityItem {
+  const m = item.media;
+  if (!m) return item;
+  return {
+    id: item.id,
+    createdAt: item.createdAt,
+    status: item.status ?? null,
+    progress: item.progress ?? null,
+    media: {
+      id: m.id,
+      type: m.type,
+      countryOfOrigin: m.countryOfOrigin ?? null,
+      format: m.format ?? null,
+      duration: m.duration ?? null,
+      chapters: m.chapters ?? null,
+      episodes: m.episodes ?? null,
+      genres: Array.isArray(m.genres) ? m.genres.slice(0, 6) : undefined,
+      title: m.title
+        ? {
+            romaji: m.title.romaji ?? null,
+            english: m.title.english ?? null,
+            native: m.title.native ?? null,
+          }
+        : undefined,
+      coverImage: m.coverImage
+        ? {
+            extraLarge: m.coverImage.extraLarge ?? null,
+            large: m.coverImage.large ?? null,
+            medium: m.coverImage.medium ?? null,
+          }
+        : undefined,
+    },
+  };
+}
+
 export function mergeAniListActivities(
   existing: ActivityItem[],
   incoming: ActivityItem[],
@@ -278,6 +314,21 @@ export function mergeAniListActivities(
   return [...byId.values()].sort((a, b) => b.createdAt - a.createdAt || b.id - a.id);
 }
 
+export function isActivityHistoryIncomplete(
+  activities: ActivityItem[],
+  oldestExpectedAt?: number | null,
+  flaggedPartial?: boolean,
+): boolean {
+  if (flaggedPartial) return true;
+  if (!oldestExpectedAt || oldestExpectedAt <= 0) return false;
+  if (!activities.length) return true;
+  const oldestLoaded = activities.reduce(
+    (min, item) => (item.createdAt > 0 && (min === 0 || item.createdAt < min) ? item.createdAt : min),
+    0,
+  );
+  return oldestLoaded === 0 || oldestLoaded > oldestExpectedAt + 3600;
+}
+
 export function readCachedAniListActivities(username: string): CachedActivityStore | null {
   if (!hasLocalStorage() || !username.trim()) return null;
   try {
@@ -285,10 +336,15 @@ export function readCachedAniListActivities(username: string): CachedActivitySto
       localStorage.getItem(`${ANILIST_ACTIVITY_CACHE_PREFIX}${username.trim().toLowerCase()}`) || 'null',
     );
     if (!raw || typeof raw !== 'object' || !Array.isArray(raw.activities)) return null;
+    const oldestUserActivityAt = Number(raw.oldestUserActivityAt);
     return {
       activities: raw.activities as ActivityItem[],
       fetchedAt: Number(raw.fetchedAt) || 0,
       partial: Boolean(raw.partial),
+      oldestUserActivityAt:
+        Number.isFinite(oldestUserActivityAt) && oldestUserActivityAt > 0
+          ? oldestUserActivityAt
+          : undefined,
     };
   } catch {
     return null;
@@ -297,28 +353,34 @@ export function readCachedAniListActivities(username: string): CachedActivitySto
 
 export function writeCachedAniListActivities(username: string, data: CachedActivityStore): void {
   if (!hasLocalStorage() || !username.trim()) return;
+  const key = `${ANILIST_ACTIVITY_CACHE_PREFIX}${username.trim().toLowerCase()}`;
   const compact: CachedActivityStore = {
-    activities: data.activities.map(compactActivityItem),
+    activities: data.activities.map(compactActivityForStorage),
     fetchedAt: data.fetchedAt,
     partial: data.partial,
+    ...(data.oldestUserActivityAt && data.oldestUserActivityAt > 0
+      ? { oldestUserActivityAt: data.oldestUserActivityAt }
+      : {}),
   };
   try {
-    localStorage.setItem(
-      `${ANILIST_ACTIVITY_CACHE_PREFIX}${username.trim().toLowerCase()}`,
-      JSON.stringify(compact),
-    );
+    localStorage.setItem(key, JSON.stringify(compact));
   } catch {
-    // Fallback keeping the latest 1000 items if localStorage quota is tight
     try {
-      localStorage.setItem(
-        `${ANILIST_ACTIVITY_CACHE_PREFIX}${username.trim().toLowerCase()}`,
-        JSON.stringify({
-          ...compact,
-          activities: compact.activities.slice(0, 1000),
-        }),
-      );
+      localStorage.removeItem(ANILIST_QUERY_CACHE_KEY);
+      localStorage.setItem(key, JSON.stringify(compact));
     } catch {
-      // ignore
+      try {
+        localStorage.setItem(
+          key,
+          JSON.stringify({
+            ...compact,
+            partial: true,
+            activities: compact.activities.slice(0, 4000),
+          }),
+        );
+      } catch {
+        // ignore
+      }
     }
   }
 }
@@ -448,6 +510,42 @@ export async function fetchAniListCollection(
   return { scoreFormat, entries };
 }
 
+export async function fetchOldestAniListActivityTimestamp(
+  username: string,
+): Promise<number | null> {
+  const cleanUser = username.trim();
+  if (!cleanUser) return null;
+  const u = await anilistQuery<{ User?: { id: number } }>(
+    `query($name:String){User(name:$name){id name}}`,
+    { name: cleanUser },
+    {
+      persistKey: `user:${cleanUser.toLowerCase()}`,
+      ttlMs: ANILIST_DAILY_TTL_MS,
+    },
+  );
+  const uid = u.User?.id;
+  if (!uid) return null;
+
+  const d = await anilistQuery<{
+    Page?: { activities?: Array<{ createdAt?: number } | null> };
+  }>(
+    `query($id:Int){
+      Page(page:1,perPage:1){
+        activities(userId:$id,type:MEDIA_LIST,sort:ID){
+          ... on ListActivity{createdAt}
+        }
+      }
+    }`,
+    { id: uid },
+    {
+      persistKey: `oldest-act:${uid}`,
+      ttlMs: 7 * ANILIST_DAILY_TTL_MS,
+    },
+  );
+  const ts = Number(d.Page?.activities?.[0]?.createdAt);
+  return Number.isFinite(ts) && ts > 0 ? ts : null;
+}
+
 export async function fetchAniListActivity(
   username: string,
   mediaType?: MediaType,
@@ -459,12 +557,14 @@ export async function fetchAniListActivity(
     incremental?: boolean;
     existingPartial?: boolean;
     backfillOlder?: boolean;
+    oldestExpectedAt?: number | null;
   } = {},
 ): Promise<{
   activities: ActivityItem[];
   partial: boolean;
   rateLimited?: boolean;
   fetchedAt: number;
+  oldestUserActivityAt?: number | null;
   errorMessage?: string;
 }> {
   const cleanUser = username.trim();
@@ -480,6 +580,12 @@ export async function fetchAniListActivity(
   const uid = u.User?.id;
   if (!uid) throw new Error('Usuário AniList não encontrado.');
 
+  let expectedOldest =
+    options.oldestExpectedAt && options.oldestExpectedAt > 0 ? options.oldestExpectedAt : 0;
+  if (!expectedOldest) {
+    expectedOldest = (await fetchOldestAniListActivityTimestamp(cleanUser).catch(() => null)) || 0;
+  }
+
   const existing = (options.existingActivities || []).filter(
     (item) => item && item.id && item.media && (!mediaType || item.media.type === mediaType),
   );
@@ -487,7 +593,7 @@ export async function fetchAniListActivity(
   const knownNewestCreatedAt = existing.reduce((max, item) => Math.max(max, item.createdAt || 0), 0);
 
   const daysBack = options.daysBack ?? 3650;
-  const maxPages = options.maxPages ?? 25;
+  const maxPages = options.maxPages ?? 28;
   const incremental = options.incremental ?? existing.length > 0;
   const cutoff = Math.floor((Date.now() - daysBack * 86400000) / 1000);
   const queryType =
@@ -554,7 +660,13 @@ export async function fetchAniListActivity(
         break;
       }
       if (reachedKnownWatermark || reachedTimestampOverlap) {
-        if (!options.existingPartial && !options.backfillOlder) {
+        const combinedNow = [...existing, ...incoming];
+        const stillMissingOlder = isActivityHistoryIncomplete(
+          combinedNow,
+          expectedOldest,
+          Boolean(options.existingPartial || options.backfillOlder),
+        );
+        if (!stillMissingOlder) {
           reachedHistoryEnd = true;
         }
         break;
@@ -563,13 +675,16 @@ export async function fetchAniListActivity(
     }
 
     // Phase 2: backfill older history below oldest known activity using createdAt_lesser
-    const shouldBackfill =
-      !reachedHistoryEnd &&
-      requestsUsed < maxPages &&
-      (options.backfillOlder || options.existingPartial || existing.length === 0);
+    const combinedBeforePhase2 = [...existing, ...incoming];
+    const hasMissingOlder = isActivityHistoryIncomplete(
+      combinedBeforePhase2,
+      expectedOldest,
+      Boolean(options.existingPartial || options.backfillOlder || existing.length === 0),
+    );
+    const shouldBackfill = !reachedHistoryEnd && requestsUsed < maxPages && hasMissingOlder;
 
     if (shouldBackfill) {
-      let cursor = [...existing, ...incoming].reduce(
+      let cursor = combinedBeforePhase2.reduce(
         (min, item) => (item.createdAt > 0 && (min === 0 || item.createdAt < min) ? item.createdAt : min),
         0,
       );
@@ -614,11 +729,16 @@ export async function fetchAniListActivity(
         }
 
         const reachedCutoff = raw.some((item) => item?.createdAt && item.createdAt < cutoff);
-        if (!d.Page?.pageInfo?.hasNextPage || raw.length === 0 || reachedCutoff) {
+        if (
+          !d.Page?.pageInfo?.hasNextPage ||
+          raw.length === 0 ||
+          reachedCutoff ||
+          (expectedOldest > 0 && minInBatch > 0 && minInBatch <= expectedOldest + 120)
+        ) {
           reachedHistoryEnd = true;
           break;
         }
-        if (cursorPage >= 90 || !hasNewOlder) {
+        if (cursorPage >= 45 || !hasNewOlder) {
           if (minInBatch > 0 && minInBatch < cursor) {
             cursor = minInBatch;
             cursorPage = 1;
@@ -645,11 +765,16 @@ export async function fetchAniListActivity(
   }
 
   const merged = mergeAniListActivities(existing, incoming);
+  const partial = expectedOldest > 0
+    ? isActivityHistoryIncomplete(merged, expectedOldest, false) && !reachedHistoryEnd
+    : !reachedHistoryEnd;
+
   return {
     activities: merged,
-    partial: !reachedHistoryEnd,
+    partial,
     rateLimited,
     fetchedAt: Date.now(),
+    oldestUserActivityAt: expectedOldest || null,
     errorMessage: errorMessage || undefined,
   };
 }
@@ -666,7 +791,7 @@ export async function fetchMediaDossierDetails(id: number, type: MediaType): Pro
         description(asHtml:false)
         genres tags{name rank}
         studios(isMain:true){nodes{name isAnimationStudio}}
-        relations{edges{relationType node{id type format title{english romaji native} coverImage{medium large} siteUrl}}}
+        relations{edges{relationType node{id type format status episodes chapters seasonYear averageScore startDate{year} title{english romaji native} coverImage{extraLarge large medium} siteUrl}}}
         staff(page:1,perPage:25){pageInfo{hasNextPage total} edges{role node{id name{full} image{medium}}}}
         characters(perPage:12,sort:[ROLE,FAVOURITES_DESC]){edges{role node{id name{full} image{medium}}}}
         recommendations(perPage:16,sort:[RATING_DESC]){nodes{rating mediaRecommendation{id type format title{english romaji native} coverImage{medium large} averageScore siteUrl}}}
@@ -678,6 +803,120 @@ export async function fetchMediaDossierDetails(id: number, type: MediaType): Pro
     { persistKey: `dossier:${type}:${id}`, ttlMs: ANILIST_DAILY_TTL_MS },
   );
   return data.Media ?? null;
+}
+
+export interface FranchiseRelationEntry {
+  media: NonNullable<NonNullable<AniListMedia['relations']>['edges']>[number]['node'] & { id: number };
+  relationType: string;
+  hop: number;
+}
+
+const FORMAT_CHRONOLOGY_WEIGHT: Record<string, number> = {
+  TV: 1,
+  TV_SHORT: 2,
+  ONA: 3,
+  OVA: 4,
+  MOVIE: 5,
+  SPECIAL: 6,
+  MUSIC: 7,
+};
+
+export function buildFranchiseTimeline(
+  rootMedia: AniListMedia,
+  extraMediaList: AniListMedia[] = [],
+): {
+  animeEntries: FranchiseRelationEntry[];
+  sourceEntries: FranchiseRelationEntry[];
+} {
+  const byId = new Map<number, FranchiseRelationEntry>();
+  const recordNode = (
+    node: NonNullable<NonNullable<AniListMedia['relations']>['edges']>[number]['node'] | null | undefined,
+    relationType: string,
+    hop: number,
+  ) => {
+    if (!node?.id || node.id === rootMedia.id) return;
+    if (relationType === 'CHARACTER') return;
+    const prev = byId.get(node.id);
+    if (!prev || hop < prev.hop) {
+      byId.set(node.id, {
+        media: node,
+        relationType,
+        hop,
+      });
+    } else if (prev) {
+      byId.set(node.id, {
+        ...prev,
+        media: {
+          ...prev.media,
+          ...node,
+          title: node.title || prev.media.title,
+          coverImage: node.coverImage || prev.media.coverImage,
+        },
+      });
+    }
+  };
+
+  for (const edge of rootMedia.relations?.edges || []) {
+    if (edge?.node) {
+      recordNode(edge.node, edge.relationType || 'OTHER', 1);
+    }
+  }
+
+  for (const hopMedia of extraMediaList) {
+    for (const edge of hopMedia.relations?.edges || []) {
+      if (edge?.node) {
+        recordNode(edge.node, edge.relationType || 'OTHER', 2);
+      }
+    }
+  }
+
+  const sortChrono = (a: FranchiseRelationEntry, b: FranchiseRelationEntry) => {
+    const ya = a.media.seasonYear || a.media.startDate?.year || 9999;
+    const yb = b.media.seasonYear || b.media.startDate?.year || 9999;
+    if (ya !== yb) return ya - yb;
+    const wa = FORMAT_CHRONOLOGY_WEIGHT[a.media.format || ''] ?? 9;
+    const wb = FORMAT_CHRONOLOGY_WEIGHT[b.media.format || ''] ?? 9;
+    if (wa !== wb) return wa - wb;
+    if (a.hop !== b.hop) return a.hop - b.hop;
+    return a.media.id - b.media.id;
+  };
+
+  const animeEntries: FranchiseRelationEntry[] = [];
+  const sourceEntries: FranchiseRelationEntry[] = [];
+  for (const item of byId.values()) {
+    if (item.media.type === 'MANGA') {
+      sourceEntries.push(item);
+    } else {
+      animeEntries.push(item);
+    }
+  }
+
+  return {
+    animeEntries: animeEntries.sort(sortChrono),
+    sourceEntries: sourceEntries.sort(sortChrono),
+  };
+}
+
+export async function batchFetchMediaRelations(ids: number[]): Promise<AniListMedia[]> {
+  const cleanIds = [...new Set(ids)]
+    .filter((id) => Number.isSafeInteger(id) && id > 0)
+    .slice(0, 12)
+    .sort((a, b) => a - b);
+  if (!cleanIds.length) return [];
+
+  const q = `query { ${cleanIds
+    .map(
+      (id, idx) =>
+        `f${idx}: Media(id:${id}){id type format status episodes chapters seasonYear averageScore startDate{year} title{english romaji native} coverImage{extraLarge large medium} siteUrl relations{edges{relationType node{id type format status episodes chapters seasonYear averageScore startDate{year} title{english romaji native} coverImage{extraLarge large medium} siteUrl}}}}`,
+    )
+    .join(' ')} }`;
+
+  const data = await anilistQuery<Record<string, AniListMedia | undefined>>(q, {}, {
+    persistKey: `franchise:v1:${cleanIds.join(',')}`,
+    ttlMs: 7 * ANILIST_DAILY_TTL_MS,
+  });
+
+  return cleanIds.map((_, idx) => data[`f${idx}`]).filter((x): x is AniListMedia => Boolean(x));
 }
 
 export async function fetchRemainingStaffEdges(

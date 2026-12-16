@@ -55,6 +55,8 @@ interface WrappedViewProps {
   animeEntries: LibraryEntry[];
   watchEvents: WatchEvent[];
   animeMetadata?: Record<string, AnimeSeriesMetadata>;
+  animeCoverCache?: Record<string, AnimeCoverCacheItem>;
+  onUpdateAnimeCoverCache?: (patch: Record<string, AnimeCoverCacheItem>) => void;
   mangaRatings: Record<string, Record<string, number>>;
   animeRatings: Record<string, Record<string, number>>;
   aliases: Record<string, string>;
@@ -176,6 +178,8 @@ export function WrappedView({
   animeEntries,
   watchEvents,
   animeMetadata = {},
+  animeCoverCache: syncedAnimeCoverCache,
+  onUpdateAnimeCoverCache,
   mangaRatings,
   animeRatings,
   aliases,
@@ -186,9 +190,10 @@ export function WrappedView({
   onOpenAnimeSeries,
 }: WrappedViewProps) {
   const currentYear = new Date().getFullYear();
-  const [animeCoverCache, setAnimeCoverCache] = useState<Record<string, AnimeCoverCacheItem>>(
+  const [localAnimeCoverCache, setLocalAnimeCoverCache] = useState<Record<string, AnimeCoverCacheItem>>(
     readAnimeCoverCache,
   );
+  const animeCoverCache = syncedAnimeCoverCache ?? localAnimeCoverCache;
 
   const [mediaScope, setMediaScope] = useState<'manga' | 'anime'>(() => {
     if (initialScope) return initialScope;
@@ -439,11 +444,15 @@ export function WrappedView({
             }
           }
           if (Object.keys(cacheUpdates).length > 0) {
-            setAnimeCoverCache((prev) => {
-              const next = { ...prev, ...cacheUpdates };
-              writeAnimeCoverCache(next);
-              return next;
-            });
+            if (onUpdateAnimeCoverCache) {
+              onUpdateAnimeCoverCache(cacheUpdates);
+            } else {
+              setLocalAnimeCoverCache((prev) => {
+                const next = { ...prev, ...cacheUpdates };
+                writeAnimeCoverCache(next);
+                return next;
+              });
+            }
           }
           if (patchedCoverByKey.size > 0) {
             reportForCard = {
