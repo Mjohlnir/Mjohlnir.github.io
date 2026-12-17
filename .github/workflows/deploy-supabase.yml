@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - 'supabase/functions/**'
+      - '.github/workflows/deploy-supabase.yml'
   workflow_dispatch:
   schedule:
     - cron: '0 6 * * *'
@@ -28,8 +29,8 @@ jobs:
             echo "::error::Configure SUPABASE_ACCESS_TOKEN em Settings -> Secrets and variables -> Actions."
             exit 1
           fi
-          supabase functions deploy atlas-chapters --project-ref wxvbhgjjhxvunhagwliy --no-verify-jwt
-          supabase functions deploy atlas-sync --project-ref wxvbhgjjhxvunhagwliy --no-verify-jwt
+          supabase functions deploy atlas-chapters --remote=wxvbhgjjhxvunhagwliy --no-verify-jwt --yes
+          supabase functions deploy atlas-sync --remote=wxvbhgjjhxvunhagwliy --no-verify-jwt --yes
       - name: Trigger Daily Background Sync
         env:
           ATLAS_CRON_SECRET: ${{ secrets.ATLAS_CRON_SECRET }}
