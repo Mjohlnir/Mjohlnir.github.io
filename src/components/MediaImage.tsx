@@ -24,7 +24,6 @@ export function MediaImage({
   }, [src]);
 
   const validSrc = !failed && isSafeHttpUrl(src) ? src! : null;
-  const corsFriendly = Boolean(validSrc && /^https?:\/\/[^/]*anilist\.co\//i.test(validSrc));
 
   if (!validSrc) {
     return (
@@ -51,7 +50,6 @@ export function MediaImage({
       src={validSrc}
       alt={alt}
       loading="lazy"
-      crossOrigin={corsFriendly ? 'anonymous' : undefined}
       referrerPolicy="no-referrer"
       onError={() => setFailed(true)}
       className={`h-full w-full object-cover ${className}`}

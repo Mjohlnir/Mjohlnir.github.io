@@ -553,6 +553,8 @@ export interface AtlasWrappedReport {
   mediaScope: WrappedMediaScope;
   year: number | 'all';
   availableYears: number[];
+  earliestActivityYear: number | null;
+  usesCompletedAtFallback: boolean;
   pace: ReadingPaceKey;
   totalChaptersRead: number;
   totalMangaTitlesActive: number;
@@ -664,10 +666,18 @@ export function buildAtlasWrapped(params: {
     .slice()
     .sort((a, b) => a.createdAt - b.createdAt);
 
+  let earliestMangaActivityYear = Infinity;
+  let earliestAnimeActivityYear = Infinity;
+
   for (const a of chronological) {
+    const yr = new Date(a.createdAt * 1000).getFullYear();
     const isMangaAct = a.media?.type !== 'ANIME';
-    if ((isMangaAct && includeManga) || (!isMangaAct && includeAnime)) {
-      yearsSet.add(new Date(a.createdAt * 1000).getFullYear());
+    if (isMangaAct) {
+      if (yr < earliestMangaActivityYear) earliestMangaActivityYear = yr;
+      if (includeManga) yearsSet.add(yr);
+    } else {
+      if (yr < earliestAnimeActivityYear) earliestAnimeActivityYear = yr;
+      if (includeAnime) yearsSet.add(yr);
     }
   }
   if (includeAnime) {
@@ -677,6 +687,58 @@ export function buildAtlasWrapped(params: {
       if (Number.isFinite(d.getTime()) && d <= now) {
         yearsSet.add(d.getFullYear());
       }
+    }
+  }
+
+  const earliestCandidates: number[] = [];
+  if (includeManga && Number.isFinite(earliestMangaActivityYear)) {
+    earliestCandidates.push(earliestMangaActivityYear);
+  }
+  if (includeAnime && Number.isFinite(earliestAnimeActivityYear)) {
+    earliestCandidates.push(earliestAnimeActivityYear);
+  }
+  const earliestActivityYear = earliestCandidates.length > 0 ? Math.min(...earliestCandidates) : null;
+
+  const currentYear = now.getFullYear();
+  const resolveCompletedAtInfo = (entry: LibraryEntry, earliestYrForType: number) => {
+    const cy = entry.completedAt?.year;
+    if (!cy || !Number.isInteger(cy) || cy < 1980 || cy > currentYear) return null;
+    if (cy >= earliestYrForType) return null;
+    const rawMonth = entry.completedAt?.month;
+    const rawDay = entry.completedAt?.day;
+    const hasExactMonth = Boolean(rawMonth && rawMonth >= 1 && rawMonth <= 12);
+    const hasExactDay = Boolean(hasExactMonth && rawDay && rawDay >= 1 && rawDay <= 31);
+    const m = hasExactMonth ? rawMonth! : 12;
+    const d = hasExactDay ? rawDay! : 1;
+    const dt = new Date(cy, m - 1, d, 12, 0, 0);
+    if (!Number.isFinite(dt.getTime()) || dt > now) return null;
+    return {
+      year: cy,
+      date: dt,
+      hasExactDay,
+    };
+  };
+
+  if (includeManga) {
+    for (const entry of params.mangaEntries) {
+      const units =
+        Math.max(0, Number(entry.progress) || 0) ||
+        (entry.status === 'COMPLETED' ? Math.max(0, Number(entry.media.chapters) || 0) : 0);
+      if (units <= 0) continue;
+      const info = resolveCompletedAtInfo(entry, earliestMangaActivityYear);
+      if (info) yearsSet.add(info.year);
+    }
+  }
+  if (includeAnime) {
+    for (const entry of params.animeEntries) {
+      const units =
+        Math.max(0, Number(entry.progress) || 0) ||
+        (entry.status === 'COMPLETED'
+          ? Math.max(0, Number(entry.media.episodes) || (entry.media.format === 'MOVIE' ? 1 : 0))
+          : 0);
+      if (units <= 0) continue;
+      const info = resolveCompletedAtInfo(entry, earliestAnimeActivityYear);
+      if (info) yearsSet.add(info.year);
     }
   }
 
@@ -1013,6 +1075,103 @@ export function buildAtlasWrapped(params: {
       .map((s) => s.matchedAnilistId ?? animeMetadata[s.seriesId]?.anilistId)
       .filter((id): id is number => Boolean(id)),
   );
+
+  // Include pre-activity library completions (AniList completedAt earlier than the account's first ListActivity)
+  let usesCompletedAtFallback = false;
+  if (includeManga) {
+    for (const entry of params.mangaEntries) {
+      const units =
+        Math.max(0, Number(entry.progress) || 0) ||
+        (entry.status === 'COMPLETED' ? Math.max(0, Number(entry.media.chapters) || 0) : 0);
+      if (units <= 0) continue;
+      const info = resolveCompletedAtInfo(entry, earliestMangaActivityYear);
+      if (!info || !inYear(info.date)) continue;
+
+      usesCompletedAtFallback = true;
+      totalEvents++;
+      totalCompletedWorks++;
+      const bucket = ensureMonth(info.date);
+      bucket.events++;
+      if (info.hasExactDay) {
+        const dKey = dateKey(info.date);
+        activeDaysSet.add(dKey);
+        weekdayCounts[info.date.getDay()]++;
+        bucket.days.add(dKey);
+      }
+
+      const mins = units * minutesPerChapterForOrigin(entry.media.countryOfOrigin, pace);
+      const title = resolveMediaTitle(entry.media, params.aliases);
+
+      totalChaptersRead += units;
+      estimatedReadingMinutes += mins;
+
+      bucket.chapters += units;
+      bucket.readingMinutes += mins;
+      const mc = bucket.mangaChapters.get(entry.anilist_id) || { title, chapters: 0 };
+      mc.chapters += units;
+      bucket.mangaChapters.set(entry.anilist_id, mc);
+
+      const mSlot = mangaAccum.get(entry.anilist_id) || {
+        media: entry.media,
+        chaptersRead: 0,
+        estimatedMinutes: 0,
+      };
+      mSlot.chaptersRead += units;
+      mSlot.estimatedMinutes += mins;
+      mangaAccum.set(entry.anilist_id, mSlot);
+    }
+  }
+
+  if (includeAnime) {
+    for (const entry of params.animeEntries) {
+      const units =
+        Math.max(0, Number(entry.progress) || 0) ||
+        (entry.status === 'COMPLETED'
+          ? Math.max(0, Number(entry.media.episodes) || (entry.media.format === 'MOVIE' ? 1 : 0))
+          : 0);
+      if (units <= 0) continue;
+      const info = resolveCompletedAtInfo(entry, earliestAnimeActivityYear);
+      if (!info || !inYear(info.date)) continue;
+
+      const title = resolveMediaTitle(entry.media, params.aliases);
+      if (watchedLinkedIds.has(entry.anilist_id) || watchedSeriesNorms.has(normalizeSearchText(title))) {
+        continue;
+      }
+
+      usesCompletedAtFallback = true;
+      totalEvents++;
+      totalCompletedWorks++;
+      const bucket = ensureMonth(info.date);
+      bucket.events++;
+      if (info.hasExactDay) {
+        const dKey = dateKey(info.date);
+        activeDaysSet.add(dKey);
+        weekdayCounts[info.date.getDay()]++;
+        bucket.days.add(dKey);
+      }
+
+      const epMins = units * (entry.media.duration && entry.media.duration > 0 ? entry.media.duration : 24);
+      aniListAnimeEpisodes += units;
+      aniListAnimeMinutes += epMins;
+
+      const aSlot = aniAnimeAccum.get(entry.anilist_id) || {
+        media: entry.media,
+        episodesWatched: 0,
+        watchMinutes: 0,
+      };
+      aSlot.episodesWatched += units;
+      aSlot.watchMinutes += epMins;
+      aniAnimeAccum.set(entry.anilist_id, aSlot);
+
+      aniAnimeMonthEvents.push({
+        mediaId: entry.anilist_id,
+        title,
+        date: info.date,
+        episodes: units,
+        watchMinutes: epMins,
+      });
+    }
+  }
 
   // Merge AniList anime episodes into monthly buckets:
   // - In 'all': keep when Crunchyroll/Jellyfin didn't cover episodes (backward-compatible)
@@ -1510,6 +1669,8 @@ export function buildAtlasWrapped(params: {
     mediaScope,
     year: params.year,
     availableYears,
+    earliestActivityYear,
+    usesCompletedAtFallback,
     pace,
     totalChaptersRead,
     totalMangaTitlesActive,

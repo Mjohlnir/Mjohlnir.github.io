@@ -532,6 +532,11 @@ export function WrappedView({
                 ? 'Baseado nas reproduções da Crunchyroll, Jellyfin e histórico de animes do AniList.'
                 : 'Baseado no histórico real de leitura e biblioteca do AniList.'}
               {lastSyncLabel ? ` · Última sincronização AniList: ${lastSyncLabel} (automática 1x/dia).` : ''}
+              {report.usesCompletedAtFallback && report.earliestActivityYear
+                ? ` · Anos anteriores a ${report.earliestActivityYear} usam datas de conclusão registradas no AniList${isAnimeScope ? ' e reproduções importadas' : ''}.`
+                : report.earliestActivityYear && !activityPartial
+                  ? ` · Registros diários do AniList disponíveis desde ${report.earliestActivityYear}${report.availableYears.some((y) => y < report.earliestActivityYear!) ? ' (anos anteriores usam datas de conclusão)' : ''}.`
+                  : ''}
               {activityPartial && !isAnimeScope && report.availableYears.length > 0
                 ? ` · Histórico carregado desde ${report.availableYears[report.availableYears.length - 1]}; clique em Atualizar histórico para buscar anos anteriores.`
                 : ''}

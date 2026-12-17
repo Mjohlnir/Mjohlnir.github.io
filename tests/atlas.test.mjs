@@ -1910,5 +1910,166 @@ test('MediaDossier exibe série unificada e Universo da Franquia completo com te
   assert.match(html, /Franchise Saga Original Manga/);
 });
 
+test('MediaImage não envia crossorigin="anonymous" em capas do AniList para evitar falhas de cache CORS', async () => {
+  const React = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { MediaImage } = loadTsModule('src/components/MediaImage.tsx');
+
+  const html = renderToStaticMarkup(
+    React.createElement(MediaImage, {
+      src: 'https://s4.anilist.co/file/anilistcdn/media/manga/cover/large/bx30002-example.png',
+      alt: 'Berserk',
+      title: 'Berserk',
+      kind: 'manga',
+    }),
+  );
+
+  assert.match(html, /<img[^>]+src="https:\/\/s4\.anilist\.co\/file\/anilistcdn\/media\/manga\/cover\/large\/bx30002-example\.png"/);
+  assert.doesNotMatch(html, /crossorigin/i);
+});
+
+test('buildAtlasWrapped inclui anos anteriores ao início das atividades do AniList via completedAt sem duplicar Todo período', () => {
+  const mangaEntries = [
+    {
+      media_type: 'MANGA',
+      anilist_id: 501,
+      status: 'COMPLETED',
+      progress: 45,
+      score: 9,
+      completedAt: { year: 2019, month: 6, day: 15 },
+      media: {
+        id: 501,
+        type: 'MANGA',
+        countryOfOrigin: 'JP',
+        title: { english: 'Pre-Activity Manga' },
+        genres: ['Drama'],
+      },
+    },
+    {
+      media_type: 'MANGA',
+      anilist_id: 502,
+      status: 'CURRENT',
+      progress: 100,
+      score: 8,
+      media: {
+        id: 502,
+        type: 'MANGA',
+        countryOfOrigin: 'KR',
+        title: { english: 'Modern Manga' },
+        genres: ['Action'],
+      },
+    },
+  ];
+  const animeEntries = [
+    {
+      media_type: 'ANIME',
+      anilist_id: 601,
+      status: 'COMPLETED',
+      progress: 24,
+      score: 9,
+      completedAt: { year: 2019, month: 8, day: 20 },
+      media: {
+        id: 601,
+        type: 'ANIME',
+        duration: 24,
+        title: { english: 'Classic Anime 2019' },
+        genres: ['Adventure'],
+      },
+    },
+    {
+      media_type: 'ANIME',
+      anilist_id: 602,
+      status: 'COMPLETED',
+      progress: 12,
+      score: 8,
+      completedAt: { year: 2020, month: null, day: null },
+      media: {
+        id: 602,
+        type: 'ANIME',
+        duration: 24,
+        title: { english: 'Undated Month Anime 2020' },
+        genres: ['Comedy'],
+      },
+    },
+  ];
+  const activities = [
+    {
+      id: 9001,
+      status: 'read chapter',
+      progress: '95 - 100',
+      createdAt: Math.floor(new Date('2021-03-15T20:00:00').getTime() / 1000),
+      media: mangaEntries[1].media,
+    },
+    {
+      id: 9002,
+      status: 'watched episode',
+      progress: '1 - 3',
+      createdAt: Math.floor(new Date('2021-04-10T21:00:00').getTime() / 1000),
+      media: {
+        id: 603,
+        type: 'ANIME',
+        duration: 24,
+        title: { english: 'Anime 2021' },
+        genres: ['Action'],
+      },
+    },
+  ];
+
+  const manga2019 = analytics.buildAtlasWrapped({
+    activities,
+    mangaEntries,
+    animeEntries,
+    watchEvents: [],
+    mangaRatings: {},
+    animeRatings: {},
+    aliases: {},
+    year: 2019,
+    mediaScope: 'manga',
+    now: new Date('2026-12-01T12:00:00'),
+  });
+  assert.deepEqual(manga2019.availableYears, [2021, 2019]);
+  assert.equal(manga2019.earliestActivityYear, 2021);
+  assert.equal(manga2019.usesCompletedAtFallback, true);
+  assert.equal(manga2019.totalChaptersRead, 45);
+  assert.equal(manga2019.topMangas[0]?.mediaId, 501);
+
+  const anime2020 = analytics.buildAtlasWrapped({
+    activities,
+    mangaEntries,
+    animeEntries,
+    watchEvents: [],
+    mangaRatings: {},
+    animeRatings: {},
+    aliases: {},
+    year: 2020,
+    mediaScope: 'anime',
+    now: new Date('2026-12-01T12:00:00'),
+  });
+  assert.deepEqual(anime2020.availableYears, [2021, 2020, 2019]);
+  assert.equal(anime2020.earliestActivityYear, 2021);
+  assert.equal(anime2020.usesCompletedAtFallback, true);
+  assert.equal(anime2020.totalAnimeEpisodesWatched, 12);
+  assert.equal(anime2020.topAnimes[0]?.anilistId, 602);
+  // Mês ausente não fabrica dias ativos para sequência
+  assert.equal(anime2020.activeDaysCount, 0);
+
+  // Todo período não duplica os 45 capítulos já contados em 2019
+  const mangaAll = analytics.buildAtlasWrapped({
+    activities,
+    mangaEntries,
+    animeEntries,
+    watchEvents: [],
+    mangaRatings: {},
+    animeRatings: {},
+    aliases: {},
+    year: 'all',
+    mediaScope: 'manga',
+    now: new Date('2026-12-01T12:00:00'),
+  });
+  assert.equal(mangaAll.totalChaptersRead, 145);
+  assert.equal(mangaAll.totalMangaTitlesActive, 2);
+});
+
+
 
 
