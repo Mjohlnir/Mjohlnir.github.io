@@ -1,31 +1,48 @@
 import { useMemo, useState } from 'react';
-import { AlertTriangle, Check, Clock, PauseCircle, RefreshCw } from 'lucide-react';
+import { AlertTriangle, Check, Clock, Film, PauseCircle, RefreshCw } from 'lucide-react';
 import { MediaImage } from '@/src/components/MediaImage';
 import { ProgressBar } from '@/src/components/ProgressBar';
 import {
   ANIME_STATUS_LABELS,
   classifyMangaOrigin,
+  findBestAnimeEntryForSeries,
   formatIsoDate,
+  getGroupLatestThumbnail,
+  inferGroupSingleSeason,
+  isSafeHttpUrl,
   MANGA_STATUS_LABELS,
   publicationLabel,
   resolveCoverUrl,
   resolveCreators,
+  resolveEffectiveAnimeMetadata,
   resolveEffectivePublicationStatus,
   resolveMediaTitle,
 } from '@/src/lib/mediaHelpers';
 import {
   collator,
+  computeAnimeWatchProgress,
   computeMangaProgress,
   computeProgress,
+  countUniqueCompletedEpisodes,
   formatNum,
   matchesSearch,
   publishedAnimeCount,
 } from '@/src/lib/progress';
-import type { ChapterReference, LibraryEntry, ProgressModel } from '@/src/types/atlas';
+import type {
+  AnimeCoverCacheItem,
+  AnimeSeriesGroup,
+  AnimeSeriesMetadata,
+  ChapterReference,
+  LibraryEntry,
+  ProgressModel,
+} from '@/src/types/atlas';
 
 interface TrackingHubViewProps {
   mangaEntries: LibraryEntry[];
   animeEntries: LibraryEntry[];
+  animeGroups?: AnimeSeriesGroup[];
+  animeMetadata?: Record<string, AnimeSeriesMetadata>;
+  animeCoverCache?: Record<string, AnimeCoverCacheItem>;
   aliases: Record<string, string>;
   chapterRefs: Record<string, number>;
   chapterSources: Record<string, ChapterReference>;
@@ -33,7 +50,10 @@ interface TrackingHubViewProps {
   onSaveChapterRef: (id: number, count: number | null) => Promise<void>;
   onOpenManga: (id: number) => void;
   onOpenAnimeAniList: (id: number) => void;
+  onOpenAnimeSeries?: (seriesId: string) => void;
 }
+
+type MediaScope = 'all' | 'anime' | 'manga';
 
 type HubFilter =
   | 'pending'
@@ -41,10 +61,9 @@ type HubFilter =
   | 'hiatus'
   | 'stale_or_missing'
   | 'finished_pending'
-  | 'animes'
   | 'all';
 
-type HubSort = 'pending_desc' | 'updated' | 'score' | 'progress' | 'confirmed' | 'title';
+type HubSort = 'updated' | 'pending_desc' | 'score' | 'progress' | 'confirmed' | 'title';
 
 interface MangaTrackingRow {
   entry: LibraryEntry;
@@ -53,11 +72,41 @@ interface MangaTrackingRow {
   model: ProgressModel;
   pendingCount: number;
   source?: ChapterReference;
+  lastUpdatedTs: number;
+}
+
+interface AnimeTrackingRow {
+  key: string;
+  entry?: LibraryEntry;
+  group?: AnimeSeriesGroup;
+  title: string;
+  coverUrl: string;
+  model: ProgressModel;
+  pending: number;
+  lastActivityTs: number;
+  sourceTags: string[];
+  subtitle: string;
+  score: number;
+  progress: number;
+  total: number;
+  isHiatus: boolean;
+  isPaused: boolean;
+  isFinishedPending: boolean;
+  isMissingRef: boolean;
+}
+
+function parseWatchTs(iso?: string | null): number {
+  if (!iso) return 0;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? Math.floor(ms / 1000) : 0;
 }
 
 export function TrackingHubView({
   mangaEntries,
   animeEntries,
+  animeGroups = [],
+  animeMetadata = {},
+  animeCoverCache = {},
   aliases,
   chapterRefs,
   chapterSources,
@@ -65,9 +114,11 @@ export function TrackingHubView({
   onSaveChapterRef,
   onOpenManga,
   onOpenAnimeAniList,
+  onOpenAnimeSeries,
 }: TrackingHubViewProps) {
+  const [mediaScope, setMediaScope] = useState<MediaScope>('all');
   const [filter, setFilter] = useState<HubFilter>('pending');
-  const [sortBy, setSortBy] = useState<HubSort>('pending_desc');
+  const [sortBy, setSortBy] = useState<HubSort>('updated');
   const [query, setQuery] = useState('');
   const [refreshing, setRefreshing] = useState(false);
   const [editingId, setEditingId] = useState<number | null>(null);
@@ -91,65 +142,262 @@ export function TrackingHubView({
           model,
           pendingCount,
           source,
+          lastUpdatedTs: entry.updatedAt || 0,
         };
       });
   }, [mangaEntries, aliases, chapterRefs, chapterSources]);
 
-  const animeTrackingRows = useMemo(() => {
-    return animeEntries
-      .filter((e) => e.status === 'CURRENT' || e.status === 'REPEATING' || e.media.status === 'RELEASING')
-      .map((entry) => {
-        const pub = publishedAnimeCount(entry.media);
-        const model = computeProgress(entry.progress, pub, entry.status === 'COMPLETED');
-        const pending =
-          pub !== null ? Math.max(0, pub - (entry.progress || 0)) : 0;
-        return {
-          entry,
-          title: resolveMediaTitle(entry.media, aliases),
-          model,
-          pending,
-        };
-      })
-      .filter((row) =>
-        matchesSearch(query, [row.title, row.entry.media.title?.romaji, ...(row.entry.media.genres || [])]),
-      )
-      .sort((a, b) => b.pending - a.pending || (b.entry.updatedAt || 0) - (a.entry.updatedAt || 0));
-  }, [animeEntries, aliases, query]);
+  const animeTrackingRows = useMemo<AnimeTrackingRow[]>(() => {
+    const groupsByAniListId = new Map<number, AnimeSeriesGroup[]>();
+    const unmatchedGroups: AnimeSeriesGroup[] = [];
+
+    for (const g of animeGroups) {
+      const matched = findBestAnimeEntryForSeries(
+        g.title,
+        animeEntries,
+        aliases,
+        inferGroupSingleSeason(g.rows),
+      );
+      if (matched) {
+        const list = groupsByAniListId.get(matched.anilist_id) ?? [];
+        list.push(g);
+        groupsByAniListId.set(matched.anilist_id, list);
+      } else {
+        unmatchedGroups.push(g);
+      }
+    }
+
+    const rows: AnimeTrackingRow[] = [];
+
+    for (const entry of animeEntries) {
+      const isOngoingEntry =
+        entry.status === 'CURRENT' ||
+        entry.status === 'REPEATING' ||
+        entry.status === 'PAUSED' ||
+        (entry.media.status === 'RELEASING' &&
+          entry.status !== 'COMPLETED' &&
+          entry.status !== 'DROPPED');
+      if (!isOngoingEntry) continue;
+
+      const matchedGroups = groupsByAniListId.get(entry.anilist_id) ?? [];
+      const streamingRows = matchedGroups.flatMap((g) => g.rows);
+      const watchedFromStreaming = streamingRows.length
+        ? countUniqueCompletedEpisodes(streamingRows).count
+        : 0;
+      const effectiveProgress = Math.max(entry.progress || 0, watchedFromStreaming);
+
+      let latestStreamingTs = 0;
+      const providers = new Set<string>(['AniList']);
+      for (const r of streamingRows) {
+        latestStreamingTs = Math.max(latestStreamingTs, parseWatchTs(r.date));
+        providers.add(r.provider === 'jellyfin' ? 'Jellyfin' : 'Crunchyroll');
+      }
+
+      const pub = publishedAnimeCount(entry.media);
+      const model = computeProgress(effectiveProgress, pub, entry.status === 'COMPLETED');
+      const pending =
+        model.total !== null && model.amount !== null
+          ? Math.max(0, model.total - model.amount)
+          : 0;
+      const isHiatus = entry.media.status === 'HIATUS';
+      const isPaused = entry.status === 'PAUSED';
+      const nextEp = entry.media.nextAiringEpisode?.episode
+        ? ` · Próx. ep. ${entry.media.nextAiringEpisode.episode}`
+        : '';
+
+      rows.push({
+        key: `al-${entry.anilist_id}`,
+        entry,
+        group: matchedGroups[0],
+        title: resolveMediaTitle(entry.media, aliases),
+        coverUrl: resolveCoverUrl(entry.media),
+        model,
+        pending,
+        lastActivityTs: Math.max(entry.updatedAt || 0, latestStreamingTs),
+        sourceTags: [...providers],
+        subtitle: `${ANIME_STATUS_LABELS[entry.status || ''] || entry.status} · ${publicationLabel(entry.media.status)}${nextEp}`,
+        score: entry.score || 0,
+        progress: effectiveProgress,
+        total: model.total || 0,
+        isHiatus,
+        isPaused,
+        isFinishedPending: entry.media.status === 'FINISHED' && pending > 0,
+        isMissingRef: model.total === null,
+      });
+    }
+
+    for (const g of unmatchedGroups) {
+      const savedMeta = animeMetadata[g.id];
+      if (savedMeta?.userStatus === 'COMPLETED') continue;
+      const cached = animeCoverCache[g.id];
+      const effectiveMeta = resolveEffectiveAnimeMetadata(g.rows, savedMeta, undefined, cached);
+      const model = computeAnimeWatchProgress(g.rows, effectiveMeta);
+      const hasPartialEpisode = g.rows.some((r) => r.completed !== true);
+      if (model.caughtUp && !hasPartialEpisode) continue;
+      // Only surface streaming-only series in Tracking Hub if actively incomplete or recently watched
+      if (model.total === null && !hasPartialEpisode && g.rows.length <= 1) continue;
+
+      const pending =
+        model.total !== null && model.amount !== null
+          ? Math.max(0, model.total - model.amount)
+          : 0;
+      const providers = new Set<string>();
+      for (const r of g.rows) {
+        providers.add(r.provider === 'jellyfin' ? 'Jellyfin' : 'Crunchyroll');
+      }
+      const coverUrl =
+        (cached?.url && isSafeHttpUrl(cached.url) ? cached.url : '') ||
+        getGroupLatestThumbnail(g.rows);
+
+      rows.push({
+        key: `stream-${g.id}`,
+        group: g,
+        title: g.title,
+        coverUrl,
+        model,
+        pending,
+        lastActivityTs: parseWatchTs(g.latestDate),
+        sourceTags: [...providers],
+        subtitle: `${[...providers].join(' & ')} · ${g.rows.length} reproduções registradas`,
+        score: cached?.averageScore ? cached.averageScore / 10 : 0,
+        progress: model.amount || 0,
+        total: model.total || 0,
+        isHiatus: cached?.status === 'HIATUS',
+        isPaused: false,
+        isFinishedPending: cached?.status === 'FINISHED' && pending > 0,
+        isMissingRef: model.total === null,
+      });
+    }
+
+    return rows;
+  }, [animeEntries, animeGroups, animeMetadata, animeCoverCache, aliases]);
 
   const stats = useMemo(() => {
-    let withPending = 0;
+    let mangaWithPending = 0;
     let totalPendingChapters = 0;
-    let caughtUp = 0;
-    let hiatusOrPaused = 0;
-    let staleOrUnconfirmed = 0;
-    let finishedPending = 0;
+    let mangaCaughtUp = 0;
+    let mangaHiatusOrPaused = 0;
+    let mangaStaleOrUnconfirmed = 0;
+    let mangaFinishedPending = 0;
 
     for (const row of mangaRows) {
       const effectivePub = resolveEffectivePublicationStatus(row.entry.media, row.source);
       if (row.pendingCount > 0) {
-        withPending++;
+        mangaWithPending++;
         totalPendingChapters += row.pendingCount;
       }
-      if (row.model.caughtUp) caughtUp++;
-      if (effectivePub === 'HIATUS' || row.entry.status === 'PAUSED') hiatusOrPaused++;
-      if (row.model.staleReference || row.model.total === null || row.model.health === 'inconsistent') {
-        staleOrUnconfirmed++;
+      if (row.model.caughtUp) mangaCaughtUp++;
+      if (effectivePub === 'HIATUS' || row.entry.status === 'PAUSED') mangaHiatusOrPaused++;
+      if (
+        row.model.staleReference ||
+        row.model.total === null ||
+        row.model.health === 'inconsistent'
+      ) {
+        mangaStaleOrUnconfirmed++;
       }
       if (effectivePub === 'FINISHED' && row.pendingCount > 0) {
-        finishedPending++;
+        mangaFinishedPending++;
       }
     }
 
+    let animeWithPending = 0;
+    let totalPendingEpisodes = 0;
+    let animeCaughtUp = 0;
+    let animeHiatusOrPaused = 0;
+    let animeMissingRef = 0;
+    let animeFinishedPending = 0;
+
+    for (const row of animeTrackingRows) {
+      if (row.pending > 0) {
+        animeWithPending++;
+        totalPendingEpisodes += row.pending;
+      }
+      if (row.model.caughtUp) animeCaughtUp++;
+      if (row.isHiatus || row.isPaused) animeHiatusOrPaused++;
+      if (row.isMissingRef) animeMissingRef++;
+      if (row.isFinishedPending) animeFinishedPending++;
+    }
+
     return {
-      totalTracked: mangaRows.length,
-      withPending,
+      totalMangaTracked: mangaRows.length,
+      totalAnimeTracked: animeTrackingRows.length,
+      totalTracked: mangaRows.length + animeTrackingRows.length,
+      withPending:
+        mediaScope === 'anime'
+          ? animeWithPending
+          : mediaScope === 'manga'
+            ? mangaWithPending
+            : animeWithPending + mangaWithPending,
+      animeWithPending,
+      mangaWithPending,
       totalPendingChapters,
-      caughtUp,
-      hiatusOrPaused,
-      staleOrUnconfirmed,
-      finishedPending,
+      totalPendingEpisodes,
+      caughtUp:
+        mediaScope === 'anime'
+          ? animeCaughtUp
+          : mediaScope === 'manga'
+            ? mangaCaughtUp
+            : animeCaughtUp + mangaCaughtUp,
+      hiatusOrPaused:
+        mediaScope === 'anime'
+          ? animeHiatusOrPaused
+          : mediaScope === 'manga'
+            ? mangaHiatusOrPaused
+            : animeHiatusOrPaused + mangaHiatusOrPaused,
+      staleOrUnconfirmed:
+        mediaScope === 'anime'
+          ? animeMissingRef
+          : mediaScope === 'manga'
+            ? mangaStaleOrUnconfirmed
+            : animeMissingRef + mangaStaleOrUnconfirmed,
+      finishedPending:
+        mediaScope === 'anime'
+          ? animeFinishedPending
+          : mediaScope === 'manga'
+            ? mangaFinishedPending
+            : animeFinishedPending + mangaFinishedPending,
     };
-  }, [mangaRows]);
+  }, [mangaRows, animeTrackingRows, mediaScope]);
+
+  const filteredAnimeRows = useMemo(() => {
+    const out = animeTrackingRows.filter((row) => {
+      if (
+        !matchesSearch(query, [
+          row.title,
+          row.entry?.media.title?.romaji,
+          ...(row.entry?.media.genres || []),
+          ...row.sourceTags,
+        ])
+      ) {
+        return false;
+      }
+      if (filter === 'pending') return row.pending > 0 || row.model.total === null;
+      if (filter === 'caught_up') return row.model.caughtUp;
+      if (filter === 'hiatus') return row.isHiatus || row.isPaused;
+      if (filter === 'stale_or_missing') return row.isMissingRef;
+      if (filter === 'finished_pending') return row.isFinishedPending;
+      return true;
+    });
+
+    out.sort((a, b) => {
+      if (sortBy === 'updated') {
+        return (
+          b.lastActivityTs - a.lastActivityTs ||
+          b.pending - a.pending ||
+          collator.compare(a.title, b.title)
+        );
+      }
+      if (sortBy === 'pending_desc') {
+        return b.pending - a.pending || b.lastActivityTs - a.lastActivityTs;
+      }
+      if (sortBy === 'score') return b.score - a.score || b.lastActivityTs - a.lastActivityTs;
+      if (sortBy === 'progress') return b.progress - a.progress;
+      if (sortBy === 'confirmed') return b.total - a.total;
+      return collator.compare(a.title, b.title);
+    });
+
+    return out;
+  }, [animeTrackingRows, query, filter, sortBy]);
 
   const filteredMangaRows = useMemo(() => {
     const out = mangaRows.filter((row) => {
@@ -168,7 +416,11 @@ export function TrackingHubView({
       if (filter === 'caught_up') return row.model.caughtUp;
       if (filter === 'hiatus') return effectivePub === 'HIATUS' || row.entry.status === 'PAUSED';
       if (filter === 'stale_or_missing') {
-        return row.model.staleReference || row.model.total === null || row.model.health === 'inconsistent';
+        return (
+          row.model.staleReference ||
+          row.model.total === null ||
+          row.model.health === 'inconsistent'
+        );
       }
       if (filter === 'finished_pending') {
         return effectivePub === 'FINISHED' && row.pendingCount > 0;
@@ -177,11 +429,15 @@ export function TrackingHubView({
     });
 
     out.sort((a, b) => {
+      if (sortBy === 'updated') {
+        return (
+          b.lastUpdatedTs - a.lastUpdatedTs ||
+          b.pendingCount - a.pendingCount ||
+          collator.compare(a.title, b.title)
+        );
+      }
       if (sortBy === 'pending_desc') {
         return b.pendingCount - a.pendingCount || (b.entry.score || 0) - (a.entry.score || 0);
-      }
-      if (sortBy === 'updated') {
-        return (b.entry.updatedAt || 0) - (a.entry.updatedAt || 0);
       }
       if (sortBy === 'score') {
         return (b.entry.score || 0) - (a.entry.score || 0);
@@ -198,61 +454,65 @@ export function TrackingHubView({
     return out;
   }, [mangaRows, query, filter, sortBy]);
 
+  const showAnimes = mediaScope === 'all' || mediaScope === 'anime';
+  const showMangas = mediaScope === 'all' || mediaScope === 'manga';
+
   return (
     <div className="space-y-6">
       {/* KPI Summary Strip */}
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
         <div className="rounded-xl border border-white/[0.07] bg-[#111824] p-4">
-          <p className="tabular-nums text-2xl font-bold text-white">{stats.totalTracked}</p>
-          <p className="mt-0.5 text-xs text-[#8d9fb6]">Em acompanhamento</p>
+          <p className="tabular-nums text-2xl font-bold text-[#43c9bf]">{stats.totalAnimeTracked}</p>
+          <p className="mt-0.5 text-xs text-[#8d9fb6]">Animes em andamento</p>
         </div>
         <div className="rounded-xl border border-white/[0.07] bg-[#111824] p-4">
-          <p className="tabular-nums text-2xl font-bold text-[#eab56b]">{stats.withPending}</p>
-          <p className="mt-0.5 text-xs text-[#8d9fb6]">Com capítulos pendentes</p>
+          <p className="tabular-nums text-2xl font-bold text-[#eab56b]">{stats.totalMangaTracked}</p>
+          <p className="mt-0.5 text-xs text-[#8d9fb6]">Mangás em andamento</p>
+        </div>
+        <div className="rounded-xl border border-white/[0.07] bg-[#111824] p-4">
+          <p className="tabular-nums text-2xl font-bold text-[#43c9bf]">
+            {stats.totalPendingEpisodes.toLocaleString('pt-BR')}
+          </p>
+          <p className="mt-0.5 text-xs text-[#8d9fb6]">Episódios pendentes</p>
         </div>
         <div className="rounded-xl border border-white/[0.07] bg-[#111824] p-4">
           <p className="tabular-nums text-2xl font-bold text-[#eab56b]">
             {stats.totalPendingChapters.toLocaleString('pt-BR')}
           </p>
-          <p className="mt-0.5 text-xs text-[#8d9fb6]">Capítulos acumulados</p>
+          <p className="mt-0.5 text-xs text-[#8d9fb6]">Capítulos pendentes</p>
         </div>
         <div className="rounded-xl border border-white/[0.07] bg-[#111824] p-4">
-          <p className="tabular-nums text-2xl font-bold text-[#43c9bf]">{stats.caughtUp}</p>
+          <p className="tabular-nums text-2xl font-bold text-emerald-300">{stats.caughtUp}</p>
           <p className="mt-0.5 text-xs text-[#8d9fb6]">Em dia (não concluídas)</p>
         </div>
         <div className="rounded-xl border border-white/[0.07] bg-[#111824] p-4">
           <p className="tabular-nums text-2xl font-bold text-slate-300">{stats.hiatusOrPaused}</p>
           <p className="mt-0.5 text-xs text-[#8d9fb6]">Em hiato / pausadas</p>
         </div>
-        <div className="rounded-xl border border-white/[0.07] bg-[#111824] p-4">
-          <p className="tabular-nums text-2xl font-bold text-amber-300">{stats.staleOrUnconfirmed}</p>
-          <p className="mt-0.5 text-xs text-[#8d9fb6]">Ref. ausente/antiga</p>
-        </div>
       </div>
 
       {/* Controls */}
       <section className="space-y-4 rounded-2xl border border-white/[0.07] bg-[#111824] p-4 sm:p-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap gap-1.5">
+          {/* Media switcher */}
+          <div className="inline-flex rounded-xl border border-white/[0.08] bg-[#0b1019] p-1">
             {(
               [
-                ['pending', `Pendências (${stats.withPending})`],
-                ['caught_up', `Em dia (${stats.caughtUp})`],
-                ['finished_pending', `Finalizadas pendentes (${stats.finishedPending})`],
-                ['hiatus', `Hiato/Pausadas (${stats.hiatusOrPaused})`],
-                ['stale_or_missing', `Sem ref. / desatualizada (${stats.staleOrUnconfirmed})`],
-                ['all', `Todos mangás (${stats.totalTracked})`],
-                ['animes', `Animes em exibição (${animeTrackingRows.length})`],
-              ] as Array<[HubFilter, string]>
-            ).map(([id, label]) => (
+                ['all', `Tudo (${stats.totalTracked})`],
+                ['anime', `Animes (${stats.totalAnimeTracked})`],
+                ['manga', `Mangás (${stats.totalMangaTracked})`],
+              ] as Array<[MediaScope, string]>
+            ).map(([scope, label]) => (
               <button
-                key={id}
+                key={scope}
                 type="button"
-                onClick={() => setFilter(id)}
-                className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
-                  filter === id
-                    ? 'bg-[#eab56b] text-[#140e06]'
-                    : 'border border-white/10 bg-[#0b1019] text-[#9eb0c7] hover:text-white'
+                onClick={() => setMediaScope(scope)}
+                className={`rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
+                  mediaScope === scope
+                    ? scope === 'anime'
+                      ? 'bg-[#43c9bf] text-[#081314]'
+                      : 'bg-[#eab56b] text-[#140e06]'
+                    : 'text-[#9eb0c7] hover:text-white'
                 }`}
               >
                 {label}
@@ -278,12 +538,46 @@ export function TrackingHubView({
           </button>
         </div>
 
+        {/* Status pills */}
+        <div className="flex flex-wrap gap-1.5">
+          {(
+            [
+              ['pending', `Pendências (${stats.withPending})`],
+              ['caught_up', `Em dia (${stats.caughtUp})`],
+              ['finished_pending', `Finalizadas pendentes (${stats.finishedPending})`],
+              ['hiatus', `Hiato/Pausadas (${stats.hiatusOrPaused})`],
+              ['stale_or_missing', `Sem ref. / desatualizada (${stats.staleOrUnconfirmed})`],
+              [
+                'all',
+                mediaScope === 'anime'
+                  ? `Todos animes (${stats.totalAnimeTracked})`
+                  : mediaScope === 'manga'
+                    ? `Todos mangás (${stats.totalMangaTracked})`
+                    : `Todas as obras (${stats.totalTracked})`,
+              ],
+            ] as Array<[HubFilter, string]>
+          ).map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              onClick={() => setFilter(id)}
+              className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                filter === id
+                  ? 'bg-[#eab56b] text-[#140e06]'
+                  : 'border border-white/10 bg-[#0b1019] text-[#9eb0c7] hover:text-white'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+
         <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
           <input
             type="search"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Filtrar por título, autor ou gênero…"
+            placeholder="Filtrar por título, autor, gênero ou fonte…"
             className="rounded-lg border border-white/10 bg-[#090d14] px-3.5 py-2 text-xs text-white placeholder-[#687991] outline-none focus:border-[#eab56b] sm:col-span-2"
           />
 
@@ -291,214 +585,275 @@ export function TrackingHubView({
             aria-label="Ordenar acompanhamento"
             value={sortBy}
             onChange={(e) => setSortBy(e.target.value as HubSort)}
-            disabled={filter === 'animes'}
-            className="rounded-lg border border-white/10 bg-[#090d14] px-3 py-2 text-xs text-white disabled:opacity-40"
+            className="rounded-lg border border-white/10 bg-[#090d14] px-3 py-2 text-xs text-white"
           >
-            <option value="pending_desc">Mais capítulos pendentes</option>
-            <option value="updated">Atualização recente</option>
+            <option value="updated">Atividade mais recente</option>
+            <option value="pending_desc">Mais pendentes</option>
             <option value="score">Maior nota pessoal</option>
             <option value="confirmed">Maior total confirmado</option>
-            <option value="progress">Mais capítulos lidos</option>
+            <option value="progress">Mais avançados</option>
             <option value="title">Ordem alfabética</option>
           </select>
         </div>
       </section>
 
-      {/* Tracking List */}
-      {filter === 'animes' ? (
-        <div className="space-y-3">
-          {animeTrackingRows.length === 0 ? (
-            <div className="rounded-2xl border border-white/[0.07] bg-[#111824] p-10 text-center text-sm text-[#8d9fb6]">
-              Nenhum anime em andamento ou em exibição na coleção AniList.
+      {/* Animes in Tracking */}
+      {showAnimes && (
+        <section className="space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Film className="h-4 w-4 text-[#43c9bf]" aria-hidden="true" />
+              <h2 className="font-display text-base font-semibold text-white">
+                Animes em acompanhamento ({filteredAnimeRows.length})
+              </h2>
+            </div>
+            <span className="text-xs text-[#8d9fb6]">
+              Progresso unificado AniList + Crunchyroll + Jellyfin
+            </span>
+          </div>
+
+          {filteredAnimeRows.length === 0 ? (
+            <div className="rounded-2xl border border-white/[0.07] bg-[#111824] p-8 text-center text-sm text-[#8d9fb6]">
+              Nenhum anime neste recorte de acompanhamento.
             </div>
           ) : (
-            animeTrackingRows.map(({ entry, title, model, pending }) => (
-              <div
-                key={entry.anilist_id}
-                className="flex flex-col gap-4 rounded-xl border border-white/[0.07] bg-[#111824] p-4 sm:flex-row sm:items-center"
-              >
-                <button
-                  type="button"
-                  onClick={() => onOpenAnimeAniList(entry.anilist_id)}
-                  className="flex min-w-0 flex-1 items-center gap-4 text-left"
+            <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+              {filteredAnimeRows.map((row) => (
+                <div
+                  key={row.key}
+                  className="flex items-center gap-4 rounded-xl border border-white/[0.07] bg-[#111824] p-4 transition hover:border-[#43c9bf]/40"
                 >
-                  <div className="h-20 w-14 shrink-0 overflow-hidden rounded-lg border border-white/10">
-                    <MediaImage src={resolveCoverUrl(entry.media)} alt={title} kind="anime" />
-                  </div>
-                  <div className="min-w-0 flex-1 space-y-1.5">
-                    <div className="flex flex-wrap items-baseline justify-between gap-2">
-                      <h3 className="truncate font-display text-sm font-semibold text-white">{title}</h3>
-                      <span className="tabular-nums text-xs font-semibold text-[#43c9bf]">
-                        {pending > 0
-                          ? `${pending} ep. disponíveis`
-                          : model.caughtUp
-                            ? 'Em dia'
-                            : 'Acompanhando'}
-                      </span>
-                    </div>
-                    <p className="text-xs text-[#8d9fb6]">
-                      {ANIME_STATUS_LABELS[entry.status || ''] || entry.status} ·{' '}
-                      {publicationLabel(entry.media.status)}
-                      {entry.media.nextAiringEpisode?.episode
-                        ? ` · Próx. ep. ${entry.media.nextAiringEpisode.episode}`
-                        : ''}
-                    </p>
-                    <ProgressBar model={model} unit="episódios" entryStatus={entry.status} />
-                  </div>
-                </button>
-              </div>
-            ))
-          )}
-        </div>
-      ) : filteredMangaRows.length === 0 ? (
-        <div className="rounded-2xl border border-white/[0.07] bg-[#111824] p-10 text-center text-sm text-[#8d9fb6]">
-          Nenhuma obra encontrada neste recorte de acompanhamento.
-        </div>
-      ) : (
-        <div className="space-y-3">
-          {filteredMangaRows.map(({ entry, title, creatorsSummary, model, pendingCount, source }) => {
-            const id = entry.media.id;
-            const isEditing = editingId === id;
-            const effectivePub = resolveEffectivePublicationStatus(entry.media, source);
-            const badgeText =
-              model.health === 'inconsistent'
-                ? 'Divergência de referência'
-                : pendingCount > 0
-                  ? `${formatNum(pendingCount)} cap. pendentes`
-                  : model.health === 'hiatus'
-                    ? model.caughtUp
-                      ? 'Em Hiato · Em dia'
-                      : 'Em Hiato'
-                    : model.caughtUp
-                      ? 'Em dia · aguardando lançamento'
-                      : model.note?.includes('abaixo do progresso registrado')
-                        ? 'Ref. externa desatualizada'
-                        : 'Sem total confirmado';
-
-            return (
-              <div
-                key={id}
-                className="flex flex-col gap-4 rounded-xl border border-white/[0.07] bg-[#111824] p-4"
-              >
-                <div className="flex flex-col gap-4 sm:flex-row sm:items-start">
                   <button
                     type="button"
-                    onClick={() => onOpenManga(id)}
-                    className="flex min-w-0 flex-1 items-start gap-4 text-left focus-visible:outline-2 focus-visible:outline-[#eab56b]"
+                    onClick={() => {
+                      if (row.entry) onOpenAnimeAniList(row.entry.anilist_id);
+                      else if (row.group && onOpenAnimeSeries) onOpenAnimeSeries(row.group.id);
+                    }}
+                    className="flex min-w-0 flex-1 items-center gap-4 text-left"
                   >
                     <div className="h-24 w-16 shrink-0 overflow-hidden rounded-lg border border-white/10 bg-[#0b1019]">
-                      <MediaImage src={resolveCoverUrl(entry.media)} alt={title} />
+                      <MediaImage src={row.coverUrl} alt={row.title} kind="anime" />
                     </div>
                     <div className="min-w-0 flex-1 space-y-1.5">
                       <div className="flex flex-wrap items-baseline justify-between gap-2">
-                        <h3 className="truncate font-display text-sm font-semibold text-white sm:text-base">
-                          {title}
+                        <h3 className="truncate font-display text-sm font-semibold text-white">
+                          {row.title}
                         </h3>
                         <span
-                          className={`inline-flex items-center gap-1 text-xs font-semibold ${
-                            model.health === 'inconsistent'
-                              ? 'text-rose-300'
-                              : pendingCount > 0
-                                ? 'text-[#eab56b]'
-                                : model.health === 'hiatus'
-                                  ? 'text-sky-300'
-                                  : model.caughtUp
-                                    ? 'text-[#43c9bf]'
-                                    : 'text-amber-300'
+                          className={`tabular-nums shrink-0 text-xs font-semibold ${
+                            row.pending > 0
+                              ? 'text-[#43c9bf]'
+                              : row.model.caughtUp
+                                ? 'text-emerald-300'
+                                : 'text-amber-300'
                           }`}
                         >
-                          {model.health === 'inconsistent' && <AlertTriangle className="h-3.5 w-3.5" />}
-                          {model.caughtUp && model.health !== 'hiatus' && <Check className="h-3.5 w-3.5" />}
-                          {model.health === 'hiatus' && <Clock className="h-3.5 w-3.5" />}
-                          {pendingCount > 0 && <PauseCircle className="h-3.5 w-3.5" />}
-                          {badgeText}
+                          {row.pending > 0
+                            ? `${row.pending} ep. disponíveis`
+                            : row.model.caughtUp
+                              ? 'Em dia'
+                              : 'Acompanhando'}
                         </span>
                       </div>
-
-                      <p className="truncate text-xs text-[#8d9fb6]">
-                        {classifyMangaOrigin(entry.media)} ·{' '}
-                        {MANGA_STATUS_LABELS[entry.status || ''] || entry.status} ·{' '}
-                        {publicationLabel(effectivePub)} · {creatorsSummary}
-                      </p>
-
+                      <p className="truncate text-xs text-[#8d9fb6]">{row.subtitle}</p>
                       <ProgressBar
-                        model={model}
-                        unit="capítulos lidos"
-                        entryStatus={entry.status}
-                        publicationStatus={effectivePub}
+                        model={row.model}
+                        unit="episódios"
+                        entryStatus={row.entry?.status}
+                        publicationStatus={row.entry?.media.status}
                       />
-
-                      <p className="tabular-nums text-[11px] text-[#7c8da5]">
-                        {source?.checkedAt
-                          ? `Última verificação: ${formatIsoDate(source.checkedAt)}`
-                          : 'Sem verificação automática recente'}
-                        {chapterRefs[String(id)] ? ` · Ref. manual: ${chapterRefs[String(id)]}` : ''}
-                        {entry.score > 0 ? ` · Minha nota: ★ ${entry.score.toFixed(1)}` : ''}
+                      <p className="tabular-nums truncate text-[11px] text-[#7c8da5]">
+                        Fontes: {row.sourceTags.join(' + ')}
+                        {row.lastActivityTs > 0
+                          ? ` · Ativo em ${new Date(row.lastActivityTs * 1000).toLocaleDateString('pt-BR')}`
+                          : ''}
+                        {row.entry && row.entry.score > 0
+                          ? ` · ★ ${row.entry.score.toFixed(1)}`
+                          : ''}
                       </p>
                     </div>
                   </button>
-
-                  <div className="flex shrink-0 items-center gap-2 self-end sm:self-center">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (isEditing) {
-                          setEditingId(null);
-                        } else {
-                          setEditingId(id);
-                          setManualInput(
-                            chapterRefs[String(id)]
-                              ? String(chapterRefs[String(id)])
-                              : model.total
-                                ? String(model.total)
-                                : '',
-                          );
-                        }
-                      }}
-                      className="rounded-lg border border-white/10 bg-[#0b1019] px-3 py-1.5 text-xs font-medium text-[#cbd5e1] transition hover:border-[#eab56b]/50 hover:text-white"
-                    >
-                      {isEditing ? 'Fechar' : 'Ajustar referência'}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onOpenManga(id)}
-                      className="rounded-lg bg-[#172235] px-3 py-1.5 text-xs font-semibold text-[#eab56b] transition hover:bg-[#1e2c44]"
-                    >
-                      Abrir ficha
-                    </button>
-                  </div>
                 </div>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
 
-                {isEditing && (
-                  <div className="flex flex-wrap items-end gap-2 rounded-lg border border-white/[0.06] bg-[#0b1019] p-3">
-                    <label className="flex-1 text-xs text-[#cbd5e1]">
-                      Último capítulo publicado (referência manual para esta obra)
-                      <input
-                        type="number"
-                        min={1}
-                        max={99999}
-                        value={manualInput}
-                        onChange={(e) => setManualInput(e.target.value)}
-                        className="tabular-nums mt-1 w-full rounded-lg border border-white/10 bg-[#090d14] px-3 py-1.5 text-xs text-white"
-                      />
-                    </label>
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        const n = Number(manualInput);
-                        await onSaveChapterRef(id, Number.isInteger(n) && n > 0 ? n : null);
-                        setEditingId(null);
-                      }}
-                      className="rounded-lg bg-[#eab56b] px-3.5 py-1.5 text-xs font-bold text-[#140e06]"
+      {/* Mangás in Tracking */}
+      {showMangas && (
+        <section className="space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="font-display text-base font-semibold text-white">
+              Mangás em acompanhamento ({filteredMangaRows.length})
+            </h2>
+            <span className="text-xs text-[#8d9fb6]">
+              Ordenado por atividade recente no AniList
+            </span>
+          </div>
+
+          {filteredMangaRows.length === 0 ? (
+            <div className="rounded-2xl border border-white/[0.07] bg-[#111824] p-10 text-center text-sm text-[#8d9fb6]">
+              Nenhum mangá encontrado neste recorte de acompanhamento.
+            </div>
+          ) : (
+            <div className="space-y-3">
+              {filteredMangaRows.map(
+                ({ entry, title, creatorsSummary, model, pendingCount, source, lastUpdatedTs }) => {
+                  const id = entry.media.id;
+                  const isEditing = editingId === id;
+                  const effectivePub = resolveEffectivePublicationStatus(entry.media, source);
+                  const badgeText =
+                    model.health === 'inconsistent'
+                      ? 'Divergência de referência'
+                      : pendingCount > 0
+                        ? `${formatNum(pendingCount)} cap. pendentes`
+                        : model.health === 'hiatus'
+                          ? model.caughtUp
+                            ? 'Em Hiato · Em dia'
+                            : 'Em Hiato'
+                          : model.caughtUp
+                            ? 'Em dia · aguardando lançamento'
+                            : model.note?.includes('abaixo do progresso registrado')
+                              ? 'Ref. externa desatualizada'
+                              : 'Sem total confirmado';
+
+                  return (
+                    <div
+                      key={id}
+                      className="flex flex-col gap-4 rounded-xl border border-white/[0.07] bg-[#111824] p-4"
                     >
-                      Salvar
-                    </button>
-                  </div>
-                )}
-              </div>
-            );
-          })}
-        </div>
+                      <div className="flex flex-col gap-4 sm:flex-row sm:items-start">
+                        <button
+                          type="button"
+                          onClick={() => onOpenManga(id)}
+                          className="flex min-w-0 flex-1 items-start gap-4 text-left focus-visible:outline-2 focus-visible:outline-[#eab56b]"
+                        >
+                          <div className="h-24 w-16 shrink-0 overflow-hidden rounded-lg border border-white/10 bg-[#0b1019]">
+                            <MediaImage src={resolveCoverUrl(entry.media)} alt={title} />
+                          </div>
+                          <div className="min-w-0 flex-1 space-y-1.5">
+                            <div className="flex flex-wrap items-baseline justify-between gap-2">
+                              <h3 className="truncate font-display text-sm font-semibold text-white sm:text-base">
+                                {title}
+                              </h3>
+                              <span
+                                className={`inline-flex items-center gap-1 text-xs font-semibold ${
+                                  model.health === 'inconsistent'
+                                    ? 'text-rose-300'
+                                    : pendingCount > 0
+                                      ? 'text-[#eab56b]'
+                                      : model.health === 'hiatus'
+                                        ? 'text-sky-300'
+                                        : model.caughtUp
+                                          ? 'text-[#43c9bf]'
+                                          : 'text-amber-300'
+                                }`}
+                              >
+                                {model.health === 'inconsistent' && (
+                                  <AlertTriangle className="h-3.5 w-3.5" />
+                                )}
+                                {model.caughtUp && model.health !== 'hiatus' && (
+                                  <Check className="h-3.5 w-3.5" />
+                                )}
+                                {model.health === 'hiatus' && <Clock className="h-3.5 w-3.5" />}
+                                {pendingCount > 0 && <PauseCircle className="h-3.5 w-3.5" />}
+                                {badgeText}
+                              </span>
+                            </div>
+
+                            <p className="truncate text-xs text-[#8d9fb6]">
+                              {classifyMangaOrigin(entry.media)} ·{' '}
+                              {MANGA_STATUS_LABELS[entry.status || ''] || entry.status} ·{' '}
+                              {publicationLabel(effectivePub)} · {creatorsSummary}
+                            </p>
+
+                            <ProgressBar
+                              model={model}
+                              unit="capítulos lidos"
+                              entryStatus={entry.status}
+                              publicationStatus={effectivePub}
+                            />
+
+                            <p className="tabular-nums text-[11px] text-[#7c8da5]">
+                              {lastUpdatedTs > 0
+                                ? `Atualizado em ${new Date(lastUpdatedTs * 1000).toLocaleDateString('pt-BR')} · `
+                                : ''}
+                              {source?.checkedAt
+                                ? `Verificado em ${formatIsoDate(source.checkedAt)}`
+                                : 'Sem verificação automática recente'}
+                              {chapterRefs[String(id)]
+                                ? ` · Ref. manual: ${chapterRefs[String(id)]}`
+                                : ''}
+                              {entry.score > 0 ? ` · Minha nota: ★ ${entry.score.toFixed(1)}` : ''}
+                            </p>
+                          </div>
+                        </button>
+
+                        <div className="flex shrink-0 items-center gap-2 self-end sm:self-center">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (isEditing) {
+                                setEditingId(null);
+                              } else {
+                                setEditingId(id);
+                                setManualInput(
+                                  chapterRefs[String(id)]
+                                    ? String(chapterRefs[String(id)])
+                                    : model.total
+                                      ? String(model.total)
+                                      : '',
+                                );
+                              }
+                            }}
+                            className="rounded-lg border border-white/10 bg-[#0b1019] px-3 py-1.5 text-xs font-medium text-[#cbd5e1] transition hover:border-[#eab56b]/50 hover:text-white"
+                          >
+                            {isEditing ? 'Fechar' : 'Ajustar referência'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onOpenManga(id)}
+                            className="rounded-lg bg-[#172235] px-3 py-1.5 text-xs font-semibold text-[#eab56b] transition hover:bg-[#1e2c44]"
+                          >
+                            Abrir ficha
+                          </button>
+                        </div>
+                      </div>
+
+                      {isEditing && (
+                        <div className="flex flex-wrap items-end gap-2 rounded-lg border border-white/[0.06] bg-[#0b1019] p-3">
+                          <label className="flex-1 text-xs text-[#cbd5e1]">
+                            Último capítulo publicado (referência manual para esta obra)
+                            <input
+                              type="number"
+                              min={1}
+                              max={99999}
+                              value={manualInput}
+                              onChange={(e) => setManualInput(e.target.value)}
+                              className="tabular-nums mt-1 w-full rounded-lg border border-white/10 bg-[#090d14] px-3 py-1.5 text-xs text-white"
+                            />
+                          </label>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const n = Number(manualInput);
+                              await onSaveChapterRef(id, Number.isInteger(n) && n > 0 ? n : null);
+                              setEditingId(null);
+                            }}
+                            className="rounded-lg bg-[#eab56b] px-3.5 py-1.5 text-xs font-bold text-[#140e06]"
+                          >
+                            Salvar
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                },
+              )}
+            </div>
+          )}
+        </section>
       )}
     </div>
   );

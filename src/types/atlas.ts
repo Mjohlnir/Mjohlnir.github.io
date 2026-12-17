@@ -3,6 +3,8 @@ export type MainSection =
   | 'acompanhamento'
   | 'mangas'
   | 'animes'
+  | 'series'
+  | 'filmes'
   | 'ranking'
   | 'estatisticas'
   | 'retrospectiva'
@@ -13,6 +15,7 @@ export type MainSection =
 export type MangaSubTab = 'biblioteca' | 'estatisticas' | 'descobrir';
 export type LayoutMode = 'large' | 'medium' | 'compact' | 'list';
 export type MediaType = 'MANGA' | 'ANIME';
+export type WatchMediaKind = 'anime' | 'series' | 'movie';
 
 export interface FuzzyDate {
   year?: number | null;
@@ -151,6 +154,13 @@ export interface WatchEvent {
   thumbnail: string | null;
   metadata: boolean;
   provider?: string;
+  media_kind?: WatchMediaKind;
+  jellyfin_library?: string | null;
+  genres?: string[];
+  overview?: string | null;
+  community_rating?: number | null;
+  official_rating?: string | null;
+  production_year?: number | null;
 }
 
 export interface AnimeSeriesMetadata {
@@ -220,7 +230,7 @@ export interface BannerPreference {
   url?: string;
 }
 
-export type BannerScope = 'profile' | 'mangas' | 'animes';
+export type BannerScope = 'profile' | 'mangas' | 'animes' | 'series' | 'filmes';
 
 export interface ActivityItem {
   id: number;

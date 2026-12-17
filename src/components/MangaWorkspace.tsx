@@ -1,5 +1,13 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Clock, Columns3, LayoutGrid, List, RefreshCw, Rows3 } from 'lucide-react';
+import {
+  Clock,
+  Columns3,
+  LayoutGrid,
+  List,
+  RefreshCw,
+  Rows3,
+  SlidersHorizontal,
+} from 'lucide-react';
 import { BannerHeader, type BannerOption } from '@/src/components/BannerHeader';
 import { MediaImage } from '@/src/components/MediaImage';
 import { ProgressBar } from '@/src/components/ProgressBar';
@@ -73,6 +81,7 @@ export function MangaWorkspace({
   const [ratingFilter, setRatingFilter] = useState('');
   const [sort, setSort] = useState('personal');
   const [visibleLimit, setVisibleLimit] = useState(48);
+  const [showMoreFilters, setShowMoreFilters] = useState(false);
 
   const [refreshingChapters, setRefreshingChapters] = useState(false);
   const [refreshingStaff, setRefreshingStaff] = useState(false);
@@ -296,9 +305,40 @@ export function MangaWorkspace({
         </div>
       </div>
 
-      {/* Standardized Filter Bar */}
+      {/* Streamlined Filter Bar */}
       <section className="space-y-3 rounded-2xl border border-white/[0.07] bg-[#111824] p-4 sm:p-5">
-        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-5">
+        {/* 1-click Status Tabs */}
+        <div className="flex flex-wrap gap-1.5">
+          {[
+            { value: '', label: `Todos (${entries.length})` },
+            ...Object.entries(MANGA_STATUS_LABELS)
+              .map(([code, label]) => ({
+                value: label,
+                label: `${label} (${entries.filter((e) => e.status === code).length})`,
+                count: entries.filter((e) => e.status === code).length,
+              }))
+              .filter((x) => x.count > 0),
+          ].map((tab) => (
+            <button
+              key={tab.value || 'all'}
+              type="button"
+              onClick={() => {
+                setStatus(tab.value);
+                setVisibleLimit(48);
+              }}
+              className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                status === tab.value
+                  ? 'bg-[#eab56b] text-[#140e06]'
+                  : 'border border-white/10 bg-[#0b1019] text-[#9eb0c7] hover:text-white'
+              }`}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
+
+        {/* Primary Search + Sort + Toggle Advanced + Layout */}
+        <div className="flex flex-col gap-2.5 lg:flex-row lg:items-center">
           <input
             type="search"
             aria-label="Buscar mangás"
@@ -308,152 +348,175 @@ export function MangaWorkspace({
               setVisibleLimit(48);
             }}
             placeholder="Buscar título, sinônimo, autor, gênero ou tag…"
-            className="rounded-lg border border-white/10 bg-[#090d14] px-3.5 py-2 text-xs text-white placeholder-[#687991] outline-none focus:border-[#eab56b] sm:col-span-2"
+            className="flex-1 rounded-lg border border-white/10 bg-[#090d14] px-3.5 py-2 text-xs text-white placeholder-[#687991] outline-none focus:border-[#eab56b]"
           />
 
-          <select
-            aria-label="Filtrar por status de leitura"
-            value={status}
-            onChange={(e) => setStatus(e.target.value)}
-            className="rounded-lg border border-white/10 bg-[#090d14] px-3 py-2 text-xs text-white"
-          >
-            <option value="">Todos os status</option>
-            {filterOptions.statuses.map((v) => (
-              <option key={v} value={v}>
-                {v}
-              </option>
-            ))}
-          </select>
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              aria-label="Ordenar mangás"
+              value={sort}
+              onChange={(e) => setSort(e.target.value)}
+              className="rounded-lg border border-white/10 bg-[#090d14] px-3 py-2 text-xs text-white"
+            >
+              <option value="personal">Minha maior nota</option>
+              <option value="public">Melhor nota AniList</option>
+              <option value="recent">Atualizados recentemente</option>
+              <option value="popular">Mais populares</option>
+              <option value="progress">Mais capítulos lidos</option>
+              <option value="year">Ano mais recente</option>
+              <option value="title">Nome A–Z</option>
+            </select>
 
-          <select
-            aria-label="Filtrar por gênero"
-            value={genre}
-            onChange={(e) => setGenre(e.target.value)}
-            className="rounded-lg border border-white/10 bg-[#090d14] px-3 py-2 text-xs text-white"
-          >
-            <option value="">Todos os gêneros</option>
-            {filterOptions.genres.map((v) => (
-              <option key={v} value={v}>
-                {translateGenre(v)}
-              </option>
-            ))}
-          </select>
-
-          <select
-            aria-label="Ordenar mangás"
-            value={sort}
-            onChange={(e) => setSort(e.target.value)}
-            className="rounded-lg border border-white/10 bg-[#090d14] px-3 py-2 text-xs text-white"
-          >
-            <option value="personal">Minha maior nota</option>
-            <option value="public">Melhor nota AniList</option>
-            <option value="recent">Atualizados recentemente</option>
-            <option value="popular">Mais populares</option>
-            <option value="progress">Mais capítulos lidos</option>
-            <option value="year">Ano mais recente</option>
-            <option value="title">Nome A–Z</option>
-          </select>
+            {(() => {
+              const activeAdvancedCount = [
+                genre,
+                country,
+                format,
+                publication,
+                creator,
+                year,
+                tag,
+                ratingFilter,
+              ].filter(Boolean).length;
+              return (
+                <button
+                  type="button"
+                  aria-expanded={showMoreFilters}
+                  onClick={() => setShowMoreFilters((v) => !v)}
+                  className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-semibold transition ${
+                    showMoreFilters || activeAdvancedCount > 0
+                      ? 'border-[#eab56b]/50 bg-[#eab56b]/15 text-[#eab56b]'
+                      : 'border-white/10 bg-[#090d14] text-[#cbd5e1] hover:border-white/25'
+                  }`}
+                >
+                  <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Mais filtros</span>
+                  {activeAdvancedCount > 0 && (
+                    <span className="rounded bg-[#eab56b] px-1.5 py-0.5 text-[10px] font-bold text-[#140e06]">
+                      {activeAdvancedCount}
+                    </span>
+                  )}
+                </button>
+              );
+            })()}
+          </div>
         </div>
 
-        <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-7">
-          <select
-            aria-label="Filtrar por origem"
-            value={country}
-            onChange={(e) => setCountry(e.target.value)}
-            className="rounded-lg border border-white/10 bg-[#090d14] px-2.5 py-2 text-xs text-white"
-          >
-            <option value="">Todas as origens</option>
-            {filterOptions.countries.map((v) => (
-              <option key={v} value={v}>
-                {v}
-              </option>
-            ))}
-          </select>
+        {showMoreFilters && (
+          <div className="grid grid-cols-2 gap-2.5 border-t border-white/[0.06] pt-3 sm:grid-cols-4">
+            <select
+              aria-label="Filtrar por gênero"
+              value={genre}
+              onChange={(e) => setGenre(e.target.value)}
+              className="rounded-lg border border-white/10 bg-[#090d14] px-2.5 py-2 text-xs text-white"
+            >
+              <option value="">Todos os gêneros</option>
+              {filterOptions.genres.map((v) => (
+                <option key={v} value={v}>
+                  {translateGenre(v)}
+                </option>
+              ))}
+            </select>
 
-          <select
-            aria-label="Filtrar por formato"
-            value={format}
-            onChange={(e) => setFormat(e.target.value)}
-            className="rounded-lg border border-white/10 bg-[#090d14] px-2.5 py-2 text-xs text-white"
-          >
-            <option value="">Todos os formatos</option>
-            {filterOptions.formats.map((v) => (
-              <option key={v} value={v}>
-                {v}
-              </option>
-            ))}
-          </select>
+            <select
+              aria-label="Filtrar por origem"
+              value={country}
+              onChange={(e) => setCountry(e.target.value)}
+              className="rounded-lg border border-white/10 bg-[#090d14] px-2.5 py-2 text-xs text-white"
+            >
+              <option value="">Todas as origens</option>
+              {filterOptions.countries.map((v) => (
+                <option key={v} value={v}>
+                  {v}
+                </option>
+              ))}
+            </select>
 
-          <select
-            aria-label="Filtrar por situação da obra"
-            value={publication}
-            onChange={(e) => setPublication(e.target.value)}
-            className="rounded-lg border border-white/10 bg-[#090d14] px-2.5 py-2 text-xs text-white"
-          >
-            <option value="">Situação da obra</option>
-            {filterOptions.publications.map((v) => (
-              <option key={v} value={v}>
-                {v}
-              </option>
-            ))}
-          </select>
+            <select
+              aria-label="Filtrar por formato"
+              value={format}
+              onChange={(e) => setFormat(e.target.value)}
+              className="rounded-lg border border-white/10 bg-[#090d14] px-2.5 py-2 text-xs text-white"
+            >
+              <option value="">Todos os formatos</option>
+              {filterOptions.formats.map((v) => (
+                <option key={v} value={v}>
+                  {v}
+                </option>
+              ))}
+            </select>
 
-          <select
-            aria-label="Filtrar por autor"
-            value={creator}
-            onChange={(e) => setCreator(e.target.value)}
-            className="rounded-lg border border-white/10 bg-[#090d14] px-2.5 py-2 text-xs text-white"
-          >
-            <option value="">Todos os autores</option>
-            {filterOptions.creators.map((v) => (
-              <option key={v} value={v}>
-                {v}
-              </option>
-            ))}
-          </select>
+            <select
+              aria-label="Filtrar por situação da obra"
+              value={publication}
+              onChange={(e) => setPublication(e.target.value)}
+              className="rounded-lg border border-white/10 bg-[#090d14] px-2.5 py-2 text-xs text-white"
+            >
+              <option value="">Situação da obra</option>
+              {filterOptions.publications.map((v) => (
+                <option key={v} value={v}>
+                  {v}
+                </option>
+              ))}
+            </select>
 
-          <select
-            aria-label="Filtrar por ano"
-            value={year}
-            onChange={(e) => setYear(e.target.value)}
-            className="rounded-lg border border-white/10 bg-[#090d14] px-2.5 py-2 text-xs text-white"
-          >
-            <option value="">Todos os anos</option>
-            {filterOptions.years.map((v) => (
-              <option key={v} value={v}>
-                {v}
-              </option>
-            ))}
-          </select>
+            <select
+              aria-label="Filtrar por autor"
+              value={creator}
+              onChange={(e) => setCreator(e.target.value)}
+              className="rounded-lg border border-white/10 bg-[#090d14] px-2.5 py-2 text-xs text-white"
+            >
+              <option value="">Todos os autores</option>
+              {filterOptions.creators.map((v) => (
+                <option key={v} value={v}>
+                  {v}
+                </option>
+              ))}
+            </select>
 
-          <select
-            aria-label="Filtrar por tag"
-            value={tag}
-            onChange={(e) => setTag(e.target.value)}
-            className="rounded-lg border border-white/10 bg-[#090d14] px-2.5 py-2 text-xs text-white"
-          >
-            <option value="">Todas as tags</option>
-            {filterOptions.tags.map((v) => (
-              <option key={v} value={v}>
-                {v}
-              </option>
-            ))}
-          </select>
+            <select
+              aria-label="Filtrar por ano"
+              value={year}
+              onChange={(e) => setYear(e.target.value)}
+              className="rounded-lg border border-white/10 bg-[#090d14] px-2.5 py-2 text-xs text-white"
+            >
+              <option value="">Todos os anos</option>
+              {filterOptions.years.map((v) => (
+                <option key={v} value={v}>
+                  {v}
+                </option>
+              ))}
+            </select>
 
-          <select
-            aria-label="Filtrar por nota"
-            value={ratingFilter}
-            onChange={(e) => setRatingFilter(e.target.value)}
-            className="rounded-lg border border-white/10 bg-[#090d14] px-2.5 py-2 text-xs text-white"
-          >
-            <option value="">Qualquer nota</option>
-            <option value="rated">Apenas avaliados</option>
-            <option value="unrated">Sem avaliação</option>
-            <option value="9">Nota ≥ 9</option>
-            <option value="8">Nota ≥ 8</option>
-            <option value="7">Nota ≥ 7</option>
-          </select>
-        </div>
+            <select
+              aria-label="Filtrar por tag"
+              value={tag}
+              onChange={(e) => setTag(e.target.value)}
+              className="rounded-lg border border-white/10 bg-[#090d14] px-2.5 py-2 text-xs text-white"
+            >
+              <option value="">Todas as tags</option>
+              {filterOptions.tags.map((v) => (
+                <option key={v} value={v}>
+                  {v}
+                </option>
+              ))}
+            </select>
+
+            <select
+              aria-label="Filtrar por nota"
+              value={ratingFilter}
+              onChange={(e) => setRatingFilter(e.target.value)}
+              className="rounded-lg border border-white/10 bg-[#090d14] px-2.5 py-2 text-xs text-white"
+            >
+              <option value="">Qualquer nota</option>
+              <option value="rated">Apenas avaliados</option>
+              <option value="unrated">Sem avaliação</option>
+              <option value="9">Nota ≥ 9</option>
+              <option value="8">Nota ≥ 8</option>
+              <option value="7">Nota ≥ 7</option>
+            </select>
+          </div>
+        )}
 
         <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
           <div className="flex flex-wrap items-center gap-3">
@@ -463,13 +526,24 @@ export function MangaWorkspace({
                 : 'Nenhuma obra encontrada'}
             </p>
 
-            <button
-              type="button"
-              onClick={resetFilters}
-              className="text-xs font-medium text-[#eab56b] hover:underline"
-            >
-              Limpar filtros
-            </button>
+            {(query ||
+              status ||
+              genre ||
+              country ||
+              format ||
+              publication ||
+              creator ||
+              year ||
+              tag ||
+              ratingFilter) && (
+              <button
+                type="button"
+                onClick={resetFilters}
+                className="text-xs font-medium text-[#eab56b] hover:underline"
+              >
+                Limpar filtros
+              </button>
+            )}
           </div>
 
           <div

@@ -14,6 +14,7 @@ import {
   fetchMediaDossierCloudFirst,
 } from '@/src/lib/cloud';
 import {
+  aggregateWatchGroupMeta,
   ANIME_MATCHER_VERSION,
   ANIME_STATUS_LABELS,
   classifyMangaOrigin,
@@ -54,6 +55,7 @@ import type {
   AnimeSeriesMetadata,
   ChapterReference,
   LibraryEntry,
+  WatchMediaKind,
 } from '@/src/types/atlas';
 
 const FRANCHISE_FORMAT_LABELS: Record<string, string> = {
@@ -71,6 +73,7 @@ const FRANCHISE_FORMAT_LABELS: Record<string, string> = {
 
 interface MediaDossierProps {
   target: ModalTarget;
+  watchGroupKind?: WatchMediaKind;
   allMangaEntries: LibraryEntry[];
   allAnimeEntries: LibraryEntry[];
   aliases: Record<string, string>;
@@ -83,6 +86,7 @@ interface MediaDossierProps {
   onBack: () => void;
   onEditModal: (target: ModalTarget) => void;
   onSaveCrunchyMetadata: (seriesId: string, patch: AnimeSeriesMetadata) => Promise<void>;
+  onReclassifyWatchGroup?: (groupId: string, nextKind: WatchMediaKind | null) => Promise<void>;
   onUpdateAnimeCoverCache?: (patch: Record<string, AnimeCoverCacheItem>) => void;
   onSaveChapterRef?: (id: number, count: number | null) => Promise<void>;
   onRemoveFromLibrary?: (mediaType: 'MANGA' | 'ANIME', anilistId: number) => Promise<void>;
@@ -97,6 +101,7 @@ interface MediaDossierProps {
 
 export function MediaDossier({
   target,
+  watchGroupKind,
   allMangaEntries,
   allAnimeEntries,
   aliases,
@@ -109,6 +114,7 @@ export function MediaDossier({
   onBack,
   onEditModal,
   onSaveCrunchyMetadata,
+  onReclassifyWatchGroup,
   onUpdateAnimeCoverCache,
   onSaveChapterRef,
   onRemoveFromLibrary,
@@ -154,19 +160,30 @@ export function MediaDossier({
     return animeCoverCache ?? readAnimeCoverCache();
   }, [animeCoverCache, targetIdentity]);
 
+  const effectiveWatchKind: WatchMediaKind | null =
+    target.kind === 'crunchyroll'
+      ? watchGroupKind ??
+        (target.group.rows.some((r) => r.media_kind === 'movie')
+          ? 'movie'
+          : target.group.rows.some((r) => r.media_kind === 'series')
+            ? 'series'
+            : 'anime')
+      : null;
+  const isNonAnimeWatch = effectiveWatchKind === 'series' || effectiveWatchKind === 'movie';
+
   const singleSeason =
     target.kind === 'crunchyroll' ? inferGroupSingleSeason(target.group.rows) : null;
 
   const matchedLocalEntry = useMemo(() => {
-    if (target.kind !== 'crunchyroll') return null;
+    if (target.kind !== 'crunchyroll' || isNonAnimeWatch) return null;
     return findBestAnimeEntryForSeries(target.group.title, allAnimeEntries, aliases, singleSeason);
-  }, [target, allAnimeEntries, aliases, singleSeason]);
+  }, [target, isNonAnimeWatch, allAnimeEntries, aliases, singleSeason]);
 
   const cachedCrunchyCover =
-    target.kind === 'crunchyroll' ? coverCache[target.group.id] : undefined;
+    target.kind === 'crunchyroll' && !isNonAnimeWatch ? coverCache[target.group.id] : undefined;
 
   const resolvedCrunchyAniListId =
-    target.kind === 'crunchyroll'
+    target.kind === 'crunchyroll' && !isNonAnimeWatch
       ? animeMetadata[target.group.id]?.anilistId ??
         matchedLocalEntry?.anilist_id ??
         (!cachedCrunchyCover?.unmatched ? cachedCrunchyCover?.id : undefined) ??
@@ -278,6 +295,13 @@ export function MediaDossier({
       };
     }
 
+    if (isNonAnimeWatch) {
+      setLoading(false);
+      return () => {
+        cancelled = true;
+      };
+    }
+
     if (resolvedCrunchyAniListId) {
       setLoading(true);
       fetchMediaDossierCloudFirst(resolvedCrunchyAniListId, 'ANIME')
@@ -362,7 +386,7 @@ export function MediaDossier({
     };
     // Depend only on scalar target identity and resolved AniList ID to prevent re-render loops
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [targetIdentity, resolvedCrunchyAniListId]);
+  }, [targetIdentity, resolvedCrunchyAniListId, isNonAnimeWatch]);
 
   const similarLocal = useMemo(() => {
     if (target.kind !== 'anilist') return [];
@@ -423,26 +447,36 @@ export function MediaDossier({
     }
   }
 
+  const watchMeta = useMemo(
+    () => (target.kind === 'crunchyroll' ? aggregateWatchGroupMeta(target.group) : null),
+    [target],
+  );
+
   const crunchyBaseMedia: AniListMedia | null =
-    target.kind === 'crunchyroll' ? matchedLocalEntry?.media ?? autoMatchedMedia ?? null : null;
+    target.kind === 'crunchyroll' && !isNonAnimeWatch
+      ? matchedLocalEntry?.media ?? autoMatchedMedia ?? null
+      : null;
 
   const primaryMedia: AniListMedia | null =
     target.kind === 'anilist'
       ? details
         ? { ...target.entry.media, ...details }
         : target.entry.media
-      : details
-        ? crunchyBaseMedia
-          ? { ...crunchyBaseMedia, ...details }
-          : details
-        : crunchyBaseMedia;
+      : isNonAnimeWatch
+        ? null
+        : details
+          ? crunchyBaseMedia
+            ? { ...crunchyBaseMedia, ...details }
+            : details
+          : crunchyBaseMedia;
 
   const pageTitle =
     target.kind === 'anilist'
       ? resolveMediaTitle(primaryMedia, aliases)
       : target.group.title;
 
-  const synopsis = stripHtml(primaryMedia?.description).slice(0, 2400);
+  const synopsis =
+    stripHtml(primaryMedia?.description).slice(0, 2400) || (watchMeta?.overview || '');
   const trailer = details?.trailer;
   const trailerUrl =
     trailer?.site === 'youtube' && /^[a-zA-Z0-9_-]+$/.test(trailer.id || '')
@@ -563,14 +597,22 @@ export function MediaDossier({
 
           <div className="min-w-0 space-y-4">
             <div>
-              <p className="text-xs font-medium text-[#eab56b]">
+              <p
+                className={`text-xs font-medium ${
+                  isNonAnimeWatch ? 'text-violet-300' : 'text-[#eab56b]'
+                }`}
+              >
                 {target.kind === 'crunchyroll'
-                  ? target.group.rows.some((r) => r.provider === 'jellyfin') &&
-                    target.group.rows.some((r) => r.provider !== 'jellyfin')
-                    ? 'ANIME · CRUNCHYROLL & JELLYFIN'
-                    : target.group.rows.some((r) => r.provider === 'jellyfin')
-                      ? 'ANIME · JELLYFIN'
-                      : 'ANIME · CRUNCHYROLL'
+                  ? effectiveWatchKind === 'movie'
+                    ? `FILME · ${(watchMeta?.libraryName || 'JELLYFIN').toUpperCase()}`
+                    : effectiveWatchKind === 'series'
+                      ? `SÉRIE · ${(watchMeta?.libraryName || 'JELLYFIN').toUpperCase()}`
+                      : target.group.rows.some((r) => r.provider === 'jellyfin') &&
+                          target.group.rows.some((r) => r.provider !== 'jellyfin')
+                        ? 'ANIME · CRUNCHYROLL & JELLYFIN'
+                        : target.group.rows.some((r) => r.provider === 'jellyfin')
+                          ? 'ANIME · JELLYFIN'
+                          : 'ANIME · CRUNCHYROLL'
                   : `${primaryMedia?.format || target.mediaType} · ${
                       (target.mediaType === 'MANGA'
                         ? MANGA_STATUS_LABELS[target.entry.status || '']
@@ -603,14 +645,21 @@ export function MediaDossier({
               <p className="text-xs font-medium text-[#a8b8cd]">
                 {primaryMedia.genres.map(translateGenre).join(' · ')}
               </p>
+            ) : watchMeta?.genres.length ? (
+              <p className="text-xs font-medium text-[#a8b8cd]">
+                {watchMeta.genres.map(translateGenre).join(' · ')}
+              </p>
             ) : null}
 
             <p className="max-w-3xl text-sm leading-relaxed text-[#cbd5e1]">
-              {synopsis || 'Sinopse ainda não carregada.'}
+              {synopsis ||
+                (isNonAnimeWatch
+                  ? 'Sinopse não informada pelo servidor Jellyfin.'
+                  : 'Sinopse ainda não carregada.')}
             </p>
 
             {/* Editorial Metadata Grid */}
-            {primaryMedia && (
+            {primaryMedia ? (
               <div className="grid grid-cols-2 gap-3 rounded-xl border border-white/[0.07] bg-[#0b1019]/80 p-3.5 text-xs sm:grid-cols-4">
                 <div>
                   <span className="block text-[10px] text-[#7c8da5]">Situação editorial</span>
@@ -673,22 +722,74 @@ export function MediaDossier({
                   </>
                 )}
               </div>
-            )}
+            ) : target.kind === 'crunchyroll' && watchMeta ? (
+              <div className="grid grid-cols-2 gap-3 rounded-xl border border-white/[0.07] bg-[#0b1019]/80 p-3.5 text-xs sm:grid-cols-4">
+                <div>
+                  <span className="block text-[10px] text-[#7c8da5]">Formato / Biblioteca</span>
+                  <strong className="text-white">
+                    {effectiveWatchKind === 'movie'
+                      ? 'Filme'
+                      : effectiveWatchKind === 'series'
+                        ? 'Série'
+                        : 'Anime'}{' '}
+                    · {watchMeta.libraryName || 'Jellyfin'}
+                  </strong>
+                </div>
+                <div>
+                  <span className="block text-[10px] text-[#7c8da5]">Ano / Classificação</span>
+                  <strong className="tabular-nums text-white">
+                    {watchMeta.year || '—'}
+                    {watchMeta.officialRating ? ` · ${watchMeta.officialRating}` : ''}
+                  </strong>
+                </div>
+                <div>
+                  <span className="block text-[10px] text-[#7c8da5]">Avaliação Jellyfin</span>
+                  <strong className="tabular-nums text-[#eab56b]">
+                    {watchMeta.communityRating != null
+                      ? `★ ${watchMeta.communityRating.toFixed(1)} / 10`
+                      : '—'}
+                  </strong>
+                </div>
+                <div>
+                  <span className="block text-[10px] text-[#7c8da5]">
+                    {effectiveWatchKind === 'movie' ? 'Duração / Exibido em' : 'Duração acumulada'}
+                  </span>
+                  <strong className="tabular-nums text-white">
+                    {watchMeta.totalDurationMs > 0
+                      ? `${Math.floor(watchMeta.totalDurationMs / 3600000)}h ${String(
+                          Math.round((watchMeta.totalDurationMs % 3600000) / 60000),
+                        ).padStart(2, '0')}min`
+                      : target.group.latestDate
+                        ? formatIsoDate(target.group.latestDate)
+                        : '—'}
+                  </strong>
+                </div>
+              </div>
+            ) : null}
 
             <div className="max-w-xl space-y-2">
               {target.kind === 'crunchyroll' ? (
-                <ProgressBar
-                  model={computeAnimeWatchProgress(
-                    target.group.rows,
-                    resolveEffectiveAnimeMetadata(
+                effectiveWatchKind === 'movie' ? (
+                  <p className="tabular-nums text-xs text-[#cbd5e1]">
+                    {target.group.completeCount > 0 ? 'Assistido' : 'Reprodução parcial'}
+                    {target.group.latestDate ? ` em ${formatIsoDate(target.group.latestDate)}` : ''}
+                  </p>
+                ) : (
+                  <ProgressBar
+                    model={computeAnimeWatchProgress(
                       target.group.rows,
-                      animeMetadata[target.group.id],
-                      primaryMedia,
-                      cachedCrunchyCover,
-                    ),
-                  )}
-                  unit="episódios assistidos"
-                />
+                      isNonAnimeWatch
+                        ? animeMetadata[target.group.id]
+                        : resolveEffectiveAnimeMetadata(
+                            target.group.rows,
+                            animeMetadata[target.group.id],
+                            primaryMedia,
+                            cachedCrunchyCover,
+                          ),
+                    )}
+                    unit="episódios assistidos"
+                  />
+                )
               ) : target.mediaType === 'MANGA' ? (
                 <>
                   <ProgressBar
@@ -795,7 +896,7 @@ export function MediaDossier({
                 </button>
               )}
 
-              {target.kind === 'crunchyroll' && (
+              {target.kind === 'crunchyroll' && !isNonAnimeWatch && (
                 <button
                   type="button"
                   disabled={searchingMatch}
@@ -815,7 +916,49 @@ export function MediaDossier({
                 </button>
               )}
 
-              {primaryMedia?.id && (
+              {target.kind === 'crunchyroll' && onReclassifyWatchGroup && (
+                <div
+                  role="group"
+                  aria-label="Categoria no Atlas"
+                  className="inline-flex flex-wrap items-center gap-1 rounded-lg border border-white/10 bg-[#0b1019] p-1"
+                >
+                  <span className="px-2 text-[10px] font-semibold uppercase tracking-wider text-[#7c8da5]">
+                    Seção:
+                  </span>
+                  {(
+                    [
+                      ['anime', 'Animes'],
+                      ['series', 'Séries'],
+                      ['movie', 'Filmes'],
+                    ] as const
+                  ).map(([kindKey, label]) => {
+                    const active = effectiveWatchKind === kindKey;
+                    return (
+                      <button
+                        key={kindKey}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={async () => {
+                          if (active) return;
+                          await onReclassifyWatchGroup(target.group.id, kindKey);
+                          setStatusMsg(`Movido para ${label}.`);
+                        }}
+                        className={`rounded-md px-2.5 py-1 text-[11px] font-semibold transition ${
+                          active
+                            ? kindKey === 'anime'
+                              ? 'bg-[#43c9bf] text-[#081314]'
+                              : 'bg-violet-400 text-[#120b24]'
+                            : 'text-[#9eb0c7] hover:bg-white/[0.06] hover:text-white'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {primaryMedia?.id && !isNonAnimeWatch && (
                 <a
                   href={
                     isSafeHttpUrl(primaryMedia.siteUrl)
@@ -920,7 +1063,7 @@ export function MediaDossier({
       )}
 
       {/* Crunchyroll AniList Match Picker */}
-      {target.kind === 'crunchyroll' && candidates.length > 0 && (
+      {target.kind === 'crunchyroll' && !isNonAnimeWatch && candidates.length > 0 && (
         <section className="space-y-4 rounded-2xl border border-[#43c9bf]/30 bg-[#111824] p-6">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
@@ -972,7 +1115,7 @@ export function MediaDossier({
       {loading && <p className="text-sm text-[#9eb0c7]">Carregando universo, equipe e notas da comunidade…</p>}
       {error && <p className="text-sm text-rose-300">{error}</p>}
 
-      {franchiseRoot && (
+      {!isNonAnimeWatch && franchiseRoot && (
         <div className="space-y-6">
           {/* Unified Franchise Timeline: Seasons, Movies, OVAs, ONAs, Spin-offs */}
           <section className="rounded-2xl border border-white/[0.07] bg-[#111824] p-6">
@@ -1162,7 +1305,7 @@ export function MediaDossier({
         </div>
       )}
 
-      {details && (
+      {!isNonAnimeWatch && details && (
         <div className="space-y-8">
 
           {/* Community Recommendations from AniList (separated from Official Relations) */}
@@ -1356,10 +1499,12 @@ export function MediaDossier({
         </div>
       )}
 
-      {/* Crunchyroll Episodes History in Dossier */}
+      {/* Crunchyroll / Jellyfin Watch History in Dossier */}
       {target.kind === 'crunchyroll' && (
         <section className="rounded-2xl border border-white/[0.07] bg-[#111824] p-6">
-          <h2 className="font-display text-lg font-semibold text-white">Histórico de episódios</h2>
+          <h2 className="font-display text-lg font-semibold text-white">
+            {effectiveWatchKind === 'movie' ? 'Registro de exibição' : 'Histórico de episódios'}
+          </h2>
           <div className="mt-4 divide-y divide-white/[0.06]">
             {target.group.rows
               .slice()
@@ -1368,8 +1513,13 @@ export function MediaDossier({
                 <div key={r.id} className="grid grid-cols-[100px_1fr_auto] gap-4 py-2.5 text-xs">
                   <span className="tabular-nums text-[#8d9fb6]">{formatIsoDate(r.date)}</span>
                   <span className="text-white">
-                    {r.metadata ? `Temporada ${r.season ?? '?'} · Episódio ${r.episode ?? '?'}` : 'Sem metadados'}
-                    {r.title ? ` — ${r.title}` : ''}
+                    {effectiveWatchKind === 'movie'
+                      ? watchMeta?.libraryName
+                        ? `Exibição completa (${watchMeta.libraryName})`
+                        : 'Exibição completa'
+                      : `${r.metadata ? `Temporada ${r.season ?? '?'} · Episódio ${r.episode ?? '?'}` : 'Sem metadados'}${
+                          r.title ? ` — ${r.title}` : ''
+                        }`}
                   </span>
                   <span className={r.completed ? 'text-emerald-400' : 'text-[#9eb0c7]'}>
                     {r.completed ? 'Concluída' : 'Não concluída'}

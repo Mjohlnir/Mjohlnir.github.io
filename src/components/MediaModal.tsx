@@ -22,6 +22,7 @@ import type {
   ChapterReference,
   LibraryEntry,
   MediaType,
+  WatchMediaKind,
 } from '@/src/types/atlas';
 
 export type ModalTarget =
@@ -30,6 +31,7 @@ export type ModalTarget =
 
 interface MediaModalProps {
   target: ModalTarget | null;
+  watchGroupKind?: WatchMediaKind;
   aliases: Record<string, string>;
   ratings: Record<string, Record<string, number>>;
   chapterRefs: Record<string, number>;
@@ -46,6 +48,7 @@ interface MediaModalProps {
 
 export function MediaModal({
   target,
+  watchGroupKind,
   aliases,
   ratings,
   chapterRefs,
@@ -98,6 +101,26 @@ export function MediaModal({
     const meta = animeMetadata[group.id];
     const model = computeAnimeWatchProgress(group.rows, meta);
     const isCompleted = meta?.userStatus === 'COMPLETED';
+    const effectiveKind: WatchMediaKind =
+      watchGroupKind ??
+      (group.rows.some((r) => r.media_kind === 'movie')
+        ? 'movie'
+        : group.rows.some((r) => r.media_kind === 'series')
+          ? 'series'
+          : 'anime');
+    const isNonAnime = effectiveKind === 'series' || effectiveKind === 'movie';
+    const hasJellyfin = group.rows.some((r) => r.provider === 'jellyfin');
+    const hasCrunchy = group.rows.some((r) => r.provider !== 'jellyfin');
+    const headerEyebrow =
+      effectiveKind === 'movie'
+        ? 'FILME · JELLYFIN'
+        : effectiveKind === 'series'
+          ? 'SÉRIE · JELLYFIN'
+          : hasJellyfin && hasCrunchy
+            ? 'ANIME · CRUNCHYROLL & JELLYFIN'
+            : hasJellyfin
+              ? 'ANIME · JELLYFIN'
+              : 'ANIME · HISTÓRICO CRUNCHYROLL';
 
     return (
       <div
@@ -111,8 +134,12 @@ export function MediaModal({
         <div className="max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-2xl border border-white/10 bg-[#111824] p-6 shadow-2xl">
           <div className="flex items-start justify-between gap-4">
             <div>
-              <p className="text-xs font-semibold tracking-wider text-[#43c9bf]">
-                ANIME · HISTÓRICO CRUNCHYROLL
+              <p
+                className={`text-xs font-semibold tracking-wider ${
+                  isNonAnime ? 'text-violet-300' : 'text-[#43c9bf]'
+                }`}
+              >
+                {headerEyebrow}
               </p>
               <h2 className="mt-1 font-display text-2xl font-bold text-white">{group.title}</h2>
             </div>
@@ -127,9 +154,12 @@ export function MediaModal({
           </div>
 
           <div className="mt-4 space-y-3">
-            <ProgressBar model={model} unit="episódios assistidos" />
+            {effectiveKind !== 'movie' && (
+              <ProgressBar model={model} unit="episódios assistidos" />
+            )}
             <p className="tabular-nums text-xs text-[#9eb0c7]">
-              {group.rows.length} reproduções · {group.completeCount} marcadas como concluídas
+              {group.rows.length} {effectiveKind === 'movie' ? 'exibições' : 'reproduções'} ·{' '}
+              {group.completeCount} marcadas como concluídas
             </p>
           </div>
 
@@ -137,9 +167,13 @@ export function MediaModal({
             <button
               type="button"
               onClick={() => onOpenDossier(target)}
-              className="rounded-lg bg-[#43c9bf] px-4 py-2 text-xs font-bold text-[#081314] transition hover:brightness-105"
+              className={`rounded-lg px-4 py-2 text-xs font-bold transition hover:brightness-105 ${
+                isNonAnime
+                  ? 'bg-violet-400 text-[#120b24]'
+                  : 'bg-[#43c9bf] text-[#081314]'
+              }`}
             >
-              Abrir dossiê completo e associar AniList
+              {isNonAnime ? 'Abrir dossiê completo' : 'Abrir dossiê completo e associar AniList'}
             </button>
             <button
               type="button"
@@ -154,7 +188,11 @@ export function MediaModal({
               }}
               className="rounded-lg border border-white/15 bg-[#172030] px-4 py-2 text-xs font-semibold text-white transition hover:border-[#43c9bf]"
             >
-              {isCompleted ? 'Desmarcar conclusão' : 'Marcar série como concluída'}
+              {isCompleted
+                ? 'Desmarcar conclusão'
+                : effectiveKind === 'movie'
+                  ? 'Marcar filme como assistido'
+                  : 'Marcar série como concluída'}
             </button>
           </div>
 

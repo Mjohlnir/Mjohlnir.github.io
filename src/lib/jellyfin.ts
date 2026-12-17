@@ -21,6 +21,12 @@ export interface JellyfinItem {
   IndexNumber?: number | null;
   ProductionYear?: number | null;
   RunTimeTicks?: number | null;
+  Genres?: string[] | null;
+  Overview?: string | null;
+  CommunityRating?: number | null;
+  OfficialRating?: string | null;
+  _libraryName?: string | null;
+  _collectionType?: string | null;
   UserData?: {
     Played?: boolean;
     LastPlayedDate?: string | null;
@@ -200,7 +206,7 @@ async function fetchPlayedItemsSingleScope(
     SortBy: 'DatePlayed',
     SortOrder: 'Ascending',
     IncludeItemTypes: 'Movie,Episode',
-    Fields: 'UserData',
+    Fields: 'UserData,Genres,Overview,CommunityRating,OfficialRating',
   });
   if (parentId) {
     params.set('parentId', parentId);
@@ -233,23 +239,63 @@ async function fetchPlayedItemsSingleScope(
 export async function fetchJellyfinPlayedItems(
   session: JellyfinSession,
   parentIds: string[] = [],
+  libraries: JellyfinLibraryView[] = [],
 ): Promise<JellyfinItem[]> {
-  const scopes = parentIds.length > 0 ? parentIds : [undefined];
+  const libById = new Map(libraries.map((lib) => [lib.id, lib]));
+  const eligibleLibs = libraries.filter(
+    (lib) => !lib.collectionType || ['movies', 'tvshows', 'mixed', 'homevideos'].includes(lib.collectionType.toLowerCase()),
+  );
+  const scopes: Array<string | undefined> =
+    parentIds.length > 0
+      ? parentIds
+      : eligibleLibs.length > 0
+        ? eligibleLibs.map((lib) => lib.id)
+        : [undefined];
+
   const byId = new Map<string, JellyfinItem>();
 
   for (const pid of scopes) {
     const batch = await fetchPlayedItemsSingleScope(session, pid);
+    const lib = pid ? libById.get(pid) : undefined;
     for (const item of batch) {
-      if (item?.Id) byId.set(item.Id, item);
+      if (!item?.Id) continue;
+      const tagged: JellyfinItem = lib
+        ? { ...item, _libraryName: lib.name, _collectionType: lib.collectionType ?? null }
+        : item;
+      byId.set(item.Id, tagged);
     }
   }
 
   return [...byId.values()];
 }
 
+export function inferJellyfinMediaKind(
+  item: JellyfinItem,
+  lib?: { name?: string | null; collectionType?: string | null } | null,
+): 'anime' | 'series' | 'movie' {
+  const libraryName = lib?.name ?? item._libraryName ?? '';
+  const collectionType = (lib?.collectionType ?? item._collectionType ?? '').toLowerCase();
+  const genres = Array.isArray(item.Genres) ? item.Genres : [];
+
+  if (/anime|anima[çc][aã]o\s*japonesa/i.test(libraryName)) {
+    return 'anime';
+  }
+  if (genres.some((g) => /^anime$/i.test(String(g).trim()))) {
+    return 'anime';
+  }
+  if (item.Type === 'Movie' || (collectionType === 'movies' && item.Type !== 'Episode')) {
+    return 'movie';
+  }
+  if (item.Type === 'Episode' || collectionType === 'tvshows') {
+    return 'series';
+  }
+  return item.SeriesName ? 'series' : 'movie';
+}
+
 export function mapJellyfinItemToWatchRow(
   item: JellyfinItem,
   serverUrl?: string,
+  lib?: { name?: string | null; collectionType?: string | null } | null,
 ): Record<string, unknown> {
   const isEpisode = item.Type === 'Episode';
   const lastPlayed = item.UserData?.LastPlayedDate || null;
@@ -261,6 +307,25 @@ export function mapJellyfinItemToWatchRow(
   const baseUrl = serverUrl ? normalizeJellyfinServerUrl(serverUrl) : '';
   const thumbTargetId = isEpisode && item.SeriesId ? item.SeriesId : item.Id;
   const thumbnail = baseUrl && thumbTargetId ? `${baseUrl}/Items/${thumbTargetId}/Images/Primary?maxWidth=400` : null;
+
+  const mediaKind = inferJellyfinMediaKind(item, lib);
+  const libraryName = (lib?.name ?? item._libraryName ?? null) || null;
+  const genres = Array.isArray(item.Genres)
+    ? item.Genres.map((g) => String(g || '').trim()).filter(Boolean)
+    : undefined;
+  const overview = typeof item.Overview === 'string' && item.Overview.trim() ? item.Overview.trim() : null;
+  const communityRating =
+    typeof item.CommunityRating === 'number' && Number.isFinite(item.CommunityRating)
+      ? Math.round(item.CommunityRating * 10) / 10
+      : null;
+  const officialRating =
+    typeof item.OfficialRating === 'string' && item.OfficialRating.trim()
+      ? item.OfficialRating.trim()
+      : null;
+  const productionYear =
+    typeof item.ProductionYear === 'number' && Number.isInteger(item.ProductionYear)
+      ? item.ProductionYear
+      : null;
 
   if (isEpisode) {
     const seriesTitle = (item.SeriesName || item.Name || 'Série Jellyfin').trim();
@@ -285,6 +350,13 @@ export function mapJellyfinItemToWatchRow(
       thumbnail,
       provider: 'jellyfin',
       metadata: hasSeasonAndEp,
+      media_kind: mediaKind,
+      jellyfin_library: libraryName,
+      ...(genres?.length ? { genres } : {}),
+      ...(overview ? { overview } : {}),
+      ...(communityRating !== null ? { community_rating: communityRating } : {}),
+      ...(officialRating ? { official_rating: officialRating } : {}),
+      ...(productionYear !== null ? { production_year: productionYear } : {}),
     };
   }
 
@@ -307,6 +379,13 @@ export function mapJellyfinItemToWatchRow(
     thumbnail,
     provider: 'jellyfin',
     metadata: true,
+    media_kind: mediaKind,
+    jellyfin_library: libraryName,
+    ...(genres?.length ? { genres } : {}),
+    ...(overview ? { overview } : {}),
+    ...(communityRating !== null ? { community_rating: communityRating } : {}),
+    ...(officialRating ? { official_rating: officialRating } : {}),
+    ...(productionYear !== null ? { production_year: productionYear } : {}),
   };
 }
 

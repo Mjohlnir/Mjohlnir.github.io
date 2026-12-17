@@ -26,6 +26,8 @@ import type { BackupPreview, MediaType } from '@/src/types/atlas';
 
 interface ImportViewProps {
   savedUsername: string;
+  existingCrunchyrollCount?: number;
+  existingJellyfinCount?: number;
   onSyncAniList: (username: string, mediaType: MediaType) => Promise<void>;
   onImportAniListFile: (file: File) => Promise<void>;
   onImportCrunchyrollFile: (file: File) => Promise<void>;
@@ -45,6 +47,8 @@ const PROTOCOL = 'atlas-crunchy-v1';
 
 export function ImportView({
   savedUsername,
+  existingCrunchyrollCount = 0,
+  existingJellyfinCount = 0,
   onSyncAniList,
   onImportAniListFile,
   onImportCrunchyrollFile,
@@ -70,6 +74,9 @@ export function ImportView({
     'Clique abaixo para abrir o Crunchyroll e importar seu histórico automaticamente.',
   );
   const [itamaeSyncedTotal, setItamaeSyncedTotal] = useState(0);
+
+  const [crunchyPasteOpen, setCrunchyPasteOpen] = useState(false);
+  const [crunchyPasteText, setCrunchyPasteText] = useState('');
 
   // Jellyfin direct sync + CSV state
   const [jellySession, setJellySession] = useState<JellyfinSession | null>(() => loadSavedJellyfinSession());
@@ -124,6 +131,7 @@ export function ImportView({
         type?: string;
         batch?: number;
         count?: number;
+        version?: string;
         rows?: Record<string, unknown>[];
       } | null;
       if (!data || data.protocol !== PROTOCOL) return;
@@ -132,10 +140,21 @@ export function ImportView({
         itamaeConnectedRef.current = true;
         setItamaeConnected(true);
         setItamaeMissingHint(false);
+        if (helloTimerRef.current) {
+          window.clearInterval(helloTimerRef.current);
+          helloTimerRef.current = null;
+        }
         setItamaeStatus(
           data.count && data.count > 0
-            ? `Conector ativo no Crunchyroll (${data.count} registros capturados). Sincronizando automaticamente…`
-            : 'Conector ativo! Rolando o histórico do Crunchyroll automaticamente…',
+            ? `Conector v${data.version || '0.3'} ativo no Crunchyroll (${data.count} registros iniciais). Coletando restante automaticamente…`
+            : `Conector v${data.version || '0.3'} ativo! Coletando histórico completo do Crunchyroll…`,
+        );
+        return;
+      }
+
+      if (data.type === 'sync_complete') {
+        setItamaeStatus(
+          `Sincronização Crunchyroll concluída! ${data.count ?? 0} registros verificados e salvos na nuvem.`,
         );
         return;
       }
@@ -152,7 +171,7 @@ export function ImportView({
         setItamaeStatus(`Recebendo lote #${batch} (${data.rows.length} registros)…`);
         const count = await onImportCrunchyrollRows(data.rows);
         setItamaeSyncedTotal((prev) => prev + count);
-        setItamaeStatus(`Sincronização automática confirmada: lote #${batch} salvo (${count} registros).`);
+        setItamaeStatus(`Lote #${batch} salvo (${count} registros). Aguardando confirmação final…`);
         (event.source as Window | null)?.postMessage(
           { protocol: PROTOCOL, type: 'ack', batch, count },
           event.origin,
@@ -196,19 +215,29 @@ export function ImportView({
       if (!popupRef.current || popupRef.current.closed || ticks > 90) {
         if (helloTimerRef.current) window.clearInterval(helloTimerRef.current);
         helloTimerRef.current = null;
+        if (!itamaeConnectedRef.current) {
+          setItamaeMissingHint(true);
+          setShowSetupGuide(true);
+          setCrunchyPasteOpen(true);
+          setItamaeStatus(
+            'A conexão direta com a aba do Crunchyroll foi isolada ou fechada antes do retorno (comum no Brave ou com Itamae antigo). Na aba do Crunchyroll, clique em "Copiar JSON" (ou "Salvar JSON") e cole logo abaixo.',
+          );
+        }
         return;
       }
       if (ticks === 5 && !itamaeConnectedRef.current) {
         setItamaeMissingHint(true);
         setShowSetupGuide(true);
       }
-      try {
-        popupRef.current.postMessage(
-          { protocol: PROTOCOL, type: 'hello', autoSync: true },
-          'https://www.crunchyroll.com',
-        );
-      } catch {
-        // ignore cross-origin transient state while loading
+      for (const targetOrigin of CRUNCHY_ORIGINS) {
+        try {
+          popupRef.current.postMessage(
+            { protocol: PROTOCOL, type: 'hello', autoSync: true },
+            targetOrigin,
+          );
+        } catch {
+          // ignore cross-origin transient state while loading
+        }
       }
     }, 1400);
   }
@@ -286,7 +315,11 @@ export function ImportView({
     setBusy('jelly-sync');
     setJellyStatus({ text: 'Consultando episódios e filmes assistidos no Jellyfin…', tone: 'info' });
     try {
-      const items = await fetchJellyfinPlayedItems(jellySession, jellySelectedLibIds);
+      const libs = jellyLibraries.length
+        ? jellyLibraries
+        : await fetchJellyfinLibraries(jellySession).catch(() => []);
+      if (!jellyLibraries.length && libs.length) setJellyLibraries(libs);
+      const items = await fetchJellyfinPlayedItems(jellySession, jellySelectedLibIds, libs);
       if (!items.length) {
         setJellyStatus({
           text: 'Nenhum episódio ou filme marcado como assistido foi encontrado nas bibliotecas selecionadas.',
@@ -297,7 +330,7 @@ export function ImportView({
       const rows = items.map((item) => mapJellyfinItemToWatchRow(item, jellySession.serverUrl));
       const saved = await importJellyRows(rows);
       setJellyStatus({
-        text: `${saved} reproduções do Jellyfin sincronizadas com sucesso (episódios duplicados são ignorados).`,
+        text: `${saved} reproduções do Jellyfin verificadas e salvas na nuvem (animes, séries e filmes são separados automaticamente; duplicados são mesclados).`,
         tone: 'success',
       });
     } catch (err) {
@@ -454,20 +487,26 @@ export function ImportView({
             <p className="text-xs leading-relaxed text-[#9eb0c7]">
               Ao clicar no botão abaixo, o Atlas abre seu histórico do Crunchyroll, rola os episódios e importa tudo sozinho em segundo plano — sem baixar arquivos.
             </p>
+            {existingCrunchyrollCount > 0 && (
+              <p className="tabular-nums text-[11px] font-medium text-[#43c9bf]">
+                Já salvos no Atlas: {existingCrunchyrollCount.toLocaleString('pt-BR')} reproduções Crunchyroll (novas importações apenas acrescentam episódios novos).
+              </p>
+            )}
 
             {showSetupGuide && (
               <div className="space-y-2.5 rounded-xl border border-[#43c9bf]/20 bg-[#0b1019] p-3.5 text-xs text-[#cbd5e1]">
-                <p className="font-semibold text-white">Configuração única para iniciantes (1 minuto):</p>
+                <p className="font-semibold text-white">Configuração única (Tampermonkey ou Violentmonkey):</p>
                 <ol className="list-decimal space-y-1.5 pl-4 text-[11px] leading-relaxed text-[#9eb0c7]">
                   <li>
-                    Instale a extensão gratuita <strong className="text-white">Tampermonkey</strong>:{' '}
+                    Instale a extensão gratuita <strong className="text-white">Tampermonkey</strong> ou{' '}
+                    <strong className="text-white">Violentmonkey</strong>:{' '}
                     <a
                       href="https://chromewebstore.google.com/detail/tampermonkey/dhdgffkkebhmkfjojejmpbldmpobfkfo"
                       target="_blank"
                       rel="noopener noreferrer"
                       className="text-[#43c9bf] underline"
                     >
-                      Chrome / Edge
+                      Chrome / Brave / Edge
                     </a>{' '}
                     ou{' '}
                     <a
@@ -481,7 +520,10 @@ export function ImportView({
                     .
                   </li>
                   <li>
-                    Clique em <strong className="text-white">Instalar conector automático</strong> abaixo e confirme na janela do Tampermonkey. Depois disso, não precisa repetir esta etapa!
+                    Clique em <strong className="text-white">Instalar / atualizar conector (v0.4.1)</strong> abaixo e confirme na janela da extensão.
+                  </li>
+                  <li>
+                    <strong className="text-amber-200">Usando Brave, Chrome ou Edge?</strong> Se o diálogo falhar ou travar em 100 itens, atualize o conector para <span className="font-mono text-white">v0.4.1</span>. No Tampermonkey, confira em <span className="font-mono text-white">brave://extensions</span> / <span className="font-mono text-white">chrome://extensions</span> se <strong className="text-white">Permitir scripts de usuário</strong> está ligado. Se o navegador isolar a aba, use <strong className="text-white">Copiar JSON</strong> na barra do Crunchyroll e cole em <strong className="text-white">Ou colar JSON copiado</strong> abaixo.
                   </li>
                 </ol>
                 <div className="flex flex-wrap items-center gap-2 pt-1">
@@ -492,7 +534,7 @@ export function ImportView({
                     className="inline-flex items-center gap-1.5 rounded-lg bg-[#43c9bf]/15 border border-[#43c9bf]/40 px-3 py-1.5 text-[11px] font-semibold text-[#43c9bf] hover:bg-[#43c9bf]/25"
                   >
                     <ExternalLink className="h-3 w-3" aria-hidden="true" />
-                    Instalar conector automático
+                    Instalar / atualizar conector (v0.4.1)
                   </a>
                   <a
                     href="./integracoes/itamae-crunchyroll.user.js"
@@ -503,6 +545,9 @@ export function ImportView({
                     Baixar .js
                   </a>
                 </div>
+                <p className="text-[11px] leading-relaxed text-[#7c8da5]">
+                  Observação: o Crunchyroll só expõe na página de histórico os episódios mantidos pela sua lista recente — episódios mais antigos marcados como &quot;Assistido&quot; na página do anime podem não ser retornados pela API deles.
+                </p>
               </div>
             )}
 
@@ -516,10 +561,10 @@ export function ImportView({
                     : 'border-white/[0.06] bg-[#0c121c] text-[#cbd5e1]'
               }`}
             >
-              {itamaeMissingHint && !itamaeConnected
-                ? 'Não detectamos o conector instalado na aba do Crunchyroll. Siga os 2 passos acima e depois clique em Sincronizar novamente.'
+              {itamaeMissingHint && !itamaeConnected && !/isolada|fechada/i.test(itamaeStatus)
+                ? 'O conector Itamae não respondeu na aba do Crunchyroll. Verifique se o Tampermonkey/Violentmonkey + Itamae v0.4.1 estão ativos ou clique em Copiar JSON no Crunchyroll e cole abaixo.'
                 : itamaeStatus}
-              {itamaeSyncedTotal > 0 ? ` Total na sessão: ${itamaeSyncedTotal}.` : ''}
+              {itamaeSyncedTotal > 0 ? ` Total verificado na sessão: ${itamaeSyncedTotal}.` : ''}
             </p>
           </div>
 
@@ -540,7 +585,7 @@ export function ImportView({
                 rel="noopener noreferrer"
                 className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-[#0c121c] px-3 py-2.5 text-xs font-medium text-[#cbd5e1] transition hover:border-[#43c9bf]/50 hover:text-white"
               >
-                Instalar conector
+                Instalar / atualizar conector (v0.4.1)
               </a>
             )}
           </div>
@@ -558,8 +603,13 @@ export function ImportView({
               </h2>
             </div>
             <p className="mt-1 text-xs leading-relaxed text-[#9eb0c7]">
-              Conecte-se ao seu servidor Jellyfin para buscar episódios e filmes já assistidos com datas reais — ou envie o arquivo CSV gerado pelo script <span className="font-mono text-[#cbd5e1]">Jelly.sh</span>. Sua senha nunca é salva; guardamos apenas o token de acesso neste navegador.
+              Conecte-se ao seu servidor Jellyfin para buscar animes, séries e filmes já assistidos com datas reais — cada categoria vai automaticamente para sua seção no Atlas (animes e filmes de anime permanecem em Animes; demais séries em Séries; demais filmes em Filmes). Sua senha nunca é salva; guardamos apenas o token neste navegador.
             </p>
+            {existingJellyfinCount > 0 && (
+              <p className="mt-1 tabular-nums text-[11px] font-medium text-violet-300">
+                Já salvos no Atlas: {existingJellyfinCount.toLocaleString('pt-BR')} reproduções do Jellyfin.
+              </p>
+            )}
           </div>
 
           <button
@@ -749,9 +799,18 @@ export function ImportView({
         </div>
 
         <div className="space-y-2">
-          <label className="block text-xs font-semibold text-[#cbd5e1]">
-            Histórico Crunchyroll / Itamae (.json)
-          </label>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <label className="block text-xs font-semibold text-[#cbd5e1]">
+              Histórico Crunchyroll / Itamae (.json)
+            </label>
+            <button
+              type="button"
+              onClick={() => setCrunchyPasteOpen((v) => !v)}
+              className="text-[11px] font-medium text-[#43c9bf] hover:underline"
+            >
+              {crunchyPasteOpen ? 'Ocultar colagem rápida' : 'Ou colar JSON copiado'}
+            </button>
+          </div>
           <p className="text-[11px] text-[#8d9fb6]">
             Reimportações atualizam pelas chaves originais sem duplicar episódios.
           </p>
@@ -774,6 +833,47 @@ export function ImportView({
               Importar Crunchyroll
             </button>
           </div>
+
+          {crunchyPasteOpen && (
+            <div className="space-y-2 rounded-xl border border-white/10 bg-[#090d14] p-3">
+              <textarea
+                rows={4}
+                value={crunchyPasteText}
+                onChange={(e) => setCrunchyPasteText(e.target.value)}
+                placeholder="Cole aqui o JSON gerado pelo botão Copiar JSON do Itamae…"
+                className="w-full rounded-lg border border-white/10 bg-[#0b1019] p-2.5 font-mono text-[11px] text-white outline-none focus:border-[#43c9bf]"
+              />
+              <button
+                type="button"
+                disabled={busy !== null || !crunchyPasteText.trim()}
+                onClick={() =>
+                  runTask('paste-cr', async () => {
+                    const parsed = JSON.parse(crunchyPasteText);
+                    const rows = Array.isArray(parsed)
+                      ? parsed
+                      : Array.isArray(parsed?.data)
+                        ? parsed.data
+                        : Array.isArray(parsed?.items)
+                          ? parsed.items
+                          : null;
+                    if (!Array.isArray(rows) || !rows.length) {
+                      throw new Error('O texto colado não contém registros válidos do Crunchyroll.');
+                    }
+                    const saved = await onImportCrunchyrollRows(rows);
+                    setCrunchyPasteText('');
+                    setCrunchyPasteOpen(false);
+                    setStatusMessage({
+                      text: `${saved} reproduções importadas via JSON colado.`,
+                      tone: 'success',
+                    });
+                  })
+                }
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#43c9bf] px-3 py-1.5 text-xs font-bold text-[#081314] disabled:opacity-40"
+              >
+                Importar texto JSON
+              </button>
+            </div>
+          )}
         </div>
       </section>
 

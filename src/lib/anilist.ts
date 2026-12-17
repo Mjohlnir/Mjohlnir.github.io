@@ -235,6 +235,7 @@ export function compactActivityItem(item: ActivityItem): ActivityItem {
       chapters: m.chapters ?? null,
       episodes: m.episodes ?? null,
       genres: Array.isArray(m.genres) ? m.genres.slice(0, 6) : undefined,
+      synonyms: Array.isArray(m.synonyms) ? m.synonyms.slice(0, 8) : undefined,
       title: m.title
         ? {
             romaji: m.title.romaji ?? null,
@@ -609,7 +610,7 @@ export async function fetchAniListActivity(
       id createdAt status progress
       media{
         id type countryOfOrigin format duration chapters episodes genres
-        title{romaji english native}
+        title{romaji english native} synonyms
         coverImage{extraLarge large medium}
         staff(perPage:6){edges{role node{id name{full}}}}
       }

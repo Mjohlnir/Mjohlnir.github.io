@@ -700,45 +700,54 @@ export function buildAtlasWrapped(params: {
   const earliestActivityYear = earliestCandidates.length > 0 ? Math.min(...earliestCandidates) : null;
 
   const currentYear = now.getFullYear();
-  const resolveCompletedAtInfo = (entry: LibraryEntry, earliestYrForType: number) => {
-    const cy = entry.completedAt?.year;
-    if (!cy || !Number.isInteger(cy) || cy < 1980 || cy > currentYear) return null;
-    if (cy >= earliestYrForType) return null;
-    const rawMonth = entry.completedAt?.month;
-    const rawDay = entry.completedAt?.day;
+  const resolveFuzzyDateInfo = (
+    fuzzy: { year?: number | null; month?: number | null; day?: number | null } | null | undefined,
+    earliestYrForType: number,
+  ) => {
+    const y = fuzzy?.year;
+    if (!y || !Number.isInteger(y) || y < 1980 || y > currentYear) return null;
+    if (y >= earliestYrForType) return null;
+    const rawMonth = fuzzy?.month;
+    const rawDay = fuzzy?.day;
     const hasExactMonth = Boolean(rawMonth && rawMonth >= 1 && rawMonth <= 12);
     const hasExactDay = Boolean(hasExactMonth && rawDay && rawDay >= 1 && rawDay <= 31);
     const m = hasExactMonth ? rawMonth! : 12;
     const d = hasExactDay ? rawDay! : 1;
-    const dt = new Date(cy, m - 1, d, 12, 0, 0);
+    const dt = new Date(y, m - 1, d, 12, 0, 0);
     if (!Number.isFinite(dt.getTime()) || dt > now) return null;
     return {
-      year: cy,
+      year: y,
       date: dt,
       hasExactDay,
     };
   };
 
+  const getMangaUnits = (entry: LibraryEntry) =>
+    Math.max(0, Number(entry.progress) || 0) ||
+    (entry.status === 'COMPLETED' ? Math.max(0, Number(entry.media.chapters) || 0) : 0);
+
+  const getAnimeUnits = (entry: LibraryEntry) =>
+    Math.max(0, Number(entry.progress) || 0) ||
+    (entry.status === 'COMPLETED'
+      ? Math.max(0, Number(entry.media.episodes) || (entry.media.format === 'MOVIE' ? 1 : 0))
+      : 0);
+
   if (includeManga) {
     for (const entry of params.mangaEntries) {
-      const units =
-        Math.max(0, Number(entry.progress) || 0) ||
-        (entry.status === 'COMPLETED' ? Math.max(0, Number(entry.media.chapters) || 0) : 0);
-      if (units <= 0) continue;
-      const info = resolveCompletedAtInfo(entry, earliestMangaActivityYear);
-      if (info) yearsSet.add(info.year);
+      if (getMangaUnits(entry) <= 0) continue;
+      const compInfo = resolveFuzzyDateInfo(entry.completedAt, earliestMangaActivityYear);
+      const startInfo = resolveFuzzyDateInfo(entry.startedAt, earliestMangaActivityYear);
+      if (compInfo) yearsSet.add(compInfo.year);
+      if (startInfo) yearsSet.add(startInfo.year);
     }
   }
   if (includeAnime) {
     for (const entry of params.animeEntries) {
-      const units =
-        Math.max(0, Number(entry.progress) || 0) ||
-        (entry.status === 'COMPLETED'
-          ? Math.max(0, Number(entry.media.episodes) || (entry.media.format === 'MOVIE' ? 1 : 0))
-          : 0);
-      if (units <= 0) continue;
-      const info = resolveCompletedAtInfo(entry, earliestAnimeActivityYear);
-      if (info) yearsSet.add(info.year);
+      if (getAnimeUnits(entry) <= 0) continue;
+      const compInfo = resolveFuzzyDateInfo(entry.completedAt, earliestAnimeActivityYear);
+      const startInfo = resolveFuzzyDateInfo(entry.startedAt, earliestAnimeActivityYear);
+      if (compInfo) yearsSet.add(compInfo.year);
+      if (startInfo) yearsSet.add(startInfo.year);
     }
   }
 
@@ -747,6 +756,7 @@ export function buildAtlasWrapped(params: {
 
   // Walk chronologically to compute real deltas across sequential single-number progress updates
   const lastEndByMedia = new Map<number, number>();
+  const activityDeltaByMedia = new Map<number, number>();
   const activeDaysSet = new Set<string>();
   const weekdayCounts = Array(7).fill(0) as number[];
   const hourCounts = Array(24).fill(0) as number[];
@@ -888,6 +898,9 @@ export function buildAtlasWrapped(params: {
         }
       }
       lastEndByMedia.set(mediaId, parsed.end);
+    }
+    if (delta > 0) {
+      activityDeltaByMedia.set(mediaId, (activityDeltaByMedia.get(mediaId) || 0) + delta);
     }
 
     if (!inYear(d)) continue;
@@ -1076,20 +1089,60 @@ export function buildAtlasWrapped(params: {
       .filter((id): id is number => Boolean(id)),
   );
 
-  // Include pre-activity library completions (AniList completedAt earlier than the account's first ListActivity)
+  // Include pre-activity library entries (AniList startedAt / completedAt earlier than the account's first ListActivity)
   let usesCompletedAtFallback = false;
+
+  const pickPreActivityAnchor = (
+    entry: LibraryEntry,
+    earliestYrForType: number,
+    totalUnits: number,
+  ): {
+    info: { year: number; date: Date; hasExactDay: boolean };
+    units: number;
+    isCompletion: boolean;
+  } | null => {
+    const compInfo = resolveFuzzyDateInfo(entry.completedAt, earliestYrForType);
+    const startInfo = resolveFuzzyDateInfo(entry.startedAt, earliestYrForType);
+    if (!compInfo && !startInfo) return null;
+
+    const loggedDelta = activityDeltaByMedia.get(entry.anilist_id) || 0;
+    const preDelta = Math.max(0, totalUnits - loggedDelta);
+
+    if (params.year === 'all') {
+      const anchor = compInfo ?? startInfo;
+      if (!anchor || preDelta <= 0) return null;
+      return {
+        info: anchor,
+        units: preDelta,
+        isCompletion: Boolean(compInfo),
+      };
+    }
+
+    if (compInfo && compInfo.year === params.year) {
+      const units = preDelta > 0 ? preDelta : 1;
+      return { info: compInfo, units, isCompletion: true };
+    }
+    if (startInfo && startInfo.year === params.year) {
+      const completedInOtherYear = Boolean(
+        entry.completedAt?.year && entry.completedAt.year !== startInfo.year,
+      );
+      const units = completedInOtherYear ? 1 : preDelta > 0 ? preDelta : 1;
+      return { info: startInfo, units, isCompletion: false };
+    }
+    return null;
+  };
+
   if (includeManga) {
     for (const entry of params.mangaEntries) {
-      const units =
-        Math.max(0, Number(entry.progress) || 0) ||
-        (entry.status === 'COMPLETED' ? Math.max(0, Number(entry.media.chapters) || 0) : 0);
-      if (units <= 0) continue;
-      const info = resolveCompletedAtInfo(entry, earliestMangaActivityYear);
-      if (!info || !inYear(info.date)) continue;
+      const totalUnits = getMangaUnits(entry);
+      if (totalUnits <= 0) continue;
+      const picked = pickPreActivityAnchor(entry, earliestMangaActivityYear, totalUnits);
+      if (!picked) continue;
 
+      const { info, units, isCompletion } = picked;
       usesCompletedAtFallback = true;
       totalEvents++;
-      totalCompletedWorks++;
+      if (isCompletion) totalCompletedWorks++;
       const bucket = ensureMonth(info.date);
       bucket.events++;
       if (info.hasExactDay) {
@@ -1124,23 +1177,20 @@ export function buildAtlasWrapped(params: {
 
   if (includeAnime) {
     for (const entry of params.animeEntries) {
-      const units =
-        Math.max(0, Number(entry.progress) || 0) ||
-        (entry.status === 'COMPLETED'
-          ? Math.max(0, Number(entry.media.episodes) || (entry.media.format === 'MOVIE' ? 1 : 0))
-          : 0);
-      if (units <= 0) continue;
-      const info = resolveCompletedAtInfo(entry, earliestAnimeActivityYear);
-      if (!info || !inYear(info.date)) continue;
+      const totalUnits = getAnimeUnits(entry);
+      if (totalUnits <= 0) continue;
+      const picked = pickPreActivityAnchor(entry, earliestAnimeActivityYear, totalUnits);
+      if (!picked) continue;
 
       const title = resolveMediaTitle(entry.media, params.aliases);
       if (watchedLinkedIds.has(entry.anilist_id) || watchedSeriesNorms.has(normalizeSearchText(title))) {
         continue;
       }
 
+      const { info, units, isCompletion } = picked;
       usesCompletedAtFallback = true;
       totalEvents++;
-      totalCompletedWorks++;
+      if (isCompletion) totalCompletedWorks++;
       const bucket = ensureMonth(info.date);
       bucket.events++;
       if (info.hasExactDay) {

@@ -65,6 +65,13 @@ export function StatsActivityView({
     return [...mangaEntries, ...animeEntries];
   }, [scope, mangaEntries, animeEntries]);
 
+  const entryMediaById = useMemo(() => {
+    const map = new Map<number, LibraryEntry['media']>();
+    for (const e of mangaEntries) map.set(e.media.id, e.media);
+    for (const e of animeEntries) map.set(e.media.id, e.media);
+    return map;
+  }, [mangaEntries, animeEntries]);
+
   const timelineSummary = useMemo(() => {
     const src = scope === 'manga' ? 'anilist' : scope === 'anime' ? 'crunchyroll' : 'all';
     return summarizeTimeline(buildRealTimelineEvents(activities, watchEvents, src), 91);
@@ -385,34 +392,45 @@ export function StatsActivityView({
 
         {logTab === 'anilist' ? (
           <div className="mt-3 max-h-80 divide-y divide-white/[0.05] overflow-y-auto">
-            {activities.slice(0, 40).map((a) => (
-              <button
-                key={a.id}
-                type="button"
-                onClick={() =>
-                  a.media.type === 'ANIME'
-                    ? onOpenAnimeAniList(a.media.id)
-                    : onOpenManga(a.media.id)
-                }
-                className="flex w-full items-center gap-3 py-2.5 text-left transition hover:bg-white/[0.03]"
-              >
-                <div className="h-11 w-8 shrink-0 overflow-hidden rounded bg-[#0c121c]">
-                  <MediaImage src={resolveCoverUrl(a.media)} alt={resolveMediaTitle(a.media, aliases)} />
-                </div>
-                <div className="min-w-0 flex-1">
-                  <p className="truncate text-xs font-semibold text-white">
-                    {resolveMediaTitle(a.media, aliases)}
-                  </p>
-                  <p className="text-[11px] text-[#8d9fb6]">
-                    {MANGA_STATUS_LABELS[a.status || ''] || ANIME_STATUS_LABELS[a.status || ''] || a.status}
-                    {a.progress ? ` · ${a.progress}` : ''}
-                  </p>
-                </div>
-                <time className="tabular-nums shrink-0 text-[11px] text-[#7c8da5]">
-                  {new Date(a.createdAt * 1000).toLocaleString('pt-BR')}
-                </time>
-              </button>
-            ))}
+            {activities.slice(0, 40).map((a) => {
+              const lib = entryMediaById.get(a.media.id);
+              const richMedia = lib
+                ? {
+                    ...a.media,
+                    ...lib,
+                    title: lib.title || a.media.title,
+                    synonyms: lib.synonyms?.length ? lib.synonyms : a.media.synonyms,
+                    countryOfOrigin: lib.countryOfOrigin || a.media.countryOfOrigin,
+                  }
+                : a.media;
+              const actTitle = resolveMediaTitle(richMedia, aliases);
+              return (
+                <button
+                  key={a.id}
+                  type="button"
+                  onClick={() =>
+                    a.media.type === 'ANIME'
+                      ? onOpenAnimeAniList(a.media.id)
+                      : onOpenManga(a.media.id)
+                  }
+                  className="flex w-full items-center gap-3 py-2.5 text-left transition hover:bg-white/[0.03]"
+                >
+                  <div className="h-11 w-8 shrink-0 overflow-hidden rounded bg-[#0c121c]">
+                    <MediaImage src={resolveCoverUrl(richMedia)} alt={actTitle} />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-xs font-semibold text-white">{actTitle}</p>
+                    <p className="text-[11px] text-[#8d9fb6]">
+                      {MANGA_STATUS_LABELS[a.status || ''] || ANIME_STATUS_LABELS[a.status || ''] || a.status}
+                      {a.progress ? ` · ${a.progress}` : ''}
+                    </p>
+                  </div>
+                  <time className="tabular-nums shrink-0 text-[11px] text-[#7c8da5]">
+                    {new Date(a.createdAt * 1000).toLocaleString('pt-BR')}
+                  </time>
+                </button>
+              );
+            })}
             {activities.length === 0 && (
               <p className="py-6 text-center text-xs text-[#7c8da5]">
                 Nenhuma atividade retornada pelo AniList.

@@ -11,6 +11,7 @@ import { MediaDossier } from '@/src/components/MediaDossier';
 import { MediaModal, type ModalTarget } from '@/src/components/MediaModal';
 import { ProfileView } from '@/src/components/ProfileView';
 import { RatingsRankingView } from '@/src/components/RatingsRankingView';
+import { SeriesMoviesWorkspace } from '@/src/components/SeriesMoviesWorkspace';
 import { DesktopContextBar, SidebarNav } from '@/src/components/SidebarNav';
 import { StatsActivityView } from '@/src/components/StatsActivityView';
 import { TrackingHubView } from '@/src/components/TrackingHubView';
@@ -64,10 +65,12 @@ import {
 } from '@/src/lib/cloud';
 import { enrichMissingMangaChapters, mergeChapterReferences } from '@/src/lib/chapterLookup';
 import {
+  classifyWatchGroupKind,
   groupWatchEventsBySeries,
   mergeAnimeCoverCaches,
   normalizeCriticalDimensions,
   readAnimeCoverCache,
+  resolveMediaTitle,
   writeAnimeCoverCache,
 } from '@/src/lib/mediaHelpers';
 import { computeMangaProgress, publishedAnimeCount } from '@/src/lib/progress';
@@ -86,6 +89,7 @@ import type {
   MediaType,
   ToastMessage,
   WatchEvent,
+  WatchMediaKind,
 } from '@/src/types/atlas';
 
 const CHAPTER_CACHE_KEY = 'atlas-chapter-lookup-v1';
@@ -115,6 +119,14 @@ const SECTION_META: Record<MainSection, { title: string; subtitle: string }> = {
   animes: {
     title: 'Animes',
     subtitle: 'Coleção AniList, Crunchyroll e Jellyfin integrados',
+  },
+  series: {
+    title: 'Séries',
+    subtitle: 'Séries e minisséries sincronizadas do Jellyfin',
+  },
+  filmes: {
+    title: 'Filmes',
+    subtitle: 'Filmes e especiais (não-anime) sincronizados do Jellyfin',
   },
   ranking: {
     title: 'Avaliações e Ranking',
@@ -238,10 +250,13 @@ export default function App() {
   const [animeRatings, setAnimeRatings] = useState<Record<string, Record<string, number>>>({});
   const [animeMetadata, setAnimeMetadata] = useState<Record<string, AnimeSeriesMetadata>>({});
   const [animeCoverCache, setAnimeCoverCache] = useState<Record<string, AnimeCoverCacheItem>>(readAnimeCoverCache);
+  const [categoryOverrides, setCategoryOverrides] = useState<Record<string, WatchMediaKind>>({});
   const [banners, setBanners] = useState<Record<BannerScope, BannerPreference>>({
     profile: { mode: 'automatic' },
     mangas: { mode: 'automatic' },
     animes: { mode: 'automatic' },
+    series: { mode: 'automatic' },
+    filmes: { mode: 'automatic' },
   });
 
   // Feed & Active views
@@ -272,6 +287,8 @@ export default function App() {
   chapterSourcesRef.current = chapterSources;
   const animeCoverCacheRef = useRef(animeCoverCache);
   animeCoverCacheRef.current = animeCoverCache;
+  const watchEventIdsRef = useRef<Set<string>>(new Set());
+  watchEventIdsRef.current = new Set(watchEvents.map((w) => w.id));
   const coverSaveTimerRef = useRef<number | null>(null);
 
   const handleUpdateAnimeCoverCache = useCallback(
@@ -363,6 +380,39 @@ export default function App() {
 
   const animeGroups = useMemo(() => groupWatchEventsBySeries(watchEvents), [watchEvents]);
 
+  const watchGroupClassification = useMemo(() => {
+    const kindById: Record<string, WatchMediaKind> = {};
+    const animeOnlyGroups: AnimeSeriesGroup[] = [];
+    const seriesGroups: AnimeSeriesGroup[] = [];
+    const movieGroups: AnimeSeriesGroup[] = [];
+
+    for (const g of animeGroups) {
+      const kind = classifyWatchGroupKind(
+        g,
+        animeEntries,
+        animeCoverCache,
+        aliases,
+        categoryOverrides,
+      );
+      kindById[g.id] = kind;
+      if (kind === 'series') seriesGroups.push(g);
+      else if (kind === 'movie') movieGroups.push(g);
+      else animeOnlyGroups.push(g);
+    }
+
+    const animeOnlyWatchEvents = animeOnlyGroups.flatMap((g) => g.rows);
+    return { kindById, animeOnlyGroups, seriesGroups, movieGroups, animeOnlyWatchEvents };
+  }, [animeGroups, animeEntries, animeCoverCache, aliases, categoryOverrides]);
+
+  const existingCrunchyrollCount = useMemo(
+    () => watchEvents.filter((w) => w.provider !== 'jellyfin').length,
+    [watchEvents],
+  );
+  const existingJellyfinCount = useMemo(
+    () => watchEvents.filter((w) => w.provider === 'jellyfin').length,
+    [watchEvents],
+  );
+
   const ongoingPendingCount = useMemo(() => {
     let count = 0;
     for (const e of mangaEntries) {
@@ -383,7 +433,7 @@ export default function App() {
       runAccountDataAudit({
         mangaEntries,
         animeEntries,
-        animeGroups,
+        animeGroups: watchGroupClassification.animeOnlyGroups,
         animeMetadata,
         aliases,
         chapterRefs,
@@ -394,7 +444,7 @@ export default function App() {
     [
       mangaEntries,
       animeEntries,
-      animeGroups,
+      watchGroupClassification.animeOnlyGroups,
       animeMetadata,
       aliases,
       chapterRefs,
@@ -417,11 +467,14 @@ export default function App() {
           savedChapterSources,
           savedActivitiesCache,
           savedCoverCache,
+          savedCategoryOverrides,
           ratings,
           animeMeta,
           profileBanner,
           mangasBanner,
           animesBanner,
+          seriesBanner,
+          filmesBanner,
         ] = await Promise.all([
           loadSavedAniListUsername(uid),
           loadLibraryEntries(uid),
@@ -431,11 +484,14 @@ export default function App() {
           getPreference<Record<string, ChapterReference>>(uid, 'chapter_sources_cache', {}),
           getPreference<CloudActivitiesCache | null>(uid, 'anilist_activities_cache', null),
           loadSyncedAnimeCoverCache(uid).catch(() => ({})),
+          getPreference<Record<string, WatchMediaKind>>(uid, 'media_category_overrides', {}),
           loadCriticalRatings(uid),
           loadAllAnimeSeriesMetadata(uid),
           readBanner(uid, 'profile'),
           readBanner(uid, 'mangas'),
           readBanner(uid, 'animes'),
+          readBanner(uid, 'series'),
+          readBanner(uid, 'filmes'),
         ]);
 
         const mergedCovers = mergeAnimeCoverCaches(readAnimeCoverCache(), savedCoverCache);
@@ -533,8 +589,10 @@ export default function App() {
         setAnimeEntries(lib.animes);
         setAnimeLastSync(lib.animeLastSync);
         setWatchEvents(watch);
+        watchEventIdsRef.current = new Set(watch.map((w) => w.id));
         setAliases(savedAliases || {});
         setChapterRefs(savedChapterRefs || {});
+        setCategoryOverrides(savedCategoryOverrides || {});
         setMangaRatings(ratings.manga);
         setAnimeRatings(ratings.anime);
         setAnimeMetadata(animeMeta);
@@ -542,6 +600,8 @@ export default function App() {
           profile: profileBanner,
           mangas: mangasBanner,
           animes: animesBanner,
+          series: seriesBanner,
+          filmes: filmesBanner,
         });
 
         if (!lib.mangas.length && !lib.animes.length && !watch.length) {
@@ -682,6 +742,7 @@ export default function App() {
         setMangaEntries([]);
         setAnimeEntries([]);
         setWatchEvents([]);
+        setCategoryOverrides({});
         setActivities([]);
         setActivityLastSyncedAt(null);
         setActivityPartial(false);
@@ -1212,6 +1273,17 @@ export default function App() {
     }
   }
 
+  async function handleReclassifyWatchGroup(groupId: string, nextKind: WatchMediaKind | null) {
+    if (!user) return;
+    const next = { ...categoryOverrides };
+    if (nextKind) next[groupId] = nextKind;
+    else delete next[groupId];
+    await setPreference(user.id, 'media_category_overrides', next);
+    setCategoryOverrides(next);
+    const label = nextKind === 'anime' ? 'Animes' : nextKind === 'series' ? 'Séries' : 'Filmes';
+    pushToast(`Movido para ${label}.`, 'success');
+  }
+
   if (!authReady || loadingAccount) {
     return (
       <div className="flex min-h-screen flex-col items-center justify-center gap-4 bg-[#090d14] text-[#eab56b]">
@@ -1231,10 +1303,7 @@ export default function App() {
         subtitle:
           dossierTarget.kind === 'crunchyroll'
             ? dossierTarget.group.title
-            : aliases[String(dossierTarget.entry.media.id)] ||
-              dossierTarget.entry.media.title?.english ||
-              dossierTarget.entry.media.title?.romaji ||
-              'Detalhes completos',
+            : resolveMediaTitle(dossierTarget.entry.media, aliases) || 'Detalhes completos',
       }
     : SECTION_META[section];
 
@@ -1261,7 +1330,9 @@ export default function App() {
         }}
         counts={{
           mangas: mangaEntries.length,
-          animes: animeEntries.length + animeGroups.length,
+          animes: animeEntries.length + watchGroupClassification.animeOnlyGroups.length,
+          series: watchGroupClassification.seriesGroups.length,
+          filmes: watchGroupClassification.movieGroups.length,
           ongoingPending: ongoingPendingCount,
           auditIssues: auditIssues.length,
         }}
@@ -1285,6 +1356,11 @@ export default function App() {
           {dossierTarget ? (
             <MediaDossier
               target={dossierTarget}
+              watchGroupKind={
+                dossierTarget.kind === 'crunchyroll'
+                  ? watchGroupClassification.kindById[dossierTarget.group.id]
+                  : undefined
+              }
               allMangaEntries={mangaEntries}
               allAnimeEntries={animeEntries}
               aliases={aliases}
@@ -1300,6 +1376,7 @@ export default function App() {
                 const saved = await saveAnimeSeriesMetadata(user.id, seriesId, patch);
                 setAnimeMetadata((prev) => ({ ...prev, [seriesId]: saved }));
               }}
+              onReclassifyWatchGroup={handleReclassifyWatchGroup}
               onUpdateAnimeCoverCache={handleUpdateAnimeCoverCache}
               onSaveChapterRef={handleSaveChapterRef}
               onRemoveFromLibrary={async (mediaType, anilistId) => {
@@ -1319,8 +1396,8 @@ export default function App() {
               username={username}
               mangaEntries={mangaEntries}
               animeEntries={animeEntries}
-              watchEvents={watchEvents}
-              animeGroups={animeGroups}
+              watchEvents={watchGroupClassification.animeOnlyWatchEvents}
+              animeGroups={watchGroupClassification.animeOnlyGroups}
               animeMetadata={animeMetadata}
               animeCoverCache={animeCoverCache}
               onUpdateAnimeCoverCache={handleUpdateAnimeCoverCache}
@@ -1348,11 +1425,15 @@ export default function App() {
               onOpenManga={(id) => openMangaDossier(id)}
               onOpenAnimeSeries={openAnimeSeriesDossier}
               onOpenAnimeAniList={(id) => openAnimeAniListDossier(id)}
+              onNavigateSection={(next) => setSection(next)}
             />
           ) : section === 'acompanhamento' ? (
             <TrackingHubView
               mangaEntries={mangaEntries}
               animeEntries={animeEntries}
+              animeGroups={watchGroupClassification.animeOnlyGroups}
+              animeMetadata={animeMetadata}
+              animeCoverCache={animeCoverCache}
               aliases={aliases}
               chapterRefs={chapterRefs}
               chapterSources={chapterSources}
@@ -1360,6 +1441,7 @@ export default function App() {
               onSaveChapterRef={handleSaveChapterRef}
               onOpenManga={(id) => openMangaDossier(id)}
               onOpenAnimeAniList={(id) => openAnimeAniListDossier(id)}
+              onOpenAnimeSeries={openAnimeSeriesDossier}
             />
           ) : section === 'mangas' ? (
             <MangaWorkspace
@@ -1385,8 +1467,8 @@ export default function App() {
             <AnimeWorkspace
               animeEntries={animeEntries}
               animeLastSync={animeLastSync}
-              watchEvents={watchEvents}
-              animeGroups={animeGroups}
+              watchEvents={watchGroupClassification.animeOnlyWatchEvents}
+              animeGroups={watchGroupClassification.animeOnlyGroups}
               animeMetadata={animeMetadata}
               animeCoverCache={animeCoverCache}
               onUpdateAnimeCoverCache={handleUpdateAnimeCoverCache}
@@ -1402,6 +1484,38 @@ export default function App() {
               }}
               onOpenAnimeSeries={openAnimeSeriesDossier}
               onOpenAnimeAniList={(id) => openAnimeAniListDossier(id)}
+            />
+          ) : section === 'series' ? (
+            <SeriesMoviesWorkspace
+              mode="series"
+              groups={watchGroupClassification.seriesGroups}
+              animeMetadata={animeMetadata}
+              bannerPref={banners.series}
+              onSaveBanner={async (pref) => {
+                const updated = await saveBanner(user.id, 'series', pref);
+                setBanners((prev) => ({ ...prev, series: updated }));
+              }}
+              onUploadBanner={async (file) => {
+                const updated = await uploadBannerFile(user.id, 'series', file);
+                setBanners((prev) => ({ ...prev, series: updated }));
+              }}
+              onOpenGroup={openAnimeSeriesDossier}
+            />
+          ) : section === 'filmes' ? (
+            <SeriesMoviesWorkspace
+              mode="movie"
+              groups={watchGroupClassification.movieGroups}
+              animeMetadata={animeMetadata}
+              bannerPref={banners.filmes}
+              onSaveBanner={async (pref) => {
+                const updated = await saveBanner(user.id, 'filmes', pref);
+                setBanners((prev) => ({ ...prev, filmes: updated }));
+              }}
+              onUploadBanner={async (file) => {
+                const updated = await uploadBannerFile(user.id, 'filmes', file);
+                setBanners((prev) => ({ ...prev, filmes: updated }));
+              }}
+              onOpenGroup={openAnimeSeriesDossier}
             />
           ) : section === 'ranking' ? (
             <RatingsRankingView
@@ -1419,8 +1533,8 @@ export default function App() {
             <StatsActivityView
               mangaEntries={mangaEntries}
               animeEntries={animeEntries}
-              watchEvents={watchEvents}
-              animeGroups={animeGroups}
+              watchEvents={watchGroupClassification.animeOnlyWatchEvents}
+              animeGroups={watchGroupClassification.animeOnlyGroups}
               mangaRatings={mangaRatings}
               animeRatings={animeRatings}
               activities={activities}
@@ -1443,7 +1557,7 @@ export default function App() {
               activityPartial={activityPartial}
               mangaEntries={mangaEntries}
               animeEntries={animeEntries}
-              watchEvents={watchEvents}
+              watchEvents={watchGroupClassification.animeOnlyWatchEvents}
               animeMetadata={animeMetadata}
               animeCoverCache={animeCoverCache}
               onUpdateAnimeCoverCache={handleUpdateAnimeCoverCache}
@@ -1477,6 +1591,8 @@ export default function App() {
           ) : (
             <ImportView
               savedUsername={username}
+              existingCrunchyrollCount={existingCrunchyrollCount}
+              existingJellyfinCount={existingJellyfinCount}
               onSyncAniList={async (name, mediaType) => {
                 await handleSyncAniList(name, mediaType);
               }}
@@ -1490,25 +1606,58 @@ export default function App() {
                 pushToast(`${count} registros importados do arquivo AniList.`, 'success');
               }}
               onImportCrunchyrollFile={async (file) => {
+                const prevIds = new Set(watchEventIdsRef.current);
                 const count = await importCrunchyrollFileToCloud(user.id, file, (msg) =>
                   pushToast(msg, 'info'),
                 );
                 const watch = await loadWatchEvents(user.id);
+                watchEventIdsRef.current = new Set(watch.map((w) => w.id));
                 setWatchEvents(watch);
-                pushToast(`${count} reproduções Crunchyroll importadas.`, 'success');
+                const newlyAdded = watch.filter((w) => !prevIds.has(w.id)).length;
+                const alreadySaved = Math.max(0, count - newlyAdded);
+                pushToast(
+                  newlyAdded === 0
+                    ? `Nenhuma novidade: todas as ${count} reproduções já estavam salvas.`
+                    : alreadySaved > 0
+                      ? `${count} reproduções verificadas (${newlyAdded} novas, ${alreadySaved} já salvas).`
+                      : `${count} reproduções Crunchyroll importadas.`,
+                  'success',
+                );
               }}
               onImportCrunchyrollRows={async (rows) => {
+                const prevIds = new Set(watchEventIdsRef.current);
                 const count = await importCrunchyrollRowsToCloud(user.id, rows);
                 const watch = await loadWatchEvents(user.id);
+                watchEventIdsRef.current = new Set(watch.map((w) => w.id));
                 setWatchEvents(watch);
-                pushToast(`${count} reproduções sincronizadas via Itamae.`, 'success');
+                const newlyAdded = watch.filter((w) => !prevIds.has(w.id)).length;
+                const alreadySaved = Math.max(0, count - newlyAdded);
+                pushToast(
+                  newlyAdded === 0
+                    ? `Lote de ${count} reproduções já estava salvo no Atlas.`
+                    : alreadySaved > 0
+                      ? `${count} reproduções sincronizadas (${newlyAdded} novas, ${alreadySaved} já salvas).`
+                      : `${count} novas reproduções sincronizadas via Itamae.`,
+                  'success',
+                );
                 return count;
               }}
               onImportJellyfinRows={async (rows) => {
+                const prevIds = new Set(watchEventIdsRef.current);
                 const count = await importJellyfinRowsToCloud(user.id, rows);
                 const watch = await loadWatchEvents(user.id);
+                watchEventIdsRef.current = new Set(watch.map((w) => w.id));
                 setWatchEvents(watch);
-                pushToast(`${count} reproduções do Jellyfin sincronizadas.`, 'success');
+                const newlyAdded = watch.filter((w) => !prevIds.has(w.id)).length;
+                const alreadySaved = Math.max(0, count - newlyAdded);
+                pushToast(
+                  newlyAdded === 0
+                    ? `Todas as ${count} reproduções do Jellyfin já estavam salvas.`
+                    : alreadySaved > 0
+                      ? `${count} reproduções Jellyfin (${newlyAdded} novas, ${alreadySaved} já salvas).`
+                      : `${count} novas reproduções do Jellyfin sincronizadas.`,
+                  'success',
+                );
                 return count;
               }}
               onExportFullBackup={async () => {
@@ -1614,6 +1763,11 @@ export default function App() {
 
       <MediaModal
         target={modalTarget}
+        watchGroupKind={
+          modalTarget?.kind === 'crunchyroll'
+            ? watchGroupClassification.kindById[modalTarget.group.id]
+            : undefined
+        }
         aliases={aliases}
         ratings={
           modalTarget?.kind === 'anilist' && modalTarget.mediaType === 'ANIME'

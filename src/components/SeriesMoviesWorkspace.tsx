@@ -1,0 +1,812 @@
+import { useEffect, useMemo, useState } from 'react';
+import {
+  ChevronDown,
+  ChevronUp,
+  Clapperboard,
+  Columns3,
+  LayoutGrid,
+  List,
+  Rows3,
+  SlidersHorizontal,
+  Tv,
+} from 'lucide-react';
+import { BannerHeader, type BannerOption } from '@/src/components/BannerHeader';
+import { MediaImage } from '@/src/components/MediaImage';
+import { ProgressBar } from '@/src/components/ProgressBar';
+import {
+  aggregateWatchGroupMeta,
+  computeWatchStatus,
+  formatIsoDate,
+  getGroupLatestThumbnail,
+  translateGenre,
+} from '@/src/lib/mediaHelpers';
+import { collator, computeAnimeWatchProgress, matchesSearch } from '@/src/lib/progress';
+import type {
+  AnimeSeriesGroup,
+  AnimeSeriesMetadata,
+  BannerPreference,
+  LayoutMode,
+  WatchEvent,
+} from '@/src/types/atlas';
+
+interface SeriesMoviesWorkspaceProps {
+  mode: 'series' | 'movie';
+  groups: AnimeSeriesGroup[];
+  animeMetadata: Record<string, AnimeSeriesMetadata>;
+  bannerPref: BannerPreference;
+  onSaveBanner: (pref: BannerPreference) => Promise<void>;
+  onUploadBanner: (file: File) => Promise<void>;
+  onOpenGroup: (seriesId: string) => void;
+}
+
+function formatDurationMinutes(totalMs: number): string {
+  const totalMin = Math.round(totalMs / 60000);
+  if (!Number.isFinite(totalMin) || totalMin <= 0) return '';
+  const hours = Math.floor(totalMin / 60);
+  const mins = totalMin % 60;
+  if (hours === 0) return `${mins} min`;
+  return mins > 0 ? `${hours}h ${String(mins).padStart(2, '0')}min` : `${hours}h`;
+}
+
+export function SeriesMoviesWorkspace({
+  mode,
+  groups,
+  animeMetadata,
+  bannerPref,
+  onSaveBanner,
+  onUploadBanner,
+  onOpenGroup,
+}: SeriesMoviesWorkspaceProps) {
+  const isSeries = mode === 'series';
+  const storageKey = isSeries ? 'atlas-series-layout' : 'atlas-filmes-layout';
+
+  const [layout, setLayout] = useState<LayoutMode>(() => {
+    try {
+      const saved = localStorage.getItem(storageKey);
+      if (saved === 'compact' || saved === 'medium' || saved === 'large' || saved === 'list') {
+        return saved;
+      }
+    } catch {
+      // ignore
+    }
+    return 'large';
+  });
+
+  const [statusFilter, setStatusFilter] = useState('all');
+  const [query, setQuery] = useState('');
+  const [genreFilter, setGenreFilter] = useState('');
+  const [yearFilter, setYearFilter] = useState('all');
+  const [libraryFilter, setLibraryFilter] = useState('');
+  const [sort, setSort] = useState<'recent' | 'rating' | 'alpha' | 'count' | 'year'>('recent');
+  const [showMoreFilters, setShowMoreFilters] = useState(false);
+  const [visibleLimit, setVisibleLimit] = useState(48);
+  const [expandedSeries, setExpandedSeries] = useState<string | null>(null);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(storageKey, layout);
+    } catch {
+      // ignore
+    }
+  }, [layout, storageKey]);
+
+  useEffect(() => {
+    setStatusFilter('all');
+    setQuery('');
+    setGenreFilter('');
+    setYearFilter('all');
+    setLibraryFilter('');
+    setVisibleLimit(48);
+    setExpandedSeries(null);
+  }, [mode]);
+
+  const enriched = useMemo(() => {
+    return groups.map((g) => {
+      const meta = aggregateWatchGroupMeta(g);
+      const savedMeta = animeMetadata[g.id];
+      const seasons = [
+        ...new Set(
+          g.rows
+            .map((r) => (r.season != null && Number.isFinite(Number(r.season)) ? Number(r.season) : null))
+            .filter((s): s is number => s !== null && s >= 0),
+        ),
+      ].sort((a, b) => a - b);
+
+      const latest = g.rows.reduce<WatchEvent | null>(
+        (best, cur) => (!best || (cur.date || '') > (best.date || '') ? cur : best),
+        null,
+      );
+
+      const model = isSeries ? computeAnimeWatchProgress(g.rows, savedMeta) : null;
+      const hasIncompleteRow = g.rows.some((r) => r.completed !== true);
+      const isMarkedComplete = savedMeta?.userStatus === 'COMPLETED' || model?.complete === true;
+      const coverUrl = getGroupLatestThumbnail(g.rows);
+
+      return {
+        group: g,
+        meta,
+        savedMeta,
+        seasons,
+        latest,
+        model,
+        hasIncompleteRow,
+        isMarkedComplete,
+        coverUrl,
+      };
+    });
+  }, [groups, animeMetadata, isSeries]);
+
+  const filterOptions = useMemo(() => {
+    const genres = [...new Set(enriched.flatMap((x) => x.meta.genres))].sort((a, b) =>
+      collator.compare(translateGenre(a), translateGenre(b)),
+    );
+    const libraries = [
+      ...new Set(enriched.map((x) => x.meta.libraryName).filter((x): x is string => Boolean(x))),
+    ].sort((a, b) => collator.compare(a, b));
+    const years = [
+      ...new Set(
+        enriched.flatMap((x) => [
+          ...(x.meta.year ? [String(x.meta.year)] : []),
+          ...[...x.group.years],
+        ]),
+      ),
+    ]
+      .filter((y) => /^\d{4}$/.test(y))
+      .sort((a, b) => b.localeCompare(a));
+    return { genres, libraries, years };
+  }, [enriched]);
+
+  const statusTabs = useMemo(() => {
+    if (isSeries) {
+      const completeCount = enriched.filter((x) => x.isMarkedComplete || !x.hasIncompleteRow).length;
+      const activeCount = enriched.filter((x) => !x.isMarkedComplete).length;
+      const multiSeasonCount = enriched.filter((x) => x.seasons.length > 1).length;
+      return [
+        { value: 'all', label: `Todas (${enriched.length})` },
+        { value: 'complete', label: `Concluídas (${completeCount})` },
+        { value: 'active', label: `Em andamento (${activeCount})` },
+        ...(multiSeasonCount > 0
+          ? [{ value: 'multiseason', label: `Várias temporadas (${multiSeasonCount})` }]
+          : []),
+      ];
+    }
+    const watchedCount = enriched.filter((x) => x.group.completeCount > 0).length;
+    const partialCount = enriched.filter((x) => x.group.completeCount === 0).length;
+    return [
+      { value: 'all', label: `Todos (${enriched.length})` },
+      { value: 'watched', label: `Assistidos (${watchedCount})` },
+      ...(partialCount > 0 ? [{ value: 'partial', label: `Em aberto (${partialCount})` }] : []),
+    ];
+  }, [enriched, isSeries]);
+
+  const filtered = useMemo(() => {
+    return enriched
+      .filter((item) => {
+        const { group: g, meta, seasons, hasIncompleteRow, isMarkedComplete } = item;
+
+        const statusOk =
+          statusFilter === 'all' ||
+          (isSeries
+            ? (statusFilter === 'complete' && (isMarkedComplete || !hasIncompleteRow)) ||
+              (statusFilter === 'active' && !isMarkedComplete) ||
+              (statusFilter === 'multiseason' && seasons.length > 1)
+            : (statusFilter === 'watched' && g.completeCount > 0) ||
+              (statusFilter === 'partial' && g.completeCount === 0));
+
+        const genreOk = !genreFilter || meta.genres.includes(genreFilter);
+        const libraryOk = !libraryFilter || meta.libraryName === libraryFilter;
+        const yearOk =
+          yearFilter === 'all' || String(meta.year || '') === yearFilter || g.years.has(yearFilter);
+
+        const haystack = [
+          g.title,
+          meta.overview,
+          meta.libraryName,
+          ...meta.genres,
+          ...meta.genres.map(translateGenre),
+          meta.year ? String(meta.year) : '',
+          ...g.rows.slice(0, 12).map((r) => r.title),
+        ];
+
+        return statusOk && genreOk && libraryOk && yearOk && matchesSearch(query, haystack);
+      })
+      .sort((a, b) => {
+        if (sort === 'rating') {
+          return (
+            (b.meta.communityRating ?? -1) - (a.meta.communityRating ?? -1) ||
+            b.group.latestDate.localeCompare(a.group.latestDate) ||
+            collator.compare(a.group.title, b.group.title)
+          );
+        }
+        if (sort === 'count') {
+          return isSeries
+            ? b.group.rows.length - a.group.rows.length || collator.compare(a.group.title, b.group.title)
+            : b.meta.totalDurationMs - a.meta.totalDurationMs || collator.compare(a.group.title, b.group.title);
+        }
+        if (sort === 'year') {
+          return (
+            (b.meta.year ?? 0) - (a.meta.year ?? 0) ||
+            b.group.latestDate.localeCompare(a.group.latestDate) ||
+            collator.compare(a.group.title, b.group.title)
+          );
+        }
+        if (sort === 'alpha') {
+          return collator.compare(a.group.title, b.group.title);
+        }
+        return (
+          b.group.latestDate.localeCompare(a.group.latestDate) ||
+          collator.compare(a.group.title, b.group.title)
+        );
+      });
+  }, [enriched, statusFilter, isSeries, genreFilter, libraryFilter, yearFilter, query, sort]);
+
+  const kpiSummary = useMemo(() => {
+    const totalPlays = enriched.reduce((acc, x) => acc + x.group.rows.length, 0);
+    const totalHours = Math.round(
+      enriched.reduce((acc, x) => acc + x.meta.totalDurationMs, 0) / 3600000,
+    );
+    const latestDate = enriched.reduce(
+      (best, cur) => (cur.group.latestDate > best ? cur.group.latestDate : best),
+      '',
+    );
+    return { totalPlays, totalHours, latestDate };
+  }, [enriched]);
+
+  const bannerOptions: BannerOption[] = useMemo(() => {
+    return enriched
+      .slice()
+      .sort((a, b) => (b.meta.communityRating ?? 0) - (a.meta.communityRating ?? 0))
+      .slice(0, 25)
+      .map((item) => ({
+        id: item.group.id,
+        title: item.group.title,
+        image: item.coverUrl,
+        score: item.meta.communityRating ?? 0,
+      }));
+  }, [enriched]);
+
+  const activeAdvancedCount = [
+    genreFilter,
+    yearFilter !== 'all' ? yearFilter : '',
+    libraryFilter,
+  ].filter(Boolean).length;
+
+  function resetFilters() {
+    setStatusFilter('all');
+    setQuery('');
+    setGenreFilter('');
+    setYearFilter('all');
+    setLibraryFilter('');
+    setVisibleLimit(48);
+  }
+
+  return (
+    <div className="space-y-6">
+      {/* Top KPI summary bar */}
+      <div className="flex flex-wrap items-center justify-between gap-4 border-b border-white/[0.07] pb-4">
+        <div className="flex items-center gap-2.5 text-xs font-semibold text-white">
+          {isSeries ? (
+            <Tv className="h-4 w-4 text-violet-300" aria-hidden="true" />
+          ) : (
+            <Clapperboard className="h-4 w-4 text-violet-300" aria-hidden="true" />
+          )}
+          <span>
+            {isSeries ? 'Séries · Catálogo Jellyfin' : 'Filmes · Catálogo Jellyfin'}
+          </span>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-4 text-xs text-[#9eb0c7]">
+          <span className="tabular-nums">
+            <strong className="font-semibold text-white">{groups.length}</strong>{' '}
+            {isSeries ? (groups.length === 1 ? 'série' : 'séries') : groups.length === 1 ? 'filme' : 'filmes'}
+          </span>
+          {isSeries && (
+            <span className="tabular-nums">
+              <strong className="font-semibold text-white">
+                {kpiSummary.totalPlays.toLocaleString('pt-BR')}
+              </strong>{' '}
+              episódios assistidos
+            </span>
+          )}
+          {kpiSummary.totalHours > 0 && (
+            <span className="tabular-nums">
+              <strong className="font-semibold text-white">
+                {kpiSummary.totalHours.toLocaleString('pt-BR')}h
+              </strong>{' '}
+              assistidas
+            </span>
+          )}
+          {kpiSummary.latestDate && (
+            <span className="hidden tabular-nums text-[#7c8da5] sm:inline">
+              Último em {formatIsoDate(kpiSummary.latestDate)}
+            </span>
+          )}
+        </div>
+      </div>
+
+      {/* Filter Bar */}
+      <section className="space-y-3 rounded-2xl border border-white/[0.07] bg-[#111824] p-4 sm:p-5">
+        {/* 1-click Status Tabs */}
+        <div className="flex flex-wrap gap-1.5">
+          {statusTabs.map((tab) => (
+            <button
+              key={tab.value}
+              type="button"
+              onClick={() => {
+                setStatusFilter(tab.value);
+                setVisibleLimit(48);
+              }}
+              className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                statusFilter === tab.value
+                  ? 'bg-violet-400 text-[#120b24]'
+                  : 'border border-white/10 bg-[#0b1019] text-[#9eb0c7] hover:text-white'
+              }`}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
+
+        {/* Search + Sort + Mais filtros */}
+        <div className="flex flex-col gap-2.5 lg:flex-row lg:items-center">
+          <input
+            type="search"
+            aria-label={isSeries ? 'Buscar séries' : 'Buscar filmes'}
+            value={query}
+            onChange={(e) => {
+              setQuery(e.target.value);
+              setVisibleLimit(48);
+            }}
+            placeholder={
+              isSeries
+                ? 'Buscar título, episódio, gênero, sinopse ou ano…'
+                : 'Buscar filme, gênero, sinopse ou ano…'
+            }
+            className="flex-1 rounded-lg border border-white/10 bg-[#090d14] px-3.5 py-2 text-xs text-white placeholder-[#687991] outline-none focus:border-violet-400"
+          />
+
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              aria-label={isSeries ? 'Ordenar séries' : 'Ordenar filmes'}
+              value={sort}
+              onChange={(e) =>
+                setSort(e.target.value as 'recent' | 'rating' | 'alpha' | 'count' | 'year')
+              }
+              className="rounded-lg border border-white/10 bg-[#090d14] px-3 py-2 text-xs text-white"
+            >
+              <option value="recent">Assistidos recentemente</option>
+              <option value="rating">Melhor avaliação</option>
+              <option value="year">Ano de lançamento</option>
+              <option value="count">{isSeries ? 'Mais episódios' : 'Maior duração'}</option>
+              <option value="alpha">Nome A–Z</option>
+            </select>
+
+            <button
+              type="button"
+              aria-expanded={showMoreFilters}
+              onClick={() => setShowMoreFilters((v) => !v)}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-semibold transition ${
+                showMoreFilters || activeAdvancedCount > 0
+                  ? 'border-violet-400/50 bg-violet-400/15 text-violet-200'
+                  : 'border-white/10 bg-[#090d14] text-[#cbd5e1] hover:border-white/25'
+              }`}
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Mais filtros</span>
+              {activeAdvancedCount > 0 && (
+                <span className="rounded bg-violet-400 px-1.5 py-0.5 text-[10px] font-bold text-[#120b24]">
+                  {activeAdvancedCount}
+                </span>
+              )}
+            </button>
+          </div>
+        </div>
+
+        {showMoreFilters && (
+          <div className="grid grid-cols-1 gap-2.5 border-t border-white/[0.06] pt-3 sm:grid-cols-3">
+            <select
+              aria-label="Filtrar por gênero"
+              value={genreFilter}
+              onChange={(e) => setGenreFilter(e.target.value)}
+              className="rounded-lg border border-white/10 bg-[#090d14] px-2.5 py-2 text-xs text-white"
+            >
+              <option value="">Todos os gêneros</option>
+              {filterOptions.genres.map((g) => (
+                <option key={g} value={g}>
+                  {translateGenre(g)}
+                </option>
+              ))}
+            </select>
+
+            <select
+              aria-label="Filtrar por ano"
+              value={yearFilter}
+              onChange={(e) => setYearFilter(e.target.value)}
+              className="rounded-lg border border-white/10 bg-[#090d14] px-2.5 py-2 text-xs text-white"
+            >
+              <option value="all">Todos os anos</option>
+              {filterOptions.years.map((y) => (
+                <option key={y} value={y}>
+                  {y}
+                </option>
+              ))}
+            </select>
+
+            <select
+              aria-label="Filtrar por biblioteca Jellyfin"
+              value={libraryFilter}
+              onChange={(e) => setLibraryFilter(e.target.value)}
+              className="rounded-lg border border-white/10 bg-[#090d14] px-2.5 py-2 text-xs text-white"
+            >
+              <option value="">Todas as bibliotecas</option>
+              {filterOptions.libraries.map((lib) => (
+                <option key={lib} value={lib}>
+                  {lib}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+          <div className="flex items-center gap-3">
+            <p role="status" className="tabular-nums text-xs text-[#9eb0c7]">
+              Mostrando {Math.min(filtered.length, visibleLimit)} de {filtered.length}{' '}
+              {isSeries ? 'séries' : 'filmes'}
+            </p>
+            {(query ||
+              statusFilter !== 'all' ||
+              genreFilter ||
+              yearFilter !== 'all' ||
+              libraryFilter) && (
+              <button
+                type="button"
+                onClick={resetFilters}
+                className="text-xs font-medium text-violet-300 hover:underline"
+              >
+                Limpar filtros
+              </button>
+            )}
+          </div>
+
+          <div
+            role="group"
+            aria-label="Modo de visualização"
+            className="flex flex-wrap items-center gap-1 rounded-lg border border-white/10 bg-[#0c121c] p-1"
+          >
+            {(
+              [
+                ['large', 'Grade ampla', 'Ampla', LayoutGrid],
+                ['medium', 'Grade média', 'Média', Columns3],
+                ['compact', 'Grade compacta', 'Compacta', Rows3],
+                ['list', 'Lista', 'Lista', List],
+              ] as const
+            ).map(([modeKey, ariaLabel, shortLabel, Icon]) => (
+              <button
+                key={modeKey}
+                type="button"
+                aria-label={ariaLabel}
+                title={ariaLabel}
+                aria-pressed={layout === modeKey}
+                onClick={() => setLayout(modeKey)}
+                className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition ${
+                  layout === modeKey
+                    ? 'bg-violet-400 font-semibold text-[#120b24]'
+                    : 'text-[#8d9fb6] hover:text-white'
+                }`}
+              >
+                <Icon className="h-3.5 w-3.5" aria-hidden="true" />
+                <span className="hidden sm:inline">{shortLabel}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+      </section>
+
+      {/* Catalog Grid / List */}
+      {filtered.length === 0 ? (
+        <div className="rounded-2xl border border-white/[0.07] bg-[#111824] p-12 text-center">
+          <h3 className="font-display text-lg font-semibold text-white">
+            {groups.length
+              ? isSeries
+                ? 'Nenhuma série corresponde aos filtros'
+                : 'Nenhum filme corresponde aos filtros'
+              : isSeries
+                ? 'Nenhuma série importada ainda'
+                : 'Nenhum filme importado ainda'}
+          </h3>
+          <p className="mt-2 text-sm text-[#9eb0c7]">
+            {groups.length
+              ? 'Limpe os filtros para visualizar todo o catálogo.'
+              : 'Sincronize suas bibliotecas do Jellyfin em Importar e Backup; séries e filmes que não sejam animes aparecerão aqui automaticamente.'}
+          </p>
+        </div>
+      ) : (
+        <div
+          data-layout={layout}
+          className={
+            layout === 'list'
+              ? 'grid grid-cols-1 gap-3'
+              : layout === 'compact'
+                ? 'grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5'
+                : layout === 'medium'
+                  ? 'grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5'
+                  : isSeries
+                    ? 'grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3'
+                    : 'grid grid-cols-1 gap-4 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4'
+          }
+        >
+          {filtered.slice(0, visibleLimit).map((item) => {
+            const { group: g, meta, seasons, latest, model, coverUrl } = item;
+            const isExpanded = expandedSeries === g.id;
+            const durationText = formatDurationMinutes(meta.totalDurationMs);
+            const genresText = meta.genres.slice(0, 2).map(translateGenre).join(' · ');
+
+            if (layout === 'list') {
+              return (
+                <article
+                  key={g.id}
+                  className="overflow-hidden rounded-xl border border-white/[0.07] bg-[#111824]"
+                >
+                  <button
+                    type="button"
+                    onClick={() => onOpenGroup(g.id)}
+                    className="flex w-full items-center gap-4 p-3.5 text-left transition hover:bg-white/[0.02]"
+                  >
+                    <div className="aspect-[2/3] w-16 shrink-0 overflow-hidden rounded-lg border border-white/10 bg-[#0c121c]">
+                      <MediaImage src={coverUrl} alt={g.title} title={g.title} kind="anime" />
+                    </div>
+                    <div className="min-w-0 flex-1 space-y-1.5">
+                      <div className="flex flex-wrap items-baseline justify-between gap-2">
+                        <div className="min-w-0">
+                          <p className="text-[10px] font-semibold tracking-wider text-violet-300">
+                            {isSeries ? 'SÉRIE' : 'FILME'} ·{' '}
+                            {(meta.libraryName || 'Jellyfin').toUpperCase()}
+                          </p>
+                          <h3 className="truncate font-display text-sm font-semibold text-white">
+                            {g.title}
+                          </h3>
+                        </div>
+                        <span className="tabular-nums text-xs font-semibold text-[#eab56b]">
+                          {meta.communityRating != null ? `★ ${meta.communityRating.toFixed(1)}` : ''}
+                          {meta.communityRating != null && g.latestDate ? ' · ' : ''}
+                          {g.latestDate ? formatIsoDate(g.latestDate) : ''}
+                        </span>
+                      </div>
+
+                      <p className="truncate text-xs text-[#9eb0c7]">
+                        {[
+                          meta.year ? String(meta.year) : '',
+                          isSeries
+                            ? `${g.uniqueEpisodeCount || g.rows.length} ep.${seasons.length > 1 ? ` · ${seasons.length} temp.` : ''}`
+                            : durationText,
+                          genresText,
+                        ]
+                          .filter(Boolean)
+                          .join(' · ') || 'Jellyfin'}
+                      </p>
+
+                      {isSeries && model ? (
+                        <ProgressBar model={model} unit="episódios assistidos" compact />
+                      ) : meta.overview ? (
+                        <p className="line-clamp-1 text-[11px] text-[#8d9fb6]">{meta.overview}</p>
+                      ) : null}
+                    </div>
+                  </button>
+                </article>
+              );
+            }
+
+            if (isSeries) {
+              return (
+                <article
+                  key={g.id}
+                  className="flex flex-col overflow-hidden rounded-xl border border-white/[0.07] bg-[#111824]"
+                >
+                  <button
+                    type="button"
+                    onClick={() => onOpenGroup(g.id)}
+                    className={`flex flex-1 text-left transition hover:bg-white/[0.02] ${
+                      layout === 'medium' || layout === 'compact' ? 'gap-3 p-3' : 'gap-3.5 p-3.5'
+                    }`}
+                  >
+                    <div
+                      className={`aspect-[2/3] shrink-0 overflow-hidden rounded-lg border border-white/10 bg-[#0c121c] ${
+                        layout === 'compact' ? 'w-14' : layout === 'medium' ? 'w-16' : 'w-20'
+                      }`}
+                    >
+                      <MediaImage src={coverUrl} alt={g.title} title={g.title} kind="anime" />
+                    </div>
+                    <div className="min-w-0 flex-1 space-y-2">
+                      <div>
+                        <p className="truncate text-[10px] font-semibold tracking-wider text-violet-300">
+                          SÉRIE · {(meta.libraryName || 'JELLYFIN').toUpperCase()}
+                        </p>
+                        <h3
+                          className={`mt-0.5 line-clamp-2 font-display font-semibold text-white ${
+                            layout === 'medium' || layout === 'compact' ? 'text-[13px]' : 'text-sm'
+                          }`}
+                        >
+                          {g.title}
+                        </h3>
+                      </div>
+
+                      <p className="tabular-nums truncate text-[11px] text-[#9eb0c7]">
+                        {[
+                          meta.communityRating != null ? `★ ${meta.communityRating.toFixed(1)}` : '',
+                          `${g.rows.length} ${g.rows.length === 1 ? 'episódio' : 'episódios'}`,
+                          seasons.length > 1 ? `${seasons.length} temp.` : '',
+                        ]
+                          .filter(Boolean)
+                          .join(' · ')}
+                      </p>
+
+                      {model && (
+                        <ProgressBar
+                          model={model}
+                          unit="episódios assistidos"
+                          compact={layout === 'compact' || layout === 'medium'}
+                        />
+                      )}
+
+                      {layout !== 'compact' && (genresText || latest) && (
+                        <p className="tabular-nums truncate text-[11px] text-[#7c8da5]">
+                          {latest
+                            ? `Último: ${
+                                latest.metadata ? `T${latest.season ?? '?'} · EP ${latest.episode ?? '?'}` : 'ep.'
+                              } · ${formatIsoDate(latest.date)}`
+                            : genresText}
+                        </p>
+                      )}
+                    </div>
+                  </button>
+
+                  <div className="border-t border-white/[0.06] px-3.5 py-2">
+                    <button
+                      type="button"
+                      onClick={() => setExpandedSeries(isExpanded ? null : g.id)}
+                      className="flex w-full items-center justify-between text-xs font-medium text-violet-300 hover:underline"
+                    >
+                      <span>{isExpanded ? 'Ocultar episódios' : `Ver episódios (${g.rows.length})`}</span>
+                      {isExpanded ? (
+                        <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
+                      ) : (
+                        <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+                      )}
+                    </button>
+                  </div>
+
+                  {isExpanded && (
+                    <div className="max-h-64 divide-y divide-white/[0.06] overflow-y-auto border-t border-white/[0.06] bg-[#0b1019] px-3.5 py-2">
+                      {g.rows
+                        .slice()
+                        .sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')))
+                        .map((r) => {
+                          const w = computeWatchStatus(r);
+                          return (
+                            <div key={r.id} className="flex items-center gap-3 py-2 text-xs">
+                              <div className="min-w-0 flex-1">
+                                <p className="font-medium text-white">
+                                  {r.metadata
+                                    ? `T${r.season ?? '?'} · EP ${r.episode ?? '?'}`
+                                    : 'Episódio não identificado'}
+                                  {r.title ? ` — ${r.title}` : ''}
+                                </p>
+                                <p className="tabular-nums text-[10px] text-[#7c8da5]">
+                                  {formatIsoDate(r.date)} ·{' '}
+                                  {w.complete ? 'Assistido' : w.label || 'Progresso indisponível'}
+                                </p>
+                              </div>
+                            </div>
+                          );
+                        })}
+                    </div>
+                  )}
+                </article>
+              );
+            }
+
+            // Movie card layout (portrait poster card)
+            return (
+              <button
+                key={g.id}
+                type="button"
+                onClick={() => onOpenGroup(g.id)}
+                className="group flex flex-col overflow-hidden rounded-xl border border-white/[0.07] bg-[#111824] text-left transition hover:border-violet-400/50"
+              >
+                <div className="aspect-[2/3] w-full overflow-hidden bg-[#0c121c]">
+                  <MediaImage
+                    src={coverUrl}
+                    alt={g.title}
+                    title={g.title}
+                    kind="anime"
+                    className="transition-transform duration-300 group-hover:scale-[1.03]"
+                  />
+                </div>
+                <div
+                  className={`flex flex-1 flex-col justify-between ${
+                    layout === 'compact' ? 'gap-1.5 p-2.5' : layout === 'medium' ? 'gap-2 p-3' : 'gap-2.5 p-3.5'
+                  }`}
+                >
+                  <div>
+                    <div className="flex items-center justify-between gap-2 text-[10px]">
+                      <span className="truncate font-semibold tracking-wider text-violet-300">
+                        {(meta.libraryName || 'FILME').toUpperCase()}
+                      </span>
+                      {meta.officialRating && (
+                        <span className="shrink-0 font-medium text-[#8d9fb6]">
+                          {meta.officialRating}
+                        </span>
+                      )}
+                    </div>
+                    <h3
+                      className={`mt-0.5 line-clamp-2 font-display font-semibold text-white ${
+                        layout === 'medium' || layout === 'compact' ? 'text-[13px]' : 'text-sm'
+                      }`}
+                    >
+                      {g.title}
+                    </h3>
+                    {(layout === 'large' || layout === 'medium') && (
+                      <p className="mt-1 truncate text-[11px] text-[#8d9fb6]">
+                        {[genresText, durationText].filter(Boolean).join(' · ') || 'Jellyfin'}
+                      </p>
+                    )}
+                    {layout === 'large' && meta.overview && (
+                      <p className="mt-1.5 line-clamp-2 text-[11px] leading-relaxed text-[#7c8da5]">
+                        {meta.overview}
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="tabular-nums flex items-center justify-between border-t border-white/[0.06] pt-2 text-xs">
+                    <span className="font-semibold text-[#eab56b]">
+                      {meta.communityRating != null ? `★ ${meta.communityRating.toFixed(1)}` : 'Assistido'}
+                    </span>
+                    <span className="text-[#9eb0c7]">
+                      {g.latestDate ? formatIsoDate(g.latestDate) : meta.year || '—'}
+                    </span>
+                  </div>
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {filtered.length > visibleLimit && (
+        <div className="flex flex-wrap gap-3">
+          <button
+            type="button"
+            onClick={() => setVisibleLimit((n) => n + 48)}
+            className="flex-1 rounded-xl border border-white/10 bg-[#111824] py-3 text-xs font-semibold text-[#e2e8f0] transition hover:border-violet-400/50"
+          >
+            Mostrar mais 48 {isSeries ? 'séries' : 'filmes'}
+          </button>
+          <button
+            type="button"
+            onClick={() => setVisibleLimit(filtered.length)}
+            className="rounded-xl border border-violet-400/30 bg-violet-400/10 px-5 py-3 text-xs font-semibold text-violet-200 transition hover:bg-violet-400/20"
+          >
+            Mostrar todos ({filtered.length})
+          </button>
+        </div>
+      )}
+
+      {/* Customizable Footer Banner */}
+      <BannerHeader
+        scope={isSeries ? 'series' : 'filmes'}
+        eyebrow="JELLYFIN NO ATLAS"
+        title={isSeries ? 'Séries' : 'Filmes'}
+        subtitle={
+          isSeries
+            ? 'Séries e documentários sincronizados do seu servidor Jellyfin.'
+            : 'Filmes e especiais (não-anime) sincronizados do seu servidor Jellyfin.'
+        }
+        preference={bannerPref}
+        options={bannerOptions}
+        onSavePreference={onSaveBanner}
+        onUploadFile={onUploadBanner}
+      />
+    </div>
+  );
+}

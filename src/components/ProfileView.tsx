@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Clock, RefreshCw } from 'lucide-react';
+import { ArrowRight, BookOpen, Film, RefreshCw } from 'lucide-react';
 import { ActivityCharts, ScoreHistogram } from '@/src/components/ActivityCharts';
 import { BannerHeader, type BannerOption } from '@/src/components/BannerHeader';
 import { MediaImage } from '@/src/components/MediaImage';
@@ -9,7 +9,6 @@ import { batchLookupAnimeCovers } from '@/src/lib/anilist';
 import {
   ANIME_MATCHER_VERSION,
   ANIME_STATUS_LABELS,
-  classifyMangaOrigin,
   computeMean,
   findBestAniListCandidate,
   findBestAnimeEntryForSeries,
@@ -21,23 +20,14 @@ import {
   inferGroupSingleSeason,
   isSafeHttpUrl,
   MANGA_STATUS_LABELS,
-  PUBLICATION_FILTER_OPTIONS,
-  publicationLabel,
   readAnimeCoverCache,
   resolveCoverUrl,
-  resolveCreators,
   resolveEffectiveAnimeMetadata,
-  resolveEffectivePublicationStatus,
   resolveMediaTitle,
   translateGenre,
   writeAnimeCoverCache,
 } from '@/src/lib/mediaHelpers';
-import {
-  collator,
-  computeAnimeWatchProgress,
-  computeMangaProgress,
-  matchesSearch,
-} from '@/src/lib/progress';
+import { computeAnimeWatchProgress } from '@/src/lib/progress';
 import type {
   ActivityItem,
   AnimeCoverCacheItem,
@@ -48,6 +38,8 @@ import type {
   LibraryEntry,
   WatchEvent,
 } from '@/src/types/atlas';
+
+type NavShortcutSection = 'mangas' | 'animes' | 'acompanhamento' | 'retrospectiva';
 
 interface ProfileViewProps {
   username: string;
@@ -61,21 +53,22 @@ interface ProfileViewProps {
   aliases: Record<string, string>;
   mangaRatings?: Record<string, Record<string, number>>;
   animeRatings?: Record<string, Record<string, number>>;
-  chapterRefs: Record<string, number>;
-  chapterSources: Record<string, ChapterReference>;
+  chapterRefs?: Record<string, number>;
+  chapterSources?: Record<string, ChapterReference>;
   activities: ActivityItem[];
   activityError: string;
   activityLoading: boolean;
   animeLastSync: string | null;
   onRefreshActivity: () => void;
-  onRefreshChapterSources: () => Promise<void>;
-  onRefreshMissingStaff: () => Promise<void>;
+  onRefreshChapterSources?: () => Promise<void>;
+  onRefreshMissingStaff?: () => Promise<void>;
   bannerPref: BannerPreference;
   onSaveBanner: (pref: BannerPreference) => Promise<void>;
   onUploadBanner: (file: File) => Promise<void>;
   onOpenManga: (id: number) => void;
   onOpenAnimeSeries: (seriesId: string) => void;
   onOpenAnimeAniList: (id: number) => void;
+  onNavigateSection?: (section: NavShortcutSection) => void;
 }
 
 export function ProfileView({
@@ -90,34 +83,22 @@ export function ProfileView({
   aliases,
   mangaRatings = {},
   animeRatings = {},
-  chapterRefs,
-  chapterSources,
   activities,
   activityError,
   activityLoading,
   animeLastSync,
   onRefreshActivity,
-  onRefreshChapterSources,
-  onRefreshMissingStaff,
   bannerPref,
   onSaveBanner,
   onUploadBanner,
   onOpenManga,
   onOpenAnimeSeries,
   onOpenAnimeAniList,
+  onNavigateSection,
 }: ProfileViewProps) {
   const [scopeMode, setScopeMode] = useState<'manga' | 'anime' | 'consolidado'>('manga');
-  const [query, setQuery] = useState('');
-  const [classFilter, setClassFilter] = useState('');
-  const [statusFilter, setStatusFilter] = useState('');
-  const [publicationFilter, setPublicationFilter] = useState('');
-  const [yearFilter, setYearFilter] = useState('');
-  const [authorFilter, setAuthorFilter] = useState('');
-  const [sortBy, setSortBy] = useState('recent');
-  const [limit, setLimit] = useState(30);
-  const [refreshingChapters, setRefreshingChapters] = useState(false);
-  const [refreshingStaff, setRefreshingStaff] = useState(false);
-  const [localCoverCache, setLocalCoverCache] = useState<Record<string, AnimeCoverCacheItem>>(readAnimeCoverCache);
+  const [localCoverCache, setLocalCoverCache] =
+    useState<Record<string, AnimeCoverCacheItem>>(readAnimeCoverCache);
   const coverCache = syncedCoverCache ?? localCoverCache;
   const recentBatchLookupSigRef = useRef('');
 
@@ -146,6 +127,25 @@ export function ProfileView({
     () => collapseConsecutiveActivities(activities).slice(0, 10),
     [activities],
   );
+
+  const entryMediaById = useMemo(() => {
+    const map = new Map<number, LibraryEntry['media']>();
+    for (const e of mangaEntries) map.set(e.media.id, e.media);
+    for (const e of animeEntries) map.set(e.media.id, e.media);
+    return map;
+  }, [mangaEntries, animeEntries]);
+
+  const enrichActivityMedia = (media: ActivityItem['media']): ActivityItem['media'] => {
+    const lib = entryMediaById.get(media.id);
+    if (!lib) return media;
+    return {
+      ...media,
+      ...lib,
+      title: lib.title || media.title,
+      synonyms: lib.synonyms?.length ? lib.synonyms : media.synonyms,
+      countryOfOrigin: lib.countryOfOrigin || media.countryOfOrigin,
+    };
+  };
 
   const totalChaptersRead = useMemo(
     () => mangaEntries.reduce((acc, e) => acc + Math.max(0, e.progress || 0), 0),
@@ -178,7 +178,11 @@ export function ProfileView({
     () =>
       [...mangaEntries, ...animeEntries]
         .slice()
-        .sort((a, b) => (b.score || 0) - (a.score || 0) || (b.media.averageScore || 0) - (a.media.averageScore || 0))
+        .sort(
+          (a, b) =>
+            (b.score || 0) - (a.score || 0) ||
+            (b.media.averageScore || 0) - (a.media.averageScore || 0),
+        )
         .slice(0, 40)
         .map((e) => ({
           id: String(e.media.id),
@@ -221,7 +225,9 @@ export function ProfileView({
       const f = e.media.format || 'Não informado';
       map[f] = (map[f] || 0) + 1;
     }
-    return Object.entries(map).sort((a, b) => b[1] - a[1]).slice(0, 6);
+    return Object.entries(map)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 6);
   }, [activeCollection]);
 
   const longestActiveReads = useMemo(() => {
@@ -236,80 +242,6 @@ export function ProfileView({
       .sort((a, b) => b.days - a.days)
       .slice(0, 5);
   }, [mangaEntries]);
-
-  const filterChoices = useMemo(() => {
-    const classes = [...new Set(mangaEntries.map((e) => classifyMangaOrigin(e.media)))].sort();
-    const statuses = [
-      ...new Set(mangaEntries.map((e) => MANGA_STATUS_LABELS[e.status || ''] || e.status || '')),
-    ]
-      .filter(Boolean)
-      .sort();
-    const years = [
-      ...new Set(mangaEntries.map((e) => String(e.media.startDate?.year || '')).filter(Boolean)),
-    ].sort((a, b) => b.localeCompare(a));
-    const authors = [
-      ...new Set(mangaEntries.flatMap((e) => resolveCreators(e.media).names)),
-    ].sort((a, b) => collator.compare(a, b));
-    const observedPubs = [
-      ...new Set(
-        mangaEntries.map((e) =>
-          publicationLabel(
-            resolveEffectivePublicationStatus(e.media, chapterSources[String(e.media.id)]),
-          ),
-        ),
-      ),
-    ].filter(Boolean);
-    const publications = [
-      ...PUBLICATION_FILTER_OPTIONS,
-      ...observedPubs
-        .filter((v) => !(PUBLICATION_FILTER_OPTIONS as readonly string[]).includes(v))
-        .sort((a, b) => collator.compare(a, b)),
-    ];
-    return { classes, statuses, publications, years, authors };
-  }, [mangaEntries, chapterSources]);
-
-  const filteredEntries = useMemo(() => {
-    const list = mangaEntries.filter((e) => {
-      const m = e.media;
-      const title = resolveMediaTitle(m, aliases);
-      const creators = resolveCreators(m);
-      const statusName = MANGA_STATUS_LABELS[e.status || ''] || e.status || '';
-      const effectivePub = resolveEffectivePublicationStatus(m, chapterSources[String(m.id)]);
-      return (
-        matchesSearch(query, [title, m.title?.english, m.title?.romaji, ...creators.names]) &&
-        (!classFilter || classifyMangaOrigin(m) === classFilter) &&
-        (!statusFilter || statusName === statusFilter) &&
-        (!publicationFilter || publicationLabel(effectivePub) === publicationFilter) &&
-        (!yearFilter || String(m.startDate?.year || '') === yearFilter) &&
-        (!authorFilter || creators.names.includes(authorFilter))
-      );
-    });
-
-    list.sort((a, b) => {
-      if (sortBy === 'score') return (b.score || 0) - (a.score || 0);
-      if (sortBy === 'progress') return (b.progress || 0) - (a.progress || 0);
-      if (sortBy === 'title') {
-        return collator.compare(
-          resolveMediaTitle(a.media, aliases),
-          resolveMediaTitle(b.media, aliases),
-        );
-      }
-      return (b.updatedAt || 0) - (a.updatedAt || 0);
-    });
-
-    return list;
-  }, [
-    mangaEntries,
-    aliases,
-    query,
-    classFilter,
-    statusFilter,
-    publicationFilter,
-    yearFilter,
-    authorFilter,
-    sortBy,
-    chapterSources,
-  ]);
 
   const recentAnimes = useMemo(() => {
     const groupMap = new Map(animeGroups.map((g) => [g.id, g]));
@@ -421,14 +353,6 @@ export function ProfileView({
     };
   }, [recentAnimes, recentAnimeMatches, coverCache, animeMetadata, aliases, onUpdateAnimeCoverCache]);
 
-  const missingStaffCount = useMemo(
-    () =>
-      mangaEntries.filter(
-        (e) => !(e.media.staff?.edges || []).some((s) => Boolean(s.role && s.node?.name?.full)),
-      ).length,
-    [mangaEntries],
-  );
-
   function activityActionText(a: ActivityItem): string {
     const status = (a.status || '').toLowerCase();
     const prog = a.progress ? ` ${a.progress}` : '';
@@ -499,7 +423,7 @@ export function ProfileView({
         </div>
       </BannerHeader>
 
-      {/* Scope Toggle between Manga / Anime / Consolidado (without mixing units) */}
+      {/* Scope Toggle + Quick Library Shortcuts */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="inline-flex rounded-xl border border-white/[0.08] bg-[#111824] p-1">
           {(
@@ -524,14 +448,38 @@ export function ProfileView({
           ))}
         </div>
 
-        {animeLastSync && (
-          <p className="tabular-nums text-xs text-[#7c8da5]">
-            Última sincronização registrada: {new Date(animeLastSync).toLocaleString('pt-BR')}
-          </p>
-        )}
+        <div className="flex flex-wrap items-center gap-3">
+          {onNavigateSection && (
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => onNavigateSection('mangas')}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#111824] px-3 py-1.5 text-xs font-medium text-[#eab56b] transition hover:border-[#eab56b]/40"
+              >
+                <BookOpen className="h-3.5 w-3.5" aria-hidden="true" />
+                Estante de Mangás
+                <ArrowRight className="h-3 w-3" aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                onClick={() => onNavigateSection('animes')}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#111824] px-3 py-1.5 text-xs font-medium text-[#43c9bf] transition hover:border-[#43c9bf]/40"
+              >
+                <Film className="h-3.5 w-3.5" aria-hidden="true" />
+                Catálogo de Animes
+                <ArrowRight className="h-3 w-3" aria-hidden="true" />
+              </button>
+            </div>
+          )}
+          {animeLastSync && (
+            <p className="tabular-nums text-xs text-[#7c8da5]">
+              Última sincronização registrada: {new Date(animeLastSync).toLocaleString('pt-BR')}
+            </p>
+          )}
+        </div>
       </div>
 
-      {/* Classic 3-column Python Profile Layout */}
+      {/* 3-column Identity & Recent Activity Overview */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
         {/* Left sidebar: Genres + Status distribution + Formats */}
         <aside className="space-y-6 lg:col-span-3">
@@ -544,7 +492,8 @@ export function ProfileView({
                     <div className="flex items-center justify-between text-xs">
                       <span className="font-medium text-[#e2e8f0]">{translateGenre(genre)}</span>
                       <span className="tabular-nums text-[#9eb0c7]">
-                        {info.count} · ★ {info.scores.length ? computeMean(info.scores).toFixed(1) : '—'}
+                        {info.count} · ★{' '}
+                        {info.scores.length ? computeMean(info.scores).toFixed(1) : '—'}
                       </span>
                     </div>
                     <div className="h-1.5 overflow-hidden rounded-full bg-[#1e293b]">
@@ -556,13 +505,17 @@ export function ProfileView({
                   </div>
                 ))
               ) : (
-                <p className="text-xs text-[#7c8da5]">Sincronize o AniList para ver seus gêneros.</p>
+                <p className="text-xs text-[#7c8da5]">
+                  Sincronize o AniList para ver seus gêneros.
+                </p>
               )}
             </div>
           </section>
 
           <section className="rounded-2xl border border-white/[0.07] bg-[#111824] p-5">
-            <h2 className="font-display text-base font-semibold text-white">Distribuição por status</h2>
+            <h2 className="font-display text-base font-semibold text-white">
+              Distribuição por status
+            </h2>
             <div className="mt-4 space-y-3">
               {statusCounts.length ? (
                 statusCounts.map((item) => (
@@ -604,7 +557,7 @@ export function ProfileView({
           </section>
         </aside>
 
-        {/* Center column: Recent AniList feed + Quick Collection */}
+        {/* Center column: Recent AniList feed + Recent Anime watches */}
         <div className="space-y-6 lg:col-span-6">
           <section className="rounded-2xl border border-white/[0.07] bg-[#111824] p-5">
             <div className="flex items-center justify-between gap-3">
@@ -617,7 +570,10 @@ export function ProfileView({
                 onClick={onRefreshActivity}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#172030] px-3 py-1.5 text-xs font-medium text-[#d7e0ec] transition hover:border-[#eab56b]/50 disabled:opacity-50"
               >
-                <RefreshCw className={`h-3 w-3 ${activityLoading ? 'animate-spin' : ''}`} aria-hidden="true" />
+                <RefreshCw
+                  className={`h-3 w-3 ${activityLoading ? 'animate-spin' : ''}`}
+                  aria-hidden="true"
+                />
                 Atualizar feed
               </button>
             </div>
@@ -627,289 +583,194 @@ export function ProfileView({
             ) : activities.length ? (
               <>
                 <div className="mt-4 flex gap-3 overflow-x-auto pb-2">
-                  {collapsedFeedActivities.map((a) => (
-                    <button
-                      key={a.id}
-                      type="button"
-                      onClick={() =>
-                        a.media.type === 'ANIME'
-                          ? onOpenAnimeAniList(a.media.id)
-                          : onOpenManga(a.media.id)
-                      }
-                      className="group w-28 shrink-0 text-left focus-visible:outline-2 focus-visible:outline-[#eab56b]"
-                    >
-                      <div className="aspect-[2/3] overflow-hidden rounded-lg border border-white/10 bg-[#0c121c]">
-                        <MediaImage
-                          src={resolveCoverUrl(a.media)}
-                          alt={resolveMediaTitle(a.media, aliases)}
-                          title={resolveMediaTitle(a.media, aliases)}
-                          kind={a.media.type === 'ANIME' ? 'anime' : 'manga'}
-                        />
-                      </div>
-                      <p className="mt-2 truncate text-xs font-semibold text-[#eef2f7] group-hover:text-[#eab56b]">
-                        {resolveMediaTitle(a.media, aliases)}
-                      </p>
-                      <p className="truncate text-[11px] text-[#9eb0c7]">{activityActionText(a)}</p>
-                      <p className="tabular-nums text-[10px] text-[#7c8da5]">
-                        {new Date(a.createdAt * 1000).toLocaleDateString('pt-BR')}
-                      </p>
-                    </button>
-                  ))}
-                </div>
-
-                {/* Activity history list (15 items like legacy Python) */}
-                <div className="mt-4 border-t border-white/[0.06] pt-4">
-                  <h3 className="text-xs font-semibold text-[#cbd5e1]">Histórico recente do AniList</h3>
-                  <div className="mt-2.5 max-h-64 divide-y divide-white/[0.05] overflow-y-auto">
-                    {activities.slice(0, 15).map((a) => (
+                  {collapsedFeedActivities.map((a) => {
+                    const richMedia = enrichActivityMedia(a.media);
+                    const actTitle = resolveMediaTitle(richMedia, aliases);
+                    return (
                       <button
-                        key={`hist-${a.id}`}
+                        key={a.id}
                         type="button"
                         onClick={() =>
                           a.media.type === 'ANIME'
                             ? onOpenAnimeAniList(a.media.id)
                             : onOpenManga(a.media.id)
                         }
-                        className="flex w-full items-center gap-3 py-2 text-left transition hover:bg-white/[0.03]"
+                        className="group w-28 shrink-0 text-left focus-visible:outline-2 focus-visible:outline-[#eab56b]"
                       >
-                        <div className="h-10 w-7 shrink-0 overflow-hidden rounded bg-[#0c121c]">
+                        <div className="aspect-[2/3] overflow-hidden rounded-lg border border-white/10 bg-[#0c121c]">
                           <MediaImage
-                            src={resolveCoverUrl(a.media)}
-                            alt={resolveMediaTitle(a.media, aliases)}
+                            src={resolveCoverUrl(richMedia)}
+                            alt={actTitle}
+                            title={actTitle}
                             kind={a.media.type === 'ANIME' ? 'anime' : 'manga'}
                           />
                         </div>
-                        <div className="min-w-0 flex-1">
-                          <p className="truncate text-xs font-semibold text-white">
-                            {resolveMediaTitle(a.media, aliases)}
-                          </p>
-                          <p className="truncate text-[11px] text-[#8d9fb6]">{activityActionText(a)}</p>
-                        </div>
-                        <time className="tabular-nums shrink-0 text-[11px] text-[#7c8da5]">
+                        <p className="mt-2 truncate text-xs font-semibold text-[#eef2f7] group-hover:text-[#eab56b]">
+                          {actTitle}
+                        </p>
+                        <p className="truncate text-[11px] text-[#9eb0c7]">
+                          {activityActionText(a)}
+                        </p>
+                        <p className="tabular-nums text-[10px] text-[#7c8da5]">
                           {new Date(a.createdAt * 1000).toLocaleDateString('pt-BR')}
-                        </time>
+                        </p>
                       </button>
-                    ))}
+                    );
+                  })}
+                </div>
+
+                <div className="mt-4 border-t border-white/[0.06] pt-4">
+                  <h3 className="text-xs font-semibold text-[#cbd5e1]">
+                    Histórico recente do AniList
+                  </h3>
+                  <div className="mt-2.5 max-h-64 divide-y divide-white/[0.05] overflow-y-auto">
+                    {activities.slice(0, 15).map((a) => {
+                      const richMedia = enrichActivityMedia(a.media);
+                      const actTitle = resolveMediaTitle(richMedia, aliases);
+                      return (
+                        <button
+                          key={`hist-${a.id}`}
+                          type="button"
+                          onClick={() =>
+                            a.media.type === 'ANIME'
+                              ? onOpenAnimeAniList(a.media.id)
+                              : onOpenManga(a.media.id)
+                          }
+                          className="flex w-full items-center gap-3 py-2 text-left transition hover:bg-white/[0.03]"
+                        >
+                          <div className="h-10 w-7 shrink-0 overflow-hidden rounded bg-[#0c121c]">
+                            <MediaImage
+                              src={resolveCoverUrl(richMedia)}
+                              alt={actTitle}
+                              kind={a.media.type === 'ANIME' ? 'anime' : 'manga'}
+                            />
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <p className="truncate text-xs font-semibold text-white">{actTitle}</p>
+                            <p className="truncate text-[11px] text-[#8d9fb6]">
+                              {activityActionText(a)}
+                            </p>
+                          </div>
+                          <time className="tabular-nums shrink-0 text-[11px] text-[#7c8da5]">
+                            {new Date(a.createdAt * 1000).toLocaleDateString('pt-BR')}
+                          </time>
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
               </>
             ) : (
               <p className="mt-3 text-xs text-[#8d9fb6]">
-                {activityLoading ? 'Consultando atividades do AniList…' : 'Nenhuma atividade recente encontrada.'}
+                {activityLoading
+                  ? 'Consultando atividades do AniList…'
+                  : 'Nenhuma atividade recente encontrada.'}
               </p>
             )}
           </section>
 
-          <section className="rounded-2xl border border-white/[0.07] bg-[#111824] p-5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h2 className="font-display text-base font-semibold text-white">Minha coleção rápida</h2>
-                <p className="tabular-nums text-xs text-[#8d9fb6]">
-                  {filteredEntries.length} {filteredEntries.length === 1 ? 'resultado' : 'resultados'}
-                </p>
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                {missingStaffCount > 0 && (
+          {(recentAnimes.length > 0 || animeEntries.length > 0) && (
+            <section className="rounded-2xl border border-white/[0.07] bg-[#111824] p-5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="font-display text-base font-semibold text-white">
+                    Reproduções recentes de animes
+                  </h2>
+                  <p className="text-xs text-[#8d9fb6]">
+                    Streaming ({watchEvents.length.toLocaleString('pt-BR')} reproduções) e coleção
+                    AniList ({animeEntries.length} animes).
+                  </p>
+                </div>
+                {onNavigateSection && (
                   <button
                     type="button"
-                    disabled={refreshingStaff}
-                    onClick={async () => {
-                      setRefreshingStaff(true);
-                      try {
-                        await onRefreshMissingStaff();
-                      } finally {
-                        setRefreshingStaff(false);
-                      }
-                    }}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-1.5 text-xs font-medium text-amber-200 transition hover:bg-amber-500/20 disabled:opacity-50"
+                    onClick={() => onNavigateSection('animes')}
+                    className="text-xs font-medium text-[#43c9bf] hover:underline"
                   >
-                    <RefreshCw className={`h-3 w-3 ${refreshingStaff ? 'animate-spin' : ''}`} aria-hidden="true" />
-                    Completar autoria ({missingStaffCount})
+                    Ver todos →
                   </button>
                 )}
-
-                <button
-                  type="button"
-                  disabled={refreshingChapters}
-                  onClick={async () => {
-                    setRefreshingChapters(true);
-                    try {
-                      await onRefreshChapterSources();
-                    } finally {
-                      setRefreshingChapters(false);
-                    }
-                  }}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#172030] px-3 py-1.5 text-xs font-medium text-[#d7e0ec] transition hover:border-[#eab56b]/50 disabled:opacity-50"
-                >
-                  <RefreshCw className={`h-3 w-3 ${refreshingChapters ? 'animate-spin' : ''}`} aria-hidden="true" />
-                  Atualizar capítulos
-                </button>
               </div>
-            </div>
 
-            <div className="mt-4 grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
-              <input
-                type="search"
-                value={query}
-                onChange={(e) => {
-                  setQuery(e.target.value);
-                  setLimit(30);
-                }}
-                placeholder="Buscar título ou autor…"
-                className="rounded-lg border border-white/10 bg-[#0a0f17] px-3 py-2 text-xs text-white placeholder-[#687991] outline-none focus:border-[#eab56b] sm:col-span-2 lg:col-span-3"
-              />
-              <select
-                value={statusFilter}
-                onChange={(e) => setStatusFilter(e.target.value)}
-                className="rounded-lg border border-white/10 bg-[#0a0f17] px-2.5 py-2 text-xs text-white"
-              >
-                <option value="">Todos os status</option>
-                {filterChoices.statuses.map((s) => (
-                  <option key={s} value={s}>
-                    {s}
-                  </option>
-                ))}
-              </select>
-              <select
-                value={classFilter}
-                onChange={(e) => setClassFilter(e.target.value)}
-                className="rounded-lg border border-white/10 bg-[#0a0f17] px-2.5 py-2 text-xs text-white"
-              >
-                <option value="">Todas as origens</option>
-                {filterChoices.classes.map((c) => (
-                  <option key={c} value={c}>
-                    {c}
-                  </option>
-                ))}
-              </select>
-              <select
-                value={sortBy}
-                onChange={(e) => setSortBy(e.target.value)}
-                className="rounded-lg border border-white/10 bg-[#0a0f17] px-2.5 py-2 text-xs text-white"
-              >
-                <option value="recent">Atualização recente</option>
-                <option value="score">Maior nota</option>
-                <option value="progress">Mais capítulos</option>
-                <option value="title">Ordem alfabética</option>
-              </select>
-              <select
-                aria-label="Filtrar por situação da obra"
-                value={publicationFilter}
-                onChange={(e) => setPublicationFilter(e.target.value)}
-                className="rounded-lg border border-white/10 bg-[#0a0f17] px-2.5 py-2 text-xs text-white"
-              >
-                <option value="">Situação da obra</option>
-                {filterChoices.publications.map((p) => (
-                  <option key={p} value={p}>
-                    {p}
-                  </option>
-                ))}
-              </select>
-              <select
-                value={yearFilter}
-                onChange={(e) => setYearFilter(e.target.value)}
-                className="rounded-lg border border-white/10 bg-[#0a0f17] px-2.5 py-2 text-xs text-white"
-              >
-                <option value="">Todos os anos</option>
-                {filterChoices.years.map((y) => (
-                  <option key={y} value={y}>
-                    {y}
-                  </option>
-                ))}
-              </select>
-              <select
-                value={authorFilter}
-                onChange={(e) => setAuthorFilter(e.target.value)}
-                className="rounded-lg border border-white/10 bg-[#0a0f17] px-2.5 py-2 text-xs text-white"
-              >
-                <option value="">Todos os autores</option>
-                {filterChoices.authors.map((a) => (
-                  <option key={a} value={a}>
-                    {a}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div className="mt-4 divide-y divide-white/[0.06]">
-              {filteredEntries.slice(0, limit).map((e) => {
-                const m = e.media;
-                const name = resolveMediaTitle(m, aliases);
-                const model = computeMangaProgress(
-                  e,
-                  chapterRefs[String(m.id)],
-                  chapterSources[String(m.id)],
-                );
-                const creators = resolveCreators(m);
-                const effectivePub = resolveEffectivePublicationStatus(m, chapterSources[String(m.id)]);
-                const isHiatus = effectivePub === 'HIATUS';
-
-                return (
-                  <button
-                    key={m.id}
-                    type="button"
-                    onClick={() => onOpenManga(m.id)}
-                    className="flex w-full items-center gap-3.5 py-3 text-left transition hover:bg-white/[0.03] focus-visible:outline-2 focus-visible:outline-[#eab56b]"
-                  >
-                    <div className="h-16 w-11 shrink-0 overflow-hidden rounded-md border border-white/10 bg-[#0c121c]">
-                      <MediaImage src={resolveCoverUrl(m)} alt={name} title={name} />
-                    </div>
-                    <div className="min-w-0 flex-1 space-y-1.5">
-                      <div className="flex items-baseline justify-between gap-2">
-                        <p className="truncate text-sm font-semibold text-white">{name}</p>
-                        <span className="tabular-nums shrink-0 text-xs font-semibold text-[#eab56b]">
-                          ★ {e.score > 0 ? e.score.toFixed(1) : '—'}
-                        </span>
+              {recentAnimes.length > 0 ? (
+                <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  {recentAnimes.map(({ row, group }) => {
+                    const seriesId = row.series_id || `sem-id-${row.id}`;
+                    const rows = group?.rows || [row];
+                    const matchedEntry = recentAnimeMatches.get(seriesId) ?? null;
+                    const cachedCover = coverCache[seriesId];
+                    const effectiveMeta = resolveEffectiveAnimeMetadata(
+                      rows,
+                      animeMetadata[seriesId],
+                      matchedEntry?.media,
+                      cachedCover,
+                    );
+                    const model = computeAnimeWatchProgress(rows, effectiveMeta);
+                    const seriesTitle = row.series || 'Título não identificado';
+                    const cardArt =
+                      resolveCoverUrl(matchedEntry?.media) ||
+                      (cachedCover?.url && isSafeHttpUrl(cachedCover.url) ? cachedCover.url : '') ||
+                      (isSafeHttpUrl(row.thumbnail) ? row.thumbnail! : '') ||
+                      getGroupLatestThumbnail(rows);
+                    return (
+                      <button
+                        key={row.id}
+                        type="button"
+                        onClick={() => onOpenAnimeSeries(seriesId)}
+                        className="flex items-center gap-3.5 rounded-xl border border-white/[0.08] bg-[#0c121c] p-3.5 text-left transition hover:border-[#43c9bf]/50"
+                      >
+                        <div className="aspect-[2/3] w-14 shrink-0 overflow-hidden rounded-lg border border-white/10 bg-[#090d14]">
+                          <MediaImage
+                            src={cardArt}
+                            alt={seriesTitle}
+                            title={seriesTitle}
+                            kind="anime"
+                          />
+                        </div>
+                        <div className="min-w-0 flex-1 space-y-2">
+                          <div>
+                            <p className="truncate text-sm font-semibold text-white">
+                              {seriesTitle}
+                            </p>
+                            <p className="mt-0.5 truncate text-xs text-[#8d9fb6]">
+                              {formatIsoDate(row.date)} ·{' '}
+                              {row.episode != null
+                                ? `Ep. ${row.episode}`
+                                : 'Episódio não informado'}{' '}
+                              · {row.completed ? 'Concluída' : 'Parcial'}
+                            </p>
+                          </div>
+                          <ProgressBar model={model} unit="episódios assistidos" compact />
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3">
+                  {animeEntries.slice(0, 6).map((e) => (
+                    <button
+                      key={e.anilist_id}
+                      type="button"
+                      onClick={() => onOpenAnimeAniList(e.anilist_id)}
+                      className="text-left"
+                    >
+                      <div className="aspect-[2/3] overflow-hidden rounded-lg border border-white/10">
+                        <MediaImage
+                          src={resolveCoverUrl(e.media)}
+                          alt={resolveMediaTitle(e.media, aliases)}
+                          kind="anime"
+                        />
                       </div>
-                      <p className="flex flex-wrap items-center gap-x-1.5 truncate text-[11px] text-[#8d9fb6]">
-                        <span>
-                          {classifyMangaOrigin(m)} · {MANGA_STATUS_LABELS[e.status || ''] || e.status} ·
-                        </span>
-                        <span
-                          className={`inline-flex items-center gap-1 font-medium ${
-                            isHiatus
-                              ? 'text-sky-300'
-                              : effectivePub === 'FINISHED'
-                                ? 'text-emerald-300/90'
-                                : effectivePub === 'CANCELLED'
-                                  ? 'text-rose-300/90'
-                                  : 'text-[#9eb0c7]'
-                          }`}
-                        >
-                          {isHiatus && <Clock className="h-3 w-3 shrink-0" aria-hidden="true" />}
-                          {publicationLabel(effectivePub)}
-                        </span>
-                        <span>· {creators.summary}</span>
+                      <p className="mt-1.5 truncate text-xs font-medium text-white">
+                        {resolveMediaTitle(e.media, aliases)}
                       </p>
-                      <ProgressBar
-                        model={model}
-                        unit="cap."
-                        entryStatus={e.status}
-                        publicationStatus={effectivePub}
-                        compact
-                      />
-                    </div>
-                  </button>
-                );
-              })}
-
-              {filteredEntries.length === 0 && (
-                <p className="py-8 text-center text-xs text-[#7c8da5]">
-                  Nenhuma obra encontrada com os filtros selecionados.
-                </p>
+                    </button>
+                  ))}
+                </div>
               )}
-            </div>
-
-            {filteredEntries.length > limit && (
-              <button
-                type="button"
-                onClick={() => setLimit((n) => n + 40)}
-                className="mt-4 w-full rounded-lg border border-white/10 bg-[#172030] py-2 text-xs font-semibold text-[#d7e0ec] transition hover:border-[#eab56b]/50"
-              >
-                Mostrar mais obras ({filteredEntries.length - limit} restantes)
-              </button>
-            )}
-          </section>
+            </section>
+          )}
         </div>
 
         {/* Right sidebar: Heatmap + Weekday/Hour charts + Longest reads + Score distribution */}
@@ -927,7 +788,8 @@ export function ProfileView({
           <section className="rounded-2xl border border-white/[0.07] bg-[#111824] p-5">
             <h2 className="font-display text-base font-semibold text-white">Leituras mais longas</h2>
             <p className="mt-1 text-[11px] text-[#8d9fb6]">
-              Dias corridos desde a data de início registrada no AniList (não equivale a tempo ativo de leitura).
+              Dias corridos desde a data de início registrada no AniList (não equivale a tempo ativo
+              de leitura).
             </p>
             <div className="mt-3 space-y-2.5">
               {longestActiveReads.length ? (
@@ -946,7 +808,8 @@ export function ProfileView({
                       <div className="min-w-0 flex-1">
                         <p className="truncate text-xs font-semibold text-white">{name}</p>
                         <p className="tabular-nums text-[11px] text-[#9eb0c7]">
-                          {days.toLocaleString('pt-BR')} dias · desde {formatFuzzyDate(entry.startedAt)}
+                          {days.toLocaleString('pt-BR')} dias · desde{' '}
+                          {formatFuzzyDate(entry.startedAt)}
                         </p>
                       </div>
                     </button>
@@ -968,98 +831,6 @@ export function ProfileView({
           </section>
         </aside>
       </div>
-
-      {/* Anime Recent Strip */}
-      {(recentAnimes.length > 0 || animeEntries.length > 0) && (
-        <section className="rounded-2xl border border-white/[0.07] bg-[#111824] p-5">
-          <div className="flex items-center justify-between gap-3">
-            <div>
-              <h2 className="font-display text-base font-semibold text-white">
-                Reproduções recentes de animes
-              </h2>
-              <p className="text-xs text-[#8d9fb6]">
-                Histórico Crunchyroll ({watchEvents.length.toLocaleString('pt-BR')} reproduções) e coleção AniList ({animeEntries.length} animes).
-              </p>
-            </div>
-          </div>
-
-          {recentAnimes.length > 0 ? (
-            <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-              {recentAnimes.map(({ row, group }) => {
-                const seriesId = row.series_id || `sem-id-${row.id}`;
-                const rows = group?.rows || [row];
-                const matchedEntry = recentAnimeMatches.get(seriesId) ?? null;
-                const cachedCover = coverCache[seriesId];
-                const effectiveMeta = resolveEffectiveAnimeMetadata(
-                  rows,
-                  animeMetadata[seriesId],
-                  matchedEntry?.media,
-                  cachedCover,
-                );
-                const model = computeAnimeWatchProgress(rows, effectiveMeta);
-                const seriesTitle = row.series || 'Título não identificado';
-                const cardArt =
-                  resolveCoverUrl(matchedEntry?.media) ||
-                  (cachedCover?.url && isSafeHttpUrl(cachedCover.url) ? cachedCover.url : '') ||
-                  (isSafeHttpUrl(row.thumbnail) ? row.thumbnail! : '') ||
-                  getGroupLatestThumbnail(rows);
-                return (
-                  <button
-                    key={row.id}
-                    type="button"
-                    onClick={() => onOpenAnimeSeries(seriesId)}
-                    className="flex items-center gap-3.5 rounded-xl border border-white/[0.08] bg-[#0c121c] p-3.5 text-left transition hover:border-[#43c9bf]/50"
-                  >
-                    <div className="aspect-[2/3] w-14 shrink-0 overflow-hidden rounded-lg border border-white/10 bg-[#090d14]">
-                      <MediaImage
-                        src={cardArt}
-                        alt={seriesTitle}
-                        title={seriesTitle}
-                        kind="anime"
-                      />
-                    </div>
-                    <div className="min-w-0 flex-1 space-y-2">
-                      <div>
-                        <p className="truncate text-sm font-semibold text-white">
-                          {seriesTitle}
-                        </p>
-                        <p className="mt-0.5 truncate text-xs text-[#8d9fb6]">
-                          {formatIsoDate(row.date)} ·{' '}
-                          {row.episode != null ? `Ep. ${row.episode}` : 'Episódio não informado'} ·{' '}
-                          {row.completed ? 'Concluída' : 'Parcial'}
-                        </p>
-                      </div>
-                      <ProgressBar model={model} unit="episódios assistidos" compact />
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-          ) : (
-            <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
-              {animeEntries.slice(0, 6).map((e) => (
-                <button
-                  key={e.anilist_id}
-                  type="button"
-                  onClick={() => onOpenAnimeAniList(e.anilist_id)}
-                  className="text-left"
-                >
-                  <div className="aspect-[2/3] overflow-hidden rounded-lg border border-white/10">
-                    <MediaImage
-                      src={resolveCoverUrl(e.media)}
-                      alt={resolveMediaTitle(e.media, aliases)}
-                      kind="anime"
-                    />
-                  </div>
-                  <p className="mt-1.5 truncate text-xs font-medium text-white">
-                    {resolveMediaTitle(e.media, aliases)}
-                  </p>
-                </button>
-              ))}
-            </div>
-          )}
-        </section>
-      )}
     </div>
   );
 }

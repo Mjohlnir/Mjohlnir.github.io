@@ -5,6 +5,7 @@ import {
   BookMarked,
   BookOpen,
   CalendarRange,
+  Clapperboard,
   Compass,
   DatabaseBackup,
   Film,
@@ -15,6 +16,7 @@ import {
   Radar,
   RefreshCw,
   ShieldAlert,
+  Tv,
   User,
   UserCog,
   X,
@@ -35,6 +37,8 @@ interface SidebarNavProps {
   counts: {
     mangas: number;
     animes: number;
+    series?: number;
+    filmes?: number;
     ongoingPending: number;
     auditIssues: number;
   };
@@ -49,7 +53,7 @@ interface NavGroup {
     label: string;
     icon: typeof User;
     badge?: number;
-    badgeTone?: 'amber' | 'cyan' | 'neutral';
+    badgeTone?: 'amber' | 'cyan' | 'violet' | 'neutral';
   }>;
 }
 
@@ -103,6 +107,20 @@ export function SidebarNav({
           icon: Film,
           badge: counts.animes > 0 ? counts.animes : undefined,
           badgeTone: 'cyan',
+        },
+        {
+          id: 'series',
+          label: 'Séries',
+          icon: Tv,
+          badge: counts.series && counts.series > 0 ? counts.series : undefined,
+          badgeTone: 'violet',
+        },
+        {
+          id: 'filmes',
+          label: 'Filmes',
+          icon: Clapperboard,
+          badge: counts.filmes && counts.filmes > 0 ? counts.filmes : undefined,
+          badgeTone: 'violet',
         },
       ],
     },
@@ -245,7 +263,9 @@ export function SidebarNav({
                                   ? 'text-[#eab56b]'
                                   : item.badgeTone === 'cyan'
                                     ? 'text-[#43c9bf]'
-                                    : 'text-[#7e92ad]'
+                                    : item.badgeTone === 'violet'
+                                      ? 'text-violet-300'
+                                      : 'text-[#7e92ad]'
                               }`}
                             >
                               {item.badge}

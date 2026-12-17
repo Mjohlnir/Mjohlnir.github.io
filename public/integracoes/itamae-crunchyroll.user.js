@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Itamae Atlas - Exportador e Sync Crunchyroll
 // @namespace    https://github.com/Mjohlnir/Atlas
-// @version      0.3.0-atlas
-// @description  Exporta JSON e sincroniza histórico Crunchyroll automaticamente com o Manga Atlas via postMessage
+// @version      0.4.1-atlas
+// @description  Exporta JSON e sincroniza todo histórico disponível no Crunchyroll automaticamente com o Manga Atlas
 // @match        https://www.crunchyroll.com/*
 // @match        https://crunchyroll.com/*
 // @run-at       document-start
@@ -10,6 +10,7 @@
 // ==/UserScript==
 (() => {
   'use strict';
+  const VERSION = '0.4.1-atlas';
   const entries = new Map();
   const historyUrl = /\/content\/v2\/[^/?]+\/watch-history(?:[/?#]|$)/i;
   const protocol = 'atlas-crunchy-v1';
@@ -20,7 +21,7 @@
     return id && when ? `${String(id)}@${String(when)}` : id ? String(id) : null;
   };
 
-  function isAllowedAtlasOrigin(origin) {
+  function isAllowedAtlasOrigin(origin, source) {
     if (!origin) return false;
     const fixed = new Set([
       'https://mjohlnir.github.io',
@@ -30,13 +31,14 @@
       'http://127.0.0.1:5500',
     ]);
     if (fixed.has(origin)) return true;
-    return /^https:\/\/[a-z0-9-]+(?:-[a-z0-9-]+)*\.[a-z0-9-]+\.run\.app$/i.test(origin);
+    if (/^https:\/\/[a-z0-9-]+(?:-[a-z0-9-]+)*\.[a-z0-9-]+\.run\.app$/i.test(origin)) return true;
+    return Boolean(source && source === window.opener && /^https:\/\//i.test(origin));
   }
 
   let loading = false;
   let stopRequested = false;
   let fullyLoaded = false;
-  let panel, status, loadBtn, saveBtn, sendBtn;
+  let panel, status, loadBtn, saveBtn, copyBtn, sendBtn;
   let atlasOrigin = null;
   let enabled = false;
   let pending = false;
@@ -44,50 +46,138 @@
   const lastSent = new Map();
   let sendTimer = null;
   let autoSyncTriggered = false;
+  let autoLoadScheduled = false;
   let autoSyncTimer = null;
 
-  const isHistory = () => /\/history\/?$/.test(location.pathname);
+  // Direct API pagination state (captured from Crunchyroll SPA requests)
+  let capturedAuth = '';
+  let capturedWatchHistoryBaseUrl = '';
+  let capturedLocale = 'pt-BR';
+  let expectedApiTotal = null;
+
+  const isHistory = () => /\/history\/?$/i.test(location.pathname);
+  const hasAutoSyncHash = () => /atlas-autosync/i.test(location.hash);
+  const hasActiveOpener = () => Boolean(atlasOrigin && window.opener && !window.opener.closed);
+
+  function notifyAtlasComplete() {
+    if (!hasActiveOpener()) return;
+    try {
+      window.opener.postMessage(
+        { protocol, type: 'sync_complete', count: entries.size, version: VERSION },
+        atlasOrigin,
+      );
+    } catch (_) {}
+  }
 
   const label = () => {
     if (status && loading) {
-      status.textContent = `Carregando histórico: ${entries.size} registros…`;
+      const totalSuffix = expectedApiTotal ? ` / ${expectedApiTotal}` : '';
+      status.textContent = `Carregando histórico: ${entries.size}${totalSuffix} registros…`;
     } else if (status && !enabled) {
-      status.textContent = `${entries.size} registros capturados${fullyLoaded ? ' (completo)' : ''}`;
+      if (hasAutoSyncHash() && !hasActiveOpener()) {
+        status.textContent = fullyLoaded
+          ? `${entries.size} registros prontos (sem vínculo direto — clique em Enviar ao Atlas para copiar JSON)`
+          : `${entries.size} registros capturados (sem vínculo com a aba do Atlas)`;
+      } else {
+        status.textContent = `${entries.size} registros capturados${fullyLoaded ? ' (completo)' : ''}`;
+      }
     }
     if (saveBtn) saveBtn.disabled = entries.size === 0;
-    if (sendBtn) sendBtn.disabled = !atlasOrigin;
+    if (copyBtn) copyBtn.disabled = entries.size === 0;
+    if (sendBtn) sendBtn.disabled = loading;
   };
+
+  function captureAuthFromHeaders(headers) {
+    if (!headers) return;
+    try {
+      if (typeof Headers !== 'undefined' && headers instanceof Headers) {
+        const auth = headers.get('authorization') || headers.get('Authorization');
+        if (auth && /^Bearer\s+/i.test(auth)) capturedAuth = auth;
+        return;
+      }
+      if (Array.isArray(headers)) {
+        for (const pair of headers) {
+          if (
+            Array.isArray(pair) &&
+            String(pair[0]).toLowerCase() === 'authorization' &&
+            /^Bearer\s+/i.test(String(pair[1]))
+          ) {
+            capturedAuth = String(pair[1]);
+          }
+        }
+        return;
+      }
+      if (typeof headers === 'object') {
+        for (const [k, v] of Object.entries(headers)) {
+          if (k.toLowerCase() === 'authorization' && /^Bearer\s+/i.test(String(v))) {
+            capturedAuth = String(v);
+          }
+        }
+      }
+    } catch (_) {}
+  }
+
+  function captureWatchHistoryUrlMeta(rawUrl) {
+    try {
+      const u = new URL(String(rawUrl), location.origin);
+      if (!historyUrl.test(u.pathname)) return;
+      capturedWatchHistoryBaseUrl = `${u.origin}${u.pathname}`;
+      const loc = u.searchParams.get('locale');
+      if (loc) capturedLocale = loc;
+    } catch (_) {}
+  }
+
+  function scheduleInitialAutoSync() {
+    if (autoLoadScheduled || !hasAutoSyncHash() || !isHistory()) return;
+    autoLoadScheduled = true;
+    clearTimeout(autoSyncTimer);
+    if (status && !enabled) {
+      status.textContent = atlasOrigin
+        ? 'Conectado ao Manga Atlas. Preparando coleta completa…'
+        : 'Modo automático: iniciando coleta do histórico…';
+    }
+    autoSyncTimer = setTimeout(() => {
+      if (!isHistory()) return;
+      if (atlasOrigin && window.opener && !window.opener.closed) {
+        void startSend();
+      } else if (!loading && !fullyLoaded) {
+        void autoLoad();
+      }
+    }, 1700);
+  }
 
   function maybeStartAutoSync() {
     if (autoSyncTriggered || !atlasOrigin || !isHistory()) return;
     autoSyncTriggered = true;
-    clearTimeout(autoSyncTimer);
-    autoSyncTimer = setTimeout(() => {
-      if (!enabled && !loading && atlasOrigin && isHistory()) {
-        if (status) status.textContent = 'Sincronização automática iniciada pelo Atlas…';
-        void startSend();
-      }
-    }, 1800);
+    if (status) status.textContent = 'Conectado ao Manga Atlas. Preparando coleta completa…';
+    if (fullyLoaded && !loading) {
+      enabled = true;
+      scheduleSend();
+      return;
+    }
+    if (!loading) {
+      void startSend();
+    }
   }
 
   window.addEventListener('message', (event) => {
     if (
       event.source !== window.opener ||
-      !isAllowedAtlasOrigin(event.origin) ||
+      !isAllowedAtlasOrigin(event.origin, event.source) ||
       event.data?.protocol !== protocol
     ) {
       return;
     }
     if (event.data.type === 'hello') {
       atlasOrigin = event.origin;
-      if (sendBtn) sendBtn.disabled = false;
+      label();
       try {
         window.opener?.postMessage(
-          { protocol, type: 'itamae_ready', count: entries.size },
+          { protocol, type: 'itamae_ready', count: entries.size, version: VERSION },
           atlasOrigin,
         );
       } catch (_) {}
-      if (event.data.autoSync || location.hash.includes('atlas-autosync')) {
+      if (event.data.autoSync || hasAutoSyncHash()) {
         maybeStartAutoSync();
       }
     } else if (event.data.type === 'ack') {
@@ -103,11 +193,11 @@
   function scheduleSend() {
     if (!enabled || loading || pending || !atlasOrigin) return;
     clearTimeout(sendTimer);
-    sendTimer = setTimeout(sendToAtlas, 900);
+    sendTimer = setTimeout(sendToAtlas, 650);
   }
 
   function sendToAtlas() {
-    if (!enabled || loading || pending || !atlasOrigin || !window.opener || window.opener.closed) return;
+    if (!enabled || loading || pending || !hasActiveOpener()) return;
     const rows = [];
     for (const [k, item] of entries) {
       const signature = JSON.stringify(item);
@@ -117,7 +207,8 @@
       }
     }
     if (!rows.length) {
-      if (status) status.textContent = `Sincronização concluída (${entries.size} registros).`;
+      if (status) status.textContent = `Sincronizado com o Atlas (${entries.size} registros).`;
+      notifyAtlasComplete();
       return;
     }
     pending = true;
@@ -159,8 +250,11 @@
   }
 
   function ingest(url, data) {
-    if (!historyUrl.test(String(url))) return;
+    if (!historyUrl.test(String(url))) return 0;
     try {
+      if (Number.isFinite(Number(data?.total)) && Number(data.total) > 0) {
+        expectedApiTotal = Number(data.total);
+      }
       const rows = Array.isArray(data?.data)
         ? data.data
         : Array.isArray(data?.data?.items)
@@ -174,15 +268,26 @@
       }
       label();
       scheduleSend();
+      return rows.length;
     } catch (e) {
       console.warn('[Itamae Atlas] Erro ao ler histórico', e);
+      return 0;
     }
   }
 
   const nativeFetch = window.fetch;
   if (typeof nativeFetch === 'function') {
     window.fetch = function (...args) {
-      const url = typeof args[0] === 'string' ? args[0] : args[0]?.url;
+      const req = args[0];
+      const init = args[1];
+      const url = typeof req === 'string' ? req : req?.url;
+      if (url && /crunchyroll\.com/i.test(String(new URL(String(url), location.origin).hostname))) {
+        captureAuthFromHeaders(init?.headers);
+        if (typeof Request !== 'undefined' && req instanceof Request) {
+          captureAuthFromHeaders(req.headers);
+        }
+        captureWatchHistoryUrlMeta(url);
+      }
       return nativeFetch.apply(this, args).then((response) => {
         if (historyUrl.test(String(url))) {
           response
@@ -197,8 +302,16 @@
   }
 
   const nativeOpen = XMLHttpRequest.prototype.open;
+  const nativeSetHeader = XMLHttpRequest.prototype.setRequestHeader;
+  XMLHttpRequest.prototype.setRequestHeader = function (name, value) {
+    if (String(name).toLowerCase() === 'authorization' && /^Bearer\s+/i.test(String(value))) {
+      capturedAuth = String(value);
+    }
+    return nativeSetHeader.call(this, name, value);
+  };
   XMLHttpRequest.prototype.open = function (method, url, ...rest) {
     this.__itamaeHistoryUrl = String(url);
+    captureWatchHistoryUrlMeta(this.__itamaeHistoryUrl);
     this.addEventListener('load', function () {
       if (!historyUrl.test(this.__itamaeHistoryUrl)) return;
       try {
@@ -219,6 +332,7 @@
       padding: '8px 10px',
       cursor: 'pointer',
       fontWeight: 'bold',
+      fontSize: '12px',
     });
     el.addEventListener('click', click);
     return el;
@@ -226,7 +340,7 @@
 
   function download() {
     if (!entries.size) {
-      return alert('Nenhum registro capturado. Recarregue o histórico e role até o final antes de salvar.');
+      return alert('Nenhum registro capturado. Clique em "Carregar tudo" antes de salvar.');
     }
     const blob = new Blob([JSON.stringify([...entries.values()], null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
@@ -239,42 +353,95 @@
     setTimeout(() => URL.revokeObjectURL(url), 10000);
   }
 
+  async function copyJson(customMsg) {
+    if (!entries.size) return false;
+    try {
+      await navigator.clipboard.writeText(JSON.stringify([...entries.values()]));
+      if (status) {
+        status.textContent =
+          customMsg || `${entries.size} registros copiados! Cole no Atlas em Importar.`;
+      }
+      return true;
+    } catch (_) {
+      download();
+      return false;
+    }
+  }
+
+  async function fetchAllPagesFromApi() {
+    if (!capturedWatchHistoryBaseUrl || !capturedAuth || typeof nativeFetch !== 'function') {
+      return false;
+    }
+    try {
+      const pageSize = 100;
+      for (let page = 1; page <= 120 && !stopRequested; page++) {
+        const apiUrl = `${capturedWatchHistoryBaseUrl}?page=${page}&page_size=${pageSize}&locale=${encodeURIComponent(capturedLocale)}`;
+        const res = await nativeFetch.call(window, apiUrl, {
+          credentials: 'include',
+          headers: {
+            Authorization: capturedAuth,
+            Accept: 'application/json',
+          },
+        });
+        if (!res.ok) return page > 1 && (!expectedApiTotal || entries.size >= expectedApiTotal);
+        const json = await res.json();
+        const count = ingest(apiUrl, json);
+        if (expectedApiTotal && entries.size >= expectedApiTotal) return true;
+        if (count < pageSize) return !expectedApiTotal || entries.size >= expectedApiTotal;
+        await new Promise((resolve) => setTimeout(resolve, 350));
+      }
+      return !expectedApiTotal || entries.size >= expectedApiTotal;
+    } catch (_) {
+      return false;
+    }
+  }
+
   async function autoLoad() {
     if (loading) {
       stopRequested = true;
       return false;
     }
-    const resumeSync = enabled;
+    const resumeSync = enabled || autoSyncTriggered;
     enabled = false;
     fullyLoaded = false;
     loading = true;
     stopRequested = false;
-    loadBtn.textContent = 'Parar';
+    if (loadBtn) loadBtn.textContent = 'Parar';
     if (sendBtn) sendBtn.disabled = true;
 
-    let stable = 0;
-    let previousCount = -1;
-    let previousHeight = -1;
     let completed = false;
     try {
-      for (let n = 0; n < 300 && !stopRequested; n++) {
-        window.scrollTo(0, document.documentElement.scrollHeight);
-        await new Promise((resolve) => setTimeout(resolve, 1800));
-        if (stopRequested) break;
-        const height = document.documentElement.scrollHeight;
-        if (entries.size === previousCount && height === previousHeight) stable++;
-        else stable = 0;
-        previousCount = entries.size;
-        previousHeight = height;
-        if (stable >= 4) {
-          completed = true;
-          break;
+      for (let w = 0; w < 8 && !capturedWatchHistoryBaseUrl && !stopRequested; w++) {
+        await new Promise((resolve) => setTimeout(resolve, 350));
+      }
+
+      const apiSucceeded = await fetchAllPagesFromApi();
+      if (apiSucceeded && !stopRequested && entries.size > 0) {
+        completed = true;
+      } else {
+        let stable = 0;
+        let previousCount = -1;
+        let previousHeight = -1;
+        for (let n = 0; n < 240 && !stopRequested; n++) {
+          const scroller = document.scrollingElement || document.documentElement;
+          window.scrollTo(0, scroller.scrollHeight);
+          await new Promise((resolve) => setTimeout(resolve, 1600));
+          if (stopRequested) break;
+          const height = scroller.scrollHeight;
+          if (entries.size === previousCount && height === previousHeight) stable++;
+          else stable = 0;
+          previousCount = entries.size;
+          previousHeight = height;
+          if (stable >= 4) {
+            completed = true;
+            break;
+          }
         }
       }
     } finally {
       loading = false;
-      loadBtn.textContent = 'Carregar tudo';
-      if (sendBtn) sendBtn.disabled = !atlasOrigin;
+      if (loadBtn) loadBtn.textContent = 'Carregar tudo';
+      if (sendBtn) sendBtn.disabled = false;
       window.scrollTo(0, 0);
     }
 
@@ -284,7 +451,7 @@
     }
     fullyLoaded = true;
     label();
-    if (resumeSync) {
+    if (resumeSync && hasActiveOpener()) {
       enabled = true;
       scheduleSend();
     }
@@ -292,8 +459,15 @@
   }
 
   async function startSend() {
-    if (!atlasOrigin || !window.opener || window.opener.closed) {
-      return alert('Abra o Crunchyroll pelo botão "Sincronizar Crunchyroll automaticamente" dentro do Manga Atlas.');
+    if (!hasActiveOpener()) {
+      if (!entries.size) {
+        const ok = await autoLoad();
+        if (!ok) return;
+      }
+      await copyJson(
+        `Conexão direta bloqueada pelo navegador. ${entries.size} registros copiados! Volte ao Atlas e use "Ou colar JSON copiado".`,
+      );
+      return;
     }
     if (loading) return;
     if (enabled) {
@@ -329,22 +503,25 @@
       borderRadius: '10px',
       padding: '12px',
       display: 'flex',
+      flexWrap: 'wrap',
       gap: '8px',
       alignItems: 'center',
+      maxWidth: '92vw',
       boxShadow: '0 6px 24px #000b',
       font: '13px Arial,sans-serif',
       color: '#fff',
     });
     const heading = document.createElement('strong');
-    heading.textContent = 'Itamae';
+    heading.textContent = `Itamae v${VERSION.split('-')[0]}`;
     status = document.createElement('span');
     loadBtn = button('Carregar tudo', autoLoad);
     saveBtn = button('Salvar JSON', download, '#2a3342');
+    copyBtn = button('Copiar JSON', () => void copyJson(), '#2a3342');
     sendBtn = button('Enviar ao Atlas', startSend, '#0e9f94');
-    sendBtn.disabled = !atlasOrigin;
-    panel.append(heading, status, loadBtn, saveBtn, sendBtn);
+    panel.append(heading, status, loadBtn, saveBtn, copyBtn, sendBtn);
     document.body.appendChild(panel);
     label();
+    scheduleInitialAutoSync();
   }
 
   function init() {

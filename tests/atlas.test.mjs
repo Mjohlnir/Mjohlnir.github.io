@@ -366,13 +366,23 @@ test('renderização SSR das novas views principais ocorre sem exceções', asyn
       React.createElement(TrackingHubView, {
         mangaEntries: [sampleManga],
         animeEntries: [],
+        animeGroups: [],
+        animeMetadata: {},
         aliases: {},
         chapterRefs: {},
-        chapterSources: {},
+        chapterSources: {
+          '1': {
+            chapter: 128,
+            original_chapters: 128,
+            translated_chapters: null,
+            publication_status: 'HIATUS',
+          },
+        },
         onRefreshChapterSources: async () => {},
         onSaveChapterRef: async () => {},
         onOpenManga: () => {},
         onOpenAnimeAniList: () => {},
+        onOpenAnimeSeries: () => {},
       }),
       React.createElement(RatingsRankingView, {
         mangaEntries: [sampleManga],
@@ -450,10 +460,38 @@ test('renderização SSR das novas views principais ocorre sem exceções', asyn
         contextualTitle: 'Meu Perfil',
       }),
       React.createElement(MangaWorkspace, {
-        entries: [sampleManga],
+        entries: [
+          sampleManga,
+          {
+            ...sampleManga,
+            anilist_id: 2,
+            media: { ...sampleManga.media, id: 2, status: 'RELEASING', title: { english: 'Ongoing Sample' } },
+          },
+          {
+            ...sampleManga,
+            anilist_id: 3,
+            status: 'COMPLETED',
+            progress: 50,
+            media: { ...sampleManga.media, id: 3, status: 'FINISHED', chapters: 50, title: { english: 'Finished Sample' } },
+          },
+          {
+            ...sampleManga,
+            anilist_id: 4,
+            status: 'DROPPED',
+            progress: 12,
+            media: { ...sampleManga.media, id: 4, status: 'CANCELLED', chapters: 20, title: { english: 'Cancelled Sample' } },
+          },
+        ],
         aliases: {},
         chapterRefs: {},
-        chapterSources: {},
+        chapterSources: {
+          '1': {
+            chapter: 128,
+            original_chapters: 128,
+            translated_chapters: null,
+            publication_status: 'HIATUS',
+          },
+        },
         bannerPref: { mode: 'automatic' },
         onSaveBanner: async () => {},
         onUploadBanner: async () => {},
@@ -2069,6 +2107,679 @@ test('buildAtlasWrapped inclui anos anteriores ao início das atividades do AniL
   assert.equal(mangaAll.totalChaptersRead, 145);
   assert.equal(mangaAll.totalMangaTitlesActive, 2);
 });
+
+test('buildAtlasWrapped inclui anos de início (startedAt) anteriores a 2021 para mangás e animes sem duplicar Todo período', () => {
+  const mangaEntries = [
+    {
+      media_type: 'MANGA',
+      anilist_id: 700,
+      status: 'CURRENT',
+      progress: 773,
+      score: 10,
+      startedAt: { year: 2008, month: 9, day: 1 },
+      completedAt: { year: null, month: null, day: null },
+      media: {
+        id: 700,
+        type: 'MANGA',
+        countryOfOrigin: 'JP',
+        title: { english: 'Kingdom' },
+        genres: ['Action', 'Drama'],
+      },
+    },
+    {
+      media_type: 'MANGA',
+      anilist_id: 701,
+      status: 'COMPLETED',
+      progress: 166,
+      score: 9,
+      startedAt: { year: 2005, month: 3, day: 25 },
+      completedAt: { year: 2010, month: 3, day: 1 },
+      media: {
+        id: 701,
+        type: 'MANGA',
+        countryOfOrigin: 'JP',
+        title: { english: 'Homunculus' },
+        genres: ['Psychological'],
+      },
+    },
+  ];
+  const animeEntries = [
+    {
+      media_type: 'ANIME',
+      anilist_id: 800,
+      status: 'CURRENT',
+      progress: 50,
+      score: 9,
+      startedAt: { year: 2004, month: 10, day: 5 },
+      completedAt: { year: null, month: null, day: null },
+      media: {
+        id: 800,
+        type: 'ANIME',
+        duration: 24,
+        title: { english: 'Bleach' },
+        genres: ['Action'],
+      },
+    },
+  ];
+  const activities = [
+    {
+      id: 9101,
+      status: 'read chapter',
+      progress: '751 - 773',
+      createdAt: Math.floor(new Date('2025-05-10T20:00:00').getTime() / 1000),
+      media: mangaEntries[0].media,
+    },
+    {
+      id: 9102,
+      status: 'watched episode',
+      progress: '1 - 2',
+      createdAt: Math.floor(new Date('2021-04-01T21:00:00').getTime() / 1000),
+      media: {
+        id: 801,
+        type: 'ANIME',
+        duration: 24,
+        title: { english: 'Jujutsu Kaisen' },
+        genres: ['Action'],
+      },
+    },
+  ];
+
+  const manga2008 = analytics.buildAtlasWrapped({
+    activities,
+    mangaEntries,
+    animeEntries,
+    watchEvents: [],
+    mangaRatings: {},
+    animeRatings: {},
+    aliases: {},
+    year: 2008,
+    mediaScope: 'manga',
+    now: new Date('2026-12-01T12:00:00'),
+  });
+  assert.deepEqual(manga2008.availableYears, [2025, 2010, 2008, 2005]);
+  assert.equal(manga2008.totalChaptersRead, 750);
+  assert.equal(manga2008.topMangas[0]?.title, 'Kingdom');
+
+  const manga2005 = analytics.buildAtlasWrapped({
+    activities,
+    mangaEntries,
+    animeEntries,
+    watchEvents: [],
+    mangaRatings: {},
+    animeRatings: {},
+    aliases: {},
+    year: 2005,
+    mediaScope: 'manga',
+    now: new Date('2026-12-01T12:00:00'),
+  });
+  assert.equal(manga2005.topMangas[0]?.title, 'Homunculus');
+
+  const anime2004 = analytics.buildAtlasWrapped({
+    activities,
+    mangaEntries,
+    animeEntries,
+    watchEvents: [],
+    mangaRatings: {},
+    animeRatings: {},
+    aliases: {},
+    year: 2004,
+    mediaScope: 'anime',
+    now: new Date('2026-12-01T12:00:00'),
+  });
+  assert.deepEqual(anime2004.availableYears, [2021, 2004]);
+  assert.equal(anime2004.totalAnimeEpisodesWatched, 50);
+  assert.equal(anime2004.topAnimes[0]?.title, 'Bleach');
+
+  // Todo período mantém 773 (Kingdom) + 166 (Homunculus) = 939 sem duplicar 2005/2008/2010
+  const mangaAll = analytics.buildAtlasWrapped({
+    activities,
+    mangaEntries,
+    animeEntries,
+    watchEvents: [],
+    mangaRatings: {},
+    animeRatings: {},
+    aliases: {},
+    year: 'all',
+    mediaScope: 'manga',
+    now: new Date('2026-12-01T12:00:00'),
+  });
+  assert.equal(mangaAll.totalChaptersRead, 939);
+  assert.equal(mangaAll.totalMangaTitlesActive, 2);
+});
+
+test('ProfileView e StatsActivityView exibem título ocidental via sinônimos da biblioteca mesmo quando atividade em cache não tem synonyms', async () => {
+  const React = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { ProfileView } = loadTsModule('src/components/ProfileView.tsx');
+  const { StatsActivityView } = loadTsModule('src/components/StatsActivityView.tsx');
+
+  const knightEntry = {
+    media_type: 'MANGA',
+    anilist_id: 165287,
+    status: 'PLANNING',
+    progress: 0,
+    score: 0,
+    media: {
+      id: 165287,
+      type: 'MANGA',
+      countryOfOrigin: 'KR',
+      title: {
+        romaji: 'Singwahamkke Doraon Gisawangnim',
+        english: null,
+        native: '신과함께 돌아온 기사왕님',
+      },
+      synonyms: ['The Knight King Who Returned with a God'],
+      genres: ['Action', 'Fantasy'],
+    },
+  };
+
+  const cachedActivityWithoutSynonyms = {
+    id: 55501,
+    createdAt: Math.floor(new Date('2026-12-07T18:00:00').getTime() / 1000),
+    status: 'read chapter',
+    progress: '1',
+    media: {
+      id: 165287,
+      type: 'MANGA',
+      countryOfOrigin: 'KR',
+      title: {
+        romaji: 'Singwahamkke Doraon Gisawangnim',
+        english: null,
+        native: '신과함께 돌아온 기사왕님',
+      },
+    },
+  };
+
+  const profileHtml = renderToStaticMarkup(
+    React.createElement(ProfileView, {
+      username: 'Mjohlnir',
+      mangaEntries: [knightEntry],
+      animeEntries: [],
+      watchEvents: [],
+      animeGroups: [],
+      animeMetadata: {},
+      aliases: {},
+      chapterRefs: {},
+      chapterSources: {},
+      activities: [cachedActivityWithoutSynonyms],
+      activityError: '',
+      activityLoading: false,
+      animeLastSync: null,
+      onRefreshActivity: () => {},
+      onRefreshChapterSources: async () => {},
+      onRefreshMissingStaff: async () => {},
+      bannerPref: { mode: 'automatic' },
+      onSaveBanner: async () => {},
+      onUploadBanner: async () => {},
+      onOpenManga: () => {},
+      onOpenAnimeSeries: () => {},
+      onOpenAnimeAniList: () => {},
+    }),
+  );
+
+  assert.match(profileHtml, /The Knight King Who Returned with a God/);
+  assert.doesNotMatch(profileHtml, /Singwahamkke Doraon Gisawangnim/);
+
+  const statsHtml = renderToStaticMarkup(
+    React.createElement(StatsActivityView, {
+      mangaEntries: [knightEntry],
+      animeEntries: [],
+      watchEvents: [],
+      animeGroups: [],
+      activities: [cachedActivityWithoutSynonyms],
+      activityLoading: false,
+      activityError: '',
+      aliases: {},
+      onRefreshActivity: () => {},
+      onOpenWrapped: () => {},
+      onOpenManga: () => {},
+      onOpenAnimeAniList: () => {},
+      onOpenAnimeSeries: () => {},
+    }),
+  );
+
+  assert.match(statsHtml, /The Knight King Who Returned with a God/);
+  assert.doesNotMatch(statsHtml, /Singwahamkke Doraon Gisawangnim/);
+});
+
+test('TrackingHubView unifica progresso Crunchyroll/Jellyfin (Shangri-La Frontier 11/25), destaca Animes e ordena por atividade recente; AnimeWorkspace e ProfileView seguem declutter', async () => {
+  const React = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { TrackingHubView } = loadTsModule('src/components/TrackingHubView.tsx');
+  const { AnimeWorkspace } = loadTsModule('src/components/AnimeWorkspace.tsx');
+  const { ProfileView } = loadTsModule('src/components/ProfileView.tsx');
+
+  const shangriEntry = {
+    media_type: 'ANIME',
+    anilist_id: 151970,
+    status: 'CURRENT',
+    progress: 0,
+    score: 9,
+    updatedAt: Math.floor(Date.parse('2026-01-10T10:00:00Z') / 1000),
+    media: {
+      id: 151970,
+      type: 'ANIME',
+      status: 'FINISHED',
+      episodes: 25,
+      title: { romaji: 'Shangri-La Frontier', english: 'Shangri-La Frontier' },
+      coverImage: { extraLarge: 'https://s4.anilist.co/file/anilistcdn/media/anime/cover/large/shangrila.jpg' },
+      genres: ['Action', 'Adventure'],
+    },
+  };
+
+  const shangriRows = [
+    ...Array.from({ length: 11 }, (_, idx) => ({
+      id: `cr-slf-${idx + 1}`,
+      episode_id: `slf-ep-${idx + 1}`,
+      series_id: 'cr-slf',
+      series: 'SHANGRI-LA FRONTIER',
+      season: 1,
+      episode: idx + 1,
+      completed: true,
+      metadata: true,
+      thumbnail: 'https://imgsrv.crunchyroll.com/slf-ep11.jpg',
+      date: `2026-11-${String(idx + 1).padStart(2, '0')}T21:00:00Z`,
+      provider: 'crunchyroll',
+    })),
+    {
+      id: 'cr-slf-12',
+      episode_id: 'slf-ep-12',
+      series_id: 'cr-slf',
+      series: 'SHANGRI-LA FRONTIER',
+      season: 1,
+      episode: 12,
+      completed: false,
+      metadata: true,
+      thumbnail: 'https://imgsrv.crunchyroll.com/slf-ep12.jpg',
+      date: '2026-11-20T21:00:00Z',
+      provider: 'crunchyroll',
+    },
+  ];
+  const animeGroups = mediaHelpers.groupWatchEventsBySeries(shangriRows);
+
+  const recentManga = {
+    media_type: 'MANGA',
+    anilist_id: 901,
+    status: 'CURRENT',
+    progress: 120,
+    score: 9,
+    updatedAt: Math.floor(Date.parse('2026-12-15T20:00:00Z') / 1000),
+    media: {
+      id: 901,
+      type: 'MANGA',
+      status: 'RELEASING',
+      title: { english: 'Recent Active Manga' },
+      genres: ['Action'],
+    },
+  };
+
+  const ancientUnreadManga = {
+    media_type: 'MANGA',
+    anilist_id: 902,
+    status: 'CURRENT',
+    progress: 10,
+    score: 7,
+    updatedAt: Math.floor(Date.parse('2019-02-01T10:00:00Z') / 1000),
+    media: {
+      id: 902,
+      type: 'MANGA',
+      status: 'FINISHED',
+      chapters: 300,
+      title: { english: 'Ancient Forgotten Manga' },
+      genres: ['Drama'],
+    },
+  };
+
+  const trackingHtml = renderToStaticMarkup(
+    React.createElement(TrackingHubView, {
+      mangaEntries: [ancientUnreadManga, recentManga],
+      animeEntries: [shangriEntry],
+      animeGroups,
+      animeMetadata: {},
+      aliases: {},
+      chapterRefs: {},
+      chapterSources: {
+        '901': { chapter: 130, original_chapters: 130, publication_status: 'RELEASING' },
+      },
+      onRefreshChapterSources: async () => {},
+      onSaveChapterRef: async () => {},
+      onOpenManga: () => {},
+      onOpenAnimeAniList: () => {},
+      onOpenAnimeSeries: () => {},
+    }),
+  );
+
+  // Shangri-La Frontier mostra 11/25 episodios unificados da Crunchyroll e nao 0/25
+  assert.match(trackingHtml, /Animes em acompanhamento/);
+  assert.match(trackingHtml, /Mangás em acompanhamento/);
+  assert.match(trackingHtml, /Shangri-La Frontier/);
+  assert.match(trackingHtml, /11\/25/);
+  assert.doesNotMatch(trackingHtml, /0\/25/);
+  assert.match(trackingHtml, /Crunchyroll/);
+  // Ordenacao padrao por atividade recente coloca Recent Active Manga antes de Ancient Forgotten Manga
+  assert.ok(
+    trackingHtml.indexOf('Recent Active Manga') < trackingHtml.indexOf('Ancient Forgotten Manga'),
+    'Obras atualizadas recentemente devem aparecer antes de mangás antigos parados',
+  );
+
+  const animeWorkspaceHtml = renderToStaticMarkup(
+    React.createElement(AnimeWorkspace, {
+      animeEntries: [shangriEntry],
+      animeLastSync: null,
+      watchEvents: shangriRows,
+      animeGroups,
+      animeMetadata: {},
+      aliases: {},
+      bannerPref: { mode: 'automatic' },
+      onSaveBanner: async () => {},
+      onUploadBanner: async () => {},
+      onOpenAnimeSeries: () => {},
+      onOpenAnimeAniList: () => {},
+    }),
+  );
+  assert.match(animeWorkspaceHtml, /11\/25/);
+  assert.doesNotMatch(animeWorkspaceHtml, /0\/25/);
+  assert.match(animeWorkspaceHtml, /Mais filtros/);
+  assert.match(animeWorkspaceHtml, /Assistindo/);
+
+  const profileHtml = renderToStaticMarkup(
+    React.createElement(ProfileView, {
+      username: 'tester',
+      mangaEntries: [recentManga],
+      animeEntries: [shangriEntry],
+      watchEvents: shangriRows,
+      animeGroups,
+      animeMetadata: {},
+      aliases: {},
+      chapterRefs: {},
+      chapterSources: {},
+      activities: [],
+      activityError: '',
+      activityLoading: false,
+      animeLastSync: null,
+      onRefreshActivity: () => {},
+      onRefreshChapterSources: async () => {},
+      onRefreshMissingStaff: async () => {},
+      bannerPref: { mode: 'automatic' },
+      onSaveBanner: async () => {},
+      onUploadBanner: async () => {},
+      onOpenManga: () => {},
+      onOpenAnimeSeries: () => {},
+      onOpenAnimeAniList: () => {},
+      onNavigateSection: () => {},
+    }),
+  );
+  assert.doesNotMatch(profileHtml, /Minha coleção rápida/);
+  assert.match(profileHtml, /Últimas leituras no AniList/);
+  assert.match(profileHtml, /Reproduções recentes de animes/);
+  assert.match(profileHtml, /Estante de Mangás/);
+  assert.match(profileHtml, /Catálogo de Animes/);
+});
+
+test('Jellyfin separa Filmes, Séries e Animes preservando metadados e mantendo filmes de anime em Animes', () => {
+  const movieItem = {
+    Id: 'jf-m1',
+    Type: 'Movie',
+    Name: 'The Big Short',
+    ProductionYear: 2015,
+    RunTimeTicks: 78000000000, // 130 min
+    Genres: ['Drama', 'Comedy'],
+    Overview: 'Four outsiders bet against the housing market.',
+    CommunityRating: 7.84,
+    OfficialRating: 'R',
+    UserData: { Played: true, LastPlayedDate: '2026-08-12T22:00:00Z' },
+  };
+  const seriesEp = {
+    Id: 'jf-s1e1',
+    Type: 'Episode',
+    SeriesId: 'jf-s1',
+    SeriesName: 'Chernobyl',
+    ParentIndexNumber: 1,
+    IndexNumber: 1,
+    Name: '1:23:45',
+    ProductionYear: 2019,
+    RunTimeTicks: 36000000000,
+    Genres: ['Drama', 'History'],
+    Overview: 'Nuclear disaster miniseries.',
+    CommunityRating: 9.3,
+    UserData: { Played: true, LastPlayedDate: '2026-09-01T21:00:00Z' },
+  };
+  const animeMovieItem = {
+    Id: 'jf-am1',
+    Type: 'Movie',
+    Name: 'Suzume',
+    ProductionYear: 2022,
+    RunTimeTicks: 73200000000,
+    Genres: ['Animation', 'Adventure'],
+    UserData: { Played: true, LastPlayedDate: '2026-09-05T20:00:00Z' },
+  };
+
+  assert.equal(jellyfin.inferJellyfinMediaKind(movieItem, { name: 'Filmes', collectionType: 'movies' }), 'movie');
+  assert.equal(jellyfin.inferJellyfinMediaKind(seriesEp, { name: 'Séries', collectionType: 'tvshows' }), 'series');
+  assert.equal(jellyfin.inferJellyfinMediaKind(animeMovieItem, { name: 'Animes', collectionType: 'movies' }), 'anime');
+
+  const rawMovieRow = jellyfin.mapJellyfinItemToWatchRow(movieItem, 'https://jf.example', {
+    name: 'Filmes',
+    collectionType: 'movies',
+  });
+  const rawSeriesRow = jellyfin.mapJellyfinItemToWatchRow(seriesEp, 'https://jf.example', {
+    name: 'Séries',
+    collectionType: 'tvshows',
+  });
+  const rawAnimeMovieInGenericLib = jellyfin.mapJellyfinItemToWatchRow(
+    animeMovieItem,
+    'https://jf.example',
+    { name: 'Movies', collectionType: 'movies' },
+  );
+
+  const normalizedMovie = cloud.normalizeWatchRecord(rawMovieRow);
+  const normalizedSeries = cloud.normalizeWatchRecord(rawSeriesRow);
+  const normalizedAnimeMovie = cloud.normalizeWatchRecord(rawAnimeMovieInGenericLib);
+
+  assert.equal(normalizedMovie.media_kind, 'movie');
+  assert.equal(normalizedMovie.jellyfin_library, 'Filmes');
+  assert.equal(normalizedMovie.community_rating, 7.8);
+  assert.equal(normalizedMovie.official_rating, 'R');
+  assert.equal(normalizedMovie.production_year, 2015);
+  assert.deepEqual(normalizedMovie.genres, ['Drama', 'Comedy']);
+
+  const groups = mediaHelpers.groupWatchEventsBySeries([
+    normalizedMovie,
+    normalizedSeries,
+    normalizedAnimeMovie,
+  ]);
+  const movieGroup = groups.find((g) => g.title.includes('The Big Short'));
+  const seriesGroup = groups.find((g) => g.title === 'Chernobyl');
+  const animeMovieGroup = groups.find((g) => g.title.includes('Suzume'));
+
+  assert.ok(movieGroup && seriesGroup && animeMovieGroup);
+
+  const animeEntries = [
+    {
+      media_type: 'ANIME',
+      anilist_id: 142770,
+      status: 'COMPLETED',
+      progress: 1,
+      score: 9,
+      media: {
+        id: 142770,
+        type: 'ANIME',
+        format: 'MOVIE',
+        title: { romaji: 'Suzume no Tojimari', english: 'Suzume' },
+      },
+    },
+  ];
+
+  assert.equal(mediaHelpers.classifyWatchGroupKind(movieGroup, animeEntries), 'movie');
+  assert.equal(mediaHelpers.classifyWatchGroupKind(seriesGroup, animeEntries), 'series');
+  // Filme de anime vindo de biblioteca genérica do Jellyfin deve permanecer em Animes
+  assert.equal(mediaHelpers.classifyWatchGroupKind(animeMovieGroup, animeEntries), 'anime');
+  // Reclassificação manual prevalece
+  assert.equal(
+    mediaHelpers.classifyWatchGroupKind(movieGroup, animeEntries, {}, {}, {
+      [movieGroup.id]: 'series',
+    }),
+    'series',
+  );
+});
+
+test('SeriesMoviesWorkspace, SidebarNav, MediaDossier e ImportView suportam Séries, Filmes e feedback de salvos', async () => {
+  const React = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { SeriesMoviesWorkspace } = loadTsModule('src/components/SeriesMoviesWorkspace.tsx');
+  const { SidebarNav } = loadTsModule('src/components/SidebarNav.tsx');
+  const { MediaDossier } = loadTsModule('src/components/MediaDossier.tsx');
+  const { ImportView } = loadTsModule('src/components/ImportView.tsx');
+
+  const seriesEvent = cloud.normalizeWatchRecord({
+    id: 'jf:s1',
+    series_id: 'jf-series:chernobyl',
+    series: 'Chernobyl',
+    season: 1,
+    episode: 1,
+    title: '1:23:45',
+    date: '2026-09-01T21:00:00Z',
+    duration_ms: 3600000,
+    completed: true,
+    metadata: true,
+    provider: 'jellyfin',
+    media_kind: 'series',
+    jellyfin_library: 'Séries',
+    genres: ['Drama', 'History'],
+    overview: 'Minissérie sobre o acidente nuclear de 1986.',
+    community_rating: 9.3,
+    production_year: 2019,
+  });
+
+  const movieEvent = cloud.normalizeWatchRecord({
+    id: 'jf:m1',
+    series_id: 'jf-movie:m1',
+    series: 'The Big Short (2015)',
+    season: 1,
+    episode: 1,
+    title: 'Filme',
+    date: '2026-08-12T22:00:00Z',
+    duration_ms: 7800000,
+    completed: true,
+    metadata: true,
+    provider: 'jellyfin',
+    media_kind: 'movie',
+    jellyfin_library: 'Filmes',
+    genres: ['Drama', 'Comedy'],
+    overview: 'Crise financeira de 2008 sob a ótica de gestores.',
+    community_rating: 7.8,
+    official_rating: 'R',
+    production_year: 2015,
+  });
+
+  const [seriesGroup] = mediaHelpers.groupWatchEventsBySeries([seriesEvent]);
+  const [movieGroup] = mediaHelpers.groupWatchEventsBySeries([movieEvent]);
+
+  const seriesHtml = renderToStaticMarkup(
+    React.createElement(SeriesMoviesWorkspace, {
+      mode: 'series',
+      groups: [seriesGroup],
+      animeMetadata: {},
+      bannerPref: { mode: 'automatic' },
+      onSaveBanner: async () => {},
+      onUploadBanner: async () => {},
+      onOpenGroup: () => {},
+    }),
+  );
+  assert.match(seriesHtml, /Chernobyl/);
+  assert.match(seriesHtml, /Mais filtros/);
+  assert.match(seriesHtml, /Ver episódios \(1\)/);
+  assert.match(seriesHtml, /Modo de visualização/);
+
+  const filmesHtml = renderToStaticMarkup(
+    React.createElement(SeriesMoviesWorkspace, {
+      mode: 'movie',
+      groups: [movieGroup],
+      animeMetadata: {},
+      bannerPref: { mode: 'automatic' },
+      onSaveBanner: async () => {},
+      onUploadBanner: async () => {},
+      onOpenGroup: () => {},
+    }),
+  );
+  assert.match(filmesHtml, /The Big Short \(2015\)/);
+  assert.match(filmesHtml, /2h 10min/);
+  assert.match(filmesHtml, /★ 7\.8/);
+  assert.match(filmesHtml, /Crise financeira de 2008/);
+
+  const sidebarHtml = renderToStaticMarkup(
+    React.createElement(SidebarNav, {
+      section: 'filmes',
+      onSelectSection: () => {},
+      collapsed: false,
+      onToggleCollapse: () => {},
+      userEmail: 'tester@example.com',
+      username: 'tester',
+      syncing: false,
+      onSyncAniList: () => {},
+      onEditProfile: () => {},
+      onSignOut: () => {},
+      counts: {
+        mangas: 12,
+        animes: 8,
+        series: 5,
+        filmes: 14,
+        ongoingPending: 0,
+        auditIssues: 0,
+      },
+      contextualTitle: 'Filmes',
+    }),
+  );
+  assert.match(sidebarHtml, /Séries/);
+  assert.match(sidebarHtml, /Filmes/);
+
+  const movieDossierHtml = renderToStaticMarkup(
+    React.createElement(MediaDossier, {
+      target: { kind: 'crunchyroll', group: movieGroup },
+      watchGroupKind: 'movie',
+      allMangaEntries: [],
+      allAnimeEntries: [],
+      aliases: {},
+      chapterRefs: {},
+      chapterSources: {},
+      animeMetadata: {},
+      mangaRatings: {},
+      animeRatings: {},
+      onBack: () => {},
+      onEditModal: () => {},
+      onSaveCrunchyMetadata: async () => {},
+      onReclassifyWatchGroup: async () => {},
+      onOpenManga: () => {},
+      onOpenAnimeAniList: () => {},
+    }),
+  );
+  assert.match(movieDossierHtml, /FILME · FILMES/);
+  assert.match(movieDossierHtml, /Crise financeira de 2008/);
+  assert.match(movieDossierHtml, /Categoria no Atlas/);
+  assert.match(movieDossierHtml, /Registro de exibição/);
+  assert.doesNotMatch(movieDossierHtml, /Associar obra no AniList/);
+
+  const importHtml = renderToStaticMarkup(
+    React.createElement(ImportView, {
+      savedUsername: 'tester',
+      existingCrunchyrollCount: 3180,
+      existingJellyfinCount: 412,
+      onSyncAniList: async () => {},
+      onImportAniListFile: async () => {},
+      onImportCrunchyrollFile: async () => {},
+      onImportCrunchyrollRows: async () => 0,
+      onExportFullBackup: async () => {},
+      onRestoreBackup: async () => ({ library: 0, watch: 0, ratings: 0, preferences: 0 }),
+    }),
+  );
+  assert.match(importHtml, /Já salvos no Atlas:/);
+  assert.match(importHtml, /3\.180/);
+  assert.match(importHtml, /412/);
+  assert.match(importHtml, /v0\.4\.1/);
+});
+
+
+
 
 
 

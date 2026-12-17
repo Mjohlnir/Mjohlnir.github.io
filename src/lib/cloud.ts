@@ -240,6 +240,21 @@ export function normalizeWatchRecord(raw: Record<string, unknown>): WatchEvent {
           ? 'jellyfin'
           : 'crunchyroll';
 
+  const rawKind = raw.media_kind;
+  const mediaKind =
+    rawKind === 'anime' || rawKind === 'series' || rawKind === 'movie' ? rawKind : undefined;
+  const genres = Array.isArray(raw.genres)
+    ? raw.genres.map((g) => String(g || '').trim()).filter(Boolean)
+    : undefined;
+  const communityRating =
+    raw.community_rating != null && Number.isFinite(Number(raw.community_rating))
+      ? Number(raw.community_rating)
+      : null;
+  const productionYear =
+    raw.production_year != null && Number.isInteger(Number(raw.production_year))
+      ? Number(raw.production_year)
+      : null;
+
   return {
     id: idStr,
     episode_id: (raw.episode_id ?? raw.content_id ?? panel.id ?? null) as string | number | null,
@@ -265,6 +280,17 @@ export function normalizeWatchRecord(raw: Record<string, unknown>): WatchEvent {
       raw.metadata === true || meta.series_title || raw.series || raw.episode != null,
     ),
     provider: inferredProvider,
+    ...(mediaKind ? { media_kind: mediaKind } : {}),
+    ...(typeof raw.jellyfin_library === 'string' && raw.jellyfin_library
+      ? { jellyfin_library: raw.jellyfin_library }
+      : {}),
+    ...(genres?.length ? { genres } : {}),
+    ...(typeof raw.overview === 'string' && raw.overview ? { overview: raw.overview } : {}),
+    ...(communityRating !== null ? { community_rating: communityRating } : {}),
+    ...(typeof raw.official_rating === 'string' && raw.official_rating
+      ? { official_rating: raw.official_rating }
+      : {}),
+    ...(productionYear !== null ? { production_year: productionYear } : {}),
   };
 }
 

@@ -767,3 +767,121 @@ export function resolveEffectiveAnimeMetadata(
   };
 }
 
+export function isMovieWatchGroup(group: AnimeSeriesGroup): boolean {
+  if (group.rows.some((r) => r.media_kind === 'movie')) return true;
+  if (group.id.startsWith('jf-movie:') || group.id.startsWith('jf-csv-movie:')) return true;
+  return (
+    group.rows.length > 0 &&
+    group.rows.every((r) => {
+      const t = (r.title || '').trim().toLowerCase();
+      return t === 'filme' || t === 'movie';
+    })
+  );
+}
+
+export function classifyWatchGroupKind(
+  group: AnimeSeriesGroup,
+  animeEntries: LibraryEntry[],
+  animeCoverCache: Record<string, AnimeCoverCacheItem> = {},
+  aliases: Record<string, string> = {},
+  categoryOverrides: Record<string, 'anime' | 'series' | 'movie'> = {},
+): 'anime' | 'series' | 'movie' {
+  const override = categoryOverrides?.[group.id];
+  if (override === 'anime' || override === 'series' || override === 'movie') {
+    return override;
+  }
+
+  // Crunchyroll events always stay in Animes
+  if (group.rows.some((r) => r.provider !== 'jellyfin')) {
+    return 'anime';
+  }
+
+  const explicitKind = group.rows.find((r) => r.media_kind)?.media_kind;
+  if (explicitKind === 'anime') {
+    return 'anime';
+  }
+
+  // Keep anime series and anime movies inside Animes even if synced from generic Movies/Shows Jellyfin libraries
+  const singleSeason = inferGroupSingleSeason(group.rows);
+  const matchedEntry = findBestAnimeEntryForSeries(group.title, animeEntries, aliases, singleSeason);
+  if (matchedEntry) {
+    return 'anime';
+  }
+  const cached = animeCoverCache?.[group.id];
+  if (cached && !cached.unmatched && cached.id) {
+    return 'anime';
+  }
+
+  if (explicitKind === 'movie' || isMovieWatchGroup(group)) {
+    return 'movie';
+  }
+
+  return 'series';
+}
+
+export function aggregateWatchGroupMeta(group: AnimeSeriesGroup): {
+  genres: string[];
+  overview: string | null;
+  year: number | null;
+  communityRating: number | null;
+  officialRating: string | null;
+  libraryName: string | null;
+  totalDurationMs: number;
+  providers: Array<'crunchyroll' | 'jellyfin'>;
+} {
+  const genresSet = new Set<string>();
+  let overview: string | null = null;
+  let year: number | null = null;
+  let communityRating: number | null = null;
+  let officialRating: string | null = null;
+  let libraryName: string | null = null;
+  let totalDurationMs = 0;
+  const providerSet = new Set<'crunchyroll' | 'jellyfin'>();
+
+  for (const r of group.rows) {
+    providerSet.add(r.provider === 'jellyfin' ? 'jellyfin' : 'crunchyroll');
+    if (Array.isArray(r.genres)) {
+      for (const g of r.genres) {
+        const clean = String(g || '').trim();
+        if (clean) genresSet.add(clean);
+      }
+    }
+    if (!overview && typeof r.overview === 'string' && r.overview.trim()) {
+      overview = r.overview.trim();
+    }
+    if (year === null && r.production_year != null && Number.isInteger(r.production_year)) {
+      year = r.production_year;
+    }
+    if (communityRating === null && r.community_rating != null && Number.isFinite(r.community_rating)) {
+      communityRating = r.community_rating;
+    }
+    if (!officialRating && typeof r.official_rating === 'string' && r.official_rating.trim()) {
+      officialRating = r.official_rating.trim();
+    }
+    if (!libraryName && typeof r.jellyfin_library === 'string' && r.jellyfin_library.trim()) {
+      libraryName = r.jellyfin_library.trim();
+    }
+    if (typeof r.duration_ms === 'number' && Number.isFinite(r.duration_ms) && r.duration_ms > 0) {
+      totalDurationMs += r.duration_ms;
+    }
+  }
+
+  if (year === null) {
+    const titleYear = group.title.match(/\((\d{4})\)\s*$/);
+    if (titleYear) {
+      const parsed = Number(titleYear[1]);
+      if (parsed >= 1900 && parsed <= 2100) year = parsed;
+    }
+  }
+
+  return {
+    genres: [...genresSet],
+    overview,
+    year,
+    communityRating,
+    officialRating,
+    libraryName,
+    totalDurationMs,
+    providers: [...providerSet],
+  };
+}

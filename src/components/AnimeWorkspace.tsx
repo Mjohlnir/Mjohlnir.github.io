@@ -1,5 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronDown, ChevronUp, Clock, Columns3, LayoutGrid, List, Rows3 } from 'lucide-react';
+import {
+  ChevronDown,
+  ChevronUp,
+  Clock,
+  Columns3,
+  LayoutGrid,
+  List,
+  Rows3,
+  SlidersHorizontal,
+} from 'lucide-react';
 import { BannerHeader, type BannerOption } from '@/src/components/BannerHeader';
 import { MediaImage } from '@/src/components/MediaImage';
 import { ProgressBar } from '@/src/components/ProgressBar';
@@ -27,6 +36,7 @@ import {
   collator,
   computeAnimeWatchProgress,
   computeProgress,
+  countUniqueCompletedEpisodes,
   matchesSearch,
   publishedAnimeCount,
 } from '@/src/lib/progress';
@@ -97,6 +107,7 @@ export function AnimeWorkspace({
   const [sort, setSort] = useState('score');
   const [visibleLimit, setVisibleLimit] = useState(48);
   const [expandedSeries, setExpandedSeries] = useState<string | null>(null);
+  const [showMoreFilters, setShowMoreFilters] = useState(false);
 
   const [localCoverCache, setLocalCoverCache] = useState<Record<string, AnimeCoverCacheItem>>(readAnimeCoverCache);
   const coverCache = syncedCoverCache ?? localCoverCache;
@@ -112,6 +123,26 @@ export function AnimeWorkspace({
     }
     return map;
   }, [animeGroups, animeEntries, aliases]);
+
+  const streamingByAniListId = useMemo(() => {
+    const map = new Map<number, { watchedCount: number; providers: string[] }>();
+    const groupedRows = new Map<number, WatchEvent[]>();
+    for (const g of animeGroups) {
+      const matched = matchedEntryByGroupId.get(g.id);
+      if (!matched) continue;
+      const list = groupedRows.get(matched.anilist_id) ?? [];
+      list.push(...g.rows);
+      groupedRows.set(matched.anilist_id, list);
+    }
+    for (const [id, rows] of groupedRows.entries()) {
+      const providers = [...new Set(rows.map((r) => (r.provider === 'jellyfin' ? 'Jellyfin' : 'Crunchyroll')))];
+      map.set(id, {
+        watchedCount: countUniqueCompletedEpisodes(rows).count,
+        providers,
+      });
+    }
+    return map;
+  }, [animeGroups, matchedEntryByGroupId]);
 
   useEffect(() => {
     try {
@@ -434,9 +465,63 @@ export function AnimeWorkspace({
         </div>
       </div>
 
-      {/* Standardized Filter Bar */}
+      {/* Streamlined Filter Bar */}
       <section className="space-y-3 rounded-2xl border border-white/[0.07] bg-[#111824] p-4 sm:p-5">
-        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-5">
+        {/* 1-click Status Tabs */}
+        <div className="flex flex-wrap gap-1.5">
+          {sourceTab === 'anilist'
+            ? [
+                { value: 'all', label: `Todos (${animeEntries.length})` },
+                ...Object.entries(ANIME_STATUS_LABELS)
+                  .map(([code, label]) => ({
+                    value: code,
+                    label: `${label} (${animeEntries.filter((e) => e.status === code).length})`,
+                    count: animeEntries.filter((e) => e.status === code).length,
+                  }))
+                  .filter((x) => x.count > 0),
+              ].map((tab) => (
+                <button
+                  key={tab.value}
+                  type="button"
+                  onClick={() => {
+                    setStatusFilter(tab.value);
+                    setVisibleLimit(48);
+                  }}
+                  className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                    statusFilter === tab.value
+                      ? 'bg-[#43c9bf] text-[#081314]'
+                      : 'border border-white/10 bg-[#0b1019] text-[#9eb0c7] hover:text-white'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))
+            : [
+                ['all', `Todas as séries (${animeGroups.length})`],
+                ['complete', 'Episódios concluídos'],
+                ['partial', 'Episódios pendentes'],
+                ['unknown', 'Metadados ausentes'],
+              ].map(([value, label]) => (
+                <button
+                  key={value}
+                  type="button"
+                  onClick={() => {
+                    setStatusFilter(value);
+                    setVisibleLimit(48);
+                  }}
+                  className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                    statusFilter === value
+                      ? 'bg-[#43c9bf] text-[#081314]'
+                      : 'border border-white/10 bg-[#0b1019] text-[#9eb0c7] hover:text-white'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+        </div>
+
+        {/* Primary Search + Sort + Mais filtros */}
+        <div className="flex flex-col gap-2.5 lg:flex-row lg:items-center">
           <input
             type="search"
             aria-label="Buscar animes"
@@ -450,115 +535,77 @@ export function AnimeWorkspace({
                 ? 'Buscar título, estúdio, gênero, tag ou sinopse…'
                 : 'Buscar série (Crunchyroll / Jellyfin)…'
             }
-            className="rounded-lg border border-white/10 bg-[#090d14] px-3.5 py-2 text-xs text-white placeholder-[#687991] outline-none focus:border-[#43c9bf] sm:col-span-2"
+            className="flex-1 rounded-lg border border-white/10 bg-[#090d14] px-3.5 py-2 text-xs text-white placeholder-[#687991] outline-none focus:border-[#43c9bf]"
           />
 
-          {sourceTab === 'crunchyroll' ? (
-            <>
-              <select
-                aria-label="Filtrar por ano do histórico"
-                value={yearFilter}
-                onChange={(e) => setYearFilter(e.target.value)}
-                className="rounded-lg border border-white/10 bg-[#090d14] px-3 py-2 text-xs text-white"
-              >
-                <option value="all">Todos os anos</option>
-                {crunchyYears.map((y) => (
-                  <option key={y} value={y}>
-                    {y}
-                  </option>
-                ))}
-              </select>
-
-              <select
-                aria-label="Filtrar por estado dos registros"
-                value={statusFilter}
-                onChange={(e) => setStatusFilter(e.target.value)}
-                className="rounded-lg border border-white/10 bg-[#090d14] px-3 py-2 text-xs text-white"
-              >
-                <option value="all">Todos os registros</option>
-                <option value="complete">Episódios concluídos</option>
-                <option value="partial">Episódios pendentes</option>
-                <option value="unknown">Metadados ausentes</option>
-              </select>
-            </>
-          ) : (
-            <>
-              <select
-                aria-label="Filtrar por status do anime"
-                value={statusFilter}
-                onChange={(e) => setStatusFilter(e.target.value)}
-                className="rounded-lg border border-white/10 bg-[#090d14] px-3 py-2 text-xs text-white"
-              >
-                <option value="all">Todos os status</option>
-                {Object.entries(ANIME_STATUS_LABELS).map(([k, label]) => (
-                  <option key={k} value={k}>
-                    {label}
-                  </option>
-                ))}
-              </select>
-
-              <select
-                aria-label="Filtrar por gênero"
-                value={genreFilter}
-                onChange={(e) => setGenreFilter(e.target.value)}
-                className="rounded-lg border border-white/10 bg-[#090d14] px-3 py-2 text-xs text-white"
-              >
-                <option value="">Todos os gêneros</option>
-                {aniListFilterOptions.genres.map((g) => (
-                  <option key={g} value={g}>
-                    {translateGenre(g)}
-                  </option>
-                ))}
-              </select>
-            </>
-          )}
-
-          <select
-            aria-label="Ordenar animes"
-            value={sort}
-            onChange={(e) => setSort(e.target.value)}
-            className="rounded-lg border border-white/10 bg-[#090d14] px-3 py-2 text-xs text-white"
-          >
-            <option value="score">
-              {sourceTab === 'anilist' ? 'Minha maior nota' : 'Melhor nota AniList'}
-            </option>
-            {sourceTab === 'anilist' && <option value="public">Melhor nota AniList</option>}
-            {sourceTab === 'anilist' && <option value="popular">Mais populares</option>}
-            <option value="recent">Mais recentes</option>
-            <option value="count">
-              {sourceTab === 'crunchyroll' ? 'Mais reproduções' : 'Mais episódios'}
-            </option>
-            {sourceTab === 'anilist' && <option value="year">Ano mais recente</option>}
-            <option value="alpha">Nome A–Z</option>
-          </select>
-        </div>
-
-        {sourceTab === 'anilist' && (
-          <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-5">
+          <div className="flex flex-wrap items-center gap-2">
             <select
-              aria-label="Filtrar por formato"
-              value={formatFilter}
-              onChange={(e) => setFormatFilter(e.target.value)}
-              className="rounded-lg border border-white/10 bg-[#090d14] px-2.5 py-2 text-xs text-white"
+              aria-label="Ordenar animes"
+              value={sort}
+              onChange={(e) => setSort(e.target.value)}
+              className="rounded-lg border border-white/10 bg-[#090d14] px-3 py-2 text-xs text-white"
             >
-              <option value="">Todos os formatos</option>
-              {aniListFilterOptions.formats.map((v) => (
-                <option key={v} value={v}>
-                  {v}
-                </option>
-              ))}
+              <option value="score">
+                {sourceTab === 'anilist' ? 'Minha maior nota' : 'Melhor nota AniList'}
+              </option>
+              {sourceTab === 'anilist' && <option value="public">Melhor nota AniList</option>}
+              {sourceTab === 'anilist' && <option value="popular">Mais populares</option>}
+              <option value="recent">Mais recentes</option>
+              <option value="count">
+                {sourceTab === 'crunchyroll' ? 'Mais reproduções' : 'Mais episódios'}
+              </option>
+              {sourceTab === 'anilist' && <option value="year">Ano mais recente</option>}
+              <option value="alpha">Nome A–Z</option>
             </select>
 
+            {(() => {
+              const activeAdvancedCount =
+                sourceTab === 'anilist'
+                  ? [
+                      genreFilter,
+                      formatFilter,
+                      publicationFilter,
+                      yearFilter !== 'all' ? yearFilter : '',
+                      tagFilter,
+                      ratingFilter,
+                    ].filter(Boolean).length
+                  : [yearFilter !== 'all' ? yearFilter : '', genreFilter].filter(Boolean).length;
+              return (
+                <button
+                  type="button"
+                  aria-expanded={showMoreFilters}
+                  onClick={() => setShowMoreFilters((v) => !v)}
+                  className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-semibold transition ${
+                    showMoreFilters || activeAdvancedCount > 0
+                      ? 'border-[#43c9bf]/50 bg-[#43c9bf]/15 text-[#43c9bf]'
+                      : 'border-white/10 bg-[#090d14] text-[#cbd5e1] hover:border-white/25'
+                  }`}
+                >
+                  <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Mais filtros</span>
+                  {activeAdvancedCount > 0 && (
+                    <span className="rounded bg-[#43c9bf] px-1.5 py-0.5 text-[10px] font-bold text-[#081314]">
+                      {activeAdvancedCount}
+                    </span>
+                  )}
+                </button>
+              );
+            })()}
+          </div>
+        </div>
+
+        {showMoreFilters && (
+          <div className="grid grid-cols-2 gap-2.5 border-t border-white/[0.06] pt-3 sm:grid-cols-3 lg:grid-cols-6">
             <select
-              aria-label="Filtrar por situação da obra"
-              value={publicationFilter}
-              onChange={(e) => setPublicationFilter(e.target.value)}
+              aria-label="Filtrar por gênero"
+              value={genreFilter}
+              onChange={(e) => setGenreFilter(e.target.value)}
               className="rounded-lg border border-white/10 bg-[#090d14] px-2.5 py-2 text-xs text-white"
             >
-              <option value="">Situação da obra</option>
-              {aniListFilterOptions.publications.map((v) => (
-                <option key={v} value={v}>
-                  {v}
+              <option value="">Todos os gêneros</option>
+              {aniListFilterOptions.genres.map((g) => (
+                <option key={g} value={g}>
+                  {translateGenre(g)}
                 </option>
               ))}
             </select>
@@ -570,40 +617,72 @@ export function AnimeWorkspace({
               className="rounded-lg border border-white/10 bg-[#090d14] px-2.5 py-2 text-xs text-white"
             >
               <option value="all">Todos os anos</option>
-              {aniListFilterOptions.years.map((v) => (
+              {(sourceTab === 'crunchyroll' ? crunchyYears : aniListFilterOptions.years).map((v) => (
                 <option key={v} value={v}>
                   {v}
                 </option>
               ))}
             </select>
 
-            <select
-              aria-label="Filtrar por tag"
-              value={tagFilter}
-              onChange={(e) => setTagFilter(e.target.value)}
-              className="rounded-lg border border-white/10 bg-[#090d14] px-2.5 py-2 text-xs text-white"
-            >
-              <option value="">Todas as tags</option>
-              {aniListFilterOptions.tags.map((v) => (
-                <option key={v} value={v}>
-                  {v}
-                </option>
-              ))}
-            </select>
+            {sourceTab === 'anilist' && (
+              <>
+                <select
+                  aria-label="Filtrar por formato"
+                  value={formatFilter}
+                  onChange={(e) => setFormatFilter(e.target.value)}
+                  className="rounded-lg border border-white/10 bg-[#090d14] px-2.5 py-2 text-xs text-white"
+                >
+                  <option value="">Todos os formatos</option>
+                  {aniListFilterOptions.formats.map((v) => (
+                    <option key={v} value={v}>
+                      {v}
+                    </option>
+                  ))}
+                </select>
 
-            <select
-              aria-label="Filtrar por nota"
-              value={ratingFilter}
-              onChange={(e) => setRatingFilter(e.target.value)}
-              className="rounded-lg border border-white/10 bg-[#090d14] px-2.5 py-2 text-xs text-white"
-            >
-              <option value="">Qualquer nota</option>
-              <option value="rated">Apenas avaliados</option>
-              <option value="unrated">Sem avaliação</option>
-              <option value="9">Nota ≥ 9</option>
-              <option value="8">Nota ≥ 8</option>
-              <option value="7">Nota ≥ 7</option>
-            </select>
+                <select
+                  aria-label="Filtrar por situação da obra"
+                  value={publicationFilter}
+                  onChange={(e) => setPublicationFilter(e.target.value)}
+                  className="rounded-lg border border-white/10 bg-[#090d14] px-2.5 py-2 text-xs text-white"
+                >
+                  <option value="">Situação da obra</option>
+                  {aniListFilterOptions.publications.map((v) => (
+                    <option key={v} value={v}>
+                      {v}
+                    </option>
+                  ))}
+                </select>
+
+                <select
+                  aria-label="Filtrar por tag"
+                  value={tagFilter}
+                  onChange={(e) => setTagFilter(e.target.value)}
+                  className="rounded-lg border border-white/10 bg-[#090d14] px-2.5 py-2 text-xs text-white"
+                >
+                  <option value="">Todas as tags</option>
+                  {aniListFilterOptions.tags.map((v) => (
+                    <option key={v} value={v}>
+                      {v}
+                    </option>
+                  ))}
+                </select>
+
+                <select
+                  aria-label="Filtrar por nota"
+                  value={ratingFilter}
+                  onChange={(e) => setRatingFilter(e.target.value)}
+                  className="rounded-lg border border-white/10 bg-[#090d14] px-2.5 py-2 text-xs text-white"
+                >
+                  <option value="">Qualquer nota</option>
+                  <option value="rated">Apenas avaliados</option>
+                  <option value="unrated">Sem avaliação</option>
+                  <option value="9">Nota ≥ 9</option>
+                  <option value="8">Nota ≥ 8</option>
+                  <option value="7">Nota ≥ 7</option>
+                </select>
+              </>
+            )}
           </div>
         )}
 
@@ -614,13 +693,22 @@ export function AnimeWorkspace({
                 ? `Mostrando ${Math.min(filteredCrunchyGroups.length, visibleLimit)} de ${filteredCrunchyGroups.length} séries`
                 : `Mostrando ${Math.min(filteredAniListAnimes.length, visibleLimit)} de ${filteredAniListAnimes.length} animes`}
             </p>
-            <button
-              type="button"
-              onClick={resetFilters}
-              className="text-xs font-medium text-[#43c9bf] hover:underline"
-            >
-              Limpar filtros
-            </button>
+            {(query ||
+              yearFilter !== 'all' ||
+              statusFilter !== 'all' ||
+              genreFilter ||
+              formatFilter ||
+              publicationFilter ||
+              tagFilter ||
+              ratingFilter) && (
+              <button
+                type="button"
+                onClick={resetFilters}
+                className="text-xs font-medium text-[#43c9bf] hover:underline"
+              >
+                Limpar filtros
+              </button>
+            )}
           </div>
 
           <div
@@ -685,8 +773,13 @@ export function AnimeWorkspace({
             {filteredAniListAnimes.slice(0, visibleLimit).map((e) => {
               const m = e.media;
               const name = resolveMediaTitle(m, aliases);
+              const streamingInfo = streamingByAniListId.get(e.anilist_id);
+              const effectiveProgress = Math.max(
+                e.progress || 0,
+                streamingInfo?.watchedCount || 0,
+              );
               const model = computeProgress(
-                e.progress,
+                effectiveProgress,
                 publishedAnimeCount(m),
                 e.status === 'COMPLETED',
               );
