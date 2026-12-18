@@ -76,10 +76,10 @@ export function ActivityCharts({
 
   const sourceLabel =
     source === 'anilist'
-      ? 'Feed AniList (datas reais)'
+      ? 'Feed AniList'
       : source === 'crunchyroll'
-        ? 'Reproduções Crunchyroll / Jellyfin (datas reais)'
-        : 'AniList + Crunchyroll / Jellyfin (eventos datados reais)';
+        ? 'Crunchyroll / Jellyfin'
+        : 'AniList + Crunchyroll / Jellyfin';
 
   function handleCellSelect(idx: number) {
     const cell = summary.cells[idx];
@@ -144,7 +144,7 @@ export function ActivityCharts({
         </p>
       ) : summary.dated === 0 ? (
         <p className="rounded-lg border border-white/[0.06] bg-[#0b1019] p-4 text-xs text-[#8d9fb6]">
-          Nenhum evento com data real disponível para a fonte selecionada. Atualizações em lote da biblioteca não são convertidas em datas de leitura.
+          Nenhum evento datado disponível para a fonte selecionada.
         </p>
       ) : (
         <>
@@ -299,8 +299,8 @@ export function ActivityCharts({
                 Os eventos desta fonte informam apenas a data, sem horário exato.
               </p>
             )}
-            <p className="mt-2 text-[10px] leading-relaxed text-[#7c8da5]">
-              {summary.dated.toLocaleString('pt-BR')} eventos datados no fuso local · cada evento pode representar vários capítulos ou uma reprodução, não horas efetivas de consumo.
+            <p className="mt-2 tabular-nums text-[10px] leading-relaxed text-[#7c8da5]">
+              {summary.dated.toLocaleString('pt-BR')} eventos datados
             </p>
           </div>
         </>
@@ -371,10 +371,11 @@ export function ScoreHistogram({
           })}
         </div>
       )}
-      <p className="mt-2.5 text-[11px] text-[#7c8da5]">
-        Escala 1–10 (agrupado pelo teto) · considera toda a seleção
-        {unratedCount > 0 ? ` (${unratedCount.toLocaleString('pt-BR')} sem nota)` : ''}.
-      </p>
+      {unratedCount > 0 && (
+        <p className="mt-2.5 text-[11px] text-[#7c8da5]">
+          {unratedCount.toLocaleString('pt-BR')} sem nota.
+        </p>
+      )}
     </div>
   );
 }

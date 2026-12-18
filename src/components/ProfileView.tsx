@@ -371,7 +371,6 @@ export function ProfileView({
         scope="profile"
         eyebrow="PERFIL DO LEITOR"
         title={username || 'Minha Biblioteca'}
-        subtitle="Panorama real de mangás, animes, histórico datado de leitura/reprodução e avaliações pessoais."
         preference={bannerPref}
         options={bannerOptions}
         onSavePreference={onSaveBanner}
@@ -787,10 +786,6 @@ export function ProfileView({
 
           <section className="rounded-2xl border border-white/[0.07] bg-[#111824] p-5">
             <h2 className="font-display text-base font-semibold text-white">Leituras mais longas</h2>
-            <p className="mt-1 text-[11px] text-[#8d9fb6]">
-              Dias corridos desde a data de início registrada no AniList (não equivale a tempo ativo
-              de leitura).
-            </p>
             <div className="mt-3 space-y-2.5">
               {longestActiveReads.length ? (
                 longestActiveReads.map(({ entry, days }) => {

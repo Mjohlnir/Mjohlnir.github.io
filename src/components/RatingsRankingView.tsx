@@ -156,7 +156,7 @@ export function RatingsRankingView({
           </div>
           {ranked.excludedPlannedCount > 0 && !includePlanned && (
             <p className="text-[11px] text-[#9eb0c7]">
-              {ranked.excludedPlannedCount} obras planejadas (sem capítulos/episódios lidos) preservam suas notas originais, mas não entram na média de experiência concluída.
+              {ranked.excludedPlannedCount} obras planejadas fora da média.
             </p>
           )}
         </div>

@@ -1112,7 +1112,6 @@ export function AnimeWorkspace({
         scope="animes"
         eyebrow="ANIME ATLAS"
         title="Animes"
-        subtitle="Coleção AniList e histórico Crunchyroll/Jellyfin padronizados no mesmo sistema."
         preference={bannerPref}
         options={bannerOptions}
         onSavePreference={onSaveBanner}

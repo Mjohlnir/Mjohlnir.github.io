@@ -527,20 +527,18 @@ export function WrappedView({
                 ? 'Sua jornada em animes, mês a mês'
                 : 'Sua jornada em mangás, mês a mês'}
             </h2>
-            <p className="mt-0.5 text-xs text-[#8d9fb6]">
-              {isAnimeScope
-                ? 'Baseado nas reproduções da Crunchyroll, Jellyfin e histórico de animes do AniList.'
-                : 'Baseado no histórico real de leitura e biblioteca do AniList.'}
-              {lastSyncLabel ? ` · Última sincronização AniList: ${lastSyncLabel} (automática 1x/dia).` : ''}
-              {report.usesCompletedAtFallback && report.earliestActivityYear
-                ? ` · Anos anteriores a ${report.earliestActivityYear} usam datas de início e conclusão registradas no AniList${isAnimeScope ? ' e reproduções importadas' : ''}.`
-                : report.earliestActivityYear && !activityPartial
-                  ? ` · Registros diários do AniList disponíveis desde ${report.earliestActivityYear}${report.availableYears.some((y) => y < report.earliestActivityYear!) ? ' (anos anteriores usam datas de início/conclusão)' : ''}.`
-                  : ''}
-              {activityPartial && !isAnimeScope && report.availableYears.length > 0
-                ? ` · Histórico carregado desde ${report.availableYears[report.availableYears.length - 1]}; clique em Atualizar histórico para buscar anos anteriores.`
-                : ''}
-            </p>
+            {(lastSyncLabel || (activityPartial && !isAnimeScope && report.availableYears.length > 0)) && (
+              <p className="mt-0.5 text-xs text-[#8d9fb6]">
+                {[
+                  lastSyncLabel ? `Última sincronização AniList: ${lastSyncLabel}` : '',
+                  activityPartial && !isAnimeScope && report.availableYears.length > 0
+                    ? `Histórico carregado desde ${report.availableYears[report.availableYears.length - 1]}; clique em Atualizar histórico para buscar anos anteriores.`
+                    : '',
+                ]
+                  .filter(Boolean)
+                  .join(' · ')}
+              </p>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -1968,17 +1966,6 @@ export function WrappedView({
                         ? `${String(report.peakHour.hour).padStart(2, '0')}h (${report.peakHour.periodLabel})`
                         : '—'}
                     </span>
-                  </p>
-                  <p className="pt-1 text-[11px] leading-relaxed text-[#7e92ad]">
-                    {isAnimeScope
-                      ? 'Duração calculada a partir da minutagem real dos episódios reproduzidos na Crunchyroll/Jellyfin (ou 24 min padrão por episódio).'
-                      : (
-                        <>
-                          Tempo de leitura estimado multiplicando cada capítulo lido pelo ritmo{' '}
-                          <strong className="text-[#cbd5e1]">{READING_PACE_PRESETS[pace].label}</strong> (
-                          {READING_PACE_PRESETS[pace].description}).
-                        </>
-                      )}
                   </p>
                 </div>
               </div>

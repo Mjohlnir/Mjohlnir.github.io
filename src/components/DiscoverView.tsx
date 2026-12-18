@@ -228,14 +228,11 @@ export function DiscoverView({
             <Sparkles className="h-4 w-4" aria-hidden="true" />
             <span>DESCOBERTA POR AFINIDADE</span>
           </div>
-          <p className="text-xs text-[#9eb0c7]">
-            Sugestões calculadas a partir dos seus gêneros, temas e notas positivas (cache local automático enquanto sua biblioteca não muda).
-          </p>
           {topGenres.length > 0 && (
             <p className="text-[11px] text-[#7c8da5]">
-              Base de preferência detectada: {topGenres.map(translateGenre).join(' · ')}
+              Base de preferência: {topGenres.map(translateGenre).join(' · ')}
               {activeMeta
-                ? ` · ${activeMeta.fromCache ? 'cache local sem novas chamadas' : 'atualizado'} (${new Date(activeMeta.updatedAt).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })})`
+                ? ` · ${new Date(activeMeta.updatedAt).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}`
                 : ''}
             </p>
           )}

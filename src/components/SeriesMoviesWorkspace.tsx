@@ -816,11 +816,6 @@ export function SeriesMoviesWorkspace({
         scope={isSeries ? 'series' : 'filmes'}
         eyebrow="JELLYFIN NO ATLAS"
         title={isSeries ? 'Séries' : 'Filmes'}
-        subtitle={
-          isSeries
-            ? 'Séries e documentários sincronizados do seu servidor Jellyfin.'
-            : 'Filmes e especiais (não-anime) sincronizados do seu servidor Jellyfin.'
-        }
         preference={bannerPref}
         options={bannerOptions}
         onSavePreference={onSaveBanner}

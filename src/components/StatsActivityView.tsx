@@ -198,7 +198,7 @@ export function StatsActivityView({
               {timelineSummary.currentStreakDays}d
             </p>
           </div>
-          <p className="mt-0.5 text-xs text-[#8d9fb6]">Sequência atual (amostra datada)</p>
+          <p className="mt-0.5 text-xs text-[#8d9fb6]">Sequência atual</p>
         </div>
         <div className="rounded-xl border border-white/[0.07] bg-[#111824] p-4">
           <p className="tabular-nums text-2xl font-bold text-[#43c9bf]">
@@ -230,10 +230,10 @@ export function StatsActivityView({
         <section className="space-y-6 rounded-2xl border border-white/[0.07] bg-[#111824] p-5 lg:col-span-5">
           <div>
             <h3 className="font-display text-base font-semibold text-white">
-              Evolução mensal (eventos reais)
+              Evolução mensal
             </h3>
             <p className="mt-1 text-xs text-[#8d9fb6]">
-              Últimos 12 meses com eventos datados no AniList, Crunchyroll ou Jellyfin.
+              Últimos 12 meses
             </p>
 
             {timelineSummary.monthlyCounts.length === 0 ? (
@@ -273,7 +273,7 @@ export function StatsActivityView({
             <ScoreHistogram
               scores={communityScores}
               totalCount={pool.length}
-              title="Notas da comunidade AniList (escala 1–10)"
+              title="Notas da comunidade AniList"
               accent="cyan"
             />
           </div>

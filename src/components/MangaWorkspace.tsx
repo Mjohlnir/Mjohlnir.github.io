@@ -777,7 +777,6 @@ export function MangaWorkspace({
         scope="mangas"
         eyebrow="COLEÇÃO EDITORIAL"
         title="Mangás"
-        subtitle="Personalize a imagem de capa da sua estante de mangás."
         preference={bannerPref}
         options={bannerOptions}
         onSavePreference={onSaveBanner}
