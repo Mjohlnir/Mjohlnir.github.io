@@ -8,6 +8,7 @@ import {
 import { extractRestoreBatches } from '@/src/lib/backup';
 import { mergeAnimeCoverCaches, normalizeCriticalDimensions } from '@/src/lib/mediaHelpers';
 import { getAtlasConfig, getSupabase } from '@/src/lib/supabase';
+import { mergeTmdbCoverCaches } from '@/src/lib/tmdb';
 import type {
   ActivityItem,
   AniListMedia,
@@ -19,6 +20,7 @@ import type {
   ChapterReference,
   LibraryEntry,
   MediaType,
+  TmdbCoverCacheItem,
   WatchEvent,
 } from '@/src/types/atlas';
 
@@ -398,7 +400,13 @@ export function computeStaleLibraryIds(
 }
 
 export async function invokeAtlasSyncEdge<T = Record<string, unknown>>(
-  action: 'sync_library' | 'sync_activities' | 'media_dossier' | 'franchise_relations',
+  action:
+    | 'sync_library'
+    | 'sync_activities'
+    | 'media_dossier'
+    | 'franchise_relations'
+    | 'tmdb_search'
+    | 'tmdb_dossier',
   payload: Record<string, unknown>,
 ): Promise<{ supported: true; data: T } | { supported: false; error?: string }> {
   try {
@@ -457,6 +465,26 @@ export async function saveSyncedAnimeCoverCache(
 ): Promise<void> {
   const entries = Object.entries(cache || {}).slice(0, 600);
   await setPreference(userId, 'anime_covers_cache', Object.fromEntries(entries));
+}
+
+export async function loadSyncedTmdbCoverCache(
+  userId: string,
+): Promise<Record<string, TmdbCoverCacheItem>> {
+  const saved = await getPreference<Record<string, TmdbCoverCacheItem> | null>(
+    userId,
+    'tmdb_covers_cache',
+    null,
+  );
+  if (!saved || typeof saved !== 'object' || Array.isArray(saved)) return {};
+  return mergeTmdbCoverCaches({}, saved);
+}
+
+export async function saveSyncedTmdbCoverCache(
+  userId: string,
+  cache: Record<string, TmdbCoverCacheItem>,
+): Promise<void> {
+  const entries = Object.entries(cache || {}).slice(0, 600);
+  await setPreference(userId, 'tmdb_covers_cache', Object.fromEntries(entries));
 }
 
 export async function syncAniListToCloud(
@@ -803,6 +831,14 @@ export async function saveAnimeSeriesMetadata(
     if (Number.isSafeInteger(value.anilistId) && (value.anilistId ?? 0) > 0) {
       saved.anilistId = value.anilistId;
     }
+  }
+  if (
+    Number.isSafeInteger(value.tmdbId) &&
+    (value.tmdbId ?? 0) > 0 &&
+    (value.tmdbMediaType === 'movie' || value.tmdbMediaType === 'tv')
+  ) {
+    saved.tmdbId = value.tmdbId;
+    saved.tmdbMediaType = value.tmdbMediaType;
   }
   await setPreference(userId, `anime-progress:${seriesId}`, saved);
   return saved;

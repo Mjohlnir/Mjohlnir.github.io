@@ -22,12 +22,15 @@ import type {
   ChapterReference,
   LibraryEntry,
   MediaType,
+  TmdbMediaType,
+  TmdbSummaryItem,
   WatchMediaKind,
 } from '@/src/types/atlas';
 
 export type ModalTarget =
   | { kind: 'anilist'; mediaType: MediaType; entry: LibraryEntry }
-  | { kind: 'crunchyroll'; group: AnimeSeriesGroup };
+  | { kind: 'crunchyroll'; group: AnimeSeriesGroup }
+  | { kind: 'tmdb'; mediaType: TmdbMediaType; tmdbId: number; preview?: TmdbSummaryItem };
 
 interface MediaModalProps {
   target: ModalTarget | null;
@@ -94,7 +97,7 @@ export function MediaModal({
     return () => window.removeEventListener('keydown', onKey);
   }, [target, onClose]);
 
-  if (!target) return null;
+  if (!target || target.kind === 'tmdb') return null;
 
   if (target.kind === 'crunchyroll') {
     const { group } = target;

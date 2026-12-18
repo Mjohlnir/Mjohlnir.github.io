@@ -20,6 +20,23 @@ jobs:
         if: github.event_name != 'schedule'
         with:
           version: latest
+      - name: Sync Edge Function Secrets (TMDB)
+        if: github.event_name != 'schedule'
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          TMDB_READ_TOKEN: ${{ secrets.TMDB_READ_TOKEN }}
+          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
+        run: |
+          if [ -z "$SUPABASE_ACCESS_TOKEN" ]; then
+            echo "::error::Configure SUPABASE_ACCESS_TOKEN em Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+          if [ -n "$TMDB_READ_TOKEN" ]; then
+            supabase secrets set --project-ref wxvbhgjjhxvunhagwliy "TMDB_READ_TOKEN=${TMDB_READ_TOKEN}"
+          fi
+          if [ -n "$TMDB_API_KEY" ]; then
+            supabase secrets set --project-ref wxvbhgjjhxvunhagwliy "TMDB_API_KEY=${TMDB_API_KEY}"
+          fi
       - name: Deploy Edge Functions
         if: github.event_name != 'schedule'
         env:

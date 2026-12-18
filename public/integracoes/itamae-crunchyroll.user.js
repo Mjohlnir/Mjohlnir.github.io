@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Itamae Atlas - Exportador e Sync Crunchyroll
 // @namespace    https://github.com/Mjohlnir/Atlas
-// @version      0.4.1-atlas
+// @version      0.4.2-atlas
 // @description  Exporta JSON e sincroniza todo histórico disponível no Crunchyroll automaticamente com o Manga Atlas
 // @match        https://www.crunchyroll.com/*
 // @match        https://crunchyroll.com/*
@@ -10,7 +10,7 @@
 // ==/UserScript==
 (() => {
   'use strict';
-  const VERSION = '0.4.1-atlas';
+  const VERSION = '0.4.2-atlas';
   const entries = new Map();
   const historyUrl = /\/content\/v2\/[^/?]+\/watch-history(?:[/?#]|$)/i;
   const protocol = 'atlas-crunchy-v1';
@@ -52,6 +52,7 @@
   // Direct API pagination state (captured from Crunchyroll SPA requests)
   let capturedAuth = '';
   let capturedWatchHistoryBaseUrl = '';
+  let capturedSearchParams = '';
   let capturedLocale = 'pt-BR';
   let expectedApiTotal = null;
 
@@ -122,6 +123,7 @@
       const u = new URL(String(rawUrl), location.origin);
       if (!historyUrl.test(u.pathname)) return;
       capturedWatchHistoryBaseUrl = `${u.origin}${u.pathname}`;
+      capturedSearchParams = u.searchParams.toString();
       const loc = u.searchParams.get('locale');
       if (loc) capturedLocale = loc;
     } catch (_) {}
@@ -252,8 +254,9 @@
   function ingest(url, data) {
     if (!historyUrl.test(String(url))) return 0;
     try {
-      if (Number.isFinite(Number(data?.total)) && Number(data.total) > 0) {
-        expectedApiTotal = Number(data.total);
+      const totalCandidate = Number(data?.total ?? data?.meta?.total_before_filter ?? data?.meta?.total);
+      if (Number.isFinite(totalCandidate) && totalCandidate > (expectedApiTotal || 0)) {
+        expectedApiTotal = totalCandidate;
       }
       const rows = Array.isArray(data?.data)
         ? data.data
@@ -372,10 +375,18 @@
     if (!capturedWatchHistoryBaseUrl || !capturedAuth || typeof nativeFetch !== 'function') {
       return false;
     }
+    const initialSize = entries.size;
+    let totalNewAdded = 0;
     try {
       const pageSize = 100;
       for (let page = 1; page <= 120 && !stopRequested; page++) {
-        const apiUrl = `${capturedWatchHistoryBaseUrl}?page=${page}&page_size=${pageSize}&locale=${encodeURIComponent(capturedLocale)}`;
+        const params = new URLSearchParams(capturedSearchParams || '');
+        params.set('page', String(page));
+        params.set('page_size', String(pageSize));
+        if (!params.has('locale') && capturedLocale) {
+          params.set('locale', capturedLocale);
+        }
+        const apiUrl = `${capturedWatchHistoryBaseUrl}?${params.toString()}`;
         const res = await nativeFetch.call(window, apiUrl, {
           credentials: 'include',
           headers: {
@@ -383,17 +394,48 @@
             Accept: 'application/json',
           },
         });
-        if (!res.ok) return page > 1 && (!expectedApiTotal || entries.size >= expectedApiTotal);
+        if (!res.ok) {
+          return false;
+        }
         const json = await res.json();
+        const beforePage = entries.size;
         const count = ingest(apiUrl, json);
-        if (expectedApiTotal && entries.size >= expectedApiTotal) return true;
-        if (count < pageSize) return !expectedApiTotal || entries.size >= expectedApiTotal;
+        const added = entries.size - beforePage;
+        totalNewAdded += added;
+        label();
+
+        if (expectedApiTotal && expectedApiTotal > 100 && entries.size >= expectedApiTotal) {
+          return true;
+        }
+        // Only treat count === 0 as clean API end if we actually fetched beyond the first page
+        if (count === 0) {
+          return page > 1 && totalNewAdded > 0 && entries.size > initialSize;
+        }
+        // Stop early if Crunchyroll returns an already-seen page repeatedly without adding rows
+        if (page >= 2 && added === 0 && (!expectedApiTotal || entries.size <= initialSize)) {
+          return false;
+        }
         await new Promise((resolve) => setTimeout(resolve, 350));
       }
-      return !expectedApiTotal || entries.size >= expectedApiTotal;
+      return Boolean(expectedApiTotal && entries.size >= expectedApiTotal && entries.size > initialSize);
     } catch (_) {
       return false;
     }
+  }
+
+  function triggerScrollStep() {
+    const scroller = document.scrollingElement || document.documentElement;
+    window.scrollTo(0, scroller.scrollHeight);
+    window.dispatchEvent(new Event('scroll'));
+    try {
+      const containers = document.querySelectorAll('main, [role="main"]');
+      for (const el of containers) {
+        if (el.scrollHeight > el.clientHeight + 40) {
+          el.scrollTop = el.scrollHeight;
+        }
+      }
+    } catch (_) {}
+    return scroller.scrollHeight;
   }
 
   async function autoLoad() {
@@ -408,11 +450,12 @@
     stopRequested = false;
     if (loadBtn) loadBtn.textContent = 'Parar';
     if (sendBtn) sendBtn.disabled = true;
+    label();
 
     let completed = false;
     try {
-      for (let w = 0; w < 8 && !capturedWatchHistoryBaseUrl && !stopRequested; w++) {
-        await new Promise((resolve) => setTimeout(resolve, 350));
+      for (let w = 0; w < 6 && !capturedWatchHistoryBaseUrl && !stopRequested; w++) {
+        await new Promise((resolve) => setTimeout(resolve, 300));
       }
 
       const apiSucceeded = await fetchAllPagesFromApi();
@@ -422,17 +465,19 @@
         let stable = 0;
         let previousCount = -1;
         let previousHeight = -1;
-        for (let n = 0; n < 240 && !stopRequested; n++) {
-          const scroller = document.scrollingElement || document.documentElement;
-          window.scrollTo(0, scroller.scrollHeight);
-          await new Promise((resolve) => setTimeout(resolve, 1600));
+        for (let n = 0; n < 260 && !stopRequested; n++) {
+          triggerScrollStep();
+          label();
+          await new Promise((resolve) => setTimeout(resolve, 1450));
           if (stopRequested) break;
+          const scroller = document.scrollingElement || document.documentElement;
           const height = scroller.scrollHeight;
           if (entries.size === previousCount && height === previousHeight) stable++;
           else stable = 0;
           previousCount = entries.size;
           previousHeight = height;
-          if (stable >= 4) {
+          label();
+          if (stable >= 5) {
             completed = true;
             break;
           }

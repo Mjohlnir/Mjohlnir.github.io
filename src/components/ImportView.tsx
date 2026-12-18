@@ -520,10 +520,10 @@ export function ImportView({
                     .
                   </li>
                   <li>
-                    Clique em <strong className="text-white">Instalar / atualizar conector (v0.4.1)</strong> abaixo e confirme na janela da extensão.
+                    Clique em <strong className="text-white">Instalar / atualizar conector (v0.4.2)</strong> abaixo e confirme na janela da extensão.
                   </li>
                   <li>
-                    <strong className="text-amber-200">Usando Brave, Chrome ou Edge?</strong> Se o diálogo falhar ou travar em 100 itens, atualize o conector para <span className="font-mono text-white">v0.4.1</span>. No Tampermonkey, confira em <span className="font-mono text-white">brave://extensions</span> / <span className="font-mono text-white">chrome://extensions</span> se <strong className="text-white">Permitir scripts de usuário</strong> está ligado. Se o navegador isolar a aba, use <strong className="text-white">Copiar JSON</strong> na barra do Crunchyroll e cole em <strong className="text-white">Ou colar JSON copiado</strong> abaixo.
+                    <strong className="text-amber-200">Usando Brave, Chrome ou Edge?</strong> Se o diálogo falhar ou travar em 100 itens, atualize o conector para <span className="font-mono text-white">v0.4.2</span>. No Tampermonkey, confira em <span className="font-mono text-white">brave://extensions</span> / <span className="font-mono text-white">chrome://extensions</span> se <strong className="text-white">Permitir scripts de usuário</strong> está ligado. Se o navegador isolar a aba, use <strong className="text-white">Copiar JSON</strong> na barra do Crunchyroll e cole em <strong className="text-white">Ou colar JSON copiado</strong> abaixo.
                   </li>
                 </ol>
                 <div className="flex flex-wrap items-center gap-2 pt-1">
@@ -534,7 +534,7 @@ export function ImportView({
                     className="inline-flex items-center gap-1.5 rounded-lg bg-[#43c9bf]/15 border border-[#43c9bf]/40 px-3 py-1.5 text-[11px] font-semibold text-[#43c9bf] hover:bg-[#43c9bf]/25"
                   >
                     <ExternalLink className="h-3 w-3" aria-hidden="true" />
-                    Instalar / atualizar conector (v0.4.1)
+                    Instalar / atualizar conector (v0.4.2)
                   </a>
                   <a
                     href="./integracoes/itamae-crunchyroll.user.js"
@@ -562,7 +562,7 @@ export function ImportView({
               }`}
             >
               {itamaeMissingHint && !itamaeConnected && !/isolada|fechada/i.test(itamaeStatus)
-                ? 'O conector Itamae não respondeu na aba do Crunchyroll. Verifique se o Tampermonkey/Violentmonkey + Itamae v0.4.1 estão ativos ou clique em Copiar JSON no Crunchyroll e cole abaixo.'
+                ? 'O conector Itamae não respondeu na aba do Crunchyroll. Verifique se o Tampermonkey/Violentmonkey + Itamae v0.4.2 estão ativos ou clique em Copiar JSON no Crunchyroll e cole abaixo.'
                 : itamaeStatus}
               {itamaeSyncedTotal > 0 ? ` Total verificado na sessão: ${itamaeSyncedTotal}.` : ''}
             </p>
@@ -585,7 +585,7 @@ export function ImportView({
                 rel="noopener noreferrer"
                 className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-[#0c121c] px-3 py-2.5 text-xs font-medium text-[#cbd5e1] transition hover:border-[#43c9bf]/50 hover:text-white"
               >
-                Instalar / atualizar conector (v0.4.1)
+                Instalar / atualizar conector (v0.4.2)
               </a>
             )}
           </div>

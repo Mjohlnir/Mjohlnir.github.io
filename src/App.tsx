@@ -46,6 +46,7 @@ import {
   loadLibraryEntries,
   loadSavedAniListUsername,
   loadSyncedAnimeCoverCache,
+  loadSyncedTmdbCoverCache,
   loadWatchEvents,
   readBanner,
   refreshMissingMangaStaffInCloud,
@@ -57,6 +58,7 @@ import {
   saveBatchCriticalRatings,
   saveCriticalRating,
   saveSyncedAnimeCoverCache,
+  saveSyncedTmdbCoverCache,
   setPreference,
   syncAniListActivitiesCloudFirst,
   syncAniListToCloud,
@@ -75,6 +77,11 @@ import {
 } from '@/src/lib/mediaHelpers';
 import { computeMangaProgress, publishedAnimeCount } from '@/src/lib/progress';
 import { getSupabase } from '@/src/lib/supabase';
+import {
+  mergeTmdbCoverCaches,
+  readTmdbCoverCache,
+  writeTmdbCoverCache,
+} from '@/src/lib/tmdb';
 import type {
   ActivityItem,
   AniListMedia,
@@ -87,6 +94,9 @@ import type {
   LibraryEntry,
   MainSection,
   MediaType,
+  TmdbCoverCacheItem,
+  TmdbMediaType,
+  TmdbSummaryItem,
   ToastMessage,
   WatchEvent,
   WatchMediaKind,
@@ -250,6 +260,7 @@ export default function App() {
   const [animeRatings, setAnimeRatings] = useState<Record<string, Record<string, number>>>({});
   const [animeMetadata, setAnimeMetadata] = useState<Record<string, AnimeSeriesMetadata>>({});
   const [animeCoverCache, setAnimeCoverCache] = useState<Record<string, AnimeCoverCacheItem>>(readAnimeCoverCache);
+  const [tmdbCoverCache, setTmdbCoverCache] = useState<Record<string, TmdbCoverCacheItem>>(readTmdbCoverCache);
   const [categoryOverrides, setCategoryOverrides] = useState<Record<string, WatchMediaKind>>({});
   const [banners, setBanners] = useState<Record<BannerScope, BannerPreference>>({
     profile: { mode: 'automatic' },
@@ -287,9 +298,12 @@ export default function App() {
   chapterSourcesRef.current = chapterSources;
   const animeCoverCacheRef = useRef(animeCoverCache);
   animeCoverCacheRef.current = animeCoverCache;
+  const tmdbCoverCacheRef = useRef(tmdbCoverCache);
+  tmdbCoverCacheRef.current = tmdbCoverCache;
   const watchEventIdsRef = useRef<Set<string>>(new Set());
   watchEventIdsRef.current = new Set(watchEvents.map((w) => w.id));
   const coverSaveTimerRef = useRef<number | null>(null);
+  const tmdbCoverSaveTimerRef = useRef<number | null>(null);
 
   const handleUpdateAnimeCoverCache = useCallback(
     (patch: Record<string, AnimeCoverCacheItem>) => {
@@ -306,6 +320,27 @@ export default function App() {
         coverSaveTimerRef.current = window.setTimeout(() => {
           coverSaveTimerRef.current = null;
           void saveSyncedAnimeCoverCache(uid, animeCoverCacheRef.current).catch(() => {});
+        }, 2500);
+      }
+    },
+    [user?.id],
+  );
+
+  const handleUpdateTmdbCoverCache = useCallback(
+    (patch: Record<string, TmdbCoverCacheItem>) => {
+      if (!patch || !Object.keys(patch).length) return;
+      const merged = mergeTmdbCoverCaches(tmdbCoverCacheRef.current, patch);
+      tmdbCoverCacheRef.current = merged;
+      writeTmdbCoverCache(merged);
+      setTmdbCoverCache(merged);
+      if (user?.id) {
+        if (tmdbCoverSaveTimerRef.current) {
+          window.clearTimeout(tmdbCoverSaveTimerRef.current);
+        }
+        const uid = user.id;
+        tmdbCoverSaveTimerRef.current = window.setTimeout(() => {
+          tmdbCoverSaveTimerRef.current = null;
+          void saveSyncedTmdbCoverCache(uid, tmdbCoverCacheRef.current).catch(() => {});
         }, 2500);
       }
     },
@@ -467,6 +502,7 @@ export default function App() {
           savedChapterSources,
           savedActivitiesCache,
           savedCoverCache,
+          savedTmdbCoverCache,
           savedCategoryOverrides,
           ratings,
           animeMeta,
@@ -484,6 +520,7 @@ export default function App() {
           getPreference<Record<string, ChapterReference>>(uid, 'chapter_sources_cache', {}),
           getPreference<CloudActivitiesCache | null>(uid, 'anilist_activities_cache', null),
           loadSyncedAnimeCoverCache(uid).catch(() => ({})),
+          loadSyncedTmdbCoverCache(uid).catch(() => ({})),
           getPreference<Record<string, WatchMediaKind>>(uid, 'media_category_overrides', {}),
           loadCriticalRatings(uid),
           loadAllAnimeSeriesMetadata(uid),
@@ -500,6 +537,14 @@ export default function App() {
         setAnimeCoverCache(mergedCovers);
         if (Object.keys(mergedCovers).length > Object.keys(savedCoverCache).length) {
           void saveSyncedAnimeCoverCache(uid, mergedCovers).catch(() => {});
+        }
+
+        const mergedTmdbCovers = mergeTmdbCoverCaches(readTmdbCoverCache(), savedTmdbCoverCache);
+        tmdbCoverCacheRef.current = mergedTmdbCovers;
+        writeTmdbCoverCache(mergedTmdbCovers);
+        setTmdbCoverCache(mergedTmdbCovers);
+        if (Object.keys(mergedTmdbCovers).length > Object.keys(savedTmdbCoverCache).length) {
+          void saveSyncedTmdbCoverCache(uid, mergedTmdbCovers).catch(() => {});
         }
 
         let resolvedActivities: ActivityItem[] = [];
@@ -1273,6 +1318,25 @@ export default function App() {
     }
   }
 
+  function openTmdbDossier(
+    tmdbId: number,
+    mediaType: TmdbMediaType,
+    preview?: TmdbSummaryItem,
+  ) {
+    const existingGroup = animeGroups.find((g) => {
+      const kind = watchGroupClassification.kindById[g.id];
+      if (kind !== 'series' && kind !== 'movie') return false;
+      const meta = animeMetadata[g.id];
+      const cached = tmdbCoverCache[g.id];
+      return meta?.tmdbId === tmdbId || (!cached?.unmatched && cached?.id === tmdbId);
+    });
+    if (existingGroup) {
+      setDossierTarget({ kind: 'crunchyroll', group: existingGroup });
+      return;
+    }
+    setDossierTarget({ kind: 'tmdb', mediaType, tmdbId, preview });
+  }
+
   async function handleReclassifyWatchGroup(groupId: string, nextKind: WatchMediaKind | null) {
     if (!user) return;
     const next = { ...categoryOverrides };
@@ -1303,7 +1367,9 @@ export default function App() {
         subtitle:
           dossierTarget.kind === 'crunchyroll'
             ? dossierTarget.group.title
-            : resolveMediaTitle(dossierTarget.entry.media, aliases) || 'Detalhes completos',
+            : dossierTarget.kind === 'tmdb'
+              ? dossierTarget.preview?.title || 'Detalhes completos (TMDB)'
+              : resolveMediaTitle(dossierTarget.entry.media, aliases) || 'Detalhes completos',
       }
     : SECTION_META[section];
 
@@ -1368,6 +1434,7 @@ export default function App() {
               chapterSources={chapterSources}
               animeMetadata={animeMetadata}
               animeCoverCache={animeCoverCache}
+              tmdbCoverCache={tmdbCoverCache}
               mangaRatings={mangaRatings}
               animeRatings={animeRatings}
               onBack={() => setDossierTarget(null)}
@@ -1378,6 +1445,7 @@ export default function App() {
               }}
               onReclassifyWatchGroup={handleReclassifyWatchGroup}
               onUpdateAnimeCoverCache={handleUpdateAnimeCoverCache}
+              onUpdateTmdbCoverCache={handleUpdateTmdbCoverCache}
               onSaveChapterRef={handleSaveChapterRef}
               onRemoveFromLibrary={async (mediaType, anilistId) => {
                 await removeSingleLibraryEntry(user.id, mediaType, anilistId);
@@ -1389,6 +1457,7 @@ export default function App() {
               }}
               onOpenManga={(id, discoverMedia) => openMangaDossier(id, discoverMedia)}
               onOpenAnimeAniList={(id, discoverMedia) => openAnimeAniListDossier(id, discoverMedia)}
+              onOpenTmdb={openTmdbDossier}
               onHydrateStaff={handleHydrateStaff}
             />
           ) : section === 'perfil' ? (
@@ -1490,6 +1559,7 @@ export default function App() {
               mode="series"
               groups={watchGroupClassification.seriesGroups}
               animeMetadata={animeMetadata}
+              tmdbCoverCache={tmdbCoverCache}
               bannerPref={banners.series}
               onSaveBanner={async (pref) => {
                 const updated = await saveBanner(user.id, 'series', pref);
@@ -1506,6 +1576,7 @@ export default function App() {
               mode="movie"
               groups={watchGroupClassification.movieGroups}
               animeMetadata={animeMetadata}
+              tmdbCoverCache={tmdbCoverCache}
               bannerPref={banners.filmes}
               onSaveBanner={async (pref) => {
                 const updated = await saveBanner(user.id, 'filmes', pref);

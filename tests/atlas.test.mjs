@@ -34,6 +34,7 @@ const cloud = loadTsModule('src/lib/cloud.ts');
 const chapterLookup = loadTsModule('src/lib/chapterLookup.ts');
 const jellyfin = loadTsModule('src/lib/jellyfin.ts');
 const anilist = loadTsModule('src/lib/anilist.ts');
+const tmdb = loadTsModule('src/lib/tmdb.ts');
 
 test('mangá em andamento: separa em dia de concluído e calcula pendências originais e traduzidas', () => {
   const freshDate = new Date().toISOString();
@@ -2775,8 +2776,348 @@ test('SeriesMoviesWorkspace, SidebarNav, MediaDossier e ImportView suportam Sér
   assert.match(importHtml, /Já salvos no Atlas:/);
   assert.match(importHtml, /3\.180/);
   assert.match(importHtml, /412/);
-  assert.match(importHtml, /v0\.4\.1/);
+  assert.match(importHtml, /v0\.4\.2/);
 });
+
+test('TMDB helpers: gera queries limpas, desambigua candidatos por ano/tipo e encontra recomendações cross-media', () => {
+  const queries = tmdb.extractTmdbSearchQueries('O Senhor dos Anéis: A Sociedade do Anel (2001) [4K]');
+  assert.equal(queries[0].query, 'O Senhor dos Anéis: A Sociedade do Anel');
+  assert.equal(queries[0].year, 2001);
+  assert.ok(queries.some((q) => q.query === 'O Senhor dos Anéis' && q.year === 2001));
+
+  const picked = tmdb.findBestTmdbCandidate('Chernobyl', 2019, 'tv', [
+    {
+      id: 999,
+      mediaType: 'movie',
+      title: 'Chernobyl: 1986',
+      originalTitle: 'Chernobyl',
+      year: 2021,
+      posterUrl: null,
+      backdropUrl: null,
+      overview: '',
+      genres: ['Drama'],
+      voteAverage: 6.5,
+      voteCount: 120,
+      popularity: 10,
+    },
+    {
+      id: 87108,
+      mediaType: 'tv',
+      title: 'Chernobyl',
+      originalTitle: 'Chernobyl',
+      year: 2019,
+      posterUrl: 'https://image.tmdb.org/t/p/w500/abc.jpg',
+      backdropUrl: null,
+      overview: 'Minissérie sobre o acidente nuclear.',
+      genres: ['Drama', 'História'],
+      voteAverage: 8.7,
+      voteCount: 6200,
+      popularity: 70,
+    },
+  ]);
+  assert.equal(picked?.id, 87108);
+  assert.equal(picked?.mediaType, 'tv');
+
+  assert.equal(tmdb.translateTmdbStatus('Returning Series'), 'Em exibição / Renovada');
+  assert.equal(tmdb.translateTmdbJob('Director · Screenplay'), 'Direção · Roteiro');
+
+  const cross = tmdb.findCrossMediaAnimeMangaMatches({
+    title: 'Blade Runner 2049',
+    genres: ['Ficção científica', 'Mistério', 'Drama'],
+    animeEntries: [
+      {
+        id: 1,
+        anilist_id: 43,
+        media_type: 'ANIME',
+        status: 'COMPLETED',
+        progress: 1,
+        score: 10,
+        media: {
+          id: 43,
+          title: { romaji: 'Ghost in the Shell', english: 'Ghost in the Shell' },
+          genres: ['Sci-Fi', 'Mystery', 'Action'],
+          averageScore: 81,
+        },
+      },
+    ],
+    mangaEntries: [
+      {
+        id: 2,
+        anilist_id: 30002,
+        media_type: 'MANGA',
+        status: 'CURRENT',
+        progress: 80,
+        score: 9,
+        media: {
+          id: 30002,
+          title: { romaji: 'Pluto', english: 'Pluto' },
+          genres: ['Mystery', 'Sci-Fi', 'Drama'],
+          averageScore: 88,
+        },
+      },
+    ],
+  });
+  assert.equal(cross.length, 2);
+  assert.equal(cross[0].mediaType, 'MANGA');
+  assert.match(cross[0].reason, /3 temas em comum/);
+
+  const merged = tmdb.mergeTmdbCoverCaches(
+    { 'jf-tv:1': { mediaType: 'tv', matcherVersion: 1, unmatched: true } },
+    {
+      'jf-tv:1': {
+        id: 87108,
+        mediaType: 'tv',
+        url: 'https://image.tmdb.org/t/p/w500/chernobyl.jpg',
+        title: 'Chernobyl',
+        matcherVersion: 1,
+      },
+    },
+  );
+  assert.equal(merged['jf-tv:1']?.id, 87108);
+});
+
+test('TMDB SSR: SeriesMoviesWorkspace enriquece capas/gêneros e MediaDossier renderiza dossiê completo com elenco, equipe, franquia e cross-media', () => {
+  const React = require('react');
+  const { renderToStaticMarkup } = require('react-dom/server');
+  const SeriesMoviesWorkspace = loadTsModule('src/components/SeriesMoviesWorkspace.tsx').SeriesMoviesWorkspace;
+  const MediaDossier = loadTsModule('src/components/MediaDossier.tsx').MediaDossier;
+
+  const lotrEvent = cloud.normalizeWatchRecord({
+    id: 'jf:lotr1',
+    series_id: 'jf-movie:lotr1',
+    series: 'O Senhor dos Anéis: A Sociedade do Anel (2001)',
+    season: 1,
+    episode: 1,
+    title: 'Filme',
+    date: '2026-09-10T22:00:00Z',
+    duration_ms: 10680000,
+    completed: true,
+    metadata: true,
+    provider: 'jellyfin',
+    media_kind: 'movie',
+    jellyfin_library: 'Filmes',
+    production_year: 2001,
+  });
+  const [lotrGroup] = mediaHelpers.groupWatchEventsBySeries([lotrEvent]);
+
+  const sampleDossier = {
+    id: 120,
+    mediaType: 'movie',
+    title: 'O Senhor dos Anéis: A Sociedade do Anel',
+    originalTitle: 'The Lord of the Rings: The Fellowship of the Ring',
+    tagline: 'Um anel para a todos governar.',
+    overview: 'Em uma terra fantástica, um jovem hobbit recebe a missão de destruir o Um Anel.',
+    posterUrl: 'https://image.tmdb.org/t/p/w500/lotr1-poster.jpg',
+    backdropUrl: 'https://image.tmdb.org/t/p/w1280/lotr1-backdrop.jpg',
+    genres: ['Aventura', 'Fantasia', 'Ação'],
+    status: 'Released',
+    releaseDate: '2001-12-18',
+    year: 2001,
+    runtimeMinutes: 178,
+    voteAverage: 8.4,
+    voteCount: 25400,
+    contentRating: '12',
+    originalLanguage: 'en',
+    originCountries: ['NZ', 'US'],
+    imdbId: 'tt0120737',
+    tmdbUrl: 'https://www.themoviedb.org/movie/120',
+    trailerUrl: 'https://www.youtube.com/watch?v=V75dMMIW2B4',
+    networks: [],
+    studios: ['New Line Cinema', 'WingNut Films'],
+    collection: {
+      id: 119,
+      name: 'O Senhor dos Anéis (Coleção)',
+      posterUrl: 'https://image.tmdb.org/t/p/w500/lotr-col.jpg',
+      parts: [
+        {
+          id: 120,
+          mediaType: 'movie',
+          title: 'A Sociedade do Anel',
+          originalTitle: 'The Fellowship of the Ring',
+          year: 2001,
+          posterUrl: 'https://image.tmdb.org/t/p/w500/lotr1-poster.jpg',
+          backdropUrl: null,
+          overview: '',
+          genres: [],
+          voteAverage: 8.4,
+          voteCount: 25400,
+        },
+        {
+          id: 121,
+          mediaType: 'movie',
+          title: 'As Duas Torres',
+          originalTitle: 'The Two Towers',
+          year: 2002,
+          posterUrl: 'https://image.tmdb.org/t/p/w500/lotr2-poster.jpg',
+          backdropUrl: null,
+          overview: '',
+          genres: [],
+          voteAverage: 8.4,
+          voteCount: 22100,
+        },
+      ],
+    },
+    seasons: [],
+    cast: [
+      {
+        id: 109,
+        name: 'Elijah Wood',
+        character: 'Frodo Baggins',
+        profileUrl: 'https://image.tmdb.org/t/p/w185/elijah.jpg',
+        order: 0,
+      },
+    ],
+    crew: [
+      {
+        id: 108,
+        name: 'Peter Jackson',
+        job: 'Director · Screenplay',
+        department: 'Directing',
+        profileUrl: 'https://image.tmdb.org/t/p/w185/pj.jpg',
+      },
+    ],
+    recommendations: [
+      {
+        id: 49051,
+        mediaType: 'movie',
+        title: 'O Hobbit: Uma Jornada Inesperada',
+        originalTitle: 'The Hobbit: An Unexpected Journey',
+        year: 2012,
+        posterUrl: 'https://image.tmdb.org/t/p/w500/hobbit.jpg',
+        backdropUrl: null,
+        overview: '',
+        genres: [],
+        voteAverage: 7.4,
+        voteCount: 18000,
+      },
+    ],
+    similar: [],
+  };
+
+  const tmdbCache = {
+    'jf-movie:lotr1': {
+      id: 120,
+      mediaType: 'movie',
+      url: sampleDossier.posterUrl,
+      backdropUrl: sampleDossier.backdropUrl,
+      title: sampleDossier.title,
+      year: 2001,
+      genres: sampleDossier.genres,
+      overview: sampleDossier.overview,
+      voteAverage: 8.4,
+      matcherVersion: 1,
+    },
+  };
+
+  const workspaceHtml = renderToStaticMarkup(
+    React.createElement(SeriesMoviesWorkspace, {
+      mode: 'movie',
+      groups: [lotrGroup],
+      animeMetadata: {},
+      tmdbCoverCache: tmdbCache,
+      bannerPref: { mode: 'automatic' },
+      onSaveBanner: async () => {},
+      onUploadBanner: async () => {},
+      onOpenGroup: () => {},
+    }),
+  );
+  assert.match(workspaceHtml, /lotr1-poster\.jpg/);
+  assert.match(workspaceHtml, /Aventura/);
+  assert.match(workspaceHtml, /★ 8\.4/);
+
+  const dossierHtml = renderToStaticMarkup(
+    React.createElement(MediaDossier, {
+      target: { kind: 'crunchyroll', group: lotrGroup },
+      watchGroupKind: 'movie',
+      allMangaEntries: [
+        {
+          id: 99,
+          anilist_id: 30002,
+          media_type: 'MANGA',
+          status: 'COMPLETED',
+          progress: 364,
+          score: 10,
+          media: {
+            id: 30002,
+            title: { romaji: 'Berserk', english: 'Berserk' },
+            genres: ['Action', 'Adventure', 'Fantasy'],
+            averageScore: 93,
+          },
+        },
+      ],
+      allAnimeEntries: [],
+      aliases: {},
+      chapterRefs: {},
+      chapterSources: {},
+      animeMetadata: {},
+      tmdbCoverCache: tmdbCache,
+      initialTmdbDossier: sampleDossier,
+      mangaRatings: {},
+      animeRatings: {},
+      onBack: () => {},
+      onEditModal: () => {},
+      onSaveCrunchyMetadata: async () => {},
+      onOpenManga: () => {},
+      onOpenAnimeAniList: () => {},
+      onOpenTmdb: () => {},
+    }),
+  );
+
+  assert.match(dossierHtml, /Um anel para a todos governar\./);
+  assert.match(dossierHtml, /Elijah Wood/);
+  assert.match(dossierHtml, /Frodo Baggins/);
+  assert.match(dossierHtml, /Peter Jackson/);
+  assert.match(dossierHtml, /Direção · Roteiro/);
+  assert.match(dossierHtml, /O Senhor dos Anéis \(Coleção\)/);
+  assert.match(dossierHtml, /As Duas Torres/);
+  assert.match(dossierHtml, /O Hobbit: Uma Jornada Inesperada/);
+  assert.match(dossierHtml, /Animes e mangás com temas semelhantes na sua coleção/);
+  assert.match(dossierHtml, /Berserk/);
+  assert.match(dossierHtml, /tt0120737/);
+  assert.match(dossierHtml, /New Line Cinema/);
+  assert.match(dossierHtml, /Trailer oficial/);
+
+  const discoverTmdbHtml = renderToStaticMarkup(
+    React.createElement(MediaDossier, {
+      target: {
+        kind: 'tmdb',
+        mediaType: 'movie',
+        tmdbId: 120,
+        preview: {
+          id: 120,
+          mediaType: 'movie',
+          title: sampleDossier.title,
+          originalTitle: sampleDossier.originalTitle,
+          year: 2001,
+          posterUrl: sampleDossier.posterUrl,
+          backdropUrl: sampleDossier.backdropUrl,
+          overview: sampleDossier.overview,
+          genres: sampleDossier.genres,
+          voteAverage: 8.4,
+          voteCount: 25400,
+        },
+      },
+      allMangaEntries: [],
+      allAnimeEntries: [],
+      aliases: {},
+      chapterRefs: {},
+      chapterSources: {},
+      animeMetadata: {},
+      initialTmdbDossier: sampleDossier,
+      mangaRatings: {},
+      animeRatings: {},
+      onBack: () => {},
+      onEditModal: () => {},
+      onSaveCrunchyMetadata: async () => {},
+      onOpenManga: () => {},
+      onOpenAnimeAniList: () => {},
+      onOpenTmdb: () => {},
+    }),
+  );
+  assert.match(discoverTmdbHtml, /FILME · TMDB · DESCOBRIR/);
+  assert.doesNotMatch(discoverTmdbHtml, /Alterar correspondência no TMDB/);
+});
+
 
 
 

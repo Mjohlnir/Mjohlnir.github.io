@@ -1,0 +1,461 @@
+import { invokeAtlasSyncEdge } from '@/src/lib/cloud';
+import { resolveMediaTitle, translateGenre } from '@/src/lib/mediaHelpers';
+import { normalizeSearchText } from '@/src/lib/progress';
+import type {
+  LibraryEntry,
+  TmdbCoverCacheItem,
+  TmdbDossier,
+  TmdbMediaType,
+  TmdbSummaryItem,
+} from '@/src/types/atlas';
+
+export const TMDB_COVER_CACHE_KEY = 'atlas-tmdb-covers-v1';
+export const TMDB_DOSSIER_CACHE_KEY = 'atlas-tmdb-dossiers-v1';
+export const TMDB_MATCHER_VERSION = 1;
+const TMDB_DOSSIER_TTL_MS = 24 * 60 * 60 * 1000;
+
+function stripTitleNoise(raw: string): { clean: string; year: number | null } {
+  let text = String(raw || '')
+    .replace(/\s*\((?:dublado|legendado|dual|4k|uhd|hdr|bluray|bdrip|web-dl)\)\s*/gi, ' ')
+    .replace(/\s*\[(?:[^\]]{1,24})\]\s*/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  let year: number | null = null;
+  const yearMatch = text.match(/\((\d{4})\)\s*$/);
+  if (yearMatch) {
+    const y = Number(yearMatch[1]);
+    if (y >= 1900 && y <= 2100) {
+      year = y;
+      text = text.slice(0, yearMatch.index).trim();
+    }
+  }
+  return { clean: text, year };
+}
+
+export function extractTmdbSearchQueries(
+  rawTitle: string,
+  explicitYear?: number | null,
+): Array<{ query: string; year: number | null }> {
+  const { clean, year: parsedYear } = stripTitleNoise(rawTitle);
+  const year = explicitYear ?? parsedYear ?? null;
+  const out: Array<{ query: string; year: number | null }> = [];
+  const push = (q: string, y: number | null) => {
+    const trimmed = q.trim();
+    if (trimmed.length < 2) return;
+    if (!out.some((x) => x.query.toLowerCase() === trimmed.toLowerCase() && x.year === y)) {
+      out.push({ query: trimmed, year: y });
+    }
+  };
+
+  push(clean, year);
+  const splitParts = clean.split(/\s+[–—-]\s+/).map((p) => p.trim()).filter((p) => p.length >= 3);
+  if (splitParts.length >= 2) {
+    push(splitParts[0], year);
+    push(splitParts[1], year);
+  }
+  const colonIdx = clean.indexOf(':');
+  if (colonIdx >= 5) {
+    push(clean.slice(0, colonIdx), year);
+  }
+  if (year !== null) {
+    push(clean, null);
+  }
+  return out;
+}
+
+export function findBestTmdbCandidate(
+  title: string,
+  expectedYear: number | null | undefined,
+  expectedType: TmdbMediaType | null,
+  candidates: TmdbSummaryItem[],
+): TmdbSummaryItem | null {
+  if (!candidates.length) return null;
+  const queries = extractTmdbSearchQueries(title, expectedYear);
+  const baseQuery = queries[0]?.query || title;
+  const baseNorm = normalizeSearchText(baseQuery);
+  const targetYear = expectedYear ?? queries[0]?.year ?? null;
+  const baseTokens = baseNorm.split(/\s+/).filter((t) => t.length >= 2);
+
+  let best: TmdbSummaryItem | null = null;
+  let bestScore = 0;
+
+  for (const cand of candidates) {
+    const candTitles = [cand.title, cand.originalTitle]
+      .filter((t): t is string => Boolean(t))
+      .map((t) => normalizeSearchText(stripTitleNoise(t).clean))
+      .filter(Boolean);
+    if (!candTitles.length) continue;
+
+    let score = 0;
+    for (const ct of candTitles) {
+      if (ct === baseNorm) {
+        score = Math.max(score, 100);
+      } else if (baseNorm.length >= 5 && (ct.startsWith(`${baseNorm}:`) || ct.startsWith(`${baseNorm} -`))) {
+        score = Math.max(score, 88);
+      } else if (ct.length >= 5 && (baseNorm.startsWith(`${ct}:`) || baseNorm.startsWith(`${ct} -`))) {
+        score = Math.max(score, 84);
+      } else if (baseTokens.length >= 2) {
+        const candTokens = new Set(ct.split(/\s+/).filter((t) => t.length >= 2));
+        const shared = baseTokens.filter((t) => candTokens.has(t)).length;
+        const ratio = shared / Math.max(baseTokens.length, candTokens.size);
+        if (ratio >= 0.75) {
+          score = Math.max(score, Math.round(62 + ratio * 25));
+        }
+      }
+    }
+
+    if (score <= 0) continue;
+
+    if (expectedType && cand.mediaType === expectedType) {
+      score += 10;
+    } else if (expectedType && cand.mediaType !== expectedType) {
+      score -= 18;
+    }
+
+    if (targetYear && cand.year) {
+      const diff = Math.abs(targetYear - cand.year);
+      if (diff === 0) score += 18;
+      else if (diff === 1) score += 8;
+      else if (diff >= 3) score -= 18;
+    }
+
+    if ((cand.voteCount ?? 0) >= 200) score += 4;
+    if ((cand.popularity ?? 0) >= 15) score += 3;
+
+    if (score > bestScore) {
+      bestScore = score;
+      best = cand;
+    }
+  }
+
+  return bestScore >= 75 ? best : null;
+}
+
+const TMDB_STATUS_LABELS: Record<string, string> = {
+  Released: 'Lançado',
+  'Returning Series': 'Em exibição / Renovada',
+  Ended: 'Finalizada',
+  Canceled: 'Cancelada',
+  'In Production': 'Em produção',
+  'Post Production': 'Pós-produção',
+  Planned: 'Planejado',
+  Pilot: 'Piloto',
+};
+
+export function translateTmdbStatus(status?: string | null): string {
+  if (!status) return 'Não informado';
+  return TMDB_STATUS_LABELS[status] || status;
+}
+
+const TMDB_JOB_LABELS: Record<string, string> = {
+  Director: 'Direção',
+  Creator: 'Criação',
+  Showrunner: 'Showrunner',
+  'Series Director': 'Direção da série',
+  Screenplay: 'Roteiro',
+  Writer: 'Roteiro',
+  Story: 'História',
+  Novel: 'Obra original',
+  Characters: 'Criação de personagens',
+  'Executive Producer': 'Produção executiva',
+  Producer: 'Produção',
+  'Director of Photography': 'Direção de fotografia',
+  Cinematography: 'Fotografia',
+  'Original Music Composer': 'Trilha sonora original',
+  Music: 'Música',
+  Editor: 'Montagem / Edição',
+  'Production Design': 'Direção de arte',
+  'Art Direction': 'Direção de arte',
+  'Costume Design': 'Figurino',
+  Casting: 'Elenco',
+};
+
+export function translateTmdbJob(job?: string | null): string {
+  const raw = String(job || '').trim();
+  if (!raw) return 'Equipe técnica';
+  return raw
+    .split(/\s*·\s*/)
+    .map((part) => TMDB_JOB_LABELS[part.trim()] || part.trim())
+    .join(' · ');
+}
+
+const TMDB_TO_ANILIST_GENRES: Array<[RegExp, string[]]> = [
+  [/a[cç][aã]o|action/i, ['Action']],
+  [/aventura|adventure/i, ['Adventure']],
+  [/fantasia|fantasy/i, ['Fantasy']],
+  [/fic[cç][aã]o\s+cient[ií]fica|sci-fi|science\s+fiction/i, ['Sci-Fi']],
+  [/drama/i, ['Drama']],
+  [/mist[eé]rio|mystery/i, ['Mystery']],
+  [/terror|horror/i, ['Horror']],
+  [/com[eé]dia|comedy/i, ['Comedy']],
+  [/romance/i, ['Romance']],
+  [/suspense|thriller|crime/i, ['Thriller', 'Psychological', 'Mystery']],
+  [/anima[cç][aã]o|animation/i, ['Fantasy', 'Adventure']],
+  [/guerra|war/i, ['Action', 'Drama']],
+  [/hist[oó]ri/i, ['Drama']],
+  [/fam[ií]lia|family/i, ['Comedy', 'Slice of Life']],
+  [/m[uú]sic/i, ['Music']],
+];
+
+function mapTmdbGenresToAniList(tmdbGenres: string[]): string[] {
+  const set = new Set<string>();
+  for (const g of tmdbGenres) {
+    for (const [re, mapped] of TMDB_TO_ANILIST_GENRES) {
+      if (re.test(g)) {
+        for (const m of mapped) set.add(m);
+      }
+    }
+  }
+  return [...set];
+}
+
+export interface CrossMediaLibraryMatch {
+  entry: LibraryEntry;
+  mediaType: 'ANIME' | 'MANGA';
+  title: string;
+  matchedGenres: string[];
+  reason: string;
+  score: number;
+}
+
+export function findCrossMediaAnimeMangaMatches({
+  genres,
+  title,
+  animeEntries,
+  mangaEntries,
+  aliases = {},
+  limit = 12,
+}: {
+  genres: string[];
+  title?: string;
+  animeEntries: LibraryEntry[];
+  mangaEntries: LibraryEntry[];
+  aliases?: Record<string, string>;
+  limit?: number;
+}): CrossMediaLibraryMatch[] {
+  const targetGenres = mapTmdbGenresToAniList(genres);
+  if (!targetGenres.length) return [];
+
+  const titleNorm = normalizeSearchText(stripTitleNoise(title || '').clean);
+  const combined: LibraryEntry[] = [...animeEntries, ...mangaEntries];
+  const results: CrossMediaLibraryMatch[] = [];
+  const seenIds = new Set<string>();
+
+  for (const entry of combined) {
+    if (!entry?.media?.id) continue;
+    const key = `${entry.media_type}:${entry.media.id}`;
+    if (seenIds.has(key)) continue;
+    seenIds.add(key);
+
+    const entryGenres = entry.media.genres || [];
+    const matchedGenres = targetGenres.filter((g) => entryGenres.includes(g));
+    if (matchedGenres.length === 0) continue;
+
+    // Avoid trivial 1-genre match if only Drama/Comedy when we have multiple target genres
+    const isRichMatch =
+      matchedGenres.length >= 2 ||
+      (targetGenres.length === 1 && matchedGenres.length === 1) ||
+      matchedGenres.some((g) => !['Drama', 'Comedy'].includes(g));
+    if (!isRichMatch) continue;
+
+    const entryTitle = resolveMediaTitle(entry.media, aliases);
+    const entryNorm = normalizeSearchText(entryTitle);
+    const titleAffinity =
+      titleNorm.length >= 5 && (entryNorm.includes(titleNorm) || titleNorm.includes(entryNorm))
+        ? 40
+        : 0;
+
+    const userScore = entry.score > 0 ? entry.score : 0;
+    const commScore = (entry.media.averageScore || 0) / 10;
+    const rank =
+      matchedGenres.length * 20 +
+      titleAffinity +
+      userScore * 1.5 +
+      commScore * 0.8 +
+      (entry.status === 'COMPLETED' ? 3 : 0);
+
+    const translated = matchedGenres.slice(0, 3).map(translateGenre).join(', ');
+    results.push({
+      entry,
+      mediaType: entry.media_type === 'ANIME' ? 'ANIME' : 'MANGA',
+      title: entryTitle,
+      matchedGenres,
+      reason:
+        matchedGenres.length === 1
+          ? `Tema semelhante: ${translated}`
+          : `${matchedGenres.length} temas em comum: ${translated}`,
+      score: rank,
+    });
+  }
+
+  return results.sort((a, b) => b.score - a.score).slice(0, limit);
+}
+
+export function readTmdbCoverCache(): Record<string, TmdbCoverCacheItem> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = JSON.parse(localStorage.getItem(TMDB_COVER_CACHE_KEY) || '{}');
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+    const out: Record<string, TmdbCoverCacheItem> = {};
+    for (const [k, v] of Object.entries(raw as Record<string, TmdbCoverCacheItem>)) {
+      if (!v || typeof v !== 'object') continue;
+      if (v.unmatched && (v.matcherVersion ?? 1) < TMDB_MATCHER_VERSION) continue;
+      out[k] = v;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function writeTmdbCoverCache(cache: Record<string, TmdbCoverCacheItem>): void {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(TMDB_COVER_CACHE_KEY, JSON.stringify(cache));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function mergeTmdbCoverCaches(
+  local: Record<string, TmdbCoverCacheItem>,
+  remote: Record<string, TmdbCoverCacheItem>,
+): Record<string, TmdbCoverCacheItem> {
+  const merged: Record<string, TmdbCoverCacheItem> = {};
+  const keys = new Set([...Object.keys(local || {}), ...Object.keys(remote || {})]);
+  for (const key of keys) {
+    const a = local?.[key];
+    const b = remote?.[key];
+    if (!a && !b) continue;
+    if (!a) {
+      merged[key] = b!;
+      continue;
+    }
+    if (!b) {
+      merged[key] = a;
+      continue;
+    }
+    const aMatched = !a.unmatched && Boolean(a.id || a.url);
+    const bMatched = !b.unmatched && Boolean(b.id || b.url);
+    if (aMatched && !bMatched) merged[key] = a;
+    else if (bMatched && !aMatched) merged[key] = b;
+    else if ((b.matcherVersion ?? 1) > (a.matcherVersion ?? 1)) merged[key] = b;
+    else merged[key] = { ...b, ...a };
+  }
+  return merged;
+}
+
+function readCachedTmdbDossier(mediaType: TmdbMediaType, tmdbId: number): TmdbDossier | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = JSON.parse(localStorage.getItem(TMDB_DOSSIER_CACHE_KEY) || '{}') as Record<
+      string,
+      { fetchedAt: number; dossier: TmdbDossier }
+    >;
+    const entry = raw?.[`${mediaType}:${tmdbId}`];
+    if (!entry?.dossier || !entry.fetchedAt) return null;
+    if (Date.now() - entry.fetchedAt > TMDB_DOSSIER_TTL_MS) return null;
+    return entry.dossier;
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedTmdbDossier(dossier: TmdbDossier): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const raw = JSON.parse(localStorage.getItem(TMDB_DOSSIER_CACHE_KEY) || '{}') as Record<
+      string,
+      { fetchedAt: number; dossier: TmdbDossier }
+    >;
+    const entries = Object.entries(raw && typeof raw === 'object' ? raw : {})
+      .filter(([, v]) => v?.fetchedAt && Date.now() - v.fetchedAt <= TMDB_DOSSIER_TTL_MS)
+      .slice(-80);
+    const next = Object.fromEntries(entries);
+    next[`${dossier.mediaType}:${dossier.id}`] = { fetchedAt: Date.now(), dossier };
+    localStorage.setItem(TMDB_DOSSIER_CACHE_KEY, JSON.stringify(next));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export async function searchTmdbCloud(
+  query: string,
+  mediaType: TmdbMediaType | 'multi' = 'multi',
+  year?: number | null,
+): Promise<{
+  configured: boolean;
+  results: TmdbSummaryItem[];
+  error?: string;
+}> {
+  const res = await invokeAtlasSyncEdge<{
+    ok?: boolean;
+    configured?: boolean;
+    code?: string;
+    results?: TmdbSummaryItem[];
+    error?: string;
+  }>('tmdb_search', {
+    query,
+    mediaType,
+    year: year ?? undefined,
+  });
+
+  if (!res.supported) {
+    return {
+      configured: true,
+      results: [],
+      error: res.error || 'Serviço TMDB indisponível no servidor.',
+    };
+  }
+  if (res.data.configured === false || res.data.code === 'TMDB_NOT_CONFIGURED') {
+    return { configured: false, results: [], error: res.data.error };
+  }
+  return {
+    configured: true,
+    results: Array.isArray(res.data.results) ? res.data.results : [],
+  };
+}
+
+export async function fetchTmdbDossierCloud(
+  tmdbId: number,
+  mediaType: TmdbMediaType,
+  options: { skipCache?: boolean } = {},
+): Promise<{
+  configured: boolean;
+  dossier: TmdbDossier | null;
+  error?: string;
+}> {
+  if (!options.skipCache) {
+    const cached = readCachedTmdbDossier(mediaType, tmdbId);
+    if (cached) return { configured: true, dossier: cached };
+  }
+
+  const res = await invokeAtlasSyncEdge<{
+    ok?: boolean;
+    configured?: boolean;
+    code?: string;
+    dossier?: TmdbDossier | null;
+    error?: string;
+  }>('tmdb_dossier', {
+    tmdbId,
+    mediaType,
+  });
+
+  if (!res.supported) {
+    return {
+      configured: true,
+      dossier: null,
+      error: res.error || 'Serviço TMDB indisponível no servidor.',
+    };
+  }
+  if (res.data.configured === false || res.data.code === 'TMDB_NOT_CONFIGURED') {
+    return { configured: false, dossier: null, error: res.data.error };
+  }
+  if (res.data.dossier) {
+    writeCachedTmdbDossier(res.data.dossier);
+  }
+  return {
+    configured: true,
+    dossier: res.data.dossier ?? null,
+  };
+}

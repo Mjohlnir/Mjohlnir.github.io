@@ -163,12 +163,119 @@ export interface WatchEvent {
   production_year?: number | null;
 }
 
+export type TmdbMediaType = 'movie' | 'tv';
+
+export interface TmdbSummaryItem {
+  id: number;
+  mediaType: TmdbMediaType;
+  title: string;
+  originalTitle?: string | null;
+  overview?: string | null;
+  posterUrl?: string | null;
+  backdropUrl?: string | null;
+  releaseDate?: string | null;
+  year?: number | null;
+  voteAverage?: number | null;
+  voteCount?: number | null;
+  popularity?: number | null;
+  genreIds?: number[];
+}
+
+export interface TmdbCastMember {
+  id: number;
+  name: string;
+  character?: string | null;
+  profileUrl?: string | null;
+  episodeCount?: number | null;
+  order?: number;
+}
+
+export interface TmdbCrewMember {
+  id: number;
+  name: string;
+  job?: string | null;
+  department?: string | null;
+  profileUrl?: string | null;
+}
+
+export interface TmdbSeasonInfo {
+  id: number;
+  seasonNumber: number;
+  name: string;
+  episodeCount: number;
+  airDate?: string | null;
+  posterUrl?: string | null;
+  overview?: string | null;
+}
+
+export interface TmdbCollectionInfo {
+  id: number;
+  name: string;
+  overview?: string | null;
+  posterUrl?: string | null;
+  backdropUrl?: string | null;
+  parts: TmdbSummaryItem[];
+}
+
+export interface TmdbDossier {
+  id: number;
+  mediaType: TmdbMediaType;
+  title: string;
+  originalTitle?: string | null;
+  tagline?: string | null;
+  overview?: string | null;
+  posterUrl?: string | null;
+  backdropUrl?: string | null;
+  status?: string | null;
+  releaseDate?: string | null;
+  lastAirDate?: string | null;
+  year?: number | null;
+  runtimeMinutes?: number | null;
+  numberOfSeasons?: number | null;
+  numberOfEpisodes?: number | null;
+  voteAverage?: number | null;
+  voteCount?: number | null;
+  contentRating?: string | null;
+  genres: string[];
+  networks?: string[];
+  studios?: string[];
+  originCountries?: string[];
+  originalLanguage?: string | null;
+  imdbId?: string | null;
+  tmdbUrl: string;
+  trailerUrl?: string | null;
+  trailerName?: string | null;
+  cast: TmdbCastMember[];
+  crew: TmdbCrewMember[];
+  seasons?: TmdbSeasonInfo[];
+  collection?: TmdbCollectionInfo | null;
+  recommendations: TmdbSummaryItem[];
+  similar: TmdbSummaryItem[];
+}
+
+export interface TmdbCoverCacheItem {
+  id?: number;
+  mediaType?: TmdbMediaType;
+  url: string | null;
+  backdropUrl?: string | null;
+  title?: string;
+  overview?: string | null;
+  genres?: string[];
+  voteAverage?: number | null;
+  year?: number | null;
+  imdbId?: string | null;
+  unmatched?: boolean;
+  matcherVersion?: number;
+}
+
 export interface AnimeSeriesMetadata {
   userStatus: 'COMPLETED' | null;
   confirmed?: boolean;
   season?: number;
   episodes?: number;
   anilistId?: number;
+  tmdbId?: number;
+  tmdbMediaType?: TmdbMediaType;
 }
 
 export interface AnimeSeriesGroup {

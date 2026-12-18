@@ -18,6 +18,7 @@ import {
   computeWatchStatus,
   formatIsoDate,
   getGroupLatestThumbnail,
+  isSafeHttpUrl,
   translateGenre,
 } from '@/src/lib/mediaHelpers';
 import { collator, computeAnimeWatchProgress, matchesSearch } from '@/src/lib/progress';
@@ -26,6 +27,7 @@ import type {
   AnimeSeriesMetadata,
   BannerPreference,
   LayoutMode,
+  TmdbCoverCacheItem,
   WatchEvent,
 } from '@/src/types/atlas';
 
@@ -33,6 +35,7 @@ interface SeriesMoviesWorkspaceProps {
   mode: 'series' | 'movie';
   groups: AnimeSeriesGroup[];
   animeMetadata: Record<string, AnimeSeriesMetadata>;
+  tmdbCoverCache?: Record<string, TmdbCoverCacheItem>;
   bannerPref: BannerPreference;
   onSaveBanner: (pref: BannerPreference) => Promise<void>;
   onUploadBanner: (file: File) => Promise<void>;
@@ -52,6 +55,7 @@ export function SeriesMoviesWorkspace({
   mode,
   groups,
   animeMetadata,
+  tmdbCoverCache,
   bannerPref,
   onSaveBanner,
   onUploadBanner,
@@ -102,8 +106,21 @@ export function SeriesMoviesWorkspace({
 
   const enriched = useMemo(() => {
     return groups.map((g) => {
-      const meta = aggregateWatchGroupMeta(g);
+      const baseMeta = aggregateWatchGroupMeta(g);
       const savedMeta = animeMetadata[g.id];
+      const tmdbCached = tmdbCoverCache?.[g.id];
+      const hasTmdbMatch = Boolean(tmdbCached && !tmdbCached.unmatched);
+
+      const meta = hasTmdbMatch
+        ? {
+            ...baseMeta,
+            genres: tmdbCached?.genres?.length ? tmdbCached.genres : baseMeta.genres,
+            overview: tmdbCached?.overview || baseMeta.overview,
+            year: tmdbCached?.year ?? baseMeta.year,
+            communityRating: baseMeta.communityRating ?? tmdbCached?.voteAverage ?? null,
+          }
+        : baseMeta;
+
       const seasons = [
         ...new Set(
           g.rows
@@ -120,7 +137,9 @@ export function SeriesMoviesWorkspace({
       const model = isSeries ? computeAnimeWatchProgress(g.rows, savedMeta) : null;
       const hasIncompleteRow = g.rows.some((r) => r.completed !== true);
       const isMarkedComplete = savedMeta?.userStatus === 'COMPLETED' || model?.complete === true;
-      const coverUrl = getGroupLatestThumbnail(g.rows);
+      const coverUrl =
+        (hasTmdbMatch && isSafeHttpUrl(tmdbCached?.url) ? tmdbCached!.url! : '') ||
+        getGroupLatestThumbnail(g.rows);
 
       return {
         group: g,
@@ -134,7 +153,7 @@ export function SeriesMoviesWorkspace({
         coverUrl,
       };
     });
-  }, [groups, animeMetadata, isSeries]);
+  }, [groups, animeMetadata, tmdbCoverCache, isSeries]);
 
   const filterOptions = useMemo(() => {
     const genres = [...new Set(enriched.flatMap((x) => x.meta.genres))].sort((a, b) =>
