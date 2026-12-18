@@ -107,3 +107,32 @@ test('busca ignora acentos e caixa', () => {
   assert.equal(computeProgress(120, 100).percent, 100);
   assert.equal(computeProgress(-5, 10).percent, 0);
 });
+
+test('anime multitemporada calcula percentual com seriesEpisodes e usa exibidos em vez de publicação', () => {
+  const multiRows = [];
+  for (let i = 1; i <= 24; i++) multiRows.push({ id: `s1-${i}`, completed: true, season: 1, episode: i });
+  for (let i = 1; i <= 20; i++) multiRows.push({ id: `s2-${i}`, completed: true, season: 2, episode: i });
+  for (let i = 1; i <= 20; i++) multiRows.push({ id: `s3-${i}`, completed: true, season: 3, episode: i });
+
+  const withWholeSeries = computeAnimeWatchProgress(multiRows, {
+    userStatus: null,
+    confirmed: true,
+    episodes: 86,
+    seriesEpisodes: 86,
+  });
+  assert.equal(withWholeSeries.amount, 64);
+  assert.equal(withWholeSeries.total, 86);
+  assert.ok(withWholeSeries.percent > 74 && withWholeSeries.percent < 75);
+  assert.equal(withWholeSeries.reference, 'Série completa · AniList');
+  assert.doesNotMatch(withWholeSeries.reference || '', /publica/i);
+
+  const singleSeasonOnly = computeAnimeWatchProgress(multiRows, {
+    userStatus: null,
+    confirmed: true,
+    season: 1,
+    episodes: 24,
+  });
+  assert.equal(singleSeasonOnly.percent, null);
+  assert.doesNotMatch(singleSeasonOnly.reference || '', /publica/i);
+});
+

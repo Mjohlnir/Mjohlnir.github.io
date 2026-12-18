@@ -24,6 +24,7 @@ export interface CachedActivityStore {
   fetchedAt: number;
   partial: boolean;
   oldestUserActivityAt?: number;
+  windowRepairV2?: boolean;
 }
 
 function sleep(ms: number): Promise<void> {
@@ -342,6 +343,7 @@ export function readCachedAniListActivities(username: string): CachedActivitySto
       activities: raw.activities as ActivityItem[],
       fetchedAt: Number(raw.fetchedAt) || 0,
       partial: Boolean(raw.partial),
+      windowRepairV2: Boolean(raw.windowRepairV2),
       oldestUserActivityAt:
         Number.isFinite(oldestUserActivityAt) && oldestUserActivityAt > 0
           ? oldestUserActivityAt
@@ -359,6 +361,7 @@ export function writeCachedAniListActivities(username: string, data: CachedActiv
     activities: data.activities.map(compactActivityForStorage),
     fetchedAt: data.fetchedAt,
     partial: data.partial,
+    ...(data.windowRepairV2 ? { windowRepairV2: true } : {}),
     ...(data.oldestUserActivityAt && data.oldestUserActivityAt > 0
       ? { oldestUserActivityAt: data.oldestUserActivityAt }
       : {}),
@@ -414,8 +417,19 @@ export function shouldAutoFetchAniListActivities(
   cached: CachedActivityStore | null,
   lastAttemptAt: number,
   nowMs = Date.now(),
+  options: { checkWindowRepairV2?: boolean } = {},
 ): boolean {
   if (getAniListCooldownRemainingMs(nowMs) > 0) return false;
+  // Trigger one-time repair sync if this client cache hasn't scanned the 120-day recent window yet
+  if (
+    options.checkWindowRepairV2 &&
+    cached &&
+    cached.activities.length > 0 &&
+    !cached.windowRepairV2 &&
+    (lastAttemptAt === 0 || nowMs - lastAttemptAt >= 60 * 60 * 1000)
+  ) {
+    return true;
+  }
   if (lastAttemptAt > 0 && nowMs - lastAttemptAt < ANILIST_DAILY_TTL_MS) return false;
   if (cached && cached.activities.length > 0 && !cached.partial) {
     if (nowMs - cached.fetchedAt < ANILIST_DAILY_TTL_MS) return false;
@@ -559,6 +573,7 @@ export async function fetchAniListActivity(
     existingPartial?: boolean;
     backfillOlder?: boolean;
     oldestExpectedAt?: number | null;
+    windowRepaired?: boolean;
   } = {},
 ): Promise<{
   activities: ActivityItem[];
@@ -566,6 +581,7 @@ export async function fetchAniListActivity(
   rateLimited?: boolean;
   fetchedAt: number;
   oldestUserActivityAt?: number | null;
+  windowRepairV2?: boolean;
   errorMessage?: string;
 }> {
   const cleanUser = username.trim();
@@ -594,7 +610,7 @@ export async function fetchAniListActivity(
   const knownNewestCreatedAt = existing.reduce((max, item) => Math.max(max, item.createdAt || 0), 0);
 
   const daysBack = options.daysBack ?? 3650;
-  const maxPages = options.maxPages ?? 28;
+  const maxPages = options.maxPages ?? (options.windowRepaired ? 28 : 45);
   const incremental = options.incremental ?? existing.length > 0;
   const cutoff = Math.floor((Date.now() - daysBack * 86400000) / 1000);
   const queryType =
@@ -617,8 +633,12 @@ export async function fetchAniListActivity(
     }
   `;
 
+  const recentRepairCutoff = Math.floor((Date.now() - 120 * 86400000) / 1000);
+  let passedRecentRepairWindow = Boolean(options.windowRepaired);
+  const forceScanRecentWindow = Boolean(options.skipCache || !options.windowRepaired);
+
   try {
-    // Phase 1: check newest activities from page 1 down to the known watermark
+    // Phase 1: check newest activities from page 1 down to the known watermark (or 95-day repair window on manual force refresh)
     for (let page = 1; requestsUsed < maxPages; page++) {
       requestsUsed++;
       const d = await anilistQuery<{
@@ -641,6 +661,10 @@ export async function fetchAniListActivity(
 
       const raw = d.Page?.activities || [];
       let reachedKnownWatermark = false;
+      const pagePassedWindow = raw.some((item) => item?.createdAt && item.createdAt < recentRepairCutoff);
+      if (pagePassedWindow) {
+        passedRecentRepairWindow = true;
+      }
       for (const item of raw) {
         if (item && item.id && item.media && (!mediaType || item.media.type === mediaType)) {
           if (incremental && existingIds.has(Number(item.id))) {
@@ -657,10 +681,11 @@ export async function fetchAniListActivity(
         raw.some((item) => item?.createdAt && item.createdAt < knownNewestCreatedAt - 3600);
 
       if (!d.Page?.pageInfo?.hasNextPage || reachedCutoff) {
+        passedRecentRepairWindow = true;
         reachedHistoryEnd = true;
         break;
       }
-      if (reachedKnownWatermark || reachedTimestampOverlap) {
+      if ((reachedKnownWatermark || reachedTimestampOverlap) && (!forceScanRecentWindow || pagePassedWindow)) {
         const combinedNow = [...existing, ...incoming];
         const stillMissingOlder = isActivityHistoryIncomplete(
           combinedNow,
@@ -776,6 +801,7 @@ export async function fetchAniListActivity(
     rateLimited,
     fetchedAt: Date.now(),
     oldestUserActivityAt: expectedOldest || null,
+    windowRepairV2: passedRecentRepairWindow && !rateLimited,
     errorMessage: errorMessage || undefined,
   };
 }
@@ -920,6 +946,111 @@ export async function batchFetchMediaRelations(ids: number[]): Promise<AniListMe
   return cleanIds.map((_, idx) => data[`f${idx}`]).filter((x): x is AniListMedia => Boolean(x));
 }
 
+const MAINLINE_SERIES_FORMATS = new Set(['TV', 'TV_SHORT', 'ONA']);
+
+function airedEpisodeCountForNode(node?: {
+  status?: string | null;
+  episodes?: number | null;
+  nextAiringEpisode?: { episode?: number | null } | null;
+}): number {
+  if (!node) return 0;
+  if (typeof node.episodes === 'number' && Number.isFinite(node.episodes) && node.episodes > 0) {
+    if (node.status === 'RELEASING') {
+      const nextEp = Number(node.nextAiringEpisode?.episode);
+      if (Number.isFinite(nextEp) && nextEp > 1) return nextEp - 1;
+      return 0;
+    }
+    return node.episodes;
+  }
+  if (node.status === 'RELEASING') {
+    const nextEp = Number(node.nextAiringEpisode?.episode);
+    if (Number.isFinite(nextEp) && nextEp > 1) return nextEp - 1;
+  }
+  return 0;
+}
+
+export async function fetchMainlineSeriesEpisodes(rootId: number): Promise<number | null> {
+  if (!Number.isSafeInteger(rootId) || rootId <= 0) return null;
+  const cacheKey = `series-eps:v1:${rootId}`;
+  const persisted = readPersistedQueryEntry<number>(cacheKey);
+  if (persisted !== null && persisted > 0) return persisted;
+
+  type ChainNode = {
+    id: number;
+    type?: string;
+    format?: string;
+    status?: string | null;
+    episodes?: number | null;
+    nextAiringEpisode?: { episode?: number | null } | null;
+    relations?: {
+      edges?: Array<{
+        relationType?: string;
+        node?: ChainNode | null;
+      }>;
+    };
+  };
+
+  const visited = new Set<number>();
+  const mainlineNodes = new Map<number, ChainNode>();
+  const queue: number[] = [rootId];
+  let steps = 0;
+
+  while (queue.length > 0 && steps < 6) {
+    const id = queue.shift()!;
+    if (visited.has(id)) continue;
+    visited.add(id);
+    steps++;
+
+    const data = await anilistQuery<{ Media?: ChainNode }>(
+      `query($id:Int){
+        Media(id:$id,type:ANIME){
+          id type format status episodes nextAiringEpisode{episode}
+          relations{
+            edges{
+              relationType
+              node{
+                id type format status episodes nextAiringEpisode{episode}
+              }
+            }
+          }
+        }
+      }`,
+      { id },
+      { persistKey: `chain-node:${id}`, ttlMs: 7 * ANILIST_DAILY_TTL_MS },
+    );
+
+    const media = data.Media;
+    if (!media?.id) continue;
+    if (!media.format || MAINLINE_SERIES_FORMATS.has(media.format)) {
+      mainlineNodes.set(media.id, media);
+    }
+
+    for (const edge of media.relations?.edges || []) {
+      const rel = edge?.relationType;
+      const target = edge?.node;
+      if (!target?.id || target.type !== 'ANIME') continue;
+      if (rel !== 'PREQUEL' && rel !== 'SEQUEL') continue;
+      if (target.format && !MAINLINE_SERIES_FORMATS.has(target.format)) continue;
+      if (!mainlineNodes.has(target.id)) {
+        mainlineNodes.set(target.id, target);
+      }
+      if (!visited.has(target.id)) {
+        queue.push(target.id);
+      }
+    }
+  }
+
+  let total = 0;
+  for (const node of mainlineNodes.values()) {
+    total += airedEpisodeCountForNode(node);
+  }
+  if (total > 0) {
+    writePersistedQueryEntry(cacheKey, total, Date.now() + 7 * ANILIST_DAILY_TTL_MS);
+    return total;
+  }
+  return null;
+}
+
 export async function fetchRemainingStaffEdges(
   id: number,
   type: MediaType,
@@ -968,11 +1099,12 @@ export async function fetchDiscoverManga(genres: string[]): Promise<AniListMedia
             format status countryOfOrigin startDate{year month day}
             chapters genres tags{name rank} averageScore popularity siteUrl
             staff(perPage:6){edges{role node{name{full}}}}
+            relations{edges{relationType node{id type format title{english romaji native}}}}
           }
         }
       }`,
       { page, genres: genres.length ? genres : null },
-      { persistKey: `discover:MANGA:p${page}:${genreTag}`, ttlMs: ANILIST_DAILY_TTL_MS },
+      { persistKey: `discover:v2:MANGA:p${page}:${genreTag}`, ttlMs: ANILIST_DAILY_TTL_MS },
     );
     all.push(...(data.Page?.media || []));
   }
@@ -983,7 +1115,7 @@ export async function fetchDiscoverAnime(genres: string[]): Promise<AniListMedia
   const genreTag = genres.join(',');
   const data = await anilistQuery<{ Page?: { media?: AniListMedia[] } }>(
     `query($genres:[String]){
-      Page(page:1,perPage:40){
+      Page(page:1,perPage:50){
         media(type:ANIME,sort:[SCORE_DESC,POPULARITY_DESC],genre_in:$genres,isAdult:false){
           id type title{romaji english native} synonyms
           coverImage{extraLarge large medium} bannerImage
@@ -991,11 +1123,12 @@ export async function fetchDiscoverAnime(genres: string[]): Promise<AniListMedia
           format status countryOfOrigin seasonYear
           episodes genres tags{name rank} averageScore popularity siteUrl
           studios(isMain:true){nodes{name}}
+          relations{edges{relationType node{id type format title{english romaji native}}}}
         }
       }
     }`,
     { genres: genres.length ? genres : null },
-    { persistKey: `discover:ANIME:${genreTag}`, ttlMs: ANILIST_DAILY_TTL_MS },
+    { persistKey: `discover:v2:ANIME:${genreTag}`, ttlMs: ANILIST_DAILY_TTL_MS },
   );
   return data.Page?.media || [];
 }

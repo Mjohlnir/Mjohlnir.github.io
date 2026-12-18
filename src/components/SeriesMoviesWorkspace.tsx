@@ -19,6 +19,7 @@ import {
   formatIsoDate,
   getGroupLatestThumbnail,
   isSafeHttpUrl,
+  resolveWatchGroupTitle,
   translateGenre,
 } from '@/src/lib/mediaHelpers';
 import { collator, computeAnimeWatchProgress, matchesSearch } from '@/src/lib/progress';
@@ -141,8 +142,17 @@ export function SeriesMoviesWorkspace({
         (hasTmdbMatch && isSafeHttpUrl(tmdbCached?.url) ? tmdbCached!.url! : '') ||
         getGroupLatestThumbnail(g.rows);
 
+      const displayTitle = resolveWatchGroupTitle(
+        g,
+        savedMeta,
+        null,
+        hasTmdbMatch ? { url: null, title: tmdbCached?.title } : null,
+        {},
+      );
+
       return {
         group: g,
+        displayTitle,
         meta,
         savedMeta,
         seasons,
@@ -218,6 +228,7 @@ export function SeriesMoviesWorkspace({
           yearFilter === 'all' || String(meta.year || '') === yearFilter || g.years.has(yearFilter);
 
         const haystack = [
+          item.displayTitle,
           g.title,
           meta.overview,
           meta.libraryName,
@@ -234,27 +245,27 @@ export function SeriesMoviesWorkspace({
           return (
             (b.meta.communityRating ?? -1) - (a.meta.communityRating ?? -1) ||
             b.group.latestDate.localeCompare(a.group.latestDate) ||
-            collator.compare(a.group.title, b.group.title)
+            collator.compare(a.displayTitle, b.displayTitle)
           );
         }
         if (sort === 'count') {
           return isSeries
-            ? b.group.rows.length - a.group.rows.length || collator.compare(a.group.title, b.group.title)
-            : b.meta.totalDurationMs - a.meta.totalDurationMs || collator.compare(a.group.title, b.group.title);
+            ? b.group.rows.length - a.group.rows.length || collator.compare(a.displayTitle, b.displayTitle)
+            : b.meta.totalDurationMs - a.meta.totalDurationMs || collator.compare(a.displayTitle, b.displayTitle);
         }
         if (sort === 'year') {
           return (
             (b.meta.year ?? 0) - (a.meta.year ?? 0) ||
             b.group.latestDate.localeCompare(a.group.latestDate) ||
-            collator.compare(a.group.title, b.group.title)
+            collator.compare(a.displayTitle, b.displayTitle)
           );
         }
         if (sort === 'alpha') {
-          return collator.compare(a.group.title, b.group.title);
+          return collator.compare(a.displayTitle, b.displayTitle);
         }
         return (
           b.group.latestDate.localeCompare(a.group.latestDate) ||
-          collator.compare(a.group.title, b.group.title)
+          collator.compare(a.displayTitle, b.displayTitle)
         );
       });
   }, [enriched, statusFilter, isSeries, genreFilter, libraryFilter, yearFilter, query, sort]);
@@ -278,7 +289,7 @@ export function SeriesMoviesWorkspace({
       .slice(0, 25)
       .map((item) => ({
         id: item.group.id,
-        title: item.group.title,
+        title: item.displayTitle,
         image: item.coverUrl,
         score: item.meta.communityRating ?? 0,
       }));
@@ -556,7 +567,7 @@ export function SeriesMoviesWorkspace({
           }
         >
           {filtered.slice(0, visibleLimit).map((item) => {
-            const { group: g, meta, seasons, latest, model, coverUrl } = item;
+            const { group: g, displayTitle, meta, seasons, latest, model, coverUrl } = item;
             const isExpanded = expandedSeries === g.id;
             const durationText = formatDurationMinutes(meta.totalDurationMs);
             const genresText = meta.genres.slice(0, 2).map(translateGenre).join(' · ');
@@ -573,7 +584,7 @@ export function SeriesMoviesWorkspace({
                     className="flex w-full items-center gap-4 p-3.5 text-left transition hover:bg-white/[0.02]"
                   >
                     <div className="aspect-[2/3] w-16 shrink-0 overflow-hidden rounded-lg border border-white/10 bg-[#0c121c]">
-                      <MediaImage src={coverUrl} alt={g.title} title={g.title} kind="anime" />
+                      <MediaImage src={coverUrl} alt={displayTitle} title={displayTitle} kind="anime" />
                     </div>
                     <div className="min-w-0 flex-1 space-y-1.5">
                       <div className="flex flex-wrap items-baseline justify-between gap-2">
@@ -583,7 +594,7 @@ export function SeriesMoviesWorkspace({
                             {(meta.libraryName || 'Jellyfin').toUpperCase()}
                           </p>
                           <h3 className="truncate font-display text-sm font-semibold text-white">
-                            {g.title}
+                            {displayTitle}
                           </h3>
                         </div>
                         <span className="tabular-nums text-xs font-semibold text-[#eab56b]">
@@ -634,7 +645,7 @@ export function SeriesMoviesWorkspace({
                         layout === 'compact' ? 'w-14' : layout === 'medium' ? 'w-16' : 'w-20'
                       }`}
                     >
-                      <MediaImage src={coverUrl} alt={g.title} title={g.title} kind="anime" />
+                      <MediaImage src={coverUrl} alt={displayTitle} title={displayTitle} kind="anime" />
                     </div>
                     <div className="min-w-0 flex-1 space-y-2">
                       <div>
@@ -646,7 +657,7 @@ export function SeriesMoviesWorkspace({
                             layout === 'medium' || layout === 'compact' ? 'text-[13px]' : 'text-sm'
                           }`}
                         >
-                          {g.title}
+                          {displayTitle}
                         </h3>
                       </div>
 
@@ -736,8 +747,8 @@ export function SeriesMoviesWorkspace({
                 <div className="aspect-[2/3] w-full overflow-hidden bg-[#0c121c]">
                   <MediaImage
                     src={coverUrl}
-                    alt={g.title}
-                    title={g.title}
+                    alt={displayTitle}
+                    title={displayTitle}
                     kind="anime"
                     className="transition-transform duration-300 group-hover:scale-[1.03]"
                   />
@@ -763,7 +774,7 @@ export function SeriesMoviesWorkspace({
                         layout === 'medium' || layout === 'compact' ? 'text-[13px]' : 'text-sm'
                       }`}
                     >
-                      {g.title}
+                      {displayTitle}
                     </h3>
                     {(layout === 'large' || layout === 'medium') && (
                       <p className="mt-1 truncate text-[11px] text-[#8d9fb6]">

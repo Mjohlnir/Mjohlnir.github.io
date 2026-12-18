@@ -1,9 +1,14 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { ExternalLink, X } from 'lucide-react';
 import { MediaImage } from '@/src/components/MediaImage';
 import { ProgressBar } from '@/src/components/ProgressBar';
+import { loadSavedJellyfinSession } from '@/src/lib/jellyfin';
 import {
   ANIME_STATUS_LABELS,
+  buildAniListAnimeExternalLinks,
+  buildAnimeSeasonWatchLinks,
+  buildWatchEpisodeLinks,
+  buildWatchGroupExternalLinks,
   computeMean,
   CRITICAL_DIMENSIONS,
   formatIsoDate,
@@ -14,6 +19,7 @@ import {
   resolveCreators,
   resolveEffectivePublicationStatus,
   resolveMediaTitle,
+  resolveWatchGroupTitle,
 } from '@/src/lib/mediaHelpers';
 import { computeAnimeWatchProgress, computeMangaProgress, computeProgress, publishedAnimeCount } from '@/src/lib/progress';
 import type {
@@ -70,6 +76,7 @@ export function MediaModal({
   const [chapterInput, setChapterInput] = useState('');
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState('');
+  const jellyfinServerUrl = useMemo(() => loadSavedJellyfinSession()?.serverUrl || null, []);
 
   useEffect(() => {
     setFeedback('');
@@ -102,6 +109,7 @@ export function MediaModal({
   if (target.kind === 'crunchyroll') {
     const { group } = target;
     const meta = animeMetadata[group.id];
+    const resolvedTitle = resolveWatchGroupTitle(group, meta, null, null, aliases);
     const model = computeAnimeWatchProgress(group.rows, meta);
     const isCompleted = meta?.userStatus === 'COMPLETED';
     const effectiveKind: WatchMediaKind =
@@ -124,6 +132,19 @@ export function MediaModal({
             : hasJellyfin
               ? 'ANIME · JELLYFIN'
               : 'ANIME · HISTÓRICO CRUNCHYROLL';
+    const watchExternalLinks = buildWatchGroupExternalLinks({
+      group,
+      resolvedTitle,
+      jellyfinServerUrl,
+      includeJellyfinSearchFallback: !isNonAnime && Boolean(jellyfinServerUrl),
+    });
+    const seasonWatchLinks = !isNonAnime
+      ? buildAnimeSeasonWatchLinks({
+          group,
+          resolvedTitle,
+          jellyfinServerUrl,
+        })
+      : [];
 
     return (
       <div
@@ -144,7 +165,7 @@ export function MediaModal({
               >
                 {headerEyebrow}
               </p>
-              <h2 className="mt-1 font-display text-2xl font-bold text-white">{group.title}</h2>
+              <h2 className="mt-1 font-display text-2xl font-bold text-white">{resolvedTitle}</h2>
             </div>
             <button
               type="button"
@@ -167,6 +188,21 @@ export function MediaModal({
           </div>
 
           <div className="mt-5 flex flex-wrap gap-3">
+            {watchExternalLinks.map((wl) => (
+              <a
+                key={`modal-watch-${wl.provider}-${wl.url}`}
+                href={wl.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className={`inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-xs font-bold transition hover:brightness-105 ${
+                  wl.provider === 'crunchyroll'
+                    ? 'bg-[#f47521] text-[#1a0b02]'
+                    : 'bg-violet-400 text-[#120b24]'
+                }`}
+              >
+                {wl.label} <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+              </a>
+            ))}
             <button
               type="button"
               onClick={() => onOpenDossier(target)}
@@ -199,25 +235,71 @@ export function MediaModal({
             </button>
           </div>
 
+          {seasonWatchLinks.length > 0 && (
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              <span className="text-[11px] font-semibold text-[#8d9fb6]">Temporadas:</span>
+              {seasonWatchLinks.map((sw) =>
+                sw.links.map((l) => (
+                  <a
+                    key={`ms-${sw.season}-${l.provider}`}
+                    href={l.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] font-semibold ${
+                      l.provider === 'crunchyroll'
+                        ? 'border-[#f47521]/40 bg-[#f47521]/10 text-[#ffb074] hover:bg-[#f47521]/20'
+                        : 'border-violet-400/40 bg-violet-400/10 text-violet-200 hover:bg-violet-400/20'
+                    }`}
+                  >
+                    {l.label} <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                  </a>
+                )),
+              )}
+            </div>
+          )}
+
           <h3 className="mt-6 text-sm font-semibold text-white">Reproduções registradas</h3>
           <div className="mt-2 max-h-64 divide-y divide-white/[0.06] overflow-y-auto rounded-xl border border-white/[0.07] bg-[#0b1019] px-3">
             {group.rows
               .slice()
               .sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')))
-              .map((r) => (
-                <div key={r.id} className="grid grid-cols-[90px_1fr_auto] gap-3 py-2.5 text-xs">
-                  <span className="tabular-nums text-[#8d9fb6]">{formatIsoDate(r.date)}</span>
-                  <span className="min-w-0">
-                    <strong className="font-medium text-white">
-                      {r.metadata ? `T${r.season ?? '?'} · EP ${r.episode ?? '?'}` : 'Sem metadados'}
-                    </strong>
-                    {r.title && <span className="block truncate text-[#9eb0c7]">{r.title}</span>}
-                  </span>
-                  <span className={r.completed ? 'text-emerald-400' : 'text-[#9eb0c7]'}>
-                    {r.completed ? 'Concluída' : 'Parcial'}
-                  </span>
-                </div>
-              ))}
+              .map((r) => {
+                const epLinks = buildWatchEpisodeLinks(r, resolvedTitle, jellyfinServerUrl);
+                return (
+                  <div
+                    key={r.id}
+                    className="grid grid-cols-[90px_1fr_auto] items-center gap-3 py-2.5 text-xs"
+                  >
+                    <span className="tabular-nums text-[#8d9fb6]">{formatIsoDate(r.date)}</span>
+                    <span className="min-w-0">
+                      <strong className="font-medium text-white">
+                        {r.metadata ? `T${r.season ?? '?'} · EP ${r.episode ?? '?'}` : 'Sem metadados'}
+                      </strong>
+                      {r.title && <span className="block truncate text-[#9eb0c7]">{r.title}</span>}
+                    </span>
+                    <div className="flex flex-wrap items-center justify-end gap-2">
+                      {epLinks.map((lnk) => (
+                        <a
+                          key={`${r.id}-${lnk.provider}`}
+                          href={lnk.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[10px] font-semibold ${
+                            lnk.provider === 'crunchyroll'
+                              ? 'border-[#f47521]/40 bg-[#f47521]/10 text-[#ffb074] hover:bg-[#f47521]/20'
+                              : 'border-violet-400/40 bg-violet-400/10 text-violet-200 hover:bg-violet-400/20'
+                          }`}
+                        >
+                          {lnk.label} <ExternalLink className="h-2.5 w-2.5" aria-hidden="true" />
+                        </a>
+                      ))}
+                      <span className={r.completed ? 'text-emerald-400' : 'text-[#9eb0c7]'}>
+                        {r.completed ? 'Concluída' : 'Parcial'}
+                      </span>
+                    </div>
+                  </div>
+                );
+              })}
           </div>
         </div>
       </div>
@@ -462,6 +544,25 @@ export function MediaModal({
             >
               Explorar dossiê completo ↗
             </button>
+            {mediaType === 'ANIME' &&
+              buildAniListAnimeExternalLinks({
+                title,
+                jellyfinServerUrl,
+              }).map((wl) => (
+                <a
+                  key={`modal-al-${wl.provider}`}
+                  href={wl.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-bold transition hover:brightness-105 ${
+                    wl.provider === 'crunchyroll'
+                      ? 'bg-[#f47521] text-[#1a0b02]'
+                      : 'bg-violet-400 text-[#120b24]'
+                  }`}
+                >
+                  {wl.label} <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                </a>
+              ))}
             <a
               href={`https://anilist.co/${mediaType === 'ANIME' ? 'anime' : 'manga'}/${m.id}`}
               target="_blank"

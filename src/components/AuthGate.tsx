@@ -1,7 +1,9 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { BookMarked, ExternalLink } from 'lucide-react';
 import { isSafeHttpUrl } from '@/src/lib/mediaHelpers';
 import { getAtlasConfig, getSupabase } from '@/src/lib/supabase';
+
+export const PENDING_INVITE_STORAGE_KEY = 'atlas-pending-invite-v1';
 
 interface AuthGateProps {
   initialError?: string;
@@ -11,8 +13,37 @@ export function AuthGate({ initialError }: AuthGateProps) {
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState(initialError || '');
   const [externalAuthUrl, setExternalAuthUrl] = useState('');
+  const [inviteCode, setInviteCode] = useState('');
+  const [showInviteField, setShowInviteField] = useState(false);
 
   const isInIframe = typeof window !== 'undefined' && window.self !== window.top;
+
+  useEffect(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const fromUrl = params.get('invite')?.trim().toUpperCase() || '';
+      if (/^[A-Z0-9-]{6,32}$/.test(fromUrl)) {
+        sessionStorage.setItem(PENDING_INVITE_STORAGE_KEY, fromUrl);
+        setInviteCode(fromUrl);
+        return;
+      }
+      const saved = sessionStorage.getItem(PENDING_INVITE_STORAGE_KEY) || '';
+      if (saved) setInviteCode(saved);
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
+  function persistInviteDraft(next: string) {
+    const clean = next.trim().toUpperCase();
+    setInviteCode(clean);
+    try {
+      if (clean) sessionStorage.setItem(PENDING_INVITE_STORAGE_KEY, clean);
+      else sessionStorage.removeItem(PENDING_INVITE_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+  }
 
   async function handleGoogleSignIn() {
     setLoading(true);
@@ -73,6 +104,12 @@ export function AuthGate({ initialError }: AuthGateProps) {
         </p>
 
         <div className="mt-8 space-y-4">
+          {inviteCode && (
+            <div className="rounded-xl border border-[#43c9bf]/30 bg-[#0d1921] px-4 py-2.5 text-center text-xs text-[#43c9bf]">
+              Convite aplicado: <code className="font-mono font-bold text-white">{inviteCode}</code>
+            </div>
+          )}
+
           {errorMsg && (
             <p
               role="alert"
@@ -126,6 +163,28 @@ export function AuthGate({ initialError }: AuthGateProps) {
               <span>{loading ? 'Conectando ao Google…' : 'Entrar com Google'}</span>
             </button>
           )}
+
+          <div className="text-center">
+            {showInviteField ? (
+              <div className="space-y-2 pt-1 text-left">
+                <input
+                  type="text"
+                  value={inviteCode}
+                  onChange={(e) => persistInviteDraft(e.target.value)}
+                  placeholder="Código do convite (ex.: ATLAS-XXXX)"
+                  className="w-full rounded-lg border border-white/10 bg-[#090d14] px-3 py-2 font-mono text-xs uppercase text-white placeholder:text-[#64748b]"
+                />
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setShowInviteField(true)}
+                className="text-xs text-[#7c8da5] hover:text-[#eab56b]"
+              >
+                Tenho um código de convite
+              </button>
+            )}
+          </div>
         </div>
       </div>
     </div>

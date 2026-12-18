@@ -12,11 +12,14 @@ import {
   MANGA_STATUS_LABELS,
   resolveCoverUrl,
   resolveMediaTitle,
+  resolveWatchGroupTitle,
   translateGenre,
 } from '@/src/lib/mediaHelpers';
 import type {
   ActivityItem,
+  AnimeCoverCacheItem,
   AnimeSeriesGroup,
+  AnimeSeriesMetadata,
   LibraryEntry,
   WatchEvent,
 } from '@/src/types/atlas';
@@ -26,6 +29,8 @@ interface StatsActivityViewProps {
   animeEntries: LibraryEntry[];
   watchEvents: WatchEvent[];
   animeGroups: AnimeSeriesGroup[];
+  animeMetadata?: Record<string, AnimeSeriesMetadata>;
+  animeCoverCache?: Record<string, AnimeCoverCacheItem>;
   activities: ActivityItem[];
   activityLoading: boolean;
   activityError: string;
@@ -44,6 +49,8 @@ export function StatsActivityView({
   animeEntries,
   watchEvents,
   animeGroups,
+  animeMetadata = {},
+  animeCoverCache = {},
   activities,
   activityLoading,
   activityError,
@@ -126,6 +133,11 @@ export function StatsActivityView({
   const communityScores = useMemo(
     () => pool.filter((e) => (e.media.averageScore || 0) > 0).map((e) => (e.media.averageScore || 0) / 10),
     [pool],
+  );
+
+  const groupById = useMemo(
+    () => new Map(animeGroups.map((g) => [g.id, g])),
+    [animeGroups],
   );
 
   const mostWatchedGroups = useMemo(
@@ -330,7 +342,15 @@ export function StatsActivityView({
                     onClick={() => onOpenAnimeSeries(g.id)}
                     className="flex w-full items-center justify-between rounded-lg p-1.5 text-left text-xs transition hover:bg-white/[0.04]"
                   >
-                    <span className="min-w-0 flex-1 truncate text-[#e2e8f0]">{g.title}</span>
+                    <span className="min-w-0 flex-1 truncate text-[#e2e8f0]">
+                      {resolveWatchGroupTitle(
+                        g,
+                        animeMetadata[g.id],
+                        null,
+                        animeCoverCache[g.id],
+                        aliases,
+                      )}
+                    </span>
                     <span className="tabular-nums shrink-0 text-[#43c9bf]">
                       {g.uniqueEpisodeCount} ep. ({g.rows.length} repr.)
                     </span>
@@ -439,28 +459,38 @@ export function StatsActivityView({
           </div>
         ) : (
           <div className="mt-3 max-h-80 divide-y divide-white/[0.05] overflow-y-auto">
-            {watchEvents.slice(0, 50).map((w) => (
-              <button
-                key={w.id}
-                type="button"
-                onClick={() => onOpenAnimeSeries(w.series_id || `sem-id-${w.id}`)}
-                className="flex w-full items-center justify-between gap-4 py-2.5 text-left text-xs transition hover:bg-white/[0.03]"
-              >
-                <div className="min-w-0 flex-1">
-                  <p className="truncate font-semibold text-white">{w.series || 'Série não identificada'}</p>
-                  <p className="truncate text-[11px] text-[#8d9fb6]">
-                    {w.metadata ? `T${w.season ?? '?'} · Ep. ${w.episode ?? '?'}` : 'Sem metadados'}
-                    {w.title ? ` — ${w.title}` : ''}
-                  </p>
-                </div>
-                <div className="shrink-0 text-right">
-                  <p className={w.completed ? 'text-emerald-400' : 'text-[#9eb0c7]'}>
-                    {w.completed ? 'Concluído' : 'Reprodução parcial'}
-                  </p>
-                  <p className="tabular-nums text-[10px] text-[#7c8da5]">{formatIsoDate(w.date)}</p>
-                </div>
-              </button>
-            ))}
+            {watchEvents.slice(0, 50).map((w) => {
+              const seriesId = w.series_id || `sem-id-${w.id}`;
+              const displayTitle = resolveWatchGroupTitle(
+                groupById.get(seriesId) || { id: seriesId, title: w.series || '' },
+                animeMetadata[seriesId],
+                null,
+                animeCoverCache[seriesId],
+                aliases,
+              );
+              return (
+                <button
+                  key={w.id}
+                  type="button"
+                  onClick={() => onOpenAnimeSeries(seriesId)}
+                  className="flex w-full items-center justify-between gap-4 py-2.5 text-left text-xs transition hover:bg-white/[0.03]"
+                >
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate font-semibold text-white">{displayTitle}</p>
+                    <p className="truncate text-[11px] text-[#8d9fb6]">
+                      {w.metadata ? `T${w.season ?? '?'} · Ep. ${w.episode ?? '?'}` : 'Sem metadados'}
+                      {w.title ? ` — ${w.title}` : ''}
+                    </p>
+                  </div>
+                  <div className="shrink-0 text-right">
+                    <p className={w.completed ? 'text-emerald-400' : 'text-[#9eb0c7]'}>
+                      {w.completed ? 'Concluído' : 'Reprodução parcial'}
+                    </p>
+                    <p className="tabular-nums text-[10px] text-[#7c8da5]">{formatIsoDate(w.date)}</p>
+                  </div>
+                </button>
+              );
+            })}
             {watchEvents.length === 0 && (
               <p className="py-6 text-center text-xs text-[#7c8da5]">
                 Nenhuma reprodução Crunchyroll ou Jellyfin importada.

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { User } from '@supabase/supabase-js';
 import { X } from 'lucide-react';
 import { AnimeWorkspace } from '@/src/components/AnimeWorkspace';
-import { AuthGate } from '@/src/components/AuthGate';
+import { AuthGate, PENDING_INVITE_STORAGE_KEY } from '@/src/components/AuthGate';
 import { DataAuditView } from '@/src/components/DataAuditView';
 import { DiscoverView } from '@/src/components/DiscoverView';
 import { ImportView } from '@/src/components/ImportView';
@@ -24,7 +24,6 @@ import {
   extractCachedStaffByMediaId,
   fetchAniListActivity,
   fetchOldestAniListActivityTimestamp,
-  getAniListCooldownRemainingMs,
   isActivityHistoryIncomplete,
   markAniListActivityAttempt,
   mergeAniListActivities,
@@ -35,6 +34,7 @@ import {
 } from '@/src/lib/anilist';
 import {
   exportFullAccountBackup,
+  fetchAtlasAccessProfile,
   fetchChapterReferencesFromEdge,
   getPreference,
   importAniListFileToCloud,
@@ -49,6 +49,8 @@ import {
   loadSyncedTmdbCoverCache,
   loadWatchEvents,
   readBanner,
+  redeemAtlasInvite,
+  refreshMissingMangaStaffDetailed,
   refreshMissingMangaStaffInCloud,
   removeSingleLibraryEntry,
   restoreAccountBackup,
@@ -73,6 +75,7 @@ import {
   normalizeCriticalDimensions,
   readAnimeCoverCache,
   resolveMediaTitle,
+  resolveWatchGroupTitle,
   writeAnimeCoverCache,
 } from '@/src/lib/mediaHelpers';
 import { computeMangaProgress, publishedAnimeCount } from '@/src/lib/progress';
@@ -88,6 +91,7 @@ import type {
   AnimeCoverCacheItem,
   AnimeSeriesGroup,
   AnimeSeriesMetadata,
+  AtlasUserRole,
   BannerPreference,
   BannerScope,
   ChapterReference,
@@ -110,6 +114,7 @@ interface CloudActivitiesCache {
   fetchedAt: number;
   partial: boolean;
   oldestUserActivityAt?: number;
+  windowRepairV2?: boolean;
   activities: ActivityItem[];
 }
 
@@ -229,6 +234,7 @@ export default function App() {
   const [authReady, setAuthReady] = useState(false);
   const [authError, setAuthError] = useState('');
   const [user, setUser] = useState<User | null>(null);
+  const [userRole, setUserRole] = useState<AtlasUserRole>('member');
   const [loadingAccount, setLoadingAccount] = useState(false);
 
   const [section, setSection] = useState<MainSection>('perfil');
@@ -470,6 +476,7 @@ export default function App() {
         animeEntries,
         animeGroups: watchGroupClassification.animeOnlyGroups,
         animeMetadata,
+        animeCoverCache,
         aliases,
         chapterRefs,
         chapterSources,
@@ -481,6 +488,7 @@ export default function App() {
       animeEntries,
       watchGroupClassification.animeOnlyGroups,
       animeMetadata,
+      animeCoverCache,
       aliases,
       chapterRefs,
       chapterSources,
@@ -751,15 +759,49 @@ export default function App() {
     [pushToast],
   );
 
-  // Auth lifecycle
+  // Auth lifecycle + role & invite redemption
   useEffect(() => {
     const db = getSupabase();
     const params = new URLSearchParams(window.location.search);
     const errParam = params.get('error_description') || params.get('error');
+    const inviteParam = params.get('invite')?.trim().toUpperCase() || '';
+    if (/^[A-Z0-9-]{6,32}$/.test(inviteParam)) {
+      try {
+        sessionStorage.setItem(PENDING_INVITE_STORAGE_KEY, inviteParam);
+      } catch {
+        // ignore
+      }
+    }
     if (errParam) {
       setAuthError(errParam);
       window.history.replaceState({}, '', window.location.pathname);
     }
+
+    const syncRoleAndInvite = async (sessionUser: User | null) => {
+      if (!sessionUser) {
+        setUserRole('member');
+        return;
+      }
+      try {
+        const pendingCode = sessionStorage.getItem(PENDING_INVITE_STORAGE_KEY) || '';
+        if (pendingCode) {
+          const redeemRes = await redeemAtlasInvite(pendingCode);
+          if (redeemRes.ok) {
+            sessionStorage.removeItem(PENDING_INVITE_STORAGE_KEY);
+          }
+        }
+      } catch {
+        // ignore invite check failures
+      }
+      const access = await fetchAtlasAccessProfile(sessionUser.email).catch(() => ({
+        role:
+          (sessionUser.email || '').trim().toLowerCase() === 'rodrigotomasi.sl@gmail.com'
+            ? ('admin' as const)
+            : ('member' as const),
+        tablesReady: false,
+      }));
+      setUserRole(access.role);
+    };
 
     db.auth
       .getSession()
@@ -767,10 +809,12 @@ export default function App() {
         if (error) {
           setAuthError(error.message);
         } else {
-          setUser(data.session?.user ?? null);
-          if (data.session?.user && loadedUserId.current !== data.session.user.id) {
-            loadedUserId.current = data.session.user.id;
-            void loadAccountData(data.session.user.id);
+          const sessionUser = data.session?.user ?? null;
+          setUser(sessionUser);
+          if (sessionUser && loadedUserId.current !== sessionUser.id) {
+            loadedUserId.current = sessionUser.id;
+            void syncRoleAndInvite(sessionUser);
+            void loadAccountData(sessionUser.id);
           }
         }
       })
@@ -783,6 +827,7 @@ export default function App() {
         loadedUserId.current = '';
         autoActivityAttemptedKey.current = '';
         autoStaffAttemptedKey.current = '';
+        setUserRole('member');
         setAccountHydratedForUid('');
         setMangaEntries([]);
         setAnimeEntries([]);
@@ -796,6 +841,7 @@ export default function App() {
       }
       if (loadedUserId.current !== nextUser.id) {
         loadedUserId.current = nextUser.id;
+        void syncRoleAndInvite(nextUser);
         void loadAccountData(nextUser.id);
       }
     });
@@ -804,6 +850,12 @@ export default function App() {
       subscription.subscription.unsubscribe();
     };
   }, [loadAccountData]);
+
+  useEffect(() => {
+    if (section === 'auditoria' && userRole !== 'admin') {
+      setSection('perfil');
+    }
+  }, [section, userRole]);
 
   // Load AniList reading & anime activity feed when username is present (backend-first, cached 1x/day auto)
   const refreshActivity = useCallback(
@@ -844,6 +896,8 @@ export default function App() {
           !shouldAutoFetchAniListActivities(
             cacheForCheck,
             readLastAniListActivityAttempt(activeName),
+            Date.now(),
+            { checkWindowRepairV2: true },
           )
         ) {
           if (existingList.length > 0 && activitiesRef.current.length === 0) {
@@ -867,6 +921,7 @@ export default function App() {
         let finalPartial: boolean;
         let finalFetchedAt: number;
         let finalOldestExpected = knownOldestAt;
+        let finalWindowRepaired = Boolean(localCache?.windowRepairV2);
         let rateLimited = false;
         let errorMessage = '';
 
@@ -874,16 +929,18 @@ export default function App() {
           finalMerged = mergeAniListActivities(existingList, edgeRes.activities);
           finalPartial = edgeRes.partial;
           finalFetchedAt = edgeRes.fetchedAt;
+          finalWindowRepaired = Boolean(edgeRes.windowRepairV2);
           // If Edge finished 1 batch and still has older pre-2022 years on force refresh, pull 1 more batch cleanly
           if (force && finalPartial) {
             const nextEdge = await syncAniListActivitiesCloudFirst(activeName, {
               force: true,
-              maxPages: 28,
+              maxPages: 34,
             });
             if (nextEdge.supported) {
               finalMerged = mergeAniListActivities(finalMerged, nextEdge.activities);
               finalPartial = nextEdge.partial;
               finalFetchedAt = nextEdge.fetchedAt;
+              finalWindowRepaired = Boolean(nextEdge.windowRepairV2 || finalWindowRepaired);
             }
           }
         } else {
@@ -895,12 +952,14 @@ export default function App() {
             existingPartial: activityPartialRef.current || missingOlderHistory,
             backfillOlder: force || activityPartialRef.current || missingOlderHistory,
             oldestExpectedAt: knownOldestAt || undefined,
-            maxPages: force ? 45 : 22,
+            windowRepaired: Boolean(localCache?.windowRepairV2),
+            maxPages: force ? 45 : localCache?.windowRepairV2 ? 22 : 40,
           });
           finalMerged = mergeAniListActivities(existingList, res.activities);
           finalPartial = res.partial;
           finalFetchedAt = res.fetchedAt;
           finalOldestExpected = res.oldestUserActivityAt || finalOldestExpected;
+          finalWindowRepaired = Boolean(res.windowRepairV2);
           rateLimited = Boolean(res.rateLimited);
           errorMessage = res.errorMessage || '';
         }
@@ -918,6 +977,7 @@ export default function App() {
           activities: finalMerged,
           fetchedAt: finalFetchedAt,
           partial: finalPartial,
+          windowRepairV2: finalWindowRepaired,
           oldestUserActivityAt: finalOldestExpected || undefined,
         });
 
@@ -926,6 +986,7 @@ export default function App() {
             username: activeName,
             fetchedAt: finalFetchedAt,
             partial: finalPartial,
+            windowRepairV2: finalWindowRepaired,
             oldestUserActivityAt: finalOldestExpected || undefined,
             activities: finalMerged.slice(0, 15000).map(compactActivityForStorage),
           }).catch(() => {});
@@ -984,7 +1045,7 @@ export default function App() {
     void refreshActivity(false);
   }, [user, loadingAccount, accountHydratedForUid, username, activityLoading, refreshActivity]);
 
-  // Daily background backfill for manga entries missing author/artist metadata (max 1x/day, respects 429 cooldown)
+  // Daily background backfill for manga entries missing author/artist metadata (Edge-first, only sets cooldown when complete)
   useEffect(() => {
     if (
       !user ||
@@ -998,37 +1059,40 @@ export default function App() {
     const attemptKey = user.id;
     if (autoStaffAttemptedKey.current === attemptKey) return;
 
-    const storageKey = `atlas-manga-staff-auto-v1:${user.id}`;
+    const storageKey = `atlas-manga-staff-auto-v2:${user.id}`;
     try {
-      const lastAttempt = Number(localStorage.getItem(storageKey) || 0);
-      if (Number.isFinite(lastAttempt) && Date.now() - lastAttempt < ANILIST_DAILY_TTL_MS) {
+      const lastCompleted = Number(localStorage.getItem(storageKey) || 0);
+      if (Number.isFinite(lastCompleted) && Date.now() - lastCompleted < ANILIST_DAILY_TTL_MS) {
         return;
       }
     } catch {
       // ignore storage errors
     }
 
-    if (getAniListCooldownRemainingMs() > 0) return;
-
     autoStaffAttemptedKey.current = attemptKey;
-    try {
-      localStorage.setItem(storageKey, String(Date.now()));
-    } catch {
-      // ignore
-    }
-
     let cancelled = false;
-    void refreshMissingMangaStaffInCloud(user.id, mangaEntriesRef.current, undefined, {
-      maxItems: 125,
+    void refreshMissingMangaStaffDetailed(user.id, mangaEntriesRef.current, undefined, {
+      maxItems: 175,
     })
-      .then(async (updated) => {
-        if (cancelled || updated <= 0) return;
-        const lib = await loadLibraryEntries(user.id);
-        if (!cancelled) {
-          setMangaEntries(hydrateEntriesWithLocalStaff(lib.mangas, activitiesRef.current));
+      .then(async (res) => {
+        if (cancelled) return;
+        if (res.remaining === 0 || (!res.rateLimited && res.updated === 0)) {
+          try {
+            localStorage.setItem(storageKey, String(Date.now()));
+          } catch {
+            // ignore
+          }
+        }
+        if (res.updated > 0) {
+          const lib = await loadLibraryEntries(user.id);
+          if (!cancelled) {
+            setMangaEntries(hydrateEntriesWithLocalStaff(lib.mangas, activitiesRef.current));
+          }
         }
       })
-      .catch(() => {});
+      .catch(() => {
+        // Allow retry on next load instead of locking out for 24h
+      });
 
     return () => {
       cancelled = true;
@@ -1366,7 +1430,13 @@ export default function App() {
         title: 'Dossiê da Obra',
         subtitle:
           dossierTarget.kind === 'crunchyroll'
-            ? dossierTarget.group.title
+            ? resolveWatchGroupTitle(
+                dossierTarget.group,
+                animeMetadata[dossierTarget.group.id],
+                null,
+                animeCoverCache[dossierTarget.group.id],
+                aliases,
+              )
             : dossierTarget.kind === 'tmdb'
               ? dossierTarget.preview?.title || 'Detalhes completos (TMDB)'
               : resolveMediaTitle(dossierTarget.entry.media, aliases) || 'Detalhes completos',
@@ -1385,6 +1455,7 @@ export default function App() {
         onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
         userEmail={user.email || 'Conta autenticada'}
         username={username}
+        userRole={userRole}
         syncing={syncing}
         onSyncAniList={() => void handleSyncAniList(username, section === 'animes' ? 'ANIME' : 'MANGA')}
         onEditProfile={() => {
@@ -1429,6 +1500,7 @@ export default function App() {
               }
               allMangaEntries={mangaEntries}
               allAnimeEntries={animeEntries}
+              animeGroups={watchGroupClassification.animeOnlyGroups}
               aliases={aliases}
               chapterRefs={chapterRefs}
               chapterSources={chapterSources}
@@ -1463,6 +1535,7 @@ export default function App() {
           ) : section === 'perfil' ? (
             <ProfileView
               username={username}
+              userRole={userRole}
               mangaEntries={mangaEntries}
               animeEntries={animeEntries}
               watchEvents={watchGroupClassification.animeOnlyWatchEvents}
@@ -1606,6 +1679,8 @@ export default function App() {
               animeEntries={animeEntries}
               watchEvents={watchGroupClassification.animeOnlyWatchEvents}
               animeGroups={watchGroupClassification.animeOnlyGroups}
+              animeMetadata={animeMetadata}
+              animeCoverCache={animeCoverCache}
               mangaRatings={mangaRatings}
               animeRatings={animeRatings}
               activities={activities}
@@ -1650,9 +1725,10 @@ export default function App() {
                 else openMangaDossier(media.id, media);
               }}
             />
-          ) : section === 'auditoria' ? (
+          ) : section === 'auditoria' && userRole === 'admin' ? (
             <DataAuditView
               issues={auditIssues}
+              adminInvitesEnabled={userRole === 'admin'}
               onRefreshMissingStaff={handleRefreshMissingStaff}
               onRefreshChapterSources={handleRefreshChapters}
               onOpenManga={(id) => openMangaDossier(id)}

@@ -3118,10 +3118,650 @@ test('TMDB SSR: SeriesMoviesWorkspace enriquece capas/gêneros e MediaDossier re
   assert.doesNotMatch(discoverTmdbHtml, /Alterar correspondência no TMDB/);
 });
 
+test('ActivityCharts alinha colunas ao dia da semana real e exibe nomes dos meses sem corte', () => {
+  const React = require('react');
+  const { renderToStaticMarkup } = require('react-dom/server');
+  const { ActivityCharts } = loadTsModule('src/components/ActivityCharts.tsx');
 
+  const nowTs = Math.floor(Date.now() / 1000) - 3600;
+  const html = renderToStaticMarkup(
+    React.createElement(ActivityCharts, {
+      activities: [
+        {
+          id: 901,
+          createdAt: nowTs,
+          status: 'read chapter',
+          progress: '10',
+          media: { id: 1, type: 'MANGA', title: { romaji: 'Sample' } },
+        },
+      ],
+      watchEvents: [],
+    }),
+  );
 
+  assert.match(html, /Mapa de calor · últimos 91 dias/);
+  assert.match(html, /1 de 91 dias com atividade/);
+  assert.match(html, /overflow-visible whitespace-nowrap/);
 
+  const end = new Date();
+  const start = new Date(end.getFullYear(), end.getMonth(), end.getDate());
+  start.setDate(start.getDate() - 90);
+  const expectedPadCount = start.getDay();
+  const padMatches = html.match(/<span aria-hidden="true" class="aspect-square w-full min-w-0"><\/span>/g) || [];
+  assert.equal(padMatches.length, expectedPadCount);
+});
 
+test('Animes multitemporada (Shokugeki), títulos não identificados (Link Click) e links de temporada/episódio na Crunchyroll e Jellyfin', async () => {
+  const React = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { MediaDossier } = loadTsModule('src/components/MediaDossier.tsx');
+  const { AnimeWorkspace } = loadTsModule('src/components/AnimeWorkspace.tsx');
+  const { MediaModal } = loadTsModule('src/components/MediaModal.tsx');
 
+  // 1) Multi-season Shokugeki resolves whole seriesEpisodes (86) without "sem total publicado"
+  const shokugekiRows = [];
+  for (let i = 1; i <= 24; i++) {
+    shokugekiRows.push(
+      cloud.normalizeWatchRecord({
+        id: `cr:shoku:s1:${i}`,
+        series_id: 'cr-shokugeki',
+        series: 'Food Wars! Shokugeki no Soma',
+        season: 1,
+        episode: i,
+        title: `Episódio ${i}`,
+        date: '2025-06-15T12:00:00Z',
+        completed: true,
+        metadata: true,
+        provider: 'crunchyroll',
+        series_url: 'https://www.crunchyroll.com/pt-br/series/G6W4QKX0R/food-wars-shokugeki-no-soma',
+      }),
+    );
+  }
+  for (let i = 1; i <= 40; i++) {
+    shokugekiRows.push(
+      cloud.normalizeWatchRecord({
+        id: `cr:shoku:s2:${i}`,
+        series_id: 'cr-shokugeki',
+        series: 'Food Wars! Shokugeki no Soma',
+        season: 2,
+        episode: i,
+        title: `Episódio ${i}`,
+        date: '2025-06-16T12:00:00Z',
+        completed: true,
+        metadata: true,
+        provider: 'crunchyroll',
+        episode_url: `https://www.crunchyroll.com/pt-br/watch/G${i}`,
+      }),
+    );
+  }
 
+  const [shokugekiGroup] = mediaHelpers.groupWatchEventsBySeries(shokugekiRows);
+  const shokuEffective = mediaHelpers.resolveEffectiveAnimeMetadata(
+    shokugekiGroup.rows,
+    { userStatus: null, confirmed: true, episodes: 24, seriesEpisodes: 86 },
+    null,
+    { url: 'https://s4.anilist.co/shoku.jpg', id: 20923, episodes: 24, seriesEpisodes: 86, status: 'FINISHED' },
+  );
+  assert.equal(shokuEffective.episodes, 86);
+  const shokuProgress = progress.computeAnimeWatchProgress(shokugekiGroup.rows, shokuEffective);
+  assert.equal(shokuProgress.amount, 64);
+  assert.equal(shokuProgress.total, 86);
+  assert.doesNotMatch(shokuProgress.reference || '', /sem total publicado/);
+
+  // 2) Unidentified Crunchyroll anime (e.g. Link Click) + true Crunchyroll labels (not Jellyfin)
+  const linkClickRows = [
+    cloud.normalizeWatchRecord({
+      id: 'cr:lc:1',
+      series_id: 'cr-unknown-lc',
+      series: 'Título não identificado',
+      season: 1,
+      episode: 1,
+      title: 'Emma',
+      date: '2023-07-27T18:00:00Z',
+      completed: true,
+      metadata: true,
+      provider: 'crunchyroll',
+      episode_url: 'https://www.crunchyroll.com/pt-br/watch/G001',
+    }),
+    cloud.normalizeWatchRecord({
+      id: 'cr:lc:2',
+      series_id: 'cr-unknown-lc',
+      series: 'Título não identificado',
+      season: 1,
+      episode: 2,
+      title: 'A receita secreta',
+      date: '2023-07-28T18:00:00Z',
+      completed: true,
+      metadata: true,
+      provider: 'crunchyroll',
+    }),
+  ];
+  const [linkClickGroup] = mediaHelpers.groupWatchEventsBySeries(linkClickRows);
+  assert.equal(mediaHelpers.isUnidentifiedWatchTitle(linkClickGroup.title), true);
+
+  const unresolvedDossierHtml = renderToStaticMarkup(
+    React.createElement(MediaDossier, {
+      target: { kind: 'crunchyroll', group: linkClickGroup },
+      allMangaEntries: [],
+      allAnimeEntries: [],
+      aliases: {},
+      chapterRefs: {},
+      chapterSources: {},
+      animeMetadata: {},
+      mangaRatings: {},
+      animeRatings: {},
+      onBack: () => {},
+      onEditModal: () => {},
+      onSaveCrunchyMetadata: async () => {},
+      onOpenManga: () => {},
+      onOpenAnimeAniList: () => {},
+    }),
+  );
+  assert.match(unresolvedDossierHtml, /Anime · Crunchyroll/);
+  assert.doesNotMatch(unresolvedDossierHtml, /Anime · Jellyfin/);
+  assert.doesNotMatch(unresolvedDossierHtml, /Avaliação Jellyfin/);
+  assert.doesNotMatch(unresolvedDossierHtml, /sem total publicado/);
+  assert.match(unresolvedDossierHtml, /Nome exibido no Atlas/);
+  assert.match(unresolvedDossierHtml, /Associar obra no AniList/);
+  assert.match(unresolvedDossierHtml, /Assistir na Crunchyroll|Buscar na Crunchyroll/);
+  assert.match(unresolvedDossierHtml, /Assistir temporada:/);
+  assert.match(unresolvedDossierHtml, /https:\/\/www\.crunchyroll\.com\/pt-br\/watch\/G001/);
+
+  // Once named / linked to Link Click, all views reflect "Link Click"
+  const resolvedMeta = {
+    'cr-unknown-lc': {
+      userStatus: null,
+      confirmed: true,
+      anilistId: 126403,
+      episodes: 11,
+      customTitle: 'Link Click',
+    },
+  };
+  assert.equal(
+    mediaHelpers.resolveWatchGroupTitle(linkClickGroup, resolvedMeta['cr-unknown-lc'], null, null, {}),
+    'Link Click',
+  );
+
+  // 3) AniList anime dossier & AnimeWorkspace & MediaModal expose Crunchyroll + Jellyfin watch links
+  const linkClickJfRow = cloud.normalizeWatchRecord({
+    id: 'jf:lc:3',
+    series_id: 'jf-series:lc',
+    episode_id: 'jfep3',
+    series: 'Link Click',
+    season: 1,
+    episode: 3,
+    title: 'Ep 3 JF',
+    date: '2023-07-29T18:00:00Z',
+    completed: true,
+    metadata: true,
+    provider: 'jellyfin',
+    thumbnail: 'https://jf.example/Items/jfep3/Images/Primary',
+  });
+  const [linkClickJfGroup] = mediaHelpers.groupWatchEventsBySeries([linkClickJfRow]);
+
+  const aniListAnimeEntry = {
+    id: 700,
+    anilist_id: 126403,
+    media_type: 'ANIME',
+    status: 'COMPLETED',
+    progress: 11,
+    score: 9,
+    media: {
+      id: 126403,
+      type: 'ANIME',
+      format: 'ONA',
+      status: 'FINISHED',
+      episodes: 3,
+      title: { romaji: 'Shiguang Dailiren', english: 'Link Click' },
+      coverImage: { extraLarge: 'https://s4.anilist.co/lc.jpg' },
+    },
+  };
+
+  const animeWorkspaceHtml = renderToStaticMarkup(
+    React.createElement(AnimeWorkspace, {
+      animeEntries: [aniListAnimeEntry],
+      animeLastSync: null,
+      watchEvents: [...shokugekiRows, ...linkClickRows, linkClickJfRow],
+      animeGroups: [shokugekiGroup, linkClickGroup, linkClickJfGroup],
+      animeMetadata: resolvedMeta,
+      aliases: {},
+      bannerPref: { mode: 'automatic' },
+      onSaveBanner: async () => {},
+      onUploadBanner: async () => {},
+      onOpenAnimeSeries: () => {},
+      onOpenAnimeAniList: () => {},
+    }),
+  );
+  assert.match(animeWorkspaceHtml, /Link Click/);
+  assert.match(animeWorkspaceHtml, /Crunchyroll/);
+  assert.match(animeWorkspaceHtml, /Jellyfin/);
+
+  const streamingWorkspaceHtml = renderToStaticMarkup(
+    React.createElement(AnimeWorkspace, {
+      animeEntries: [],
+      animeLastSync: null,
+      watchEvents: [...shokugekiRows, ...linkClickRows, linkClickJfRow],
+      animeGroups: [shokugekiGroup, linkClickGroup, linkClickJfGroup],
+      animeMetadata: {
+        ...resolvedMeta,
+        'cr-shokugeki': { userStatus: null, confirmed: true, episodes: 24, seriesEpisodes: 86 },
+      },
+      aliases: {},
+      bannerPref: { mode: 'automatic' },
+      onSaveBanner: async () => {},
+      onUploadBanner: async () => {},
+      onOpenAnimeSeries: () => {},
+      onOpenAnimeAniList: () => {},
+    }),
+  );
+  assert.match(streamingWorkspaceHtml, /64\/86/);
+  assert.match(streamingWorkspaceHtml, /Link Click/);
+
+  const aniListDossierHtml = renderToStaticMarkup(
+    React.createElement(MediaDossier, {
+      target: { kind: 'anilist', mediaType: 'ANIME', entry: aniListAnimeEntry },
+      allMangaEntries: [],
+      allAnimeEntries: [aniListAnimeEntry],
+      animeGroups: [shokugekiGroup, linkClickGroup, linkClickJfGroup],
+      aliases: {},
+      chapterRefs: {},
+      chapterSources: {},
+      animeMetadata: resolvedMeta,
+      mangaRatings: {},
+      animeRatings: {},
+      onBack: () => {},
+      onEditModal: () => {},
+      onSaveCrunchyMetadata: async () => {},
+      onOpenManga: () => {},
+      onOpenAnimeAniList: () => {},
+    }),
+  );
+  assert.match(aniListDossierHtml, /Assistir na Crunchyroll|Buscar na Crunchyroll/);
+  assert.match(aniListDossierHtml, /Abrir no Jellyfin|Buscar no Jellyfin/);
+  assert.match(aniListDossierHtml, /Assistir episódios \(Crunchyroll \/ Jellyfin\)/);
+  assert.match(aniListDossierHtml, /Episódio 1/);
+  assert.match(aniListDossierHtml, /Episódio 2/);
+  assert.match(aniListDossierHtml, /Episódio 3/);
+
+  const modalHtml = renderToStaticMarkup(
+    React.createElement(MediaModal, {
+      target: { kind: 'crunchyroll', group: linkClickGroup },
+      allMangaEntries: [],
+      aliases: {},
+      chapterRefs: {},
+      chapterSources: {},
+      animeMetadata: resolvedMeta,
+      mangaRatings: {},
+      animeRatings: {},
+      onClose: () => {},
+      onSaveCrunchyMetadata: async () => {},
+    }),
+  );
+  assert.match(modalHtml, /Link Click/);
+  assert.match(modalHtml, /Assistir na Crunchyroll|Buscar na Crunchyroll/);
+  assert.match(modalHtml, /T1 · EP 1/);
+  assert.match(modalHtml, /Assistir T1 \(CR\)/);
+  assert.match(modalHtml, /https:\/\/www\.crunchyroll\.com\/pt-br\/watch\/G001/);
+});
+
+test('Dossiê Completo: embute trailer seguro (YouTube/Dailymotion), posiciona histórico logo após sinopse e traduz tags para PT-BR', async () => {
+  const React = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { MediaDossier } = loadTsModule('src/components/MediaDossier.tsx');
+
+  // 1) Pure helpers: translateTag + resolveTrailerEmbedUrl
+  assert.equal(mediaHelpers.translateTag('Astronomy'), 'Astronomia');
+  assert.equal(mediaHelpers.translateTag('Philosophy'), 'Filosofia');
+  assert.equal(mediaHelpers.translateTag('Ensemble Cast'), 'Elenco Coral');
+  assert.equal(mediaHelpers.translateTag('Time Skip'), 'Salto Temporal');
+  assert.equal(mediaHelpers.translateTag('Conspiracy'), 'Conspiração');
+  assert.equal(mediaHelpers.translateTag('Tragedy'), 'Tragédia');
+  assert.equal(mediaHelpers.translateTag('Fugitive'), 'Fugitivo');
+
+  assert.equal(
+    mediaHelpers.resolveTrailerEmbedUrl({ id: 'dQw4w9WgXcQ', site: 'youtube' }, null),
+    'https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ?rel=0',
+  );
+  assert.equal(
+    mediaHelpers.resolveTrailerEmbedUrl(null, 'https://www.youtube.com/watch?v=abcDEF12345'),
+    'https://www.youtube-nocookie.com/embed/abcDEF12345?rel=0',
+  );
+  assert.equal(
+    mediaHelpers.resolveTrailerEmbedUrl({ id: 'x8abcde', site: 'dailymotion' }, null),
+    'https://www.dailymotion.com/embed/video/x8abcde',
+  );
+  assert.equal(
+    mediaHelpers.resolveTrailerEmbedUrl({ id: 'javascript:alert(1)', site: 'youtube' }, 'javascript:alert(1)'),
+    null,
+  );
+
+  // 2) SSR MediaDossier layout & Portuguese tags for ORB (Chi: About the Movements of the Earth)
+  const orbRow = cloud.normalizeWatchRecord({
+    id: 'cr:orb:1',
+    series_id: 'cr-orb',
+    series: 'Orb: On the Movements of the Earth',
+    season: 1,
+    episode: 1,
+    title: 'Heliocentrism. How About That?',
+    date: '2026-12-06T20:00:00Z',
+    completed: true,
+    metadata: true,
+    provider: 'crunchyroll',
+  });
+  const [orbGroup] = mediaHelpers.groupWatchEventsBySeries([orbRow]);
+
+  const orbEntry = {
+    id: 901,
+    anilist_id: 151514,
+    media_type: 'ANIME',
+    status: 'CURRENT',
+    progress: 1,
+    score: 9,
+    media: {
+      id: 151514,
+      type: 'ANIME',
+      format: 'TV',
+      status: 'FINISHED',
+      episodes: 25,
+      title: { romaji: 'Chi. Chikyuu no Undou ni Tsuite', english: 'Orb: On the Movements of the Earth' },
+      coverImage: { extraLarge: 'https://s4.anilist.co/orb.jpg' },
+      description: 'Polônia do século XV e a busca pelo heliocentrismo.',
+      genres: ['Drama', 'Sci-Fi'],
+      tags: [
+        { name: 'Astronomy', rank: 97 },
+        { name: 'Philosophy', rank: 96 },
+        { name: 'Religion', rank: 94 },
+        { name: 'Ensemble Cast', rank: 91 },
+        { name: 'Time Skip', rank: 83 },
+        { name: 'Conspiracy', rank: 77 },
+      ],
+      trailer: { id: 'oRBTrailer99', site: 'youtube' },
+      stats: {
+        scoreDistribution: [
+          { score: 90, amount: 12980 },
+          { score: 100, amount: 10100 },
+        ],
+        statusDistribution: [],
+      },
+    },
+  };
+
+  const dossierHtml = renderToStaticMarkup(
+    React.createElement(MediaDossier, {
+      target: { kind: 'anilist', mediaType: 'ANIME', entry: orbEntry },
+      allMangaEntries: [],
+      allAnimeEntries: [orbEntry],
+      animeGroups: [orbGroup],
+      aliases: {},
+      chapterRefs: {},
+      chapterSources: {},
+      animeMetadata: {},
+      mangaRatings: {},
+      animeRatings: {},
+      onBack: () => {},
+      onEditModal: () => {},
+      onSaveCrunchyMetadata: async () => {},
+      onOpenManga: () => {},
+      onOpenAnimeAniList: () => {},
+    }),
+  );
+
+  // Embedded iframe + PT-BR tags + no leaked raw English tag keys for translated items
+  assert.match(dossierHtml, /<iframe[^>]+src="https:\/\/www\.youtube-nocookie\.com\/embed\/oRBTrailer99\?rel=0"/);
+  assert.match(dossierHtml, /Astronomia \(97%\)/);
+  assert.match(dossierHtml, /Filosofia \(96%\)/);
+  assert.match(dossierHtml, /Religião \(94%\)/);
+  assert.match(dossierHtml, /Elenco Coral \(91%\)/);
+  assert.match(dossierHtml, /Salto Temporal \(83%\)/);
+  assert.match(dossierHtml, /Conspiração \(77%\)/);
+  assert.doesNotMatch(dossierHtml, />Astronomy \(97%\)</);
+  assert.doesNotMatch(dossierHtml, />Ensemble Cast \(91%\)</);
+
+  // Watch history & embedded trailer appear right after Synopsis and BEFORE episode links / lower sections
+  const synopsisIdx = dossierHtml.indexOf('Polônia do século XV e a busca pelo heliocentrismo.');
+  const historyIdx = dossierHtml.indexOf('Histórico de episódios');
+  const trailerIdx = dossierHtml.indexOf('Trailer e Tags');
+  const watchLinksIdx = dossierHtml.indexOf('Assistir episódios (Crunchyroll / Jellyfin)');
+  assert.ok(synopsisIdx > 0 && historyIdx > synopsisIdx);
+  assert.ok(trailerIdx > synopsisIdx);
+  assert.ok(watchLinksIdx > historyIdx && watchLinksIdx > trailerIdx);
+});
+
+test('Descobrir Obras: colapsa múltiplas temporadas/filmes da mesma franquia em 1 card e preserva Spin-offs distintos', async () => {
+  const React = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { DiscoverView } = loadTsModule('src/components/DiscoverView.tsx');
+
+  const items = [
+    // Re:ZERO Ch. 2 / Ch. 3 / Ch. 4 -> must collapse to 1 franchise group (3 titles)
+    {
+      id: 1001,
+      type: 'MANGA',
+      averageScore: 84,
+      popularity: 18000,
+      genres: ['Fantasy'],
+      title: { english: 'Re:ZERO -Starting Life in Another World-, Chapter 2: A Week at the Mansion', romaji: 'Re:Zero Ch 2' },
+      relations: { edges: [{ relationType: 'SEQUEL', node: { id: 1002 } }] },
+    },
+    {
+      id: 1002,
+      type: 'MANGA',
+      averageScore: 86,
+      popularity: 22000,
+      genres: ['Fantasy'],
+      title: { english: 'Re:ZERO -Starting Life in Another World-, Chapter 3: Truth of Zero', romaji: 'Re:Zero Ch 3' },
+      relations: { edges: [{ relationType: 'PREQUEL', node: { id: 1001 } }, { relationType: 'SEQUEL', node: { id: 1003 } }] },
+    },
+    {
+      id: 1003,
+      type: 'MANGA',
+      averageScore: 87,
+      popularity: 19000,
+      genres: ['Fantasy'],
+      title: { english: 'Re:ZERO -Starting Life in Another World-, Chapter 4: The Sanctuary and the Witch of Greed', romaji: 'Re:Zero Ch 4' },
+      relations: { edges: [{ relationType: 'PREQUEL', node: { id: 1002 } }] },
+    },
+    // One Piece Film Red & Film Z -> collapse to 1 card
+    {
+      id: 2001,
+      type: 'ANIME',
+      format: 'MOVIE',
+      averageScore: 82,
+      popularity: 95000,
+      genres: ['Action', 'Adventure'],
+      title: { english: 'One Piece Film: Red', romaji: 'One Piece Film Red' },
+      relations: { edges: [{ relationType: 'SIDE_STORY', node: { id: 21 } }] },
+    },
+    {
+      id: 2002,
+      type: 'ANIME',
+      format: 'MOVIE',
+      averageScore: 81,
+      popularity: 88000,
+      genres: ['Action', 'Adventure'],
+      title: { english: 'One Piece Film: Z', romaji: 'One Piece Film Z' },
+      relations: { edges: [{ relationType: 'SIDE_STORY', node: { id: 21 } }] },
+    },
+    // Danmachi mainline + Sword Oratoria Spin-off -> MUST stay 2 separate cards
+    {
+      id: 3001,
+      type: 'ANIME',
+      format: 'TV',
+      averageScore: 76,
+      popularity: 210000,
+      genres: ['Action', 'Fantasy'],
+      title: { english: 'Is It Wrong to Try to Pick Up Girls in a Dungeon?', romaji: 'Danmachi' },
+      relations: { edges: [{ relationType: 'SPIN_OFF', node: { id: 3002 } }] },
+    },
+    {
+      id: 3002,
+      type: 'ANIME',
+      format: 'TV',
+      averageScore: 72,
+      popularity: 110000,
+      genres: ['Action', 'Fantasy'],
+      title: { english: 'Sword Oratoria: Is It Wrong to Try to Pick Up Girls in a Dungeon? On the Side', romaji: 'Danmachi Gaiden: Sword Oratoria' },
+      relations: { edges: [{ relationType: 'PARENT', node: { id: 3001 } }] },
+    },
+  ];
+
+  const grouped = mediaHelpers.deduplicateDiscoverByFranchise(items, {});
+  assert.equal(grouped.length, 4);
+  const rezero = grouped.find((g) => g.primary.id >= 1001 && g.primary.id <= 1003);
+  assert.equal(rezero.siblings.length, 2);
+  const op = grouped.find((g) => g.primary.id >= 2001 && g.primary.id <= 2002);
+  assert.equal(op.siblings.length, 1);
+  assert.ok(grouped.some((g) => g.primary.id === 3001));
+  assert.ok(grouped.some((g) => g.primary.id === 3002));
+
+  // Verify DiscoverView SSR renders both Spin-off + Mainline AND expandable "Mais títulos da franquia (+1)"
+  const discoverHtml = renderToStaticMarkup(
+    React.createElement(DiscoverView, {
+      mangaEntries: [],
+      animeEntries: [
+        {
+          id: 1,
+          anilist_id: 99999,
+          media_type: 'ANIME',
+          status: 'COMPLETED',
+          progress: 24,
+          score: 9,
+          media: {
+            id: 99999,
+            type: 'ANIME',
+            genres: ['Action', 'Fantasy', 'Adventure'],
+            title: { romaji: 'Seed Anime', english: 'Seed Anime' },
+            coverImage: { medium: 'https://s4.anilist.co/seed.jpg' },
+            tags: [{ name: 'Fantasy', rank: 90 }],
+          },
+        },
+      ],
+      aliases: {},
+      initialMediaType: 'ANIME',
+      initialCandidates: items.filter((i) => i.type === 'ANIME'),
+      onOpenDiscoverMedia: () => {},
+    }),
+  );
+  assert.match(discoverHtml, /Mais títulos da franquia \(\+1\)/);
+  assert.match(discoverHtml, /Sword Oratoria/);
+  assert.match(discoverHtml, /Is It Wrong to Try to Pick Up Girls in a Dungeon\?/);
+});
+
+test('Admin badge, restrição de Auditoria de Dados, painel de convites e windowRepairV2 para mapa de calor', async () => {
+  const React = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { SidebarNav } = loadTsModule('src/components/SidebarNav.tsx');
+  const { ProfileView } = loadTsModule('src/components/ProfileView.tsx');
+  const { DataAuditView } = loadTsModule('src/components/DataAuditView.tsx');
+
+  // 1) Admin sees badge + Auditoria de Dados nav item
+  const adminSidebarHtml = renderToStaticMarkup(
+    React.createElement(SidebarNav, {
+      section: 'perfil',
+      onSelectSection: () => {},
+      collapsed: false,
+      onToggleCollapse: () => {},
+      userEmail: 'rodrigotomasi.sl@gmail.com',
+      username: 'Mjohlnir',
+      userRole: 'admin',
+      syncing: false,
+      onSyncAniList: () => {},
+      onEditProfile: () => {},
+      onSignOut: () => {},
+      counts: { mangas: 10, animes: 20, ongoingPending: 1, auditIssues: 5 },
+    }),
+  );
+  assert.match(adminSidebarHtml, />Admin</);
+  assert.match(adminSidebarHtml, /Auditoria de Dados/);
+
+  // 2) Member does NOT see Admin badge or Auditoria de Dados
+  const memberSidebarHtml = renderToStaticMarkup(
+    React.createElement(SidebarNav, {
+      section: 'perfil',
+      onSelectSection: () => {},
+      collapsed: false,
+      onToggleCollapse: () => {},
+      userEmail: 'convidado@example.com',
+      username: 'Convidado',
+      userRole: 'member',
+      syncing: false,
+      onSyncAniList: () => {},
+      onEditProfile: () => {},
+      onSignOut: () => {},
+      counts: { mangas: 10, animes: 20, ongoingPending: 1, auditIssues: 5 },
+    }),
+  );
+  assert.doesNotMatch(memberSidebarHtml, />Admin</);
+  assert.doesNotMatch(memberSidebarHtml, /Auditoria de Dados/);
+
+  // 3) ProfileView displays ADMIN on admin profile eyebrow only
+  const adminProfileHtml = renderToStaticMarkup(
+    React.createElement(ProfileView, {
+      username: 'Mjohlnir',
+      userRole: 'admin',
+      mangaEntries: [],
+      animeEntries: [],
+      activities: [],
+      watchEvents: [],
+      chapterRefs: {},
+      chapterSources: {},
+      animeGroups: [],
+      animeMetadata: {},
+      aliases: {},
+      scoreFormat: null,
+      mangaRatings: {},
+      animeRatings: {},
+      bannerPref: { mode: 'automatic' },
+      activityLoading: false,
+      activitySyncError: '',
+      activityPartial: false,
+      activityLastSyncedAt: null,
+      onSaveBanner: async () => {},
+      onUploadBanner: async () => {},
+      onRefreshActivities: () => {},
+      onNavigate: () => {},
+      onOpenManga: () => {},
+      onOpenAnimeAniList: () => {},
+      onOpenAnimeSeries: () => {},
+    }),
+  );
+  assert.match(adminProfileHtml, /PERFIL DO LEITOR · ADMIN/);
+
+  // 4) DataAuditView includes Admin invites UI
+  const auditHtml = renderToStaticMarkup(
+    React.createElement(DataAuditView, {
+      issues: [],
+      onRefreshMissingStaff: async () => {},
+      onRefreshChapterSources: async () => {},
+      onOpenManga: () => {},
+      onOpenAnimeAniList: () => {},
+      onOpenAnimeSeries: () => {},
+    }),
+  );
+  assert.match(auditHtml, /Convites de usuários \(Admin\)/);
+  assert.match(auditHtml, /Gerar convite/);
+
+  // 5) shouldAutoFetchAniListActivities with checkWindowRepairV2 triggers 1x repair for un-repaired recent cache
+  const now = Date.UTC(2026, 11, 18, 12, 0, 0);
+  const sampleActs = [{ id: 1, createdAt: Math.floor(now / 1000), status: 'read chapter', progress: '1', media: { id: 1, type: 'MANGA' } }];
+  assert.equal(
+    anilist.shouldAutoFetchAniListActivities(
+      { activities: sampleActs, fetchedAt: now - 2 * 60 * 60 * 1000, partial: false, windowRepairV2: false },
+      now - 2 * 60 * 60 * 1000,
+      now,
+      { checkWindowRepairV2: true },
+    ),
+    true,
+  );
+  // Once repaired (`windowRepairV2: true`), stays throttled by 24h
+  assert.equal(
+    anilist.shouldAutoFetchAniListActivities(
+      { activities: sampleActs, fetchedAt: now - 2 * 60 * 60 * 1000, partial: false, windowRepairV2: true },
+      now - 2 * 60 * 60 * 1000,
+      now,
+      { checkWindowRepairV2: true },
+    ),
+    false,
+  );
+});
 

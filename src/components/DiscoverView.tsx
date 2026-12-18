@@ -1,8 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { RefreshCw, Sparkles } from 'lucide-react';
+import { ChevronDown, ChevronUp, RefreshCw, Sparkles } from 'lucide-react';
 import { MediaImage } from '@/src/components/MediaImage';
 import { fetchDiscoverAnime, fetchDiscoverManga } from '@/src/lib/anilist';
-import { explainAffinity, resolveCoverUrl, resolveMediaTitle, translateGenre } from '@/src/lib/mediaHelpers';
+import {
+  deduplicateDiscoverByFranchise,
+  explainAffinity,
+  resolveCoverUrl,
+  resolveMediaTitle,
+  translateGenre,
+} from '@/src/lib/mediaHelpers';
 import { normalizeSearchText } from '@/src/lib/progress';
 import type { AniListMedia, LibraryEntry, MediaType } from '@/src/types/atlas';
 
@@ -11,9 +17,11 @@ interface DiscoverViewProps {
   animeEntries: LibraryEntry[];
   aliases: Record<string, string>;
   onOpenDiscoverMedia: (media: AniListMedia, mediaType: MediaType) => void;
+  initialMediaType?: MediaType;
+  initialCandidates?: AniListMedia[];
 }
 
-const DISCOVER_CACHE_KEY = 'atlas-discover-cache-v1';
+const DISCOVER_CACHE_KEY = 'atlas-discover-cache-v2';
 const DISCOVER_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const DISCOVER_TIMEOUT_MS = 18000;
 
@@ -100,10 +108,15 @@ export function DiscoverView({
   animeEntries,
   aliases,
   onOpenDiscoverMedia,
+  initialMediaType = 'MANGA',
+  initialCandidates,
 }: DiscoverViewProps) {
-  const [mediaType, setMediaType] = useState<MediaType>('MANGA');
-  const [candidatesByType, setCandidatesByType] = useState<Partial<Record<MediaType, AniListMedia[]>>>({});
+  const [mediaType, setMediaType] = useState<MediaType>(initialMediaType);
+  const [candidatesByType, setCandidatesByType] = useState<Partial<Record<MediaType, AniListMedia[]>>>(
+    () => (initialCandidates ? { [initialMediaType]: initialCandidates } : {}),
+  );
   const [cacheMetaByType, setCacheMetaByType] = useState<Partial<Record<MediaType, { updatedAt: number; fromCache: boolean }>>>({});
+  const [expandedFranchiseId, setExpandedFranchiseId] = useState<number | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
 
@@ -207,17 +220,31 @@ export function DiscoverView({
       referenceEntries.map((e) => normalizeSearchText(resolveMediaTitle(e.media, aliases))),
     );
 
-    return activeCandidates
-      .filter(
-        (m) =>
-          !ownedIds.has(Number(m.id)) &&
-          !ownedTitles.has(normalizeSearchText(resolveMediaTitle(m, aliases))),
-      )
+    const unowned = activeCandidates.filter(
+      (m) =>
+        !ownedIds.has(Number(m.id)) &&
+        !ownedTitles.has(normalizeSearchText(resolveMediaTitle(m, aliases))),
+    );
+
+    const ranked = unowned
       .map((media) => ({
         media,
         affinity: explainAffinity(media, referenceEntries),
       }))
       .sort((a, b) => b.affinity.score - a.affinity.score);
+
+    const affinityById = new Map(ranked.map((r) => [r.media.id, r.affinity]));
+    const groups = deduplicateDiscoverByFranchise(
+      ranked.map((r) => r.media),
+      aliases,
+    );
+
+    return groups.map((group) => ({
+      media: group.primary,
+      siblings: group.siblings,
+      affinity:
+        affinityById.get(group.primary.id) || explainAffinity(group.primary, referenceEntries),
+    }));
   }, [activeCandidates, referenceEntries, aliases]);
 
   return (
@@ -298,42 +325,98 @@ export function DiscoverView({
         </div>
       ) : (
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-          {recommendations.slice(0, 48).map(({ media, affinity }) => {
+          {recommendations.slice(0, 48).map(({ media, siblings, affinity }) => {
             const title = resolveMediaTitle(media, aliases);
+            const isExpanded = expandedFranchiseId === media.id;
             return (
-              <button
+              <article
                 key={media.id}
-                type="button"
-                onClick={() => onOpenDiscoverMedia(media, mediaType)}
-                className="group flex flex-col overflow-hidden rounded-xl border border-white/[0.07] bg-[#111824] text-left transition hover:border-[#eab56b]/50"
+                className="flex flex-col overflow-hidden rounded-xl border border-white/[0.07] bg-[#111824] transition hover:border-[#eab56b]/50"
               >
-                <div className="aspect-[2/3] w-full overflow-hidden bg-[#0c121c]">
-                  <MediaImage
-                    src={resolveCoverUrl(media)}
-                    alt={title}
-                    kind={mediaType === 'ANIME' ? 'anime' : 'manga'}
-                    className="transition-transform duration-300 group-hover:scale-[1.03]"
-                  />
-                </div>
-                <div className="flex flex-1 flex-col justify-between gap-2.5 p-4">
-                  <div className="space-y-1.5">
-                    <div className="flex items-center justify-between gap-2 text-[11px]">
-                      <span className="font-semibold text-[#eab56b]">
-                        Afinidade {affinity.score.toFixed(1)}
-                      </span>
-                      <span className="tabular-nums text-[#8d9fb6]">
-                        {media.format || mediaType} · {media.averageScore ?? '—'}/100
-                      </span>
-                    </div>
-                    <h3 className="line-clamp-2 font-display text-sm font-semibold text-white">
-                      {title}
-                    </h3>
-                    <p className="line-clamp-2 text-[11px] leading-relaxed text-[#9eb0c7]">
-                      {affinity.reason}
-                    </p>
+                <button
+                  type="button"
+                  onClick={() => onOpenDiscoverMedia(media, mediaType)}
+                  className="group flex flex-1 flex-col text-left"
+                >
+                  <div className="aspect-[2/3] w-full overflow-hidden bg-[#0c121c]">
+                    <MediaImage
+                      src={resolveCoverUrl(media)}
+                      alt={title}
+                      kind={mediaType === 'ANIME' ? 'anime' : 'manga'}
+                      className="transition-transform duration-300 group-hover:scale-[1.03]"
+                    />
                   </div>
-                </div>
-              </button>
+                  <div className="flex flex-1 flex-col justify-between gap-2.5 p-4">
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between gap-2 text-[11px]">
+                        <span className="font-semibold text-[#eab56b]">
+                          Afinidade {affinity.score.toFixed(1)}
+                        </span>
+                        <span className="tabular-nums text-[#8d9fb6]">
+                          {media.format || mediaType} · {media.averageScore ?? '—'}/100
+                        </span>
+                      </div>
+                      <h3 className="line-clamp-2 font-display text-sm font-semibold text-white">
+                        {title}
+                      </h3>
+                      <p className="line-clamp-2 text-[11px] leading-relaxed text-[#9eb0c7]">
+                        {affinity.reason}
+                      </p>
+                    </div>
+                  </div>
+                </button>
+
+                {siblings.length > 0 && (
+                  <div className="border-t border-white/[0.06] bg-[#0b1019] px-4 py-2.5">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setExpandedFranchiseId((cur) => (cur === media.id ? null : media.id))
+                      }
+                      className="flex w-full items-center justify-between text-[11px] font-semibold text-[#43c9bf] hover:underline"
+                    >
+                      <span>Mais títulos da franquia (+{siblings.length})</span>
+                      {isExpanded ? (
+                        <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
+                      ) : (
+                        <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+                      )}
+                    </button>
+
+                    {isExpanded && (
+                      <div className="mt-2.5 space-y-1.5 border-t border-white/[0.06] pt-2">
+                        {siblings.map((sib) => {
+                          const sibTitle = resolveMediaTitle(sib, aliases);
+                          return (
+                            <button
+                              key={sib.id}
+                              type="button"
+                              onClick={() => onOpenDiscoverMedia(sib, mediaType)}
+                              className="flex w-full items-center gap-2 rounded-lg border border-white/[0.06] bg-[#111824] p-1.5 text-left transition hover:border-[#43c9bf]/50"
+                            >
+                              <div className="h-10 w-7 shrink-0 overflow-hidden rounded bg-[#0c121c]">
+                                <MediaImage
+                                  src={resolveCoverUrl(sib)}
+                                  alt={sibTitle}
+                                  kind={mediaType === 'ANIME' ? 'anime' : 'manga'}
+                                />
+                              </div>
+                              <div className="min-w-0 flex-1">
+                                <p className="truncate text-[11px] font-semibold text-white">
+                                  {sibTitle}
+                                </p>
+                                <p className="tabular-nums text-[10px] text-[#8d9fb6]">
+                                  {sib.format || mediaType} · {sib.averageScore ?? '—'}/100
+                                </p>
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </article>
             );
           })}
         </div>

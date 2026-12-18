@@ -8,7 +8,7 @@ const SHORT_DATE = new Intl.DateTimeFormat('pt-BR', { day: '2-digit', month: '2-
 const SHORT_MONTH = new Intl.DateTimeFormat('pt-BR', { month: 'short' });
 
 const HEAT_CLASSES = [
-  'bg-[#1e2d3d] border-[#31465c]',
+  'bg-[#162130] border-[#2e4259]',
   'bg-[#1f5155] border-[#2e6c70]',
   'bg-[#1e7670] border-[#2b968e]',
   'bg-[#259b8a] border-[#3bc0ac]',
@@ -41,20 +41,41 @@ export function ActivityCharts({
     return summarizeTimeline(events, 91);
   }, [activities, watchEvents, source]);
 
+  const leadingEmpty = useMemo(() => {
+    if (!summary.cells.length) return 0;
+    return summary.cells[0].date.getDay();
+  }, [summary.cells]);
+
+  const weekCols = useMemo(() => {
+    if (!summary.cells.length) return 13;
+    return Math.ceil((leadingEmpty + summary.cells.length) / 7);
+  }, [leadingEmpty, summary.cells.length]);
+
+  const gridColsClass = weekCols >= 14 ? 'grid-cols-14' : 'grid-cols-13';
+
   const monthColumns = useMemo(() => {
     const cols: string[] = [];
     let lastMonth = -1;
     let lastLabeledCol = -99;
-    const weekCols = Math.ceil(summary.cells.length / 7);
     for (let col = 0; col < weekCols; col++) {
-      const cell = summary.cells[col * 7];
-      if (!cell) {
+      let repCell = null;
+      for (let row = 0; row < 7; row++) {
+        const idx = col * 7 + row - leadingEmpty;
+        if (idx >= 0 && idx < summary.cells.length) {
+          const c = summary.cells[idx];
+          if (!repCell || c.date.getDate() === 1) {
+            repCell = c;
+            if (c.date.getDate() === 1) break;
+          }
+        }
+      }
+      if (!repCell) {
         cols.push('');
         continue;
       }
-      const m = cell.date.getMonth();
+      const m = repCell.date.getMonth();
       if (m !== lastMonth && col - lastLabeledCol >= 2) {
-        const raw = SHORT_MONTH.format(cell.date).replace('.', '');
+        const raw = SHORT_MONTH.format(repCell.date).replace('.', '');
         cols.push(raw.charAt(0).toUpperCase() + raw.slice(1));
         lastLabeledCol = col;
       } else {
@@ -63,7 +84,7 @@ export function ActivityCharts({
       lastMonth = m;
     }
     return cols;
-  }, [summary.cells]);
+  }, [leadingEmpty, summary.cells, weekCols]);
 
   const rangeText = useMemo(() => {
     if (!summary.cells.length) return '';
@@ -113,8 +134,11 @@ export function ActivityCharts({
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
-          <h3 className="font-display text-base font-semibold text-white">Mapa de calor (91 dias)</h3>
+          <h3 className="font-display text-base font-semibold text-white">
+            Mapa de calor · últimos 91 dias
+          </h3>
           <p className="tabular-nums text-[11px] text-[#8d9fb6]">
+            {summary.activeDaysInWindow.toLocaleString('pt-BR')} de {summary.cells.length} dias com atividade ·{' '}
             {summary.totalInWindow.toLocaleString('pt-BR')} eventos
             {rangeText ? ` · ${rangeText}` : ''} · {sourceLabel}
           </p>
@@ -149,19 +173,22 @@ export function ActivityCharts({
       ) : (
         <>
           <div className="space-y-1.5">
-            {/* Month column headers aligned with the 13 week columns */}
+            {/* Month column headers aligned with real calendar week columns */}
             <div className="grid grid-cols-[26px_minmax(0,1fr)] items-center gap-x-2" aria-hidden="true">
               <span />
-              <div className="grid grid-cols-13 gap-1">
+              <div className={`grid gap-1 ${gridColsClass}`}>
                 {monthColumns.map((label, colIdx) => (
-                  <span key={colIdx} className="truncate text-[10px] font-medium text-[#8d9fb6]">
+                  <span
+                    key={colIdx}
+                    className="overflow-visible whitespace-nowrap text-[10px] leading-none font-medium text-[#8d9fb6]"
+                  >
                     {label}
                   </span>
                 ))}
               </div>
             </div>
 
-            {/* Weekday labels + 13x7 cells */}
+            {/* Weekday labels + aligned calendar grid */}
             <div className="grid grid-cols-[26px_minmax(0,1fr)] gap-x-2">
               <div className="grid grid-rows-7 gap-1" aria-hidden="true">
                 {WEEKDAY_NAMES.map((dayName) => (
@@ -178,8 +205,11 @@ export function ActivityCharts({
                 ref={gridRef}
                 role="group"
                 aria-label="Mapa de calor de atividades nos últimos 91 dias"
-                className="grid grid-flow-col grid-cols-13 grid-rows-7 gap-1"
+                className={`grid grid-flow-col grid-rows-7 gap-1 ${gridColsClass}`}
               >
+                {Array.from({ length: leadingEmpty }, (_, padIdx) => (
+                  <span key={`pad-${padIdx}`} aria-hidden="true" className="aspect-square w-full min-w-0" />
+                ))}
                 {summary.cells.map((cell, idx) => {
                   const title = `${CALENDAR_DATE.format(cell.date)} · ${cell.count} ${
                     cell.count === 1 ? 'evento' : 'eventos'

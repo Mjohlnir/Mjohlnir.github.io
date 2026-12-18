@@ -19,11 +19,13 @@ import {
   getGroupLatestThumbnail,
   inferGroupSingleSeason,
   isSafeHttpUrl,
+  isUnidentifiedWatchTitle,
   MANGA_STATUS_LABELS,
   readAnimeCoverCache,
   resolveCoverUrl,
   resolveEffectiveAnimeMetadata,
   resolveMediaTitle,
+  resolveWatchGroupTitle,
   translateGenre,
   writeAnimeCoverCache,
 } from '@/src/lib/mediaHelpers';
@@ -33,6 +35,7 @@ import type {
   AnimeCoverCacheItem,
   AnimeSeriesGroup,
   AnimeSeriesMetadata,
+  AtlasUserRole,
   BannerPreference,
   ChapterReference,
   LibraryEntry,
@@ -43,6 +46,7 @@ type NavShortcutSection = 'mangas' | 'animes' | 'acompanhamento' | 'retrospectiv
 
 interface ProfileViewProps {
   username: string;
+  userRole?: AtlasUserRole;
   mangaEntries: LibraryEntry[];
   animeEntries: LibraryEntry[];
   watchEvents: WatchEvent[];
@@ -73,6 +77,7 @@ interface ProfileViewProps {
 
 export function ProfileView({
   username,
+  userRole = 'member',
   mangaEntries,
   animeEntries,
   watchEvents,
@@ -261,12 +266,17 @@ export function ProfileView({
       const seriesId = row.series_id || `sem-id-${row.id}`;
       if (out.has(seriesId)) continue;
       const rows = group?.rows || [row];
-      const title = row.series || group?.title || '';
+      const savedMeta = animeMetadata[seriesId];
+      const rawTitle = savedMeta?.customTitle?.trim() || row.series || group?.title || '';
+      const title = isUnidentifiedWatchTitle(rawTitle) ? '' : rawTitle;
       const season = inferGroupSingleSeason(rows);
-      out.set(seriesId, findBestAnimeEntryForSeries(title, animeEntries, aliases, season));
+      out.set(
+        seriesId,
+        title ? findBestAnimeEntryForSeries(title, animeEntries, aliases, season) : null,
+      );
     }
     return out;
-  }, [recentAnimes, animeEntries, aliases]);
+  }, [recentAnimes, animeEntries, animeMetadata, aliases]);
 
   useEffect(() => {
     if (!recentAnimes.length) return;
@@ -281,8 +291,8 @@ export function ProfileView({
       if (coverCache[seriesId]) continue;
       const saved = animeMetadata[seriesId];
       if (saved?.confirmed && saved.episodes && saved.episodes > 0) continue;
-      const title = (row.series || group?.title || '').trim();
-      if (!title || title === 'Título não identificado') continue;
+      const title = (saved?.customTitle?.trim() || row.series || group?.title || '').trim();
+      if (!title || isUnidentifiedWatchTitle(title)) continue;
       missingBySeries.set(seriesId, {
         seriesId,
         title,
@@ -314,6 +324,7 @@ export function ProfileView({
               url: match.coverImage?.extraLarge || match.coverImage?.large || null,
               bannerImage: match.bannerImage || undefined,
               id: match.id,
+              title: resolveMediaTitle(match, aliases),
               averageScore: match.averageScore ?? null,
               genres: match.genres || undefined,
               format: match.format || undefined,
@@ -369,7 +380,7 @@ export function ProfileView({
     <div className="space-y-8">
       <BannerHeader
         scope="profile"
-        eyebrow="PERFIL DO LEITOR"
+        eyebrow={userRole === 'admin' ? 'PERFIL DO LEITOR · ADMIN' : 'PERFIL DO LEITOR'}
         title={username || 'Minha Biblioteca'}
         preference={bannerPref}
         options={bannerOptions}
@@ -705,7 +716,13 @@ export function ProfileView({
                       cachedCover,
                     );
                     const model = computeAnimeWatchProgress(rows, effectiveMeta);
-                    const seriesTitle = row.series || 'Título não identificado';
+                    const seriesTitle = resolveWatchGroupTitle(
+                      group || { id: seriesId, title: row.series || '' },
+                      animeMetadata[seriesId],
+                      matchedEntry?.media,
+                      cachedCover,
+                      aliases,
+                    );
                     const cardArt =
                       resolveCoverUrl(matchedEntry?.media) ||
                       (cachedCover?.url && isSafeHttpUrl(cachedCover.url) ? cachedCover.url : '') ||

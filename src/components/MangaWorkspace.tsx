@@ -21,6 +21,7 @@ import {
   resolveEffectivePublicationStatus,
   resolveMediaTitle,
   translateGenre,
+  translateTag,
 } from '@/src/lib/mediaHelpers';
 import { collator, computeMangaProgress, matchesSearch } from '@/src/lib/progress';
 import type {
@@ -137,6 +138,7 @@ export function MangaWorkspace({
         ...(m.genres || []),
         ...(m.genres || []).map(translateGenre),
         ...(m.tags || []).map((t) => t.name),
+        ...(m.tags || []).map((t) => translateTag(t.name)),
         ...allCreators,
         m.startDate?.year ? String(m.startDate.year) : '',
       ];
@@ -497,7 +499,7 @@ export function MangaWorkspace({
               <option value="">Todas as tags</option>
               {filterOptions.tags.map((v) => (
                 <option key={v} value={v}>
-                  {v}
+                  {translateTag(v)}
                 </option>
               ))}
             </select>

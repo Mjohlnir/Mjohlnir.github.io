@@ -16,6 +16,19 @@ export type MangaSubTab = 'biblioteca' | 'estatisticas' | 'descobrir';
 export type LayoutMode = 'large' | 'medium' | 'compact' | 'list';
 export type MediaType = 'MANGA' | 'ANIME';
 export type WatchMediaKind = 'anime' | 'series' | 'movie';
+export type AtlasUserRole = 'admin' | 'member';
+
+export interface AtlasInviteRecord {
+  id: string;
+  code: string;
+  email: string | null;
+  note: string | null;
+  role: AtlasUserRole;
+  status: 'pending' | 'accepted' | 'revoked';
+  created_at: string;
+  expires_at: string | null;
+  accepted_at: string | null;
+}
 
 export interface FuzzyDate {
   year?: number | null;
@@ -161,6 +174,9 @@ export interface WatchEvent {
   community_rating?: number | null;
   official_rating?: string | null;
   production_year?: number | null;
+  season_id?: string | null;
+  series_url?: string | null;
+  episode_url?: string | null;
 }
 
 export type TmdbMediaType = 'movie' | 'tv';
@@ -273,6 +289,8 @@ export interface AnimeSeriesMetadata {
   confirmed?: boolean;
   season?: number;
   episodes?: number;
+  seriesEpisodes?: number;
+  customTitle?: string | null;
   anilistId?: number;
   tmdbId?: number;
   tmdbMediaType?: TmdbMediaType;
@@ -349,6 +367,7 @@ export interface ActivityItem {
 
 export interface AnimeCoverCacheItem {
   url: string | null;
+  title?: string;
   bannerImage?: string;
   id?: number;
   averageScore?: number | null;
@@ -357,6 +376,7 @@ export interface AnimeCoverCacheItem {
   seasonYear?: number;
   status?: string;
   episodes?: number | null;
+  seriesEpisodes?: number | null;
   nextAiringEpisode?: { episode?: number | null; airingAt?: number | null } | null;
   popularity?: number;
   siteUrl?: string;

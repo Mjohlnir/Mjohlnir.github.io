@@ -21,7 +21,7 @@ import {
   UserCog,
   X,
 } from 'lucide-react';
-import type { MainSection } from '@/src/types/atlas';
+import type { AtlasUserRole, MainSection } from '@/src/types/atlas';
 
 interface SidebarNavProps {
   section: MainSection;
@@ -30,6 +30,7 @@ interface SidebarNavProps {
   onToggleCollapse: () => void;
   userEmail: string;
   username: string;
+  userRole?: AtlasUserRole;
   syncing: boolean;
   onSyncAniList: () => void;
   onEditProfile: () => void;
@@ -64,6 +65,7 @@ export function SidebarNav({
   onToggleCollapse,
   userEmail,
   username,
+  userRole = 'member',
   syncing,
   onSyncAniList,
   onEditProfile,
@@ -137,13 +139,17 @@ export function SidebarNav({
       heading: 'Gerenciamento',
       items: [
         { id: 'importar', label: 'Importar e Backup', icon: DatabaseBackup },
-        {
-          id: 'auditoria',
-          label: 'Auditoria de Dados',
-          icon: ShieldAlert,
-          badge: counts.auditIssues > 0 ? counts.auditIssues : undefined,
-          badgeTone: 'amber',
-        },
+        ...(userRole === 'admin'
+          ? [
+              {
+                id: 'auditoria' as const,
+                label: 'Auditoria de Dados',
+                icon: ShieldAlert,
+                badge: counts.auditIssues > 0 ? counts.auditIssues : undefined,
+                badgeTone: 'amber' as const,
+              },
+            ]
+          : []),
       ],
     },
   ];
@@ -293,9 +299,16 @@ export function SidebarNav({
                   {(username || userEmail || 'A').charAt(0).toUpperCase()}
                 </span>
                 <div className="min-w-0 flex-1">
-                  <p className="truncate text-xs font-semibold text-white">
-                    {username || 'Leitor Atlas'}
-                  </p>
+                  <div className="flex items-center gap-1.5">
+                    <p className="truncate text-xs font-semibold text-white">
+                      {username || 'Leitor Atlas'}
+                    </p>
+                    {userRole === 'admin' && (
+                      <span className="shrink-0 rounded bg-[#eab56b]/20 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-[#eab56b] ring-1 ring-[#eab56b]/40">
+                        Admin
+                      </span>
+                    )}
+                  </div>
                   <p className="truncate text-[11px] text-[#7e92ad]">{userEmail}</p>
                 </div>
               </div>

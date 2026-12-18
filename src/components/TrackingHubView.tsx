@@ -10,6 +10,7 @@ import {
   getGroupLatestThumbnail,
   inferGroupSingleSeason,
   isSafeHttpUrl,
+  isUnidentifiedWatchTitle,
   MANGA_STATUS_LABELS,
   publicationLabel,
   resolveCoverUrl,
@@ -17,6 +18,7 @@ import {
   resolveEffectiveAnimeMetadata,
   resolveEffectivePublicationStatus,
   resolveMediaTitle,
+  resolveWatchGroupTitle,
 } from '@/src/lib/mediaHelpers';
 import {
   collator,
@@ -152,12 +154,21 @@ export function TrackingHubView({
     const unmatchedGroups: AnimeSeriesGroup[] = [];
 
     for (const g of animeGroups) {
-      const matched = findBestAnimeEntryForSeries(
-        g.title,
-        animeEntries,
-        aliases,
-        inferGroupSingleSeason(g.rows),
-      );
+      const customTitle = animeMetadata[g.id]?.customTitle?.trim();
+      const matchQuery =
+        customTitle && !isUnidentifiedWatchTitle(customTitle)
+          ? customTitle
+          : isUnidentifiedWatchTitle(g.title)
+            ? ''
+            : g.title;
+      const matched = matchQuery
+        ? findBestAnimeEntryForSeries(
+            matchQuery,
+            animeEntries,
+            aliases,
+            inferGroupSingleSeason(g.rows),
+          )
+        : null;
       if (matched) {
         const list = groupsByAniListId.get(matched.anilist_id) ?? [];
         list.push(g);
@@ -252,7 +263,7 @@ export function TrackingHubView({
       rows.push({
         key: `stream-${g.id}`,
         group: g,
-        title: g.title,
+        title: resolveWatchGroupTitle(g, savedMeta, undefined, cached, aliases),
         coverUrl,
         model,
         pending,

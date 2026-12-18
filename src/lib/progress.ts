@@ -230,12 +230,18 @@ export function computeAnimeWatchProgress(
     metadata.season !== undefined &&
     seasons.has(metadata.season);
 
+  const wholeSeriesConfirmedTotal =
+    metadata?.confirmed === true && metadata.season === undefined
+      ? toPositiveNumber(metadata.episodes)
+      : null;
+  const seriesWideEpisodes = toPositiveNumber(metadata?.seriesEpisodes);
+
   const total =
     reported.length === 1
       ? reported[0]
       : hasScope
         ? toPositiveNumber(metadata?.episodes)
-        : null;
+        : wholeSeriesConfirmedTotal ?? seriesWideEpisodes;
 
   const complete = metadata?.userStatus === 'COMPLETED';
   const base = computeProgress(count, unidentified ? null : total, complete);
@@ -251,9 +257,11 @@ export function computeAnimeWatchProgress(
     unidentified,
     health,
     reference: hasScope
-      ? `Temporada ${metadata?.season} · publicação AniList`
-      : total
-        ? 'Episódios publicados na série'
-        : null,
+      ? `Temporada ${metadata?.season} · AniList`
+      : wholeSeriesConfirmedTotal || seriesWideEpisodes
+        ? 'Série completa · AniList'
+        : total
+          ? 'Episódios exibidos na série'
+          : null,
   };
 }

@@ -291,6 +291,7 @@ async function syncUserActivities(
   partial: boolean;
   fetchedAt: number;
   oldestCreatedAt: number | null;
+  windowRepairV2: boolean;
 }> {
   const uRes = await queryAniList<{ User?: { id: number } }>(
     `query($name:String){User(name:$name){id}}`,
@@ -311,6 +312,7 @@ async function syncUserActivities(
     fetchedAt?: number;
     partial?: boolean;
     oldestUserActivityAt?: number;
+    windowRepairV2?: boolean;
     activities?: CompactAct[];
   } | null) || null;
 
@@ -333,7 +335,8 @@ async function syncUserActivities(
     oldestUserActivityAt = Number(oldestRes.Page?.activities?.[0]?.createdAt) || 0;
   }
 
-  const maxPages = Math.min(30, Math.max(4, Number(options.maxPages) || 20));
+  const needsWindowRepair = !sameUser || !existingPref?.windowRepairV2 || options.force === true;
+  const maxPages = Math.min(45, Math.max(4, Number(options.maxPages) || (needsWindowRepair ? 34 : 20)));
   const incoming: CompactAct[] = [];
   let requestsUsed = 0;
   let reachedEnd = false;
@@ -350,7 +353,10 @@ async function syncUserActivities(
     }
   `;
 
-  // Phase 1: latest watermark
+  const recentRepairCutoff = Math.floor(Date.now() / 1000) - 120 * 86400;
+  let passedRecentWindow = Boolean(sameUser && existingPref?.windowRepairV2);
+
+  // Phase 1: latest watermark (scan at least the recent 120-day window until windowRepairV2 completes or force is used)
   for (let page = 1; requestsUsed < maxPages; page++) {
     requestsUsed++;
     const d = await queryAniList<{
@@ -366,17 +372,25 @@ async function syncUserActivities(
     );
     const raw = d.Page?.activities || [];
     let hitWatermark = false;
+    let pagePassedWindow = false;
     for (const item of raw) {
+      if (item?.createdAt && item.createdAt < recentRepairCutoff) {
+        pagePassedWindow = true;
+        passedRecentWindow = true;
+      }
       if (item?.id && item.media) {
         if (existingIds.has(Number(item.id))) hitWatermark = true;
         incoming.push(item);
       }
     }
     if (!d.Page?.pageInfo?.hasNextPage) {
+      passedRecentWindow = true;
       reachedEnd = true;
       break;
     }
-    if (hitWatermark || (knownNewest > 0 && raw.some((x) => x?.createdAt && x.createdAt < knownNewest - 3600))) {
+    const pastWatermark =
+      hitWatermark || (knownNewest > 0 && raw.some((x) => x?.createdAt && x.createdAt < knownNewest - 3600));
+    if (pastWatermark && (!needsWindowRepair || pagePassedWindow)) {
       break;
     }
   }
@@ -473,6 +487,7 @@ async function syncUserActivities(
         fetchedAt,
         partial: stillPartial,
         oldestUserActivityAt,
+        windowRepairV2: passedRecentWindow,
         activities: merged,
       },
       updated_at: new Date().toISOString(),
@@ -485,6 +500,276 @@ async function syncUserActivities(
     partial: stillPartial,
     fetchedAt,
     oldestCreatedAt: finalOldest || null,
+    windowRepairV2: passedRecentWindow,
+  };
+}
+
+const ADMIN_OWNER_EMAIL = 'rodrigotomasi.sl@gmail.com';
+
+function isMissingTableError(err: { code?: string; message?: string } | null | undefined): boolean {
+  if (!err) return false;
+  return err.code === '42P01' || /does not exist|relation .* does not exist/i.test(err.message || '');
+}
+
+function isVerifiedOwner(user: {
+  email?: string | null;
+  email_confirmed_at?: string | null;
+  confirmed_at?: string | null;
+  app_metadata?: { provider?: string };
+}): boolean {
+  const email = (user.email || '').trim().toLowerCase();
+  if (email !== ADMIN_OWNER_EMAIL) return false;
+  return Boolean(
+    user.email_confirmed_at || user.confirmed_at || user.app_metadata?.provider === 'google',
+  );
+}
+
+function generateInviteCode(): string {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const bytes = new Uint8Array(10);
+  crypto.getRandomValues(bytes);
+  let out = 'ATLAS-';
+  for (let i = 0; i < bytes.length; i++) {
+    out += alphabet[bytes[i] % alphabet.length];
+  }
+  return out;
+}
+
+async function resolveUserAccess(
+  admin: SupabaseClient,
+  user: {
+    id: string;
+    email?: string | null;
+    email_confirmed_at?: string | null;
+    confirmed_at?: string | null;
+    app_metadata?: { provider?: string };
+  },
+): Promise<{
+  role: 'admin' | 'member';
+  accessAllowed: boolean;
+  tablesReady: boolean;
+}> {
+  const owner = isVerifiedOwner(user);
+  const cleanEmail = (user.email || '').trim().toLowerCase();
+
+  const { data: profileRow, error: profileErr } = await admin
+    .from('atlas_profiles')
+    .select('user_id, role, email')
+    .eq('user_id', user.id)
+    .maybeSingle();
+
+  if (isMissingTableError(profileErr)) {
+    return {
+      role: owner ? 'admin' : 'member',
+      accessAllowed: true,
+      tablesReady: false,
+    };
+  }
+
+  if (owner) {
+    if (!profileRow || profileRow.role !== 'admin') {
+      await admin.from('atlas_profiles').upsert(
+        {
+          user_id: user.id,
+          email: cleanEmail || ADMIN_OWNER_EMAIL,
+          role: 'admin',
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'user_id' },
+      );
+    }
+    return { role: 'admin', accessAllowed: true, tablesReady: true };
+  }
+
+  if (profileRow) {
+    return {
+      role: profileRow.role === 'admin' ? 'admin' : 'member',
+      accessAllowed: true,
+      tablesReady: true,
+    };
+  }
+
+  // Auto-link pending invite addressed specifically to this verified email
+  if (cleanEmail) {
+    const { data: matchingInvite } = await admin
+      .from('atlas_invites')
+      .select('id, role, created_by, expires_at')
+      .eq('status', 'pending')
+      .ilike('email', cleanEmail)
+      .order('created_at', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+
+    if (
+      matchingInvite &&
+      (!matchingInvite.expires_at || Date.parse(matchingInvite.expires_at) > Date.now())
+    ) {
+      const assignedRole = matchingInvite.role === 'admin' ? 'admin' : 'member';
+      await admin
+        .from('atlas_invites')
+        .update({
+          status: 'accepted',
+          accepted_by: user.id,
+          accepted_at: new Date().toISOString(),
+        })
+        .eq('id', matchingInvite.id);
+
+      await admin.from('atlas_profiles').upsert(
+        {
+          user_id: user.id,
+          email: cleanEmail,
+          role: assignedRole,
+          invited_by: matchingInvite.created_by ?? null,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'user_id' },
+      );
+      return { role: assignedRole, accessAllowed: true, tablesReady: true };
+    }
+  }
+
+  await admin.from('atlas_profiles').upsert(
+    {
+      user_id: user.id,
+      email: cleanEmail || user.id,
+      role: 'member',
+      updated_at: new Date().toISOString(),
+    },
+    { onConflict: 'user_id' },
+  );
+
+  return { role: 'member', accessAllowed: true, tablesReady: true };
+}
+
+async function backfillMissingMangaStaff(
+  admin: SupabaseClient,
+  userId: string,
+  maxItems = 150,
+): Promise<{
+  updated: number;
+  checked: number;
+  remaining: number;
+  rateLimited: boolean;
+}> {
+  const { data: rows, error } = await admin
+    .from('library_entries')
+    .select('anilist_id, status, progress, personal_score, payload')
+    .eq('user_id', userId)
+    .eq('media_type', 'MANGA');
+
+  if (error || !rows) {
+    throw new Error(error?.message || 'Falha ao consultar biblioteca de mangás.');
+  }
+
+  type RowShape = {
+    anilist_id: number;
+    status: string | null;
+    progress: number;
+    personal_score: number | null;
+    payload: {
+      status?: string | null;
+      progress?: number;
+      progressVolumes?: number;
+      score?: number;
+      updatedAt?: number | null;
+      notes?: string | null;
+      startedAt?: unknown;
+      completedAt?: unknown;
+      media?: {
+        id?: number;
+        staff?: { edges?: Array<{ role?: string | null; node?: { name?: { full?: string | null } } | null }> };
+        [key: string]: unknown;
+      };
+    };
+  };
+
+  const missingRows = (rows as RowShape[]).filter((r) => {
+    const edges = r.payload?.media?.staff?.edges || [];
+    return !edges.some((edge) => Boolean(edge.role && edge.node?.name?.full));
+  });
+
+  if (!missingRows.length) {
+    return { updated: 0, checked: 0, remaining: 0, rateLimited: false };
+  }
+
+  const cap = Math.min(200, Math.max(25, Number(maxItems) || 150));
+  const batch = missingRows.slice(0, cap);
+  const byId = new Map(batch.map((r) => [Number(r.anilist_id), r]));
+  const ids = [...byId.keys()].filter((id) => Number.isSafeInteger(id) && id > 0);
+
+  let updated = 0;
+  let checked = 0;
+  let rateLimited = false;
+  const upsertRows: Array<Record<string, unknown>> = [];
+
+  for (let i = 0; i < ids.length; i += 25) {
+    const slice = ids.slice(i, i + 25);
+    try {
+      const data = await queryAniList<{
+        Page?: { media?: Array<Record<string, unknown> & { id: number; staff?: { edges?: unknown[] } }> };
+      }>(
+        `query($ids:[Int]){
+          Page(perPage:25){
+            media(id_in:$ids,type:MANGA){
+              ${MANGA_FIELDS}
+            }
+          }
+        }`,
+        { ids: slice },
+      );
+
+      checked += slice.length;
+      const nowIso = new Date().toISOString();
+      for (const freshMedia of data.Page?.media || []) {
+        const row = byId.get(Number(freshMedia.id));
+        if (!row) continue;
+        const freshStaff = (freshMedia.staff as { edges?: unknown[] } | undefined)?.edges || [];
+        if (!freshStaff.length) continue;
+
+        const existingPayload = row.payload || {};
+        const mergedMedia = {
+          ...(existingPayload.media || {}),
+          ...freshMedia,
+        };
+        upsertRows.push({
+          user_id: userId,
+          media_type: 'MANGA',
+          anilist_id: row.anilist_id,
+          status: row.status,
+          progress: row.progress,
+          personal_score: row.personal_score,
+          payload: {
+            ...existingPayload,
+            media: mergedMedia,
+          },
+          updated_at: nowIso,
+        });
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (/429/.test(msg)) {
+        rateLimited = true;
+        break;
+      }
+      if (upsertRows.length === 0) throw err;
+      break;
+    }
+  }
+
+  for (let i = 0; i < upsertRows.length; i += 100) {
+    const chunk = upsertRows.slice(i, i + 100);
+    const { error: upsertErr } = await admin
+      .from('library_entries')
+      .upsert(chunk, { onConflict: 'user_id,media_type,anilist_id' });
+    if (upsertErr) throw upsertErr;
+    updated += chunk.length;
+  }
+
+  return {
+    updated,
+    checked,
+    remaining: Math.max(0, missingRows.length - updated),
+    rateLimited,
   };
 }
 
@@ -1156,6 +1441,7 @@ Deno.serve(async (req: Request) => {
         await syncUserCollection(admin, uid, uname, 'MANGA');
         await syncUserCollection(admin, uid, uname, 'ANIME');
         await syncUserActivities(admin, uid, uname, { maxPages: 14 });
+        await backfillMissingMangaStaff(admin, uid, 75).catch(() => null);
         summary.push({ userId: uid, status: 'ok' });
       } catch (err) {
         summary.push({ userId: uid, status: err instanceof Error ? err.message : 'error' });
@@ -1181,6 +1467,141 @@ Deno.serve(async (req: Request) => {
   }
 
   try {
+    if (action === 'profile_status') {
+      const access = await resolveUserAccess(admin, user);
+      return Response.json({ ok: true, ...access }, { headers });
+    }
+
+    if (action === 'redeem_invite') {
+      const rawCode = String(body.code || '').trim().toUpperCase();
+      if (!/^[A-Z0-9-]{6,32}$/.test(rawCode)) {
+        return Response.json({ error: 'Código de convite inválido.' }, { status: 400, headers });
+      }
+      const { data: invite, error: invErr } = await admin
+        .from('atlas_invites')
+        .select('id, code, email, role, status, expires_at, created_by')
+        .eq('code', rawCode)
+        .maybeSingle();
+
+      if (isMissingTableError(invErr)) {
+        return Response.json(
+          { error: 'Tabela de convites ainda não aplicada no banco de dados.' },
+          { status: 400, headers },
+        );
+      }
+      if (!invite) {
+        return Response.json({ error: 'Convite não encontrado.' }, { status: 404, headers });
+      }
+      if (invite.status !== 'pending') {
+        return Response.json({ error: 'Este convite já foi utilizado ou revogado.' }, { status: 400, headers });
+      }
+      if (invite.expires_at && Date.parse(invite.expires_at) <= Date.now()) {
+        return Response.json({ error: 'Este convite expirou.' }, { status: 400, headers });
+      }
+      const cleanEmail = (user.email || '').trim().toLowerCase();
+      if (invite.email && invite.email.trim().toLowerCase() !== cleanEmail) {
+        return Response.json(
+          { error: 'Este convite está reservado para outro endereço de e-mail.' },
+          { status: 403, headers },
+        );
+      }
+
+      const assignedRole = invite.role === 'admin' ? 'admin' : 'member';
+      await admin
+        .from('atlas_invites')
+        .update({
+          status: 'accepted',
+          accepted_by: user.id,
+          accepted_at: new Date().toISOString(),
+        })
+        .eq('id', invite.id);
+
+      await admin.from('atlas_profiles').upsert(
+        {
+          user_id: user.id,
+          email: cleanEmail || user.id,
+          role: assignedRole,
+          invited_by: invite.created_by ?? null,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'user_id' },
+      );
+
+      return Response.json({ ok: true, role: assignedRole }, { headers });
+    }
+
+    if (action === 'admin_list_invites') {
+      const access = await resolveUserAccess(admin, user);
+      if (access.role !== 'admin') {
+        return Response.json({ error: 'Acesso restrito ao administrador.' }, { status: 403, headers });
+      }
+      if (!access.tablesReady) {
+        return Response.json({ ok: true, tablesReady: false, invites: [] }, { headers });
+      }
+      const { data: invites, error: listErr } = await admin
+        .from('atlas_invites')
+        .select('id, code, email, note, role, status, created_at, expires_at, accepted_at')
+        .order('created_at', { ascending: false })
+        .limit(50);
+      if (listErr) throw listErr;
+      return Response.json({ ok: true, tablesReady: true, invites: invites || [] }, { headers });
+    }
+
+    if (action === 'admin_create_invite') {
+      const access = await resolveUserAccess(admin, user);
+      if (access.role !== 'admin') {
+        return Response.json({ error: 'Acesso restrito ao administrador.' }, { status: 403, headers });
+      }
+      if (!access.tablesReady) {
+        return Response.json(
+          { error: 'Aplique a migração SQL de perfis e convites no Supabase primeiro.' },
+          { status: 400, headers },
+        );
+      }
+      const email = String(body.email || '').trim().toLowerCase();
+      if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        return Response.json({ error: 'E-mail de convidado inválido.' }, { status: 400, headers });
+      }
+      const note = String(body.note || '').trim().slice(0, 160) || null;
+      const days = Math.min(30, Math.max(1, Math.round(Number(body.expiresDays) || 7)));
+      const code = generateInviteCode();
+      const expiresAt = new Date(Date.now() + days * 86400000).toISOString();
+
+      const { data: created, error: createErr } = await admin
+        .from('atlas_invites')
+        .insert({
+          code,
+          email: email || null,
+          note,
+          role: 'member',
+          status: 'pending',
+          created_by: user.id,
+          expires_at: expiresAt,
+        })
+        .select('id, code, email, note, role, status, created_at, expires_at, accepted_at')
+        .single();
+
+      if (createErr) throw createErr;
+      return Response.json({ ok: true, invite: created }, { headers });
+    }
+
+    if (action === 'admin_revoke_invite') {
+      const access = await resolveUserAccess(admin, user);
+      if (access.role !== 'admin') {
+        return Response.json({ error: 'Acesso restrito ao administrador.' }, { status: 403, headers });
+      }
+      const inviteId = String(body.inviteId || '').trim();
+      if (!/^[0-9a-f-]{36}$/i.test(inviteId)) {
+        return Response.json({ error: 'Identificador de convite inválido.' }, { status: 400, headers });
+      }
+      const { error: revErr } = await admin
+        .from('atlas_invites')
+        .update({ status: 'revoked' })
+        .eq('id', inviteId);
+      if (revErr) throw revErr;
+      return Response.json({ ok: true }, { headers });
+    }
+
     if (action === 'sync_library') {
       const username = String(body.username || '').trim();
       const mediaType = body.mediaType === 'ANIME' ? 'ANIME' : 'MANGA';
@@ -1198,8 +1619,14 @@ Deno.serve(async (req: Request) => {
       }
       const res = await syncUserActivities(admin, user.id, username, {
         force: body.force === true,
-        maxPages: Number(body.maxPages) || 18,
+        maxPages: Number(body.maxPages) || 28,
       });
+      return Response.json({ ok: true, ...res }, { headers });
+    }
+
+    if (action === 'backfill_missing_staff') {
+      const maxItems = Math.min(200, Math.max(25, Number(body.maxItems) || 150));
+      const res = await backfillMissingMangaStaff(admin, user.id, maxItems);
       return Response.json({ ok: true, ...res }, { headers });
     }
 

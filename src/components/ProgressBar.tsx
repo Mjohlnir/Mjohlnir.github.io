@@ -77,6 +77,7 @@ export function ProgressBar({
     ? 'Ref. automática desatualizada (ajuste manual opcional)'
     : note;
 
+  const isEpisodeUnit = /epis[oó]dio/i.test(unit);
   const parts = [
     derivedStateLabel,
     absolute,
@@ -86,11 +87,13 @@ export function ProgressBar({
         ? known && amount && amount > 0
           ? `${formatNum(percent)}%`
           : total !== null
-            ? 'na fila de leitura'
+            ? 'na fila'
             : 'aguardando início'
         : known
           ? `${formatNum(percent)}%`
-          : 'em andamento · sem total publicado',
+          : isEpisodeUnit
+            ? 'em andamento · sem total de episódios'
+            : 'em andamento · sem total publicado',
     !compact ? reference : null,
     !compact && !isPlanned ? displayNote : null,
     unidentified ? 'há conclusões sem identificação' : null,

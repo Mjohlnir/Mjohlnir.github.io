@@ -122,6 +122,349 @@ export function translateGenre(genre?: string | null): string {
   return GENRE_LABELS[trimmed] || GENRE_LABELS_LOWER[trimmed.toLowerCase()] || trimmed;
 }
 
+export const TAG_LABELS: Record<string, string> = {
+  ...GENRE_LABELS,
+  '4-koma': 'Tirinhas (4-koma)',
+  Achromatic: 'Acromático',
+  Achronological: 'Não Cronológico',
+  'Achronological Order': 'Ordem Não Cronológica',
+  Acrobatics: 'Acrobacia',
+  Acting: 'Atuação',
+  Adoption: 'Adoção',
+  'Age Gap': 'Diferença de Idade',
+  'Age Regression': 'Regressão de Idade',
+  Agriculture: 'Agricultura',
+  Alchemy: 'Alquimia',
+  Aliens: 'Alienígenas',
+  'Alternate Universe': 'Universo Alternativo',
+  Amnesia: 'Amnésia',
+  Anachronism: 'Anacronismo',
+  'Ancient China': 'China Antiga',
+  Angels: 'Anjos',
+  Animals: 'Animais',
+  Anthology: 'Antologia',
+  'Anti-Hero': 'Anti-Herói',
+  Archery: 'Arquearia',
+  'Artificial Intelligence': 'Inteligência Artificial',
+  Asexual: 'Assexual',
+  Assassins: 'Assassinos',
+  Astronomy: 'Astronomia',
+  Athletics: 'Atletismo',
+  Autobiographical: 'Autobiográfico',
+  Aviation: 'Aviação',
+  Badminton: 'Badminton',
+  Band: 'Banda',
+  Baseball: 'Beisebol',
+  Basketball: 'Basquete',
+  'Battle Royale': 'Battle Royale',
+  Bisexual: 'Bissexual',
+  Board: 'Jogos de Tabuleiro',
+  'Board Game': 'Jogo de Tabuleiro',
+  'Body Horror': 'Horror Corporal',
+  'Body Swapping': 'Troca de Corpos',
+  Boxing: 'Boxe',
+  'Boys\' Love': 'Boys Love',
+  Bullying: 'Bullying',
+  Butler: 'Mordomo',
+  Calligraphy: 'Caligrafia',
+  Camping: 'Acampamento',
+  Cannibalism: 'Canibalismo',
+  'Card Battle': 'Batalha de Cartas',
+  Cars: 'Carros',
+  Centaur: 'Centauro',
+  CGI: 'CGI',
+  Chibi: 'Chibi',
+  Chuunibyou: 'Chuunibyou',
+  Circus: 'Circo',
+  Classics: 'Clássicos',
+  clone: 'Clone',
+  Clone: 'Clonagem',
+  Coastal: 'Costeiro',
+  College: 'Faculdade',
+  'Coming of Age': 'Amadurecimento',
+  Conspiracy: 'Conspiração',
+  Cooking: 'Culinária',
+  Cosmic: 'Cósmico',
+  'Cosmic Horror': 'Terror Cósmico',
+  Cosplay: 'Cosplay',
+  Cowboys: 'Faroeste',
+  Crime: 'Crime',
+  Crossdressing: 'Crossdressing',
+  Crossover: 'Crossover',
+  Cult: 'Culto',
+  Cultivation: 'Cultivo Marcial',
+  'Cute Girls Doing Cute Things': 'Cotidiano Fofo Feminino',
+  Cyberpunk: 'Cyberpunk',
+  Cyborg: 'Ciborgue',
+  Cycling: 'Ciclismo',
+  Dancing: 'Dança',
+  'Dark Fantasy': 'Fantasia Sombria',
+  Death: 'Morte',
+  'Death Game': 'Jogo Mortal',
+  Delinquents: 'Delinquentes',
+  Demons: 'Demônios',
+  Denpa: 'Denpa',
+  Desert: 'Deserto',
+  Detective: 'Detetive',
+  Dinosaurs: 'Dinossauros',
+  Disability: 'Deficiência',
+  Dissociative: 'Identidades Dissociativas',
+  'Dissociative Identities': 'Transtorno Dissociativo',
+  Dragons: 'Dragões',
+  Drawing: 'Desenho',
+  Drugs: 'Drogas',
+  Dullahan: 'Dullahan',
+  Dungeon: 'Masmorra',
+  Dystopian: 'Distópico',
+  Economics: 'Economia',
+  Educational: 'Educativo',
+  Elf: 'Elfo',
+  'Ensemble Cast': 'Elenco Coral',
+  Environmental: 'Ambiental',
+  Episodic: 'Episódico',
+  Ero: 'Erótico',
+  Espionage: 'Espionagem',
+  Estranged: 'Relações Afastadas',
+  Eunuchs: 'Eunucos',
+  Exorcism: 'Exorcismo',
+  Fairy: 'Fada',
+  'Fairy Tale': 'Conto de Fadas',
+  Family: 'Família',
+  'Family Life': 'Vida Familiar',
+  Fashion: 'Moda',
+  'Female Harem': 'Harém Feminino',
+  'Female Protagonist': 'Protagonista Feminina',
+  Femboy: 'Femboy',
+  Fencing: 'Esgrima',
+  Firefighters: 'Bombeiros',
+  Fishing: 'Pesca',
+  Fitness: 'Fitness',
+  Flash: 'Flash',
+  Food: 'Gastronomia',
+  Football: 'Futebol Americano',
+  Foreign: 'Estrangeiro',
+  'Found Family': 'Família Escolhida',
+  'Full CGI': 'Totalmente em CGI',
+  'Full Color': 'Colorido',
+  Fugitive: 'Fugitivo',
+  Gambling: 'Apostas',
+  Gangs: 'Gangues',
+  'Gender Bending': 'Troca de Gênero',
+  Ghost: 'Fantasma',
+  Goblin: 'Goblin',
+  Gods: 'Deuses',
+  Golf: 'Golfe',
+  Gore: 'Violência Explícita',
+  'Guns': 'Armas de Fogo',
+  Gymnastics: 'Ginástica',
+  Gyaru: 'Gyaru',
+  Harem: 'Harém',
+  'Henshin': 'Transformação',
+  Heterosexual: 'Heterossexual',
+  Hikikomori: 'Hikikomori',
+  Historical: 'Histórico',
+  Homeless: 'Sem-Teto',
+  'Horizontal Scrolling': 'Leitura Horizontal',
+  Horror: 'Terror',
+  Ice: 'Patinação no Gelo',
+  'Ice Skating': 'Patinação no Gelo',
+  Idol: 'Idol',
+  Isekai: 'Isekai',
+  'Josei': 'Josei',
+  Judo: 'Judô',
+  Kaiju: 'Kaiju',
+  Karuta: 'Karuta',
+  Kemonomimi: 'Traços Animais',
+  Kids: 'Infantil',
+  Kingdom: 'Construção de Reino',
+  'Kingdom Building': 'Construção de Reino',
+  Kuudere: 'Kuudere',
+  Language: 'Barreira Linguística',
+  'Language Barrier': 'Barreira Linguística',
+  LGBTQ: 'LGBTQ+',
+  'LGBTQ+ Themes': 'Temas LGBTQ+',
+  Literature: 'Literatura',
+  'Love Triangle': 'Triângulo Amoroso',
+  Mafia: 'Máfia',
+  Magic: 'Magia',
+  Mahjong: 'Mahjong',
+  Maids: 'Empregadas',
+  Makeover: 'Transformação Visual',
+  'Male Harem': 'Harém Masculino',
+  'Male Protagonist': 'Protagonista Masculino',
+  Management: 'Gestão / Negócios',
+  Manga: 'Mangá',
+  Marriage: 'Casamento',
+  'Martial Arts': 'Artes Marciais',
+  Matriarchy: 'Matriarcado',
+  Medicine: 'Medicina',
+  Medieval: 'Medieval',
+  Memory: 'Manipulação de Memória',
+  'Memory Manipulation': 'Manipulação de Memória',
+  Mermaid: 'Sereia',
+  Meta: 'Metalinguagem',
+  Military: 'Militar',
+  Monster: 'Monstros',
+  'Monster Boy': 'Garoto Monstro',
+  'Monster Girl': 'Garota Monstro',
+  Mopeds: 'Motonetas',
+  Motorcycles: 'Motocicletas',
+  Mountaineering: 'Alpinismo',
+  'Multiple Protagonists': 'Múltiplos Protagonistas',
+  Murder: 'Assassinato',
+  Musical: 'Musical',
+  Mythology: 'Mitologia',
+  Necromancy: 'Necromancia',
+  Nekomimi: 'Nekomimi',
+  Ninja: 'Ninja',
+  Noir: 'Noir',
+  Nonfiction: 'Não Ficção',
+  Nudity: 'Nudez',
+  Nun: 'Freira',
+  Office: 'Ambiente Corporativo',
+  'Office Lady': 'Trabalhadora de Escritório',
+  Oiran: 'Cortesã',
+  'Omegaverse': 'Omegaverse',
+  'Orphan': 'Órfão',
+  Otaku: 'Cultura Otaku',
+  'Otaku Culture': 'Cultura Otaku',
+  Outdoor: 'Atividades ao Ar Livre',
+  'Outdoor Activities': 'Atividades ao Ar Livre',
+  Pandemic: 'Pandemia',
+  Parenthood: 'Parentalidade',
+  Parkour: 'Parkour',
+  Parody: 'Paródia',
+  'Philosophy': 'Filosofia',
+  Photography: 'Fotografia',
+  Pirates: 'Piratas',
+  Poker: 'Pôquer',
+  Police: 'Polícia',
+  Politics: 'Política',
+  Polyamorous: 'Poliamor',
+  'Post-Apocalyptic': 'Pós-Apocalíptico',
+  POV: 'Ponto de Vista',
+  Pregnancy: 'Gravidez',
+  'Primarily Adult Cast': 'Elenco Majoritariamente Adulto',
+  'Primarily Child Cast': 'Elenco Infantil',
+  'Primarily Female Cast': 'Elenco Majoritariamente Feminino',
+  'Primarily Male Cast': 'Elenco Majoritariamente Masculino',
+  'Primarily Teen Cast': 'Elenco Adolescente',
+  Prison: 'Prisão',
+  Proxy: 'Batalha por Procuração',
+  'Proxy Battle': 'Batalha por Procuração',
+  Psychopaths: 'Psicopatas',
+  Puppetry: 'Marionetes',
+  Quirky: 'Excêntrico',
+  Racial: 'Conflito Racial',
+  Real: 'Robôs Realistas',
+  'Real Robot': 'Robôs Realistas',
+  Rehabilitation: 'Reabilitação',
+  Reincarnation: 'Reencarnação',
+  Religion: 'Religião',
+  Resurrection: 'Ressurreição',
+  Return: 'Retorno no Tempo',
+  Revenge: 'Vingança',
+  Reverse: 'Harém Inverso',
+  'Reverse Harem': 'Harém Inverso',
+  Robots: 'Robôs',
+  Rotoscoping: 'Rotoscopia',
+  Royal: 'Realeza',
+  'Royal Affairs': 'Intrigas da Realeza',
+  Rugby: 'Rugby',
+  Rural: 'Rural',
+  Samurai: 'Samurai',
+  Satire: 'Sátira',
+  School: 'Escolar',
+  'School Club': 'Clube Escolar',
+  'Sci-Fi': 'Ficção Científica',
+  Seinen: 'Seinen',
+  Shapeshifting: 'Metamorfose',
+  Ships: 'Navios',
+  Shogi: 'Shogi',
+  Shoujo: 'Shoujo',
+  Shounen: 'Shounen',
+  Skeleton: 'Esqueleto',
+  Slapstick: 'Comédia Física',
+  Slavery: 'Escravidão',
+  Snowscape: 'Paisagem de Neve',
+  Soccer: 'Futebol',
+  'Social Gap': 'Desigualdade Social',
+  'Soft Sci-Fi': 'Ficção Científica Leve',
+  Software: 'Desenvolvimento de Software',
+  'Software Development': 'Desenvolvimento de Software',
+  Space: 'Espaço',
+  'Space Opera': 'Ópera Espacial',
+  Spearplay: 'Combate com Lança',
+  Steampunk: 'Steampunk',
+  Stop: 'Stop Motion',
+  'Stop Motion': 'Stop Motion',
+  Succubus: 'Súcubo',
+  Suicide: 'Suicídio',
+  Sumo: 'Sumô',
+  Super: 'Superpoderes',
+  'Super Power': 'Superpoderes',
+  'Super Robot': 'Super Robôs',
+  Superhero: 'Super-Heróis',
+  Surfing: 'Surfe',
+  Surreal: 'Comédia Surreal',
+  'Surreal Comedy': 'Comédia Surreal',
+  Survival: 'Sobrevivência',
+  Swimming: 'Natação',
+  Swordplay: 'Esgrima / Espadas',
+  Table: 'Tênis de Mesa',
+  'Table Tennis': 'Tênis de Mesa',
+  Tanned: 'Pele Bronzeada',
+  Teacher: 'Professor',
+  'Teens\' Love': 'Romance Adolescente',
+  Tennis: 'Tênis',
+  Terrorism: 'Terrorismo',
+  Theater: 'Teatro',
+  Time: 'Viagem no Tempo',
+  'Time Loop': 'Loop Temporal',
+  'Time Manipulation': 'Manipulação Temporal',
+  'Time Skip': 'Salto Temporal',
+  Torture: 'Tortura',
+  Tragedy: 'Tragédia',
+  Trains: 'Trens',
+  Transgender: 'Transgênero',
+  Travel: 'Viagem',
+  Triads: 'Tríades',
+  Tsundere: 'Tsundere',
+  Twins: 'Gêmeos',
+  Urban: 'Urbano',
+  'Urban Fantasy': 'Fantasia Urbana',
+  Vampire: 'Vampiro',
+  Video: 'Videogames',
+  'Video Games': 'Videogames',
+  Vikings: 'Vikings',
+  Villainess: 'Vilã',
+  'Virtual World': 'Mundo Virtual',
+  Volleyball: 'Vôlei',
+  Vtuber: 'VTuber',
+  War: 'Guerra',
+  Werewolf: 'Lobisomem',
+  Witch: 'Bruxa',
+  Work: 'Ambiente de Trabalho',
+  Wrestling: 'Luta Livre',
+  Writing: 'Escrita',
+  Wuxia: 'Wuxia',
+  Yakuza: 'Yakuza',
+  Yandere: 'Yandere',
+  'Youkai': 'Youkai',
+  Yuri: 'Yuri',
+  Zombie: 'Zumbi',
+};
+
+const TAG_LABELS_LOWER: Record<string, string> = Object.fromEntries(
+  Object.entries(TAG_LABELS).map(([k, v]) => [k.toLowerCase(), v]),
+);
+
+export function translateTag(tag?: string | null): string {
+  if (!tag) return '';
+  const trimmed = tag.trim();
+  return TAG_LABELS[trimmed] || TAG_LABELS_LOWER[trimmed.toLowerCase()] || trimmed;
+}
+
 export function resolveMediaTitle(
   media?: Partial<AniListMedia> | null,
   aliases: Record<string, string> = {},
@@ -415,7 +758,7 @@ export function explainAffinity(
     reasons.push(`Gêneros afinados: ${matchedGenres.slice(0, 3).map(translateGenre).join(', ')}`);
   }
   if (matchedTags.length) {
-    reasons.push(`Temas: ${matchedTags.slice(0, 2).join(', ')}`);
+    reasons.push(`Temas: ${matchedTags.slice(0, 2).map(translateTag).join(', ')}`);
   }
   if (media.averageScore) {
     reasons.push(`Comunidade ${media.averageScore}/100`);
@@ -427,6 +770,38 @@ export function explainAffinity(
     matchedTags,
     reason: reasons.join(' · ') || 'Baseado no perfil geral da coleção',
   };
+}
+
+export function isUnidentifiedWatchTitle(title?: string | null): boolean {
+  const t = String(title || '').trim().toLowerCase();
+  return (
+    !t ||
+    t === 'título não identificado' ||
+    t === 'titulo nao identificado' ||
+    t === 'sem título' ||
+    t === 'sem titulo' ||
+    t === 'sem identificação' ||
+    t === 'sem identificacao'
+  );
+}
+
+export function resolveWatchGroupTitle(
+  group: Pick<AnimeSeriesGroup, 'id' | 'title'>,
+  metadata?: AnimeSeriesMetadata | null,
+  matchedMedia?: Partial<AniListMedia> | null,
+  cached?: AnimeCoverCacheItem | null,
+  aliases: Record<string, string> = {},
+): string {
+  if (metadata?.customTitle?.trim()) return metadata.customTitle.trim();
+  if (!isUnidentifiedWatchTitle(group.title)) return group.title;
+  if (matchedMedia) {
+    const fromMedia = resolveMediaTitle(matchedMedia, aliases);
+    if (!isUnidentifiedWatchTitle(fromMedia)) return fromMedia;
+  }
+  if (cached?.title && !isUnidentifiedWatchTitle(cached.title)) {
+    return cached.title;
+  }
+  return group.title || 'Título não identificado';
 }
 
 export function groupWatchEventsBySeries(events: WatchEvent[]): AnimeSeriesGroup[] {
@@ -445,6 +820,8 @@ export function groupWatchEventsBySeries(events: WatchEvent[]): AnimeSeriesGroup
         latestDate: '',
       };
       map.set(key, group);
+    } else if (isUnidentifiedWatchTitle(group.title) && r.series && !isUnidentifiedWatchTitle(r.series)) {
+      group.title = r.series;
     }
     group.rows.push(r);
     if (r.completed) group.completeCount++;
@@ -741,11 +1118,38 @@ export function resolveEffectiveAnimeMetadata(
   matchedMedia?: Partial<AniListMedia> | null,
   cached?: AnimeCoverCacheItem | null,
 ): AnimeSeriesMetadata | undefined {
+  const singleSeason = inferGroupSingleSeason(rows);
+  if (singleSeason == null) {
+    const multiSeasonTotal =
+      (savedMeta?.seriesEpisodes && savedMeta.seriesEpisodes > 0 ? savedMeta.seriesEpisodes : null) ??
+      (cached?.seriesEpisodes && cached.seriesEpisodes > 0 ? cached.seriesEpisodes : null);
+    if (
+      multiSeasonTotal &&
+      multiSeasonTotal > 0 &&
+      (!savedMeta?.confirmed ||
+        !savedMeta.episodes ||
+        savedMeta.season !== undefined ||
+        savedMeta.seriesEpisodes === multiSeasonTotal ||
+        multiSeasonTotal > savedMeta.episodes)
+    ) {
+      return {
+        userStatus: savedMeta?.userStatus ?? null,
+        confirmed: true,
+        episodes: multiSeasonTotal,
+        seriesEpisodes: multiSeasonTotal,
+        anilistId: matchedMedia?.id ?? cached?.id ?? savedMeta?.anilistId,
+        customTitle: savedMeta?.customTitle ?? null,
+      };
+    }
+    if (savedMeta?.confirmed && savedMeta.episodes && savedMeta.episodes > 0) {
+      return savedMeta;
+    }
+    return savedMeta ?? undefined;
+  }
+
   if (savedMeta?.confirmed && savedMeta.episodes && savedMeta.episodes > 0) {
     return savedMeta;
   }
-  const singleSeason = inferGroupSingleSeason(rows);
-  if (singleSeason == null) return savedMeta ?? undefined;
 
   const publishedFromMedia = publishedAnimeCount(matchedMedia);
   const publishedFromCache = cached
@@ -764,6 +1168,8 @@ export function resolveEffectiveAnimeMetadata(
     season: singleSeason,
     episodes: published,
     anilistId: matchedMedia?.id ?? cached?.id ?? savedMeta?.anilistId,
+    seriesEpisodes: savedMeta?.seriesEpisodes ?? cached?.seriesEpisodes ?? undefined,
+    customTitle: savedMeta?.customTitle ?? null,
   };
 }
 
@@ -884,4 +1290,597 @@ export function aggregateWatchGroupMeta(group: AnimeSeriesGroup): {
     totalDurationMs,
     providers: [...providerSet],
   };
+}
+
+function isRealCrunchyrollId(raw?: string | null): boolean {
+  return Boolean(raw && /^[A-Z0-9]{8,16}$/.test(raw.trim()));
+}
+
+export function buildCrunchyrollSearchUrl(query?: string | null): string | null {
+  const clean = stripAnimeEditionSuffix(String(query || '')).trim();
+  if (!clean || isUnidentifiedWatchTitle(clean)) {
+    return 'https://www.crunchyroll.com/pt-br/discover';
+  }
+  return `https://www.crunchyroll.com/pt-br/search?q=${encodeURIComponent(clean)}`;
+}
+
+export function extractJellyfinBaseUrl(
+  rows: WatchEvent[] = [],
+  configuredServerUrl?: string | null,
+): string | null {
+  for (const r of rows) {
+    if (r.provider === 'jellyfin' && isSafeHttpUrl(r.thumbnail)) {
+      const idx = r.thumbnail!.indexOf('/Items/');
+      if (idx > 0) {
+        const base = r.thumbnail!.slice(0, idx).replace(/\/+$/, '');
+        if (isSafeHttpUrl(base)) return base;
+      }
+    }
+  }
+  if (configuredServerUrl) {
+    const trimmed = configuredServerUrl.trim().replace(/\/+$/, '');
+    const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+    if (isSafeHttpUrl(withProto)) return withProto;
+  }
+  return null;
+}
+
+export function buildJellyfinItemUrl(baseUrl: string, rawItemId?: string | null): string | null {
+  if (!isSafeHttpUrl(baseUrl) || !rawItemId) return null;
+  const cleanId = rawItemId
+    .replace(/^jf-(?:series|movie):/, '')
+    .replace(/^jf:/, '')
+    .trim();
+  if (!cleanId || cleanId.startsWith('jf-csv')) return null;
+  const url = `${baseUrl.replace(/\/+$/, '')}/web/#/details?id=${encodeURIComponent(cleanId)}`;
+  return isSafeHttpUrl(url) ? url : null;
+}
+
+export function buildJellyfinSearchUrl(baseUrl: string, query?: string | null): string | null {
+  if (!isSafeHttpUrl(baseUrl)) return null;
+  const cleanBase = baseUrl.replace(/\/+$/, '');
+  const clean = stripAnimeEditionSuffix(String(query || '')).trim();
+  if (!clean || isUnidentifiedWatchTitle(clean)) {
+    return `${cleanBase}/web/#/home.html`;
+  }
+  const url = `${cleanBase}/web/#/search.html?query=${encodeURIComponent(clean)}`;
+  return isSafeHttpUrl(url) ? url : null;
+}
+
+export interface WatchLinkItem {
+  provider: 'crunchyroll' | 'jellyfin';
+  label: string;
+  url: string;
+  direct: boolean;
+}
+
+export function buildWatchEpisodeLinks(
+  row: WatchEvent,
+  seriesTitle?: string | null,
+  jellyfinServerUrl?: string | null,
+): WatchLinkItem[] {
+  const links: WatchLinkItem[] = [];
+  const isJf = row.provider === 'jellyfin';
+
+  const rawEpId = row.episode_id != null ? String(row.episode_id) : null;
+
+  if (isJf) {
+    const base = extractJellyfinBaseUrl([row], jellyfinServerUrl);
+    if (base) {
+      const explicit = isSafeHttpUrl(row.episode_url) ? row.episode_url! : null;
+      const directUrl = explicit || buildJellyfinItemUrl(base, rawEpId || row.id);
+      const searchQ = [
+        !isUnidentifiedWatchTitle(seriesTitle) ? seriesTitle : row.series,
+        row.season != null && row.episode != null ? `S${row.season}E${row.episode}` : row.title,
+      ]
+        .filter((x) => x && !isUnidentifiedWatchTitle(x))
+        .join(' ');
+      const fallbackUrl = buildJellyfinSearchUrl(base, searchQ || row.title || seriesTitle);
+      const finalUrl = directUrl || fallbackUrl;
+      if (finalUrl && isSafeHttpUrl(finalUrl)) {
+        links.push({
+          provider: 'jellyfin',
+          label: 'Abrir no Jellyfin',
+          url: finalUrl,
+          direct: Boolean(directUrl),
+        });
+      }
+    }
+    return links;
+  }
+
+  const explicit = isSafeHttpUrl(row.episode_url) ? row.episode_url! : null;
+  const directCr =
+    explicit ||
+    (isRealCrunchyrollId(rawEpId)
+      ? `https://www.crunchyroll.com/pt-br/watch/${encodeURIComponent(rawEpId!.trim())}`
+      : isRealCrunchyrollId(row.id)
+        ? `https://www.crunchyroll.com/pt-br/watch/${encodeURIComponent(row.id.trim())}`
+        : null);
+
+  if (directCr && isSafeHttpUrl(directCr)) {
+    links.push({
+      provider: 'crunchyroll',
+      label: 'Assistir no CR',
+      url: directCr,
+      direct: true,
+    });
+  } else {
+    const baseTitle = !isUnidentifiedWatchTitle(seriesTitle) ? seriesTitle : row.series;
+    const epTag = row.episode != null ? `Episódio ${row.episode}` : row.title || '';
+    const searchQuery = [
+      baseTitle && !isUnidentifiedWatchTitle(baseTitle) ? baseTitle : '',
+      epTag,
+    ]
+      .filter(Boolean)
+      .join(' ');
+    const searchUrl = buildCrunchyrollSearchUrl(searchQuery || row.title);
+    if (searchUrl && isSafeHttpUrl(searchUrl)) {
+      links.push({
+        provider: 'crunchyroll',
+        label: 'Buscar no CR',
+        url: searchUrl,
+        direct: false,
+      });
+    }
+  }
+
+  return links;
+}
+
+export function buildWatchGroupExternalLinks(params: {
+  group: AnimeSeriesGroup;
+  resolvedTitle?: string | null;
+  jellyfinServerUrl?: string | null;
+  includeJellyfinSearchFallback?: boolean;
+}): WatchLinkItem[] {
+  const { group, resolvedTitle, jellyfinServerUrl, includeJellyfinSearchFallback } = params;
+  const title = !isUnidentifiedWatchTitle(resolvedTitle)
+    ? resolvedTitle!
+    : !isUnidentifiedWatchTitle(group.title)
+      ? group.title
+      : '';
+  const hasCr = group.rows.some((r) => r.provider !== 'jellyfin');
+  const hasJf = group.rows.some((r) => r.provider === 'jellyfin');
+  const links: WatchLinkItem[] = [];
+
+  if (hasCr) {
+    const explicit = group.rows.find((r) => r.provider !== 'jellyfin' && isSafeHttpUrl(r.series_url))
+      ?.series_url;
+    const rawCrSeriesId = group.rows.find((r) => r.provider !== 'jellyfin' && isRealCrunchyrollId(r.series_id))
+      ?.series_id || (isRealCrunchyrollId(group.id) ? group.id : null);
+    const directUrl =
+      explicit ||
+      (rawCrSeriesId
+        ? `https://www.crunchyroll.com/pt-br/series/${encodeURIComponent(rawCrSeriesId.trim())}`
+        : null);
+    const url = directUrl || buildCrunchyrollSearchUrl(title);
+    if (url && isSafeHttpUrl(url)) {
+      links.push({
+        provider: 'crunchyroll',
+        label: directUrl ? 'Assistir na Crunchyroll' : 'Buscar na Crunchyroll',
+        url,
+        direct: Boolean(directUrl),
+      });
+    }
+  }
+
+  const jfBase = extractJellyfinBaseUrl(group.rows, jellyfinServerUrl);
+  if (hasJf && jfBase) {
+    const explicit = group.rows.find((r) => r.provider === 'jellyfin' && isSafeHttpUrl(r.series_url))
+      ?.series_url;
+    const jfRow = group.rows.find((r) => r.provider === 'jellyfin');
+    const rawTarget = jfRow?.series_id || group.id;
+    const directUrl = explicit || buildJellyfinItemUrl(jfBase, rawTarget);
+    const url = directUrl || buildJellyfinSearchUrl(jfBase, title);
+    if (url && isSafeHttpUrl(url)) {
+      links.push({
+        provider: 'jellyfin',
+        label: directUrl ? 'Abrir no Jellyfin' : 'Buscar no Jellyfin',
+        url,
+        direct: Boolean(directUrl),
+      });
+    }
+  } else if (!hasJf && includeJellyfinSearchFallback && jfBase && title) {
+    const url = buildJellyfinSearchUrl(jfBase, title);
+    if (url && isSafeHttpUrl(url)) {
+      links.push({
+        provider: 'jellyfin',
+        label: 'Buscar no Jellyfin',
+        url,
+        direct: false,
+      });
+    }
+  }
+
+  return links;
+}
+
+export function buildAnimeSeasonWatchLinks(params: {
+  group: AnimeSeriesGroup;
+  resolvedTitle?: string | null;
+  jellyfinServerUrl?: string | null;
+}): Array<{ season: number; links: WatchLinkItem[] }> {
+  const { group, resolvedTitle, jellyfinServerUrl } = params;
+  const title = !isUnidentifiedWatchTitle(resolvedTitle)
+    ? resolvedTitle!
+    : !isUnidentifiedWatchTitle(group.title)
+      ? group.title
+      : '';
+  const bySeason = new Map<number, WatchEvent[]>();
+  for (const r of group.rows) {
+    if (r.season != null && Number.isFinite(Number(r.season)) && Number(r.season) >= 0) {
+      const s = Number(r.season);
+      const arr = bySeason.get(s) ?? [];
+      arr.push(arr.length >= 0 ? r : r);
+      bySeason.set(s, arr);
+    }
+  }
+  const seasons = [...bySeason.keys()].sort((a, b) => a - b);
+  const jfBase = extractJellyfinBaseUrl(group.rows, jellyfinServerUrl);
+
+  return seasons.map((seasonNum) => {
+    const sRows = bySeason.get(seasonNum) || [];
+    const links: WatchLinkItem[] = [];
+    const hasCr = sRows.some((r) => r.provider !== 'jellyfin');
+    const hasJf = sRows.some((r) => r.provider === 'jellyfin');
+
+    if (hasCr) {
+      const explicit = sRows.find((r) => r.provider !== 'jellyfin' && isSafeHttpUrl(r.series_url))?.series_url;
+      const realSeriesId =
+        sRows.find((r) => r.provider !== 'jellyfin' && isRealCrunchyrollId(r.series_id))?.series_id ||
+        (isRealCrunchyrollId(group.id) ? group.id : null);
+      const directUrl =
+        explicit ||
+        (realSeriesId
+          ? `https://www.crunchyroll.com/pt-br/series/${encodeURIComponent(realSeriesId.trim())}`
+          : null);
+      const searchQ = title ? (seasonNum > 1 ? `${title} Season ${seasonNum}` : title) : '';
+      const url = directUrl || buildCrunchyrollSearchUrl(searchQ);
+      if (url && isSafeHttpUrl(url)) {
+        links.push({
+          provider: 'crunchyroll',
+          label: `Assistir T${seasonNum} (CR)`,
+          url,
+          direct: Boolean(directUrl),
+        });
+      }
+    }
+
+    if (hasJf && jfBase) {
+      const seasonId = sRows.find((r) => r.provider === 'jellyfin' && r.season_id)?.season_id;
+      const seriesId = sRows.find((r) => r.provider === 'jellyfin' && r.series_id)?.series_id || group.id;
+      const directUrl =
+        buildJellyfinItemUrl(jfBase, seasonId) || buildJellyfinItemUrl(jfBase, seriesId);
+      const searchQ = title ? `${title} S${seasonNum}` : '';
+      const url = directUrl || buildJellyfinSearchUrl(jfBase, searchQ || title);
+      if (url && isSafeHttpUrl(url)) {
+        links.push({
+          provider: 'jellyfin',
+          label: `Abrir T${seasonNum} (Jellyfin)`,
+          url,
+          direct: Boolean(directUrl),
+        });
+      }
+    }
+
+    return { season: seasonNum, links };
+  });
+}
+
+export function buildAniListAnimeExternalLinks(params: {
+  title: string;
+  matchedGroups?: AnimeSeriesGroup[];
+  jellyfinServerUrl?: string | null;
+}): WatchLinkItem[] {
+  const { title, matchedGroups = [], jellyfinServerUrl } = params;
+  const links: WatchLinkItem[] = [];
+
+  if (matchedGroups.length > 0) {
+    for (const g of matchedGroups) {
+      const groupLinks = buildWatchGroupExternalLinks({
+        group: g,
+        resolvedTitle: title,
+        jellyfinServerUrl,
+      });
+      for (const item of groupLinks) {
+        if (!links.some((existing) => existing.provider === item.provider)) {
+          links.push(item);
+        }
+      }
+    }
+  }
+
+  if (!links.some((l) => l.provider === 'crunchyroll')) {
+    const crUrl = buildCrunchyrollSearchUrl(title);
+    if (crUrl && isSafeHttpUrl(crUrl)) {
+      links.push({
+        provider: 'crunchyroll',
+        label: 'Assistir na Crunchyroll',
+        url: crUrl,
+        direct: false,
+      });
+    }
+  }
+
+  if (!links.some((l) => l.provider === 'jellyfin') && jellyfinServerUrl) {
+    const jfUrl = buildJellyfinSearchUrl(jellyfinServerUrl, title);
+    if (jfUrl && isSafeHttpUrl(jfUrl)) {
+      links.push({
+        provider: 'jellyfin',
+        label: 'Buscar no Jellyfin',
+        url: jfUrl,
+        direct: false,
+      });
+    }
+  }
+
+  return links;
+}
+
+export function buildAniListEpisodeLinks(params: {
+  title: string;
+  episodeNumber: number;
+  matchedRows?: WatchEvent[];
+  jellyfinServerUrl?: string | null;
+}): WatchLinkItem[] {
+  const { title, episodeNumber, matchedRows = [], jellyfinServerUrl } = params;
+  const links: WatchLinkItem[] = [];
+  const epMatches = matchedRows.filter((r) => Number(r.episode) === episodeNumber);
+
+  for (const r of epMatches) {
+    for (const item of buildWatchEpisodeLinks(r, title, jellyfinServerUrl)) {
+      if (!links.some((x) => x.provider === item.provider)) {
+        links.push(item);
+      }
+    }
+  }
+
+  if (!links.some((x) => x.provider === 'crunchyroll')) {
+    const searchUrl = buildCrunchyrollSearchUrl(`${title} Episode ${episodeNumber}`);
+    if (searchUrl && isSafeHttpUrl(searchUrl)) {
+      links.push({
+        provider: 'crunchyroll',
+        label: 'Crunchyroll',
+        url: searchUrl,
+        direct: false,
+      });
+    }
+  }
+
+  const hasJfGroup = matchedRows.some((r) => r.provider === 'jellyfin');
+  const jfBase = extractJellyfinBaseUrl(matchedRows, jellyfinServerUrl);
+  if (!links.some((x) => x.provider === 'jellyfin') && (hasJfGroup || jellyfinServerUrl) && jfBase) {
+    const jfSeriesId = matchedRows.find((r) => r.provider === 'jellyfin' && r.series_id)?.series_id;
+    const seriesDirect = buildJellyfinItemUrl(jfBase, jfSeriesId);
+    const jfUrl =
+      seriesDirect || buildJellyfinSearchUrl(jfBase, `${title} E${episodeNumber}`);
+    if (jfUrl && isSafeHttpUrl(jfUrl)) {
+      links.push({
+        provider: 'jellyfin',
+        label: 'Jellyfin',
+        url: jfUrl,
+        direct: Boolean(seriesDirect),
+      });
+    }
+  }
+
+  return links;
+}
+
+const SAFE_VIDEO_ID_RE = /^[a-zA-Z0-9_-]{6,32}$/;
+
+export function resolveTrailerEmbedUrl(
+  trailer?: { id?: string | null; site?: string | null } | null,
+  externalTrailerUrl?: string | null,
+): string | null {
+  const rawId = trailer?.id?.trim() || '';
+  const rawSite = trailer?.site?.trim().toLowerCase() || '';
+  if (rawId && SAFE_VIDEO_ID_RE.test(rawId)) {
+    if (!rawSite || rawSite === 'youtube') {
+      return `https://www.youtube-nocookie.com/embed/${encodeURIComponent(rawId)}?rel=0`;
+    }
+    if (rawSite === 'dailymotion') {
+      return `https://www.dailymotion.com/embed/video/${encodeURIComponent(rawId)}`;
+    }
+  }
+
+  if (externalTrailerUrl && isSafeHttpUrl(externalTrailerUrl)) {
+    try {
+      const parsed = new URL(externalTrailerUrl);
+      const host = parsed.hostname.toLowerCase();
+      if (host.includes('youtube.com') || host.includes('youtube-nocookie.com')) {
+        const vParam = parsed.searchParams.get('v')?.trim() || '';
+        const embedMatch = parsed.pathname.match(/\/embed\/([a-zA-Z0-9_-]{6,32})/);
+        const videoId = SAFE_VIDEO_ID_RE.test(vParam)
+          ? vParam
+          : embedMatch && SAFE_VIDEO_ID_RE.test(embedMatch[1])
+            ? embedMatch[1]
+            : '';
+        if (videoId) {
+          return `https://www.youtube-nocookie.com/embed/${encodeURIComponent(videoId)}?rel=0`;
+        }
+      }
+      if (host === 'youtu.be') {
+        const videoId = parsed.pathname.replace(/^\/+/, '').split('/')[0] || '';
+        if (SAFE_VIDEO_ID_RE.test(videoId)) {
+          return `https://www.youtube-nocookie.com/embed/${encodeURIComponent(videoId)}?rel=0`;
+        }
+      }
+      if (host.includes('dailymotion.com')) {
+        const match = parsed.pathname.match(/\/(?:video|embed\/video)\/([a-zA-Z0-9_-]{4,24})/);
+        if (match && SAFE_VIDEO_ID_RE.test(match[1])) {
+          return `https://www.dailymotion.com/embed/video/${encodeURIComponent(match[1])}`;
+        }
+      }
+    } catch {
+      return null;
+    }
+  }
+
+  return null;
+}
+
+const SPINOFF_TITLE_HINT_RE = /\b(spin[\s-]?off|gaiden|side\s*story|another\s*story|sword\s*oratoria|shorts?)\b/i;
+
+function normalizeDiscoverFranchiseRoot(title: string): string {
+  let clean = title
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\([^)]*\)/g, ' ')
+    .replace(/\[[^\]]*\]/g, ' ');
+
+  // Strip season/part/chapter/movie/film/sequel suffixes while keeping core franchise title
+  clean = clean
+    .replace(/[:\-–—]\s*(?:season|temporada|part|parte|cour|arc|chapter|cap|capt\.?|film|movie|oav|ova|special|especial|final\s+season|the\s+final|the\s+movie)\b.*$/i, '')
+    .replace(/\b(?:season|temporada|part|parte|chapter|arc)\s*\d+\b.*$/i, '')
+    .replace(/\b(?:\d+(?:st|nd|rd|th))\s+season\b.*$/i, '')
+    .replace(/\b(?:film|movie)\s*[:\-–—]?\s*[a-z0-9].*$/i, '')
+    .replace(/\b(ova|ona|special|specials|the\s+movie)\b$/i, '')
+    .replace(/\s+(?:ii|iii|iv|v|vi|2|3|4|5)$/i, '')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+
+  return clean;
+}
+
+function getDiscoverFormatPriority(format?: string | null): number {
+  const f = (format || '').toUpperCase();
+  if (f === 'TV') return 6;
+  if (f === 'MANGA') return 6;
+  if (f === 'ONA') return 5;
+  if (f === 'NOVEL' || f === 'ONE_SHOT') return 4;
+  if (f === 'MOVIE') return 3;
+  if (f === 'TV_SHORT') return 2;
+  if (f === 'OVA' || f === 'SPECIAL') return 1;
+  return 0;
+}
+
+export interface DiscoverFranchiseGroup<T = AniListMedia> {
+  primary: T;
+  siblings: AniListMedia[];
+}
+
+/**
+ * Collapses multiple seasons, sequels, prequels, alternate adaptations and movies of the
+ * same franchise into a single primary recommendation + expandable siblings list,
+ * while explicitly preserving spin-offs (e.g. Danmachi vs Sword Oratoria) as separate cards.
+ */
+export function deduplicateDiscoverByFranchise<T extends AniListMedia>(
+  items: T[],
+  aliases: Record<string, string> = {},
+): Array<DiscoverFranchiseGroup<T>> {
+  if (!items.length) return [];
+
+  const n = items.length;
+  const parent = Array.from({ length: n }, (_, i) => i);
+  const find = (x: number): number => {
+    while (parent[x] !== x) {
+      parent[x] = parent[parent[x]];
+      x = parent[x];
+    }
+    return x;
+  };
+  const union = (a: number, b: number) => {
+    const ra = find(a);
+    const rb = find(b);
+    if (ra !== rb) parent[rb] = ra;
+  };
+
+  const idToIndex = new Map<number, number>();
+  const spinOffPairSet = new Set<string>();
+  const pairKey = (a: number, b: number) => (a < b ? `${a}:${b}` : `${b}:${a}`);
+
+  items.forEach((item, idx) => {
+    idToIndex.set(item.id, idx);
+  });
+
+  // 1) Identify direct SPIN_OFF relationships so we never collapse genuine spin-offs
+  items.forEach((item, idx) => {
+    for (const edge of item.relations?.edges || []) {
+      const targetId = edge?.node?.id;
+      if (!targetId) continue;
+      const targetIdx = idToIndex.get(targetId);
+      if (targetIdx == null) continue;
+      if (edge.relationType === 'SPIN_OFF') {
+        spinOffPairSet.add(pairKey(idx, targetIdx));
+      }
+    }
+  });
+
+  // 2) Connect non-spinoff franchise relations (SEQUEL, PREQUEL, ADAPTATION, ALTERNATIVE, SUMMARY, SIDE_STORY if not spinoff, PARENT)
+  const COLLAPSE_RELATIONS = new Set([
+    'SEQUEL',
+    'PREQUEL',
+    'ADAPTATION',
+    'ALTERNATIVE',
+    'PARENT',
+    'SUMMARY',
+    'COMPILATION',
+    'CONTAINS',
+    'OTHER',
+  ]);
+  items.forEach((item, idx) => {
+    for (const edge of item.relations?.edges || []) {
+      const rel = String(edge?.relationType || '').toUpperCase();
+      const targetId = edge?.node?.id;
+      if (!targetId || !COLLAPSE_RELATIONS.has(rel)) continue;
+      const targetIdx = idToIndex.get(targetId);
+      if (targetIdx == null || spinOffPairSet.has(pairKey(idx, targetIdx))) continue;
+      union(idx, targetIdx);
+    }
+  });
+
+  // 3) Also collapse by normalized franchise title root (e.g. "Re:ZERO -Starting Life in Another World- Chapter 2/3/4", "One Piece Film: Red/Gold/Z")
+  const titleRoots = items.map((item) => {
+    const title = resolveMediaTitle(item, aliases);
+    const isSpin = SPINOFF_TITLE_HINT_RE.test(title);
+    const root = normalizeDiscoverFranchiseRoot(title);
+    return { isSpin, root };
+  });
+
+  const rootBucket = new Map<string, number>();
+  items.forEach((item, idx) => {
+    const { isSpin, root } = titleRoots[idx];
+    if (isSpin || root.length < 4) return;
+    // Key includes media type? Keep MANGA and ANIME separate inside their own Discover tabs anyway,
+    // and inside the same tab, root collides cleanly across sequels/movies/chapters.
+    const bucketKey = `${item.type || 'ANY'}:${root}`;
+    const existing = rootBucket.get(bucketKey);
+    if (existing == null) {
+      rootBucket.set(bucketKey, idx);
+    } else if (!spinOffPairSet.has(pairKey(idx, existing))) {
+      union(idx, existing);
+    }
+  });
+
+  // 4) Collect connected groups in original affinity ranking order
+  const groupsMap = new Map<number, T[]>();
+  const groupOrder: number[] = [];
+  items.forEach((item, idx) => {
+    const root = find(idx);
+    if (!groupsMap.has(root)) {
+      groupsMap.set(root, []);
+      groupOrder.push(root);
+    }
+    groupsMap.get(root)!.push(item);
+  });
+
+  return groupOrder.map((root) => {
+    const members = groupsMap.get(root)!;
+    if (members.length === 1) {
+      return { primary: members[0], siblings: [] };
+    }
+    // Prefer mainline TV/MANGA over MOVIE/OVA/SPECIAL, preserving affinity/input order as tie-breaker
+    const sorted = [...members].sort((a, b) => {
+      const pDiff = getDiscoverFormatPriority(b.format) - getDiscoverFormatPriority(a.format);
+      if (pDiff !== 0) return pDiff;
+      return items.indexOf(a) - items.indexOf(b);
+    });
+    return {
+      primary: sorted[0],
+      siblings: sorted.slice(1),
+    };
+  });
 }

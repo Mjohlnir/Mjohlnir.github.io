@@ -6,7 +6,11 @@ import {
   type RawAniListListEntry,
 } from '@/src/lib/anilist';
 import { extractRestoreBatches } from '@/src/lib/backup';
-import { mergeAnimeCoverCaches, normalizeCriticalDimensions } from '@/src/lib/mediaHelpers';
+import {
+  isSafeHttpUrl,
+  mergeAnimeCoverCaches,
+  normalizeCriticalDimensions,
+} from '@/src/lib/mediaHelpers';
 import { getAtlasConfig, getSupabase } from '@/src/lib/supabase';
 import { mergeTmdbCoverCaches } from '@/src/lib/tmdb';
 import type {
@@ -14,6 +18,8 @@ import type {
   AniListMedia,
   AnimeCoverCacheItem,
   AnimeSeriesMetadata,
+  AtlasInviteRecord,
+  AtlasUserRole,
   BackupPreview,
   BannerPreference,
   BannerScope,
@@ -257,6 +263,13 @@ export function normalizeWatchRecord(raw: Record<string, unknown>): WatchEvent {
       ? Number(raw.production_year)
       : null;
 
+  const seasonIdRaw = raw.season_id ?? meta.season_id ?? null;
+  const safeSeriesUrl =
+    typeof raw.series_url === 'string' && isSafeHttpUrl(raw.series_url) ? raw.series_url : null;
+  const rawEpUrl = raw.episode_url ?? raw.url ?? panel.url;
+  const safeEpisodeUrl =
+    typeof rawEpUrl === 'string' && isSafeHttpUrl(rawEpUrl) ? rawEpUrl : null;
+
   return {
     id: idStr,
     episode_id: (raw.episode_id ?? raw.content_id ?? panel.id ?? null) as string | number | null,
@@ -293,6 +306,9 @@ export function normalizeWatchRecord(raw: Record<string, unknown>): WatchEvent {
       ? { official_rating: raw.official_rating }
       : {}),
     ...(productionYear !== null ? { production_year: productionYear } : {}),
+    ...(seasonIdRaw ? { season_id: String(seasonIdRaw) } : {}),
+    ...(safeSeriesUrl ? { series_url: safeSeriesUrl } : {}),
+    ...(safeEpisodeUrl ? { episode_url: safeEpisodeUrl } : {}),
   };
 }
 
@@ -403,12 +419,18 @@ export async function invokeAtlasSyncEdge<T = Record<string, unknown>>(
   action:
     | 'sync_library'
     | 'sync_activities'
+    | 'backfill_missing_staff'
     | 'media_dossier'
     | 'franchise_relations'
     | 'tmdb_search'
-    | 'tmdb_dossier',
+    | 'tmdb_dossier'
+    | 'profile_status'
+    | 'redeem_invite'
+    | 'admin_list_invites'
+    | 'admin_create_invite'
+    | 'admin_revoke_invite',
   payload: Record<string, unknown>,
-): Promise<{ supported: true; data: T } | { supported: false; error?: string }> {
+): Promise<{ supported: true; data: T } | { supported: false; status?: number; error?: string }> {
   try {
     const db = getSupabase();
     const cfg = getAtlasConfig();
@@ -432,14 +454,14 @@ export async function invokeAtlasSyncEdge<T = Record<string, unknown>>(
       body: JSON.stringify({ action, ...payload }),
     });
 
-    if (res.status === 404 || res.status === 401 || res.status >= 500) {
+    if (res.status === 404 || res.status === 401 || res.status === 403 || res.status >= 500) {
       const body = await res.json().catch(() => null);
-      return { supported: false, error: body?.error };
+      return { supported: false, status: res.status, error: body?.error };
     }
 
     const data = (await res.json().catch(() => null)) as (T & { error?: string }) | null;
     if (!res.ok || !data) {
-      return { supported: false, error: data?.error };
+      return { supported: false, status: res.status, error: data?.error };
     }
     return { supported: true, data };
   } catch (err) {
@@ -917,6 +939,7 @@ export async function syncAniListActivitiesCloudFirst(
       partial: boolean;
       fetchedAt: number;
       oldestCreatedAt: number | null;
+      windowRepairV2: boolean;
     }
   | { supported: false; error?: string }
 > {
@@ -925,10 +948,11 @@ export async function syncAniListActivitiesCloudFirst(
     partial?: boolean;
     fetchedAt?: number;
     oldestCreatedAt?: number | null;
+    windowRepairV2?: boolean;
   }>('sync_activities', {
     username,
     force: options.force === true,
-    maxPages: options.maxPages ?? 26,
+    maxPages: options.maxPages ?? 34,
   });
   if (!res.supported || !Array.isArray(res.data?.activities)) {
     return { supported: false, error: res.supported ? undefined : res.error };
@@ -939,6 +963,7 @@ export async function syncAniListActivitiesCloudFirst(
     partial: Boolean(res.data.partial),
     fetchedAt: Number(res.data.fetchedAt) || Date.now(),
     oldestCreatedAt: res.data.oldestCreatedAt ?? null,
+    windowRepairV2: Boolean(res.data.windowRepairV2),
   };
 }
 
@@ -970,17 +995,34 @@ export async function fetchFranchiseRelationsCloudFirst(mediaIds: number[]): Pro
   return batchFetchMediaRelations(cleanIds);
 }
 
-export async function refreshMissingMangaStaffInCloud(
+export async function refreshMissingMangaStaffDetailed(
   userId: string,
   entries: LibraryEntry[],
   onStatus?: (text: string) => void,
   options: { maxItems?: number } = {},
-): Promise<number> {
+): Promise<{ updated: number; remaining: number; rateLimited?: boolean }> {
   const missing = entries.filter(
     (e) =>
       !(e.media.staff?.edges || []).some((edge) => Boolean(edge.role && edge.node?.name?.full)),
   );
-  if (!missing.length) return 0;
+  if (!missing.length) return { updated: 0, remaining: 0 };
+
+  const edgeLimit = Math.min(200, Math.max(25, options.maxItems ?? 175));
+  onStatus?.(`Consultando autoria de até ${Math.min(missing.length, edgeLimit)} mangás no servidor…`);
+  const edgeRes = await invokeAtlasSyncEdge<{
+    updated?: number;
+    remaining?: number;
+    rateLimited?: boolean;
+  }>('backfill_missing_staff', { maxItems: edgeLimit });
+
+  if (edgeRes.supported && edgeRes.data) {
+    const updated = Number(edgeRes.data.updated) || 0;
+    const remaining = Number(edgeRes.data.remaining) || 0;
+    const rateLimited = Boolean(edgeRes.data.rateLimited);
+    if (updated > 0 || !rateLimited) {
+      return { updated, remaining, rateLimited };
+    }
+  }
 
   const limit = options.maxItems ?? 400;
   const batchTarget = missing.slice(0, limit);
@@ -1023,7 +1065,96 @@ export async function refreshMissingMangaStaffInCloud(
       onStatus?.(`Atualizando autoria e metadados: ${done}/${total}`);
     });
   }
-  return updates.length;
+  return {
+    updated: updates.length,
+    remaining: Math.max(0, missing.length - updates.length),
+  };
+}
+
+export async function refreshMissingMangaStaffInCloud(
+  userId: string,
+  entries: LibraryEntry[],
+  onStatus?: (text: string) => void,
+  options: { maxItems?: number } = {},
+): Promise<number> {
+  const res = await refreshMissingMangaStaffDetailed(userId, entries, onStatus, options);
+  return res.updated;
+}
+
+const ADMIN_OWNER_EMAIL = 'rodrigotomasi.sl@gmail.com';
+
+export async function fetchAtlasAccessProfile(userEmail?: string | null): Promise<{
+  role: AtlasUserRole;
+  tablesReady: boolean;
+}> {
+  const edgeRes = await invokeAtlasSyncEdge<{
+    role?: AtlasUserRole;
+    tablesReady?: boolean;
+  }>('profile_status', {});
+  if (edgeRes.supported && edgeRes.data?.role) {
+    return {
+      role: edgeRes.data.role === 'admin' ? 'admin' : 'member',
+      tablesReady: Boolean(edgeRes.data.tablesReady),
+    };
+  }
+  const cleanEmail = (userEmail || '').trim().toLowerCase();
+  return {
+    role: cleanEmail === ADMIN_OWNER_EMAIL ? 'admin' : 'member',
+    tablesReady: false,
+  };
+}
+
+export async function redeemAtlasInvite(code: string): Promise<{ ok: boolean; role?: AtlasUserRole; error?: string }> {
+  const cleanCode = code.trim().toUpperCase();
+  if (!cleanCode) return { ok: false, error: 'Código vazio.' };
+  const res = await invokeAtlasSyncEdge<{ ok?: boolean; role?: AtlasUserRole; error?: string }>(
+    'redeem_invite',
+    { code: cleanCode },
+  );
+  if (!res.supported) {
+    return { ok: false, error: res.error || 'Falha ao validar convite.' };
+  }
+  return { ok: true, role: res.data.role || 'member' };
+}
+
+export async function listAdminInvites(): Promise<{
+  tablesReady: boolean;
+  invites: AtlasInviteRecord[];
+}> {
+  const res = await invokeAtlasSyncEdge<{
+    tablesReady?: boolean;
+    invites?: AtlasInviteRecord[];
+  }>('admin_list_invites', {});
+  if (!res.supported) {
+    throw new Error(res.error || 'Não foi possível listar convites.');
+  }
+  return {
+    tablesReady: Boolean(res.data.tablesReady),
+    invites: Array.isArray(res.data.invites) ? res.data.invites : [],
+  };
+}
+
+export async function createAdminInvite(input: {
+  email?: string;
+  note?: string;
+  expiresDays?: number;
+}): Promise<AtlasInviteRecord> {
+  const res = await invokeAtlasSyncEdge<{ invite?: AtlasInviteRecord }>('admin_create_invite', {
+    email: input.email?.trim() || '',
+    note: input.note?.trim() || '',
+    expiresDays: input.expiresDays ?? 7,
+  });
+  if (!res.supported || !res.data.invite) {
+    throw new Error(res.supported ? 'Convite não retornado.' : res.error || 'Falha ao gerar convite.');
+  }
+  return res.data.invite;
+}
+
+export async function revokeAdminInvite(inviteId: string): Promise<void> {
+  const res = await invokeAtlasSyncEdge('admin_revoke_invite', { inviteId });
+  if (!res.supported) {
+    throw new Error(res.error || 'Falha ao revogar convite.');
+  }
 }
 
 export async function updateLibraryEntryMediaStaffInCloud(

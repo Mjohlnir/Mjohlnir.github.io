@@ -6,6 +6,7 @@ import {
   resolveCoverUrl,
   resolveCreators,
   resolveMediaTitle,
+  resolveWatchGroupTitle,
   translateGenre,
 } from '@/src/lib/mediaHelpers';
 import {
@@ -42,6 +43,7 @@ export interface ActivitySummary {
   timed: number;
   maxCell: number;
   totalInWindow: number;
+  activeDaysInWindow: number;
   longestStreakDays: number;
   currentStreakDays: number;
   monthlyCounts: Array<{ key: string; label: string; count: number }>;
@@ -137,6 +139,7 @@ export function summarizeTimeline(
   }));
 
   const totalInWindow = cells.reduce((sum, c) => sum + c.count, 0);
+  const activeDaysInWindow = cells.filter((c) => c.count > 0).length;
 
   // Streaks calculated strictly from consecutive days present in real dated events
   const sortedDayKeys = [...dayCounts.keys()].sort();
@@ -182,6 +185,7 @@ export function summarizeTimeline(
     timed,
     maxCell,
     totalInWindow,
+    activeDaysInWindow,
     longestStreakDays,
     currentStreakDays,
     monthlyCounts,
@@ -268,6 +272,7 @@ export function runAccountDataAudit(params: {
   animeEntries: LibraryEntry[];
   animeGroups: AnimeSeriesGroup[];
   animeMetadata: Record<string, AnimeSeriesMetadata>;
+  animeCoverCache?: Record<string, AnimeCoverCacheItem>;
   aliases: Record<string, string>;
   chapterRefs: Record<string, number>;
   chapterSources: Record<string, ChapterReference>;
@@ -387,8 +392,8 @@ export function runAccountDataAudit(params: {
         id: `anime-prog-${m.id}`,
         severity: 'warning',
         category: 'progress',
-        title: `${title}: episódios acima do publicado`,
-        detail: `${entry.progress} assistidos contra ${pub} episódios publicados confirmados.`,
+        title: `${title}: episódios acima do exibido`,
+        detail: `${entry.progress} assistidos contra ${pub} episódios exibidos confirmados.`,
         mediaType: 'ANIME',
         anilistId: m.id,
       });
@@ -397,13 +402,15 @@ export function runAccountDataAudit(params: {
 
   for (const group of params.animeGroups) {
     const meta = params.animeMetadata[group.id];
+    const cached = params.animeCoverCache?.[group.id];
+    const groupTitle = resolveWatchGroupTitle(group, meta, undefined, cached, params.aliases);
     const missingMeta = group.rows.filter((r) => !r.metadata).length;
     if (missingMeta > 0) {
       issues.push({
         id: `cr-meta-${group.id}`,
         severity: 'info',
         category: 'crunchyroll',
-        title: `${group.title}: ${missingMeta} reproduções sem temporada/episódio`,
+        title: `${groupTitle}: ${missingMeta} reproduções sem temporada/episódio`,
         detail: 'Eventos Crunchyroll sem metadados completos não entram como episódio numerado.',
         seriesId: group.id,
       });
@@ -413,7 +420,7 @@ export function runAccountDataAudit(params: {
         id: `cr-link-${group.id}`,
         severity: 'info',
         category: 'crunchyroll',
-        title: `${group.title}: sem vínculo manual com AniList`,
+        title: `${groupTitle}: sem vínculo manual com AniList`,
         detail: 'Associe no dossiê para cruzar temporada e total oficial de episódios.',
         seriesId: group.id,
       });
@@ -1049,17 +1056,29 @@ export function buildAtlasWrapped(params: {
             undefined
           : undefined);
       const linkedMedia = matchedEntry?.media;
-      const cachedCover = (w.series_id ? animeCoverCache[w.series_id]?.url : undefined) || '';
+      const cachedItem = w.series_id ? animeCoverCache[w.series_id] : animeCoverCache[sKey];
+      const cachedCover = cachedItem?.url || '';
       const resolvedAniCover = resolveCoverUrl(linkedMedia) || cachedCover;
+      const seriesId = w.series_id || `sem-id-${w.id}`;
+      const resolvedTitle = resolveWatchGroupTitle(
+        { id: seriesId, title: w.series || 'Título não identificado' },
+        linkedMeta,
+        linkedMedia,
+        cachedItem,
+        params.aliases,
+      );
       const slot = crunchySeriesAccum.get(sKey) || {
-        seriesId: w.series_id || `sem-id-${w.id}`,
-        title: w.series || 'Série',
+        seriesId,
+        title: resolvedTitle,
         episodes: new Set<string>(),
         watchMinutes: 0,
         confirmedMinutes: 0,
         coverUrl: resolvedAniCover || w.thumbnail || '',
         matchedAnilistId: linkedMeta?.anilistId || matchedEntry?.anilist_id || animeCoverCache[sKey]?.id,
       };
+      if (slot.title === 'Título não identificado' && resolvedTitle !== 'Título não identificado') {
+        slot.title = resolvedTitle;
+      }
       const epId =
         w.season !== null && w.episode !== null
           ? `${w.season}:${w.episode}`

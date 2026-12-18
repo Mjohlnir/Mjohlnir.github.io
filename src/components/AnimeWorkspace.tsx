@@ -4,6 +4,7 @@ import {
   ChevronUp,
   Clock,
   Columns3,
+  ExternalLink,
   LayoutGrid,
   List,
   Rows3,
@@ -12,10 +13,15 @@ import {
 import { BannerHeader, type BannerOption } from '@/src/components/BannerHeader';
 import { MediaImage } from '@/src/components/MediaImage';
 import { ProgressBar } from '@/src/components/ProgressBar';
-import { batchLookupAnimeCovers } from '@/src/lib/anilist';
+import { batchLookupAnimeCovers, fetchMainlineSeriesEpisodes } from '@/src/lib/anilist';
+import { loadSavedJellyfinSession } from '@/src/lib/jellyfin';
 import {
   ANIME_MATCHER_VERSION,
   ANIME_STATUS_LABELS,
+  buildAniListAnimeExternalLinks,
+  buildAnimeSeasonWatchLinks,
+  buildWatchEpisodeLinks,
+  buildWatchGroupExternalLinks,
   computeWatchStatus,
   findBestAniListCandidate,
   findBestAnimeEntryForSeries,
@@ -23,13 +29,16 @@ import {
   getGroupLatestThumbnail,
   inferGroupSingleSeason,
   isSafeHttpUrl,
+  isUnidentifiedWatchTitle,
   PUBLICATION_FILTER_OPTIONS,
   publicationLabel,
   readAnimeCoverCache,
   resolveCoverUrl,
   resolveEffectiveAnimeMetadata,
   resolveMediaTitle,
+  resolveWatchGroupTitle,
   translateGenre,
+  translateTag,
   writeAnimeCoverCache,
 } from '@/src/lib/mediaHelpers';
 import {
@@ -112,33 +121,40 @@ export function AnimeWorkspace({
   const [localCoverCache, setLocalCoverCache] = useState<Record<string, AnimeCoverCacheItem>>(readAnimeCoverCache);
   const coverCache = syncedCoverCache ?? localCoverCache;
   const attemptedGroupLookupRef = useRef<Set<string>>(new Set());
+  const attemptedSeriesTotalRef = useRef<Set<string>>(new Set());
+  const jellyfinServerUrl = useMemo(() => loadSavedJellyfinSession()?.serverUrl || null, []);
 
   const matchedEntryByGroupId = useMemo(() => {
     const map = new Map<string, LibraryEntry | null>();
     for (const g of animeGroups) {
+      const candidateTitle = animeMetadata[g.id]?.customTitle?.trim() || g.title;
       map.set(
         g.id,
-        findBestAnimeEntryForSeries(g.title, animeEntries, aliases, inferGroupSingleSeason(g.rows)),
+        isUnidentifiedWatchTitle(candidateTitle)
+          ? null
+          : findBestAnimeEntryForSeries(candidateTitle, animeEntries, aliases, inferGroupSingleSeason(g.rows)),
       );
     }
     return map;
-  }, [animeGroups, animeEntries, aliases]);
+  }, [animeGroups, animeEntries, animeMetadata, aliases]);
 
   const streamingByAniListId = useMemo(() => {
-    const map = new Map<number, { watchedCount: number; providers: string[] }>();
-    const groupedRows = new Map<number, WatchEvent[]>();
+    const map = new Map<number, { watchedCount: number; providers: string[]; groups: AnimeSeriesGroup[] }>();
+    const grouped = new Map<number, AnimeSeriesGroup[]>();
     for (const g of animeGroups) {
       const matched = matchedEntryByGroupId.get(g.id);
       if (!matched) continue;
-      const list = groupedRows.get(matched.anilist_id) ?? [];
-      list.push(...g.rows);
-      groupedRows.set(matched.anilist_id, list);
+      const list = grouped.get(matched.anilist_id) ?? [];
+      list.push(g);
+      grouped.set(matched.anilist_id, list);
     }
-    for (const [id, rows] of groupedRows.entries()) {
+    for (const [id, groupsList] of grouped.entries()) {
+      const rows = groupsList.flatMap((g) => g.rows);
       const providers = [...new Set(rows.map((r) => (r.provider === 'jellyfin' ? 'Jellyfin' : 'Crunchyroll')))];
       map.set(id, {
         watchedCount: countUniqueCompletedEpisodes(rows).count,
         providers,
+        groups: groupsList,
       });
     }
     return map;
@@ -156,27 +172,32 @@ export function AnimeWorkspace({
   useEffect(() => {
     if (!animeGroups.length) return;
     const missing = animeGroups
-      .filter(
-        (g) =>
+      .filter((g) => {
+        const candidateTitle = animeMetadata[g.id]?.customTitle?.trim() || g.title;
+        return (
+          !isUnidentifiedWatchTitle(candidateTitle) &&
           !coverCache[g.id] &&
           !matchedEntryByGroupId.get(g.id) &&
-          !attemptedGroupLookupRef.current.has(g.id),
-      )
+          !attemptedGroupLookupRef.current.has(g.id)
+        );
+      })
       .slice(0, 4);
     if (!missing.length) return;
 
     for (const g of missing) attemptedGroupLookupRef.current.add(g.id);
 
     let cancelled = false;
-    const titles = missing.map((g) => g.title);
-    batchLookupAnimeCovers(titles)
+    const queryTitles = missing.map((g) => animeMetadata[g.id]?.customTitle?.trim() || g.title);
+    batchLookupAnimeCovers(queryTitles)
       .then((res) => {
         if (cancelled) return;
         const patch: Record<string, AnimeCoverCacheItem> = {};
-        for (const g of missing) {
-          const candidates = res[g.title] || [];
+        for (let i = 0; i < missing.length; i++) {
+          const g = missing[i];
+          const qTitle = queryTitles[i];
+          const candidates = res[qTitle] || [];
           const match = findBestAniListCandidate(
-            g.title,
+            qTitle,
             candidates,
             aliases,
             inferGroupSingleSeason(g.rows),
@@ -186,6 +207,7 @@ export function AnimeWorkspace({
               url: match.coverImage?.extraLarge || match.coverImage?.large || null,
               bannerImage: match.bannerImage || undefined,
               id: match.id,
+              title: resolveMediaTitle(match, aliases),
               averageScore: match.averageScore ?? null,
               genres: match.genres || undefined,
               format: match.format || undefined,
@@ -223,7 +245,67 @@ export function AnimeWorkspace({
     return () => {
       cancelled = true;
     };
-  }, [animeGroups, coverCache, matchedEntryByGroupId, aliases, onUpdateAnimeCoverCache]);
+  }, [animeGroups, coverCache, matchedEntryByGroupId, animeMetadata, aliases, onUpdateAnimeCoverCache]);
+
+  // Progressive whole-series episode total lookup for multi-season Crunchyroll/Jellyfin series
+  useEffect(() => {
+    if (!animeGroups.length) return;
+    const targets = animeGroups
+      .filter((g) => {
+        if (inferGroupSingleSeason(g.rows) != null) return false;
+        if ((animeMetadata[g.id]?.seriesEpisodes ?? 0) > 0) return false;
+        if ((coverCache[g.id]?.seriesEpisodes ?? 0) > 0) return false;
+        if (attemptedSeriesTotalRef.current.has(g.id)) return false;
+        const aniId =
+          animeMetadata[g.id]?.anilistId ??
+          matchedEntryByGroupId.get(g.id)?.anilist_id ??
+          (!coverCache[g.id]?.unmatched ? coverCache[g.id]?.id : undefined);
+        return Boolean(aniId);
+      })
+      .slice(0, 6);
+    if (!targets.length) return;
+
+    for (const g of targets) attemptedSeriesTotalRef.current.add(g.id);
+    let cancelled = false;
+    Promise.all(
+      targets.map(async (g) => {
+        const aniId =
+          animeMetadata[g.id]?.anilistId ??
+          matchedEntryByGroupId.get(g.id)?.anilist_id ??
+          coverCache[g.id]?.id;
+        if (!aniId) return null;
+        const total = await fetchMainlineSeriesEpisodes(aniId).catch(() => null);
+        return total && total > 0 ? { g, aniId, total } : null;
+      }),
+    )
+      .then((results) => {
+        if (cancelled) return;
+        const patch: Record<string, AnimeCoverCacheItem> = {};
+        for (const r of results) {
+          if (!r) continue;
+          const base = coverCache[r.g.id] || {
+            url: null,
+            id: r.aniId,
+            matcherVersion: ANIME_MATCHER_VERSION,
+          };
+          patch[r.g.id] = { ...base, id: r.aniId, seriesEpisodes: r.total };
+        }
+        if (!Object.keys(patch).length) return;
+        if (onUpdateAnimeCoverCache) {
+          onUpdateAnimeCoverCache(patch);
+        } else {
+          setLocalCoverCache((prev) => {
+            const next = { ...prev, ...patch };
+            writeAnimeCoverCache(next);
+            return next;
+          });
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [animeGroups, animeMetadata, coverCache, matchedEntryByGroupId, onUpdateAnimeCoverCache]);
 
   const aniListFilterOptions = useMemo(() => {
     const sortAlpha = (arr: string[]) =>
@@ -261,11 +343,20 @@ export function AnimeWorkspace({
   const filteredCrunchyGroups = useMemo(() => {
     const scoreOf = (g: AnimeSeriesGroup) =>
       Number(matchedEntryByGroupId.get(g.id)?.media.averageScore ?? coverCache[g.id]?.averageScore) || 0;
+    const titleOf = (g: AnimeSeriesGroup) =>
+      resolveWatchGroupTitle(
+        g,
+        animeMetadata[g.id],
+        matchedEntryByGroupId.get(g.id)?.media,
+        coverCache[g.id],
+        aliases,
+      );
     return animeGroups
       .filter((g) => {
         const localMedia = matchedEntryByGroupId.get(g.id)?.media;
         const cached = coverCache[g.id];
         const genres = localMedia?.genres || cached?.genres || [];
+        const displayTitle = titleOf(g);
         const stateOk =
           statusFilter === 'all' ||
           (statusFilter === 'complete' && g.rows.every((r) => r.completed === true)) ||
@@ -273,16 +364,16 @@ export function AnimeWorkspace({
           (statusFilter === 'unknown' && g.rows.some((r) => !r.metadata));
         const yearOk = yearFilter === 'all' || g.years.has(yearFilter);
         const genreOk = !genreFilter || genres.includes(genreFilter);
-        const queryOk = matchesSearch(query, [g.title, ...genres]);
+        const queryOk = matchesSearch(query, [displayTitle, g.title, ...genres]);
         return stateOk && yearOk && genreOk && queryOk;
       })
       .sort((a, b) => {
-        if (sort === 'score') return scoreOf(b) - scoreOf(a) || collator.compare(a.title, b.title);
-        if (sort === 'recent') return b.latestDate.localeCompare(a.latestDate) || collator.compare(a.title, b.title);
-        if (sort === 'count') return b.rows.length - a.rows.length || collator.compare(a.title, b.title);
-        return collator.compare(a.title, b.title);
+        if (sort === 'score') return scoreOf(b) - scoreOf(a) || collator.compare(titleOf(a), titleOf(b));
+        if (sort === 'recent') return b.latestDate.localeCompare(a.latestDate) || collator.compare(titleOf(a), titleOf(b));
+        if (sort === 'count') return b.rows.length - a.rows.length || collator.compare(titleOf(a), titleOf(b));
+        return collator.compare(titleOf(a), titleOf(b));
       });
-  }, [animeGroups, matchedEntryByGroupId, coverCache, statusFilter, yearFilter, genreFilter, query, sort]);
+  }, [animeGroups, matchedEntryByGroupId, coverCache, animeMetadata, aliases, statusFilter, yearFilter, genreFilter, query, sort]);
 
   const filteredAniListAnimes = useMemo(() => {
     return animeEntries
@@ -299,6 +390,7 @@ export function AnimeWorkspace({
           ...(m.genres || []),
           ...(m.genres || []).map(translateGenre),
           ...(m.tags || []).map((t) => t.name),
+          ...(m.tags || []).map((t) => translateTag(t.name)),
           ...(m.studios?.nodes || []).map((s) => s.name),
           m.seasonYear || m.startDate?.year ? String(m.seasonYear || m.startDate?.year) : '',
         ];
@@ -374,7 +466,7 @@ export function AnimeWorkspace({
       const localMedia = matchedEntryByGroupId.get(g.id)?.media;
       return {
         id: g.id,
-        title: g.title,
+        title: resolveWatchGroupTitle(g, animeMetadata[g.id], localMedia, coverCache[g.id], aliases),
         image:
           localMedia?.bannerImage ||
           resolveCoverUrl(localMedia) ||
@@ -385,7 +477,7 @@ export function AnimeWorkspace({
       };
     });
     return [...fromAniList, ...fromCrunchy].sort((a, b) => b.score - a.score);
-  }, [animeEntries, animeGroups, matchedEntryByGroupId, coverCache, aliases]);
+  }, [animeEntries, animeGroups, matchedEntryByGroupId, coverCache, animeMetadata, aliases]);
 
   const totalWatchDone = useMemo(() => watchEvents.filter((r) => r.completed).length, [watchEvents]);
 
@@ -663,7 +755,7 @@ export function AnimeWorkspace({
                   <option value="">Todas as tags</option>
                   {aniListFilterOptions.tags.map((v) => (
                     <option key={v} value={v}>
-                      {v}
+                      {translateTag(v)}
                     </option>
                   ))}
                 </select>
@@ -799,109 +891,170 @@ export function AnimeWorkspace({
                       ? 'text-rose-300/90'
                       : 'text-[#8d9fb6]';
 
+              const watchLinks = buildAniListAnimeExternalLinks({
+                title: name,
+                matchedGroups: streamingInfo?.groups || [],
+                jellyfinServerUrl,
+              });
+
               if (layout === 'list') {
                 return (
-                  <button
+                  <article
                     key={e.anilist_id}
-                    type="button"
-                    onClick={() => onOpenAnimeAniList(e.anilist_id)}
-                    className="flex items-center gap-4 rounded-xl border border-white/[0.07] bg-[#111824] p-3.5 text-left transition hover:border-[#43c9bf]/50"
+                    className="flex flex-wrap items-center gap-3 rounded-xl border border-white/[0.07] bg-[#111824] p-3.5 transition hover:border-[#43c9bf]/50"
                   >
-                    <div className="h-24 w-16 shrink-0 overflow-hidden rounded-lg border border-white/10">
-                      <MediaImage src={resolveCoverUrl(m)} alt={name} title={name} kind="anime" />
-                    </div>
-                    <div className="min-w-0 flex-1 space-y-1.5">
-                      <div className="flex items-baseline justify-between gap-2">
-                        <h3 className="truncate font-display text-sm font-semibold text-white">
-                          {name}
-                        </h3>
-                        <span className="tabular-nums text-xs font-semibold text-[#eab56b]">
-                          ★ {e.score > 0 ? e.score.toFixed(1) : '—'} · AniList {m.averageScore ?? '—'}
-                        </span>
+                    <button
+                      type="button"
+                      onClick={() => onOpenAnimeAniList(e.anilist_id)}
+                      className="flex min-w-0 flex-1 items-center gap-4 text-left"
+                    >
+                      <div className="h-24 w-16 shrink-0 overflow-hidden rounded-lg border border-white/10">
+                        <MediaImage src={resolveCoverUrl(m)} alt={name} title={name} kind="anime" />
                       </div>
-                      <p className="flex flex-wrap items-center gap-x-1.5 truncate text-xs text-[#9eb0c7]">
-                        <span>
-                          {studioLabel ? `${studioLabel} · ` : ''}
-                          {m.format || 'Anime'} · {m.seasonYear || m.startDate?.year || '—'} ·
-                        </span>
-                        <span className={`inline-flex items-center gap-1 font-medium ${pubToneClass}`}>
-                          {isHiatus && <Clock className="h-3 w-3 shrink-0" aria-hidden="true" />}
-                          {pubText}
-                        </span>
-                        {m.genres?.length ? <span>· {m.genres.slice(0, 3).map(translateGenre).join(' · ')}</span> : null}
-                      </p>
-                      <ProgressBar
-                        model={model}
-                        unit="episódios assistidos"
-                        entryStatus={e.status}
-                        publicationStatus={m.status}
-                      />
-                    </div>
-                  </button>
+                      <div className="min-w-0 flex-1 space-y-1.5">
+                        <div className="flex items-baseline justify-between gap-2">
+                          <h3 className="truncate font-display text-sm font-semibold text-white">
+                            {name}
+                          </h3>
+                          <span className="tabular-nums text-xs font-semibold text-[#eab56b]">
+                            ★ {e.score > 0 ? e.score.toFixed(1) : '—'} · AniList {m.averageScore ?? '—'}
+                          </span>
+                        </div>
+                        <p className="flex flex-wrap items-center gap-x-1.5 truncate text-xs text-[#9eb0c7]">
+                          <span>
+                            {studioLabel ? `${studioLabel} · ` : ''}
+                            {m.format || 'Anime'} · {m.seasonYear || m.startDate?.year || '—'} ·
+                          </span>
+                          <span className={`inline-flex items-center gap-1 font-medium ${pubToneClass}`}>
+                            {isHiatus && <Clock className="h-3 w-3 shrink-0" aria-hidden="true" />}
+                            {pubText}
+                          </span>
+                          {m.genres?.length ? <span>· {m.genres.slice(0, 3).map(translateGenre).join(' · ')}</span> : null}
+                        </p>
+                        <ProgressBar
+                          model={model}
+                          unit="episódios assistidos"
+                          entryStatus={e.status}
+                          publicationStatus={m.status}
+                        />
+                      </div>
+                    </button>
+                    {watchLinks.length > 0 && (
+                      <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                        {watchLinks.map((wl) => (
+                          <a
+                            key={`${e.anilist_id}-${wl.provider}`}
+                            href={wl.url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-[11px] font-semibold transition ${
+                              wl.provider === 'crunchyroll'
+                                ? 'border-[#f47521]/40 bg-[#f47521]/10 text-[#ffb074] hover:bg-[#f47521]/20'
+                                : 'border-violet-400/40 bg-violet-400/10 text-violet-200 hover:bg-violet-400/20'
+                            }`}
+                          >
+                            {wl.provider === 'crunchyroll' ? 'CR' : 'Jellyfin'}
+                            <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                          </a>
+                        ))}
+                      </div>
+                    )}
+                  </article>
                 );
               }
 
               return (
-                <button
+                <article
                   key={e.anilist_id}
-                  type="button"
-                  onClick={() => onOpenAnimeAniList(e.anilist_id)}
-                  className="group flex flex-col overflow-hidden rounded-xl border border-white/[0.07] bg-[#111824] text-left transition hover:border-[#43c9bf]/50"
+                  className="group flex flex-col overflow-hidden rounded-xl border border-white/[0.07] bg-[#111824] transition hover:border-[#43c9bf]/50"
                 >
-                  <div className="aspect-[2/3] w-full overflow-hidden bg-[#0c121c]">
-                    <MediaImage
-                      src={resolveCoverUrl(m)}
-                      alt={name}
-                      title={name}
-                      kind="anime"
-                      className="transition-transform duration-300 group-hover:scale-[1.03]"
-                    />
-                  </div>
-                  <div
-                    className={`flex flex-1 flex-col justify-between ${
-                      layout === 'medium' ? 'gap-2 p-3' : 'gap-2.5 p-3.5'
-                    }`}
+                  <button
+                    type="button"
+                    onClick={() => onOpenAnimeAniList(e.anilist_id)}
+                    className="flex flex-1 flex-col text-left"
                   >
-                    <div>
-                      <div className="flex items-center justify-between gap-2 text-[11px]">
-                        <span className="truncate font-medium text-[#43c9bf]">
-                          {ANIME_STATUS_LABELS[e.status || ''] || e.status}
-                        </span>
-                        <span className={`inline-flex shrink-0 items-center gap-1 font-medium ${pubToneClass}`}>
-                          {isHiatus && <Clock className="h-3 w-3 shrink-0" aria-hidden="true" />}
-                          {pubText}
-                        </span>
-                      </div>
-                      <h3
-                        className={`mt-0.5 line-clamp-2 font-display font-semibold text-white ${
-                          layout === 'medium' ? 'text-[13px]' : 'text-sm'
-                        }`}
-                      >
-                        {name}
-                      </h3>
-                      {(layout === 'large' || layout === 'medium') && (
-                        <p className="mt-1 truncate text-[11px] text-[#8d9fb6]">
-                          {studioLabel || (m.genres || []).slice(0, 3).map(translateGenre).join(' · ') || m.format || 'Anime'}
-                        </p>
-                      )}
-                    </div>
-                    <div className="space-y-2">
-                      <ProgressBar
-                        model={model}
-                        unit="episódios"
-                        entryStatus={e.status}
-                        publicationStatus={m.status}
-                        compact={layout === 'compact' || layout === 'medium'}
+                    <div className="aspect-[2/3] w-full overflow-hidden bg-[#0c121c]">
+                      <MediaImage
+                        src={resolveCoverUrl(m)}
+                        alt={name}
+                        title={name}
+                        kind="anime"
+                        className="transition-transform duration-300 group-hover:scale-[1.03]"
                       />
-                      <div className="tabular-nums flex items-center justify-between border-t border-white/[0.06] pt-2 text-xs">
-                        <span className="font-semibold text-[#eab56b]">
-                          ★ {e.score > 0 ? e.score.toFixed(1) : '—'}
-                        </span>
-                        <span className="text-[#9eb0c7]">{m.averageScore ?? '—'}/100</span>
+                    </div>
+                    <div
+                      className={`flex flex-1 flex-col justify-between ${
+                        layout === 'medium' ? 'gap-2 p-3' : 'gap-2.5 p-3.5'
+                      }`}
+                    >
+                      <div>
+                        <div className="flex items-center justify-between gap-2 text-[11px]">
+                          <span className="truncate font-medium text-[#43c9bf]">
+                            {ANIME_STATUS_LABELS[e.status || ''] || e.status}
+                          </span>
+                          <span className={`inline-flex shrink-0 items-center gap-1 font-medium ${pubToneClass}`}>
+                            {isHiatus && <Clock className="h-3 w-3 shrink-0" aria-hidden="true" />}
+                            {pubText}
+                          </span>
+                        </div>
+                        <h3
+                          className={`mt-0.5 line-clamp-2 font-display font-semibold text-white ${
+                            layout === 'medium' ? 'text-[13px]' : 'text-sm'
+                          }`}
+                        >
+                          {name}
+                        </h3>
+                        {(layout === 'large' || layout === 'medium') && (
+                          <p className="mt-1 truncate text-[11px] text-[#8d9fb6]">
+                            {studioLabel || (m.genres || []).slice(0, 3).map(translateGenre).join(' · ') || m.format || 'Anime'}
+                          </p>
+                        )}
+                      </div>
+                      <div className="space-y-2">
+                        <ProgressBar
+                          model={model}
+                          unit="episódios"
+                          entryStatus={e.status}
+                          publicationStatus={m.status}
+                          compact={layout === 'compact' || layout === 'medium'}
+                        />
+                        <div className="tabular-nums flex items-center justify-between border-t border-white/[0.06] pt-2 text-xs">
+                          <span className="font-semibold text-[#eab56b]">
+                            ★ {e.score > 0 ? e.score.toFixed(1) : '—'}
+                          </span>
+                          <span className="text-[#9eb0c7]">{m.averageScore ?? '—'}/100</span>
+                        </div>
                       </div>
                     </div>
-                  </div>
-                </button>
+                  </button>
+                  {watchLinks.length > 0 && (
+                    <div className="flex flex-wrap items-center justify-between gap-1.5 border-t border-white/[0.06] bg-[#0b1019]/70 px-3 py-1.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        {watchLinks.map((wl) => (
+                          <a
+                            key={`${e.anilist_id}-${wl.provider}`}
+                            href={wl.url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className={`inline-flex items-center gap-1 text-[11px] font-semibold hover:underline ${
+                              wl.provider === 'crunchyroll' ? 'text-[#ffb074]' : 'text-violet-300'
+                            }`}
+                          >
+                            {wl.provider === 'crunchyroll' ? 'Crunchyroll' : 'Jellyfin'}
+                            <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                          </a>
+                        ))}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => onOpenAnimeAniList(e.anilist_id)}
+                        className="text-[11px] font-medium text-[#43c9bf] hover:underline"
+                      >
+                        Episódios
+                      </button>
+                    </div>
+                  )}
+                </article>
               );
             })}
           </div>
@@ -939,6 +1092,13 @@ export function AnimeWorkspace({
             );
             const matchedMedia = matchedEntryByGroupId.get(g.id)?.media;
             const cached = coverCache[g.id];
+            const displayTitle = resolveWatchGroupTitle(
+              g,
+              animeMetadata[g.id],
+              matchedMedia,
+              cached,
+              aliases,
+            );
             const coverUrl =
               resolveCoverUrl(matchedMedia) ||
               (cached?.url && isSafeHttpUrl(cached.url) ? cached.url : '') ||
@@ -952,6 +1112,17 @@ export function AnimeWorkspace({
             );
             const model = computeAnimeWatchProgress(g.rows, effectiveMeta);
             const isExpanded = expandedSeries === g.id;
+            const seriesWatchLinks = buildWatchGroupExternalLinks({
+              group: g,
+              resolvedTitle: displayTitle,
+              jellyfinServerUrl,
+              includeJellyfinSearchFallback: Boolean(jellyfinServerUrl),
+            });
+            const seasonWatchLinks = buildAnimeSeasonWatchLinks({
+              group: g,
+              resolvedTitle: displayTitle,
+              jellyfinServerUrl,
+            });
 
             return (
               <article
@@ -970,7 +1141,7 @@ export function AnimeWorkspace({
                       layout === 'medium' ? 'w-16' : 'w-20'
                     }`}
                   >
-                    <MediaImage src={coverUrl} alt={g.title} title={g.title} kind="anime" />
+                    <MediaImage src={coverUrl} alt={displayTitle} title={displayTitle} kind="anime" />
                   </div>
                   <div className="min-w-0 flex-1 space-y-2">
                     <div>
@@ -998,30 +1169,38 @@ export function AnimeWorkspace({
                           layout === 'medium' ? 'text-[13px]' : 'text-sm'
                         }`}
                       >
-                        {g.title}
+                        {displayTitle}
                       </h3>
                     </div>
 
-                    <p className="tabular-nums text-[11px] text-[#9eb0c7]">
-                      {aniScore ? `★ ${(aniScore / 10).toFixed(1)} / 10 AniList · ` : ''}
-                      {g.rows.length} reproduções ({g.uniqueEpisodeCount} eps únicos)
-                    </p>
+                    {(() => {
+                      const missingMetaCount = g.rows.filter((r) => !r.metadata).length;
+                      return (
+                        <>
+                          <p className="tabular-nums text-[11px] text-[#9eb0c7]">
+                            {aniScore ? `★ ${(aniScore / 10).toFixed(1)} / 10 AniList · ` : ''}
+                            {g.rows.length} reproduções ({g.uniqueEpisodeCount} eps únicos)
+                            {missingMetaCount > 0 ? ` · ${missingMetaCount} sem T/Ep` : ''}
+                          </p>
 
-                    <ProgressBar
-                      model={model}
-                      unit="episódios assistidos"
-                      compact={layout === 'compact' || layout === 'medium'}
-                    />
+                          <ProgressBar
+                            model={model}
+                            unit="episódios assistidos"
+                            compact={layout === 'compact' || layout === 'medium'}
+                          />
 
-                    {latest && (
-                      <p className="tabular-nums truncate text-[11px] text-[#7c8da5]">
-                        Último:{' '}
-                        {latest.metadata
-                          ? `T${latest.season ?? '?'} · EP ${latest.episode ?? '?'}`
-                          : 'sem identificação'}{' '}
-                        · {formatIsoDate(latest.date)}
-                      </p>
-                    )}
+                          {latest && (
+                            <p className="tabular-nums truncate text-[11px] text-[#7c8da5]">
+                              Último:{' '}
+                              {latest.metadata
+                                ? `T${latest.season ?? '?'} · EP ${latest.episode ?? '?'}`
+                                : 'sem identificação'}{' '}
+                              · {formatIsoDate(latest.date)}
+                            </p>
+                          )}
+                        </>
+                      );
+                    })()}
                   </div>
                 </button>
 
@@ -1042,15 +1221,52 @@ export function AnimeWorkspace({
 
                 {isExpanded && (
                   <div className="max-h-64 divide-y divide-white/[0.06] overflow-y-auto border-t border-white/[0.06] bg-[#0b1019] px-3.5 py-2">
+                    {(seriesWatchLinks.length > 0 || seasonWatchLinks.length > 0) && (
+                      <div className="flex flex-wrap items-center gap-1.5 pb-2">
+                        {seriesWatchLinks.map((wl) => (
+                          <a
+                            key={`srv-${wl.provider}-${wl.url}`}
+                            href={wl.url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[10px] font-semibold ${
+                              wl.provider === 'crunchyroll'
+                                ? 'border-[#f47521]/40 bg-[#f47521]/10 text-[#ffb074] hover:bg-[#f47521]/20'
+                                : 'border-violet-400/40 bg-violet-400/10 text-violet-200 hover:bg-violet-400/20'
+                            }`}
+                          >
+                            {wl.label} <ExternalLink className="h-2.5 w-2.5" aria-hidden="true" />
+                          </a>
+                        ))}
+                        {seasonWatchLinks.map((sw) =>
+                          sw.links.map((l) => (
+                            <a
+                              key={`sw-${sw.season}-${l.provider}`}
+                              href={l.url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[10px] font-semibold ${
+                                l.provider === 'crunchyroll'
+                                  ? 'border-[#f47521]/30 text-[#ffb074] hover:bg-[#f47521]/10'
+                                  : 'border-violet-400/30 text-violet-200 hover:bg-violet-400/10'
+                              }`}
+                            >
+                              {l.label} <ExternalLink className="h-2.5 w-2.5" aria-hidden="true" />
+                            </a>
+                          )),
+                        )}
+                      </div>
+                    )}
                     {g.rows
                       .slice()
                       .sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')))
                       .map((r) => {
                         const w = computeWatchStatus(r);
+                        const epLinks = buildWatchEpisodeLinks(r, displayTitle, jellyfinServerUrl);
                         return (
                           <div key={r.id} className="flex items-center gap-3 py-2 text-xs">
                             <div className="aspect-video w-20 shrink-0 overflow-hidden rounded border border-white/10 bg-[#121a28]">
-                              <MediaImage src={r.thumbnail} alt={r.title || g.title} kind="anime" />
+                              <MediaImage src={r.thumbnail} alt={r.title || displayTitle} kind="anime" />
                             </div>
                             <div className="min-w-0 flex-1">
                               <p className="font-medium text-white">
@@ -1065,6 +1281,23 @@ export function AnimeWorkspace({
                                 {formatIsoDate(r.date)} ·{' '}
                                 {w.complete ? 'Assistido' : w.label || 'Progresso indisponível'}
                               </p>
+                            </div>
+                            <div className="flex shrink-0 flex-col items-end gap-1">
+                              {epLinks.map((lnk) => (
+                                <a
+                                  key={`${r.id}-${lnk.provider}`}
+                                  href={lnk.url}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[10px] font-semibold ${
+                                    lnk.provider === 'crunchyroll'
+                                      ? 'border-[#f47521]/40 bg-[#f47521]/10 text-[#ffb074] hover:bg-[#f47521]/20'
+                                      : 'border-violet-400/40 bg-violet-400/10 text-violet-200 hover:bg-violet-400/20'
+                                  }`}
+                                >
+                                  {lnk.label} <ExternalLink className="h-2.5 w-2.5" aria-hidden="true" />
+                                </a>
+                              ))}
                             </div>
                           </div>
                         );
