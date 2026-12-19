@@ -1071,22 +1071,243 @@ export function findBestAniListCandidate(
   return bestScore >= 75 ? bestMedia : null;
 }
 
+interface IndexedAnimeEntry {
+  entry: LibraryEntry;
+  candidateTitles: string[];
+  candCombined: string;
+}
+
+interface AnimeEntryIndex {
+  aliasesRef: Record<string, string> | null;
+  aliasesEmpty: boolean;
+  exactMap: Map<string, IndexedAnimeEntry[]>;
+  delimiterBaseMap: Map<string, IndexedAnimeEntry[]>;
+}
+
+const animeEntryIndexCache = new WeakMap<LibraryEntry[], AnimeEntryIndex>();
+
+function isEmptyAliasesRecord(obj: Record<string, string>): boolean {
+  for (const key in obj) {
+    if (Object.prototype.hasOwnProperty.call(obj, key)) return false;
+  }
+  return true;
+}
+
+const SEQUEL_TITLE_RE =
+  /(?:\bseason\s*[2-9]|\b[2-9](?:nd|rd|th)\s+season|\bpart\s*[2-9]|\bs[2-9]\b|\b(?:ii|iii|iv)\b)$/i;
+const SEQUEL_INLINE_RE = /(?:season\s*[2-9]|[2-9](?:nd|rd|th)\s+season)/i;
+
+function isSequelNormalizedTitle(t: string): boolean {
+  return SEQUEL_TITLE_RE.test(t) || SEQUEL_INLINE_RE.test(t);
+}
+
+function extractDelimiterBases(text: string): string[] {
+  const bases: string[] = [];
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === ':') {
+      if (i > 0) bases.push(text.slice(0, i));
+    } else if (ch === ' ' && text[i + 1] === '-') {
+      if (i > 0) bases.push(text.slice(0, i));
+    }
+  }
+  return bases;
+}
+
+function getAnimeEntryIndex(
+  animeEntries: LibraryEntry[],
+  aliases: Record<string, string>,
+): AnimeEntryIndex {
+  const existing = animeEntryIndexCache.get(animeEntries);
+  const aliasesEmpty = isEmptyAliasesRecord(aliases);
+  if (
+    existing &&
+    ((aliasesEmpty && existing.aliasesEmpty) || (!aliasesEmpty && existing.aliasesRef === aliases))
+  ) {
+    return existing;
+  }
+
+  const exactMap = new Map<string, IndexedAnimeEntry[]>();
+  const delimiterBaseMap = new Map<string, IndexedAnimeEntry[]>();
+
+  const pushToMap = (map: Map<string, IndexedAnimeEntry[]>, key: string, item: IndexedAnimeEntry) => {
+    const arr = map.get(key);
+    if (arr) {
+      if (arr[arr.length - 1] !== item) arr.push(item);
+    } else {
+      map.set(key, [item]);
+    }
+  };
+
+  for (const entry of animeEntries) {
+    const media = entry.media;
+    const candidateTitles = [
+      !aliasesEmpty && media.id != null ? aliases[String(media.id)] : undefined,
+      media.title?.english,
+      media.title?.romaji,
+      media.title?.native,
+      ...(media.synonyms || []),
+    ]
+      .filter((t): t is string => Boolean(t))
+      .map((t) => normalizeSearchText(stripAnimeEditionSuffix(t)))
+      .filter(Boolean);
+
+    if (!candidateTitles.length) continue;
+
+    const item: IndexedAnimeEntry = {
+      entry,
+      candidateTitles,
+      candCombined: candidateTitles.join(' | '),
+    };
+
+    const seenExact = new Set<string>();
+    const seenBase = new Set<string>();
+    for (const cand of candidateTitles) {
+      if (!seenExact.has(cand)) {
+        seenExact.add(cand);
+        pushToMap(exactMap, cand, item);
+      }
+      for (const base of extractDelimiterBases(cand)) {
+        if (!seenBase.has(base)) {
+          seenBase.add(base);
+          pushToMap(delimiterBaseMap, base, item);
+        }
+      }
+    }
+  }
+
+  const built: AnimeEntryIndex = {
+    aliasesRef: aliasesEmpty ? null : aliases,
+    aliasesEmpty,
+    exactMap,
+    delimiterBaseMap,
+  };
+  animeEntryIndexCache.set(animeEntries, built);
+  return built;
+}
+
+function scoreIndexedAnimeMatch(
+  variants: string[],
+  fullNorm: string,
+  item: IndexedAnimeEntry,
+  expectedSeason?: number | null,
+): number {
+  let best = 0;
+  for (const cand of item.candidateTitles) {
+    if (fullNorm && cand === fullNorm) {
+      best = Math.max(best, 100);
+      continue;
+    }
+    for (let i = 0; i < variants.length; i++) {
+      const v = variants[i];
+      if (!v) continue;
+      if (cand === v) {
+        best = Math.max(best, i === 0 ? 94 : 88);
+      } else if (
+        v.length >= 10 &&
+        (cand.startsWith(`${v}:`) ||
+          cand.startsWith(`${v} -`) ||
+          v.startsWith(`${cand}:`) ||
+          v.startsWith(`${cand} -`))
+      ) {
+        best = Math.max(best, 80);
+      }
+    }
+  }
+
+  if (best <= 0) return 0;
+
+  const media = item.entry.media;
+  if (expectedSeason != null && expectedSeason <= 1) {
+    if (isSequelNormalizedTitle(item.candCombined) && !isSequelNormalizedTitle(fullNorm)) {
+      best -= 25;
+    }
+    if (media.format === 'MOVIE' || media.format === 'SPECIAL' || media.format === 'OVA') {
+      best -= 8;
+    }
+  } else if (expectedSeason != null && expectedSeason >= 2) {
+    const seasonRe = new RegExp(
+      `(?:season\\s*${expectedSeason}|${expectedSeason}(?:nd|rd|th)\\s+season|part\\s*${expectedSeason})`,
+      'i',
+    );
+    if (seasonRe.test(item.candCombined)) {
+      best += 12;
+    }
+  }
+
+  return best;
+}
+
 export function findBestAnimeEntryForSeries(
   seriesTitle: string,
   animeEntries: LibraryEntry[],
   aliases: Record<string, string> = {},
   expectedSeason?: number | null,
 ): LibraryEntry | null {
+  if (!seriesTitle || !animeEntries.length) return null;
+  const variants = extractAnimeSearchQueries(seriesTitle).map(normalizeSearchText).filter(Boolean);
+  if (!variants.length) return null;
+  const fullNorm = normalizeSearchText(stripAnimeEditionSuffix(seriesTitle));
+
+  const index = getAnimeEntryIndex(animeEntries, aliases);
+  const candidateSet = new Set<IndexedAnimeEntry>();
+
+  if (fullNorm) {
+    const exactFull = index.exactMap.get(fullNorm);
+    if (exactFull) for (const item of exactFull) candidateSet.add(item);
+  }
+  for (const v of variants) {
+    const exact = index.exactMap.get(v);
+    if (exact) for (const item of exact) candidateSet.add(item);
+    if (v.length >= 10) {
+      // Matches cand.startsWith(`${v}:`) or cand.startsWith(`${v} -`) in O(1)
+      const byBase = index.delimiterBaseMap.get(v);
+      if (byBase) for (const item of byBase) candidateSet.add(item);
+      // Matches v.startsWith(`${cand}:`) or v.startsWith(`${cand} -`) in O(1)
+      for (const base of extractDelimiterBases(v)) {
+        const exactBase = index.exactMap.get(base);
+        if (exactBase) for (const item of exactBase) candidateSet.add(item);
+      }
+    }
+  }
+
   let bestEntry: LibraryEntry | null = null;
   let bestScore = 0;
-  for (const entry of animeEntries) {
-    const score = scoreAnimeTitleMatch(seriesTitle, entry.media, aliases, expectedSeason);
+  for (const item of candidateSet) {
+    const score = scoreIndexedAnimeMatch(variants, fullNorm, item, expectedSeason);
     if (score > bestScore) {
       bestScore = score;
-      bestEntry = entry;
+      bestEntry = item.entry;
     }
   }
   return bestScore >= 75 ? bestEntry : null;
+}
+
+export function compareWatchEventsByDayAndEpisode(a: WatchEvent, b: WatchEvent): number {
+  const dayA = String(a.date || '').slice(0, 10);
+  const dayB = String(b.date || '').slice(0, 10);
+  if (dayA !== dayB) {
+    return dayB.localeCompare(dayA);
+  }
+  const seasonA =
+    a.season != null && Number.isFinite(Number(a.season))
+      ? Number(a.season)
+      : Number.MAX_SAFE_INTEGER;
+  const seasonB =
+    b.season != null && Number.isFinite(Number(b.season))
+      ? Number(b.season)
+      : Number.MAX_SAFE_INTEGER;
+  if (seasonA !== seasonB) return seasonA - seasonB;
+  const epA =
+    a.episode != null && Number.isFinite(Number(a.episode))
+      ? Number(a.episode)
+      : Number.MAX_SAFE_INTEGER;
+  const epB =
+    b.episode != null && Number.isFinite(Number(b.episode))
+      ? Number(b.episode)
+      : Number.MAX_SAFE_INTEGER;
+  if (epA !== epB) return epA - epB;
+  return String(b.date || '').localeCompare(String(a.date || ''));
 }
 
 export function inferGroupSingleSeason(rows: WatchEvent[]): number | null {

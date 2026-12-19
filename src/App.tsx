@@ -471,19 +471,22 @@ export default function App() {
 
   const auditIssues = useMemo(
     () =>
-      runAccountDataAudit({
-        mangaEntries,
-        animeEntries,
-        animeGroups: watchGroupClassification.animeOnlyGroups,
-        animeMetadata,
-        animeCoverCache,
-        aliases,
-        chapterRefs,
-        chapterSources,
-        mangaRatings,
-        animeRatings,
-      }),
+      userRole === 'admin'
+        ? runAccountDataAudit({
+            mangaEntries,
+            animeEntries,
+            animeGroups: watchGroupClassification.animeOnlyGroups,
+            animeMetadata,
+            animeCoverCache,
+            aliases,
+            chapterRefs,
+            chapterSources,
+            mangaRatings,
+            animeRatings,
+          })
+        : [],
     [
+      userRole,
       mangaEntries,
       animeEntries,
       watchGroupClassification.animeOnlyGroups,
@@ -1769,7 +1772,7 @@ export default function App() {
                   newlyAdded === 0
                     ? `Nenhuma novidade: todas as ${count} reproduções já estavam salvas.`
                     : alreadySaved > 0
-                      ? `${count} reproduções verificadas (${newlyAdded} novas, ${alreadySaved} já salvas).`
+                      ? `${count} reproduções processadas (${newlyAdded} novas, ${alreadySaved} já salvas).`
                       : `${count} reproduções Crunchyroll importadas.`,
                   'success',
                 );

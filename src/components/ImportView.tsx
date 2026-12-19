@@ -154,7 +154,7 @@ export function ImportView({
 
       if (data.type === 'sync_complete') {
         setItamaeStatus(
-          `Sincronização Crunchyroll concluída! ${data.count ?? 0} registros verificados e salvos na nuvem.`,
+          `Sincronização Crunchyroll concluída! ${data.count ?? 0} registros salvos.`,
         );
         return;
       }
@@ -330,7 +330,7 @@ export function ImportView({
       const rows = items.map((item) => mapJellyfinItemToWatchRow(item, jellySession.serverUrl));
       const saved = await importJellyRows(rows);
       setJellyStatus({
-        text: `${saved} reproduções do Jellyfin verificadas e salvas na nuvem (animes, séries e filmes são separados automaticamente; duplicados são mesclados).`,
+        text: `${saved} reproduções do Jellyfin salvas (animes, séries e filmes são separados automaticamente; duplicados são mesclados).`,
         tone: 'success',
       });
     } catch (err) {
@@ -399,7 +399,7 @@ export function ImportView({
         </h1>
         <p className="mt-2 max-w-2xl text-sm text-[#9eb0c7]">
           Conecte seu usuário AniList, sincronize seu histórico Crunchyroll automaticamente ou
-          restaure backups completos validados sem perda de avaliações críticas.
+          restaure backups completos com suas avaliações críticas.
         </p>
       </div>
 
@@ -564,7 +564,7 @@ export function ImportView({
               {itamaeMissingHint && !itamaeConnected && !/isolada|fechada/i.test(itamaeStatus)
                 ? 'O conector Itamae não respondeu na aba do Crunchyroll. Verifique se o Tampermonkey/Violentmonkey + Itamae v0.4.2 estão ativos ou clique em Copiar JSON no Crunchyroll e cole abaixo.'
                 : itamaeStatus}
-              {itamaeSyncedTotal > 0 ? ` Total verificado na sessão: ${itamaeSyncedTotal}.` : ''}
+              {itamaeSyncedTotal > 0 ? ` Total na sessão: ${itamaeSyncedTotal}.` : ''}
             </p>
           </div>
 
@@ -603,7 +603,7 @@ export function ImportView({
               </h2>
             </div>
             <p className="mt-1 text-xs leading-relaxed text-[#9eb0c7]">
-              Conecte-se ao seu servidor Jellyfin para buscar animes, séries e filmes já assistidos com datas reais — cada categoria vai automaticamente para sua seção no Atlas (animes e filmes de anime permanecem em Animes; demais séries em Séries; demais filmes em Filmes). Sua senha nunca é salva; guardamos apenas o token neste navegador.
+              Conecte-se ao seu servidor Jellyfin para buscar animes, séries e filmes já assistidos — cada categoria vai automaticamente para sua seção no Atlas (animes e filmes de anime permanecem em Animes; demais séries em Séries; demais filmes em Filmes). Sua senha nunca é salva; guardamos apenas o token neste navegador.
             </p>
             {existingJellyfinCount > 0 && (
               <p className="mt-1 tabular-nums text-[11px] font-medium text-violet-300">
@@ -656,9 +656,29 @@ export function ImportView({
 
             {jellyLibraries.length > 0 && (
               <div className="space-y-2">
-                <p className="text-[11px] font-semibold uppercase tracking-wider text-[#8d9fb6]">
-                  Bibliotecas para importar (deixe desmarcado para importar todas)
-                </p>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-[11px] font-semibold uppercase tracking-wider text-[#8d9fb6]">
+                    Bibliotecas para importar
+                    {jellySelectedLibIds.length > 0
+                      ? ` (${jellySelectedLibIds.length}/${jellyLibraries.length})`
+                      : ' (todas se nenhuma marcada)'}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setJellySelectedLibIds(
+                        jellySelectedLibIds.length === jellyLibraries.length
+                          ? []
+                          : jellyLibraries.map((lib) => lib.id),
+                      )
+                    }
+                    className="text-[11px] font-semibold text-violet-300 hover:underline"
+                  >
+                    {jellySelectedLibIds.length === jellyLibraries.length
+                      ? 'Limpar seleção'
+                      : 'Selecionar todas'}
+                  </button>
+                </div>
                 <div className="flex flex-wrap gap-1.5">
                   {jellyLibraries.map((lib) => {
                     const active = jellySelectedLibIds.includes(lib.id);

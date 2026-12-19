@@ -131,8 +131,31 @@ export function TrackingHubView({
   const [editingId, setEditingId] = useState<number | null>(null);
   const [manualInput, setManualInput] = useState('');
   const [enrichTick, setEnrichTick] = useState(0);
+  const [visibleAnimeLimit, setVisibleAnimeLimit] = useState(60);
+  const [visibleMangaLimit, setVisibleMangaLimit] = useState(60);
   const attemptedLookupRef = useRef<Set<string>>(new Set());
   const attemptedSeriesTotalRef = useRef<Set<string>>(new Set());
+
+  const matchedEntryByGroupId = useMemo(() => {
+    const map = new Map<string, LibraryEntry | null>();
+    for (const g of animeGroups) {
+      const candidateTitle = animeMetadata[g.id]?.customTitle?.trim() || g.title;
+      const matchQuery =
+        candidateTitle && !isUnidentifiedWatchTitle(candidateTitle) ? candidateTitle : '';
+      map.set(
+        g.id,
+        matchQuery
+          ? findBestAnimeEntryForSeries(
+              matchQuery,
+              animeEntries,
+              aliases,
+              inferGroupSingleSeason(g.rows),
+            )
+          : null,
+      );
+    }
+    return map;
+  }, [animeGroups, animeEntries, animeMetadata, aliases]);
 
   // Progressively enrich missing AniList metadata and whole-series episode totals right inside Tracking Hub
   useEffect(() => {
@@ -146,13 +169,7 @@ export function TrackingHubView({
         const candidateTitle = animeMetadata[g.id]?.customTitle?.trim() || g.title;
         if (isUnidentifiedWatchTitle(candidateTitle)) return false;
         if (attemptedLookupRef.current.has(g.id)) return false;
-        const matched = findBestAnimeEntryForSeries(
-          candidateTitle,
-          animeEntries,
-          aliases,
-          inferGroupSingleSeason(g.rows),
-        );
-        if (matched) return false;
+        if (matchedEntryByGroupId.get(g.id)) return false;
         return !animeCoverCache[g.id];
       })
       .slice(0, 4);
@@ -220,10 +237,7 @@ export function TrackingHubView({
         if ((animeMetadata[g.id]?.seriesEpisodes ?? 0) > 0) return false;
         if ((animeCoverCache[g.id]?.seriesEpisodes ?? 0) > 0) return false;
         if (attemptedSeriesTotalRef.current.has(g.id)) return false;
-        const candidateTitle = animeMetadata[g.id]?.customTitle?.trim() || g.title;
-        const matched = !isUnidentifiedWatchTitle(candidateTitle)
-          ? findBestAnimeEntryForSeries(candidateTitle, animeEntries, aliases, null)
-          : null;
+        const matched = matchedEntryByGroupId.get(g.id);
         const aniId =
           animeMetadata[g.id]?.anilistId ??
           matched?.anilist_id ??
@@ -237,10 +251,7 @@ export function TrackingHubView({
 
     Promise.all(
       missingTotalGroups.map(async (g) => {
-        const candidateTitle = animeMetadata[g.id]?.customTitle?.trim() || g.title;
-        const matched = !isUnidentifiedWatchTitle(candidateTitle)
-          ? findBestAnimeEntryForSeries(candidateTitle, animeEntries, aliases, null)
-          : null;
+        const matched = matchedEntryByGroupId.get(g.id);
         const aniId =
           animeMetadata[g.id]?.anilistId ??
           matched?.anilist_id ??
@@ -277,7 +288,7 @@ export function TrackingHubView({
     };
   }, [
     animeGroups,
-    animeEntries,
+    matchedEntryByGroupId,
     animeMetadata,
     animeCoverCache,
     aliases,
@@ -313,21 +324,7 @@ export function TrackingHubView({
     const unmatchedGroups: AnimeSeriesGroup[] = [];
 
     for (const g of animeGroups) {
-      const customTitle = animeMetadata[g.id]?.customTitle?.trim();
-      const matchQuery =
-        customTitle && !isUnidentifiedWatchTitle(customTitle)
-          ? customTitle
-          : isUnidentifiedWatchTitle(g.title)
-            ? ''
-            : g.title;
-      const matched = matchQuery
-        ? findBestAnimeEntryForSeries(
-            matchQuery,
-            animeEntries,
-            aliases,
-            inferGroupSingleSeason(g.rows),
-          )
-        : null;
+      const matched = matchedEntryByGroupId.get(g.id);
       if (matched) {
         const list = groupsByAniListId.get(matched.anilist_id) ?? [];
         list.push(g);
@@ -440,7 +437,7 @@ export function TrackingHubView({
     }
 
     return rows;
-  }, [animeEntries, animeGroups, animeMetadata, animeCoverCache, aliases]);
+  }, [animeEntries, animeGroups, matchedEntryByGroupId, animeMetadata, animeCoverCache, aliases]);
 
   const stats = useMemo(() => {
     let mangaWithPending = 0;
@@ -788,7 +785,7 @@ export function TrackingHubView({
             </div>
           ) : (
             <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
-              {filteredAnimeRows.map((row) => (
+              {filteredAnimeRows.slice(0, visibleAnimeLimit).map((row) => (
                 <div
                   key={row.key}
                   className="flex items-center gap-4 rounded-xl border border-white/[0.07] bg-[#111824] p-4 transition hover:border-[#43c9bf]/40"
@@ -847,6 +844,15 @@ export function TrackingHubView({
               ))}
             </div>
           )}
+          {filteredAnimeRows.length > visibleAnimeLimit && (
+            <button
+              type="button"
+              onClick={() => setVisibleAnimeLimit((n) => n + 60)}
+              className="w-full rounded-xl border border-white/10 bg-[#111824] py-2.5 text-xs font-semibold text-[#e2e8f0] transition hover:border-[#43c9bf]/50"
+            >
+              Mostrar mais {Math.min(60, filteredAnimeRows.length - visibleAnimeLimit)} animes
+            </button>
+          )}
         </section>
       )}
 
@@ -868,7 +874,7 @@ export function TrackingHubView({
             </div>
           ) : (
             <div className="space-y-3">
-              {filteredMangaRows.map(
+              {filteredMangaRows.slice(0, visibleMangaLimit).map(
                 ({ entry, title, creatorsSummary, model, pendingCount, source, lastUpdatedTs }) => {
                   const id = entry.media.id;
                   const isEditing = editingId === id;
@@ -1022,6 +1028,15 @@ export function TrackingHubView({
                 },
               )}
             </div>
+          )}
+          {filteredMangaRows.length > visibleMangaLimit && (
+            <button
+              type="button"
+              onClick={() => setVisibleMangaLimit((n) => n + 60)}
+              className="w-full rounded-xl border border-white/10 bg-[#111824] py-2.5 text-xs font-semibold text-[#e2e8f0] transition hover:border-[#eab56b]/50"
+            >
+              Mostrar mais {Math.min(60, filteredMangaRows.length - visibleMangaLimit)} mangás
+            </button>
           )}
         </section>
       )}

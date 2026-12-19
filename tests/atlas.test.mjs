@@ -4026,3 +4026,63 @@ test('TMDB series: regra geral resolve total por temporada concluída, em exibi�
   assert.match(html, /Temporada 1 · TMDB/);
   assert.doesNotMatch(html, /sem total de episódios/);
 });
+
+test('episódios do mesmo dia em ordem, textos sem auditoria e matching indexado rápido', async () => {
+  // 1) Same-day episode sorting (Chernobyl case: Ep 1,2,4,5,3 -> Ep 1,2,3,4,5)
+  const unsorted = [
+    { id: 'c1', season: 1, episode: 1, date: '2026-12-02T23:50:00Z' },
+    { id: 'c2', season: 1, episode: 2, date: '2026-12-02T23:40:00Z' },
+    { id: 'c4', season: 1, episode: 4, date: '2026-12-02T23:30:00Z' },
+    { id: 'c5', season: 1, episode: 5, date: '2026-12-02T23:20:00Z' },
+    { id: 'c3', season: 1, episode: 3, date: '2026-12-02T23:10:00Z' },
+    { id: 'd1', season: 1, episode: 6, date: '2026-12-05T10:00:00Z' },
+  ];
+  const sorted = unsorted.slice().sort(mediaHelpers.compareWatchEventsByDayAndEpisode);
+  assert.deepEqual(
+    sorted.map((r) => r.episode),
+    [6, 1, 2, 3, 4, 5],
+  );
+
+  // 2) ImportView removes "com datas reais" and verification fluff while keeping technical copy
+  const React = (await import('react')).default;
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { ImportView } = loadTsModule('src/components/ImportView.tsx');
+  const importHtml = renderToStaticMarkup(
+    React.createElement(ImportView, {
+      savedUsername: 'demo',
+      onSyncAniList: async () => {},
+      onImportAniListFile: async () => {},
+      onImportCrunchyrollFile: async () => {},
+      onImportCrunchyrollRows: async () => 0,
+      onExportFullBackup: async () => {},
+      onRestoreBackup: async () => ({ library: 0, watch: 0, ratings: 0, preferences: 0 }),
+    }),
+  );
+  assert.doesNotMatch(importHtml, /com datas reais/i);
+  assert.doesNotMatch(importHtml, /validados sem perda/i);
+  assert.match(importHtml, /Sua senha nunca é salva/);
+
+  // 3) Indexed findBestAnimeEntryForSeries matches accurately and fast across large libraries
+  const bigLib = Array.from({ length: 500 }, (_, i) => ({
+    media_type: 'ANIME',
+    anilist_id: i + 1,
+    status: 'COMPLETED',
+    progress: 12,
+    score: 8,
+    media: {
+      id: i + 1,
+      format: 'TV',
+      title: { english: `Anime Series ${i + 1}`, romaji: `Shirīzu ${i + 1}` },
+      synonyms: [`Alt Name ${i + 1}`],
+    },
+  }));
+  const t0 = performance.now();
+  for (let i = 0; i < 200; i++) {
+    const idx = (i % 500) + 1;
+    const hit = mediaHelpers.findBestAnimeEntryForSeries(`Anime Series ${idx}`, bigLib, {}, 1);
+    assert.equal(hit?.anilist_id, idx);
+  }
+  const elapsedMs = performance.now() - t0;
+  assert.ok(elapsedMs < 200, `Expected fast indexed lookup, took ${elapsedMs.toFixed(1)}ms`);
+});
+

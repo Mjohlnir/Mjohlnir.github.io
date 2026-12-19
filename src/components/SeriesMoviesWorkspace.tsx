@@ -15,6 +15,7 @@ import { MediaImage } from '@/src/components/MediaImage';
 import { ProgressBar } from '@/src/components/ProgressBar';
 import {
   aggregateWatchGroupMeta,
+  compareWatchEventsByDayAndEpisode,
   computeWatchStatus,
   formatIsoDate,
   getGroupLatestThumbnail,
@@ -840,7 +841,7 @@ export function SeriesMoviesWorkspace({
                     <div className="max-h-64 divide-y divide-white/[0.06] overflow-y-auto border-t border-white/[0.06] bg-[#0b1019] px-3.5 py-2">
                       {g.rows
                         .slice()
-                        .sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')))
+                        .sort(compareWatchEventsByDayAndEpisode)
                         .map((r) => {
                           const w = computeWatchStatus(r);
                           return (

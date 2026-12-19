@@ -25,6 +25,7 @@ import {
   buildWatchEpisodeLinks,
   buildWatchGroupExternalLinks,
   classifyMangaOrigin,
+  compareWatchEventsByDayAndEpisode,
   CRITICAL_DIMENSIONS,
   extractAnimeSearchQueries,
   findBestAniListCandidate,
@@ -2096,7 +2097,7 @@ export function MediaDossier({
           <div className="mt-4 divide-y divide-white/[0.06]">
             {target.group.rows
               .slice()
-              .sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')))
+              .sort(compareWatchEventsByDayAndEpisode)
               .map((r) => {
                 const epLinks = buildWatchEpisodeLinks(r, pageTitle, jellyfinServerUrl);
                 return (
@@ -2151,7 +2152,7 @@ export function MediaDossier({
           <div className="mt-4 max-h-80 divide-y divide-white/[0.06] overflow-y-auto pr-1">
             {matchedAnimeWatchRows
               .slice()
-              .sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')))
+              .sort(compareWatchEventsByDayAndEpisode)
               .map((r) => {
                 const epLinks = buildWatchEpisodeLinks(r, pageTitle, jellyfinServerUrl);
                 return (

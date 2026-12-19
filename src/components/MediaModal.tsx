@@ -9,6 +9,7 @@ import {
   buildAnimeSeasonWatchLinks,
   buildWatchEpisodeLinks,
   buildWatchGroupExternalLinks,
+  compareWatchEventsByDayAndEpisode,
   computeMean,
   CRITICAL_DIMENSIONS,
   formatIsoDate,
@@ -274,7 +275,7 @@ export function MediaModal({
           <div className="mt-2 max-h-64 divide-y divide-white/[0.06] overflow-y-auto rounded-xl border border-white/[0.07] bg-[#0b1019] px-3">
             {group.rows
               .slice()
-              .sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')))
+              .sort(compareWatchEventsByDayAndEpisode)
               .map((r) => {
                 const epLinks = buildWatchEpisodeLinks(r, resolvedTitle, jellyfinServerUrl);
                 return (

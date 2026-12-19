@@ -22,6 +22,7 @@ import {
   buildAnimeSeasonWatchLinks,
   buildWatchEpisodeLinks,
   buildWatchGroupExternalLinks,
+  compareWatchEventsByDayAndEpisode,
   computeWatchStatus,
   findBestAniListCandidate,
   findBestAnimeEntryForSeries,
@@ -1267,7 +1268,7 @@ export function AnimeWorkspace({
                     )}
                     {g.rows
                       .slice()
-                      .sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')))
+                      .sort(compareWatchEventsByDayAndEpisode)
                       .map((r) => {
                         const w = computeWatchStatus(r);
                         const epLinks = buildWatchEpisodeLinks(r, displayTitle, jellyfinServerUrl);
