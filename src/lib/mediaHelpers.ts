@@ -1424,9 +1424,28 @@ export function resolveEffectiveAnimeMetadata(
   };
 }
 
+const WATCH_PROVIDER_LABELS: Record<string, string> = {
+  crunchyroll: 'Crunchyroll',
+  jellyfin: 'Jellyfin',
+  netflix: 'Netflix',
+  primevideo: 'Prime Video',
+  disneyplus: 'Disney+',
+  max: 'Max',
+  hbo: 'Max',
+};
+
+export function formatWatchProviderLabel(provider?: string | null): string {
+  const key = (provider || 'crunchyroll').trim().toLowerCase();
+  return WATCH_PROVIDER_LABELS[key] || provider || 'Crunchyroll';
+}
+
 export function isMovieWatchGroup(group: AnimeSeriesGroup): boolean {
   if (group.rows.some((r) => r.media_kind === 'movie')) return true;
-  if (group.id.startsWith('jf-movie:') || group.id.startsWith('jf-csv-movie:')) return true;
+  if (
+    /^(jf-movie:|jf-csv-movie:|nf-movie:|pv-movie:|dp-movie:|max-movie:)/.test(group.id)
+  ) {
+    return true;
+  }
   return (
     group.rows.length > 0 &&
     group.rows.every((r) => {
@@ -1448,8 +1467,8 @@ export function classifyWatchGroupKind(
     return override;
   }
 
-  // Crunchyroll events always stay in Animes
-  if (group.rows.some((r) => r.provider !== 'jellyfin')) {
+  // Crunchyroll events (and legacy rows without provider) always stay in Animes
+  if (group.rows.some((r) => !r.provider || r.provider === 'crunchyroll')) {
     return 'anime';
   }
 
@@ -1458,7 +1477,7 @@ export function classifyWatchGroupKind(
     return 'anime';
   }
 
-  // Keep anime series and anime movies inside Animes even if synced from generic Movies/Shows Jellyfin libraries
+  // Keep anime series and anime movies inside Animes even if synced from Jellyfin/Netflix/Prime/Disney+/Max
   const singleSeason = inferGroupSingleSeason(group.rows);
   const matchedEntry = findBestAnimeEntryForSeries(group.title, animeEntries, aliases, singleSeason);
   if (matchedEntry) {
@@ -1484,7 +1503,7 @@ export function aggregateWatchGroupMeta(group: AnimeSeriesGroup): {
   officialRating: string | null;
   libraryName: string | null;
   totalDurationMs: number;
-  providers: Array<'crunchyroll' | 'jellyfin'>;
+  providers: string[];
 } {
   const genresSet = new Set<string>();
   let overview: string | null = null;
@@ -1493,10 +1512,10 @@ export function aggregateWatchGroupMeta(group: AnimeSeriesGroup): {
   let officialRating: string | null = null;
   let libraryName: string | null = null;
   let totalDurationMs = 0;
-  const providerSet = new Set<'crunchyroll' | 'jellyfin'>();
+  const providerSet = new Set<string>();
 
   for (const r of group.rows) {
-    providerSet.add(r.provider === 'jellyfin' ? 'jellyfin' : 'crunchyroll');
+    providerSet.add((r.provider || 'crunchyroll').trim().toLowerCase());
     if (Array.isArray(r.genres)) {
       for (const g of r.genres) {
         const clean = String(g || '').trim();

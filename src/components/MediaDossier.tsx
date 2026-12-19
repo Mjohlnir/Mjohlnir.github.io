@@ -32,6 +32,7 @@ import {
   findBestAnimeEntryForSeries,
   formatFuzzyDate,
   formatIsoDate,
+  formatWatchProviderLabel,
   getCriticalMean,
   getGroupLatestThumbnail,
   inferGroupSingleSeason,
@@ -1188,15 +1189,18 @@ export function MediaDossier({
                   ? `${target.mediaType === 'movie' ? 'FILME' : 'SÉRIE'} · TMDB · DESCOBRIR`
                   : target.kind === 'crunchyroll'
                     ? effectiveWatchKind === 'movie'
-                      ? `FILME · ${(watchMeta?.libraryName || 'JELLYFIN').toUpperCase()}`
+                      ? `FILME · ${(
+                          watchMeta?.libraryName ||
+                          [...new Set(target.group.rows.map((r) => formatWatchProviderLabel(r.provider)))].join(' & ')
+                        ).toUpperCase()}`
                       : effectiveWatchKind === 'series'
-                        ? `SÉRIE · ${(watchMeta?.libraryName || 'JELLYFIN').toUpperCase()}`
-                        : target.group.rows.some((r) => r.provider === 'jellyfin') &&
-                            target.group.rows.some((r) => r.provider !== 'jellyfin')
-                          ? 'ANIME · CRUNCHYROLL & JELLYFIN'
-                          : target.group.rows.some((r) => r.provider === 'jellyfin')
-                            ? 'ANIME · JELLYFIN'
-                            : 'ANIME · CRUNCHYROLL'
+                        ? `SÉRIE · ${(
+                            watchMeta?.libraryName ||
+                            [...new Set(target.group.rows.map((r) => formatWatchProviderLabel(r.provider)))].join(' & ')
+                          ).toUpperCase()}`
+                        : `ANIME · ${[...new Set(target.group.rows.map((r) => formatWatchProviderLabel(r.provider)))]
+                            .join(' & ')
+                            .toUpperCase()}`
                     : `${primaryMedia?.format || target.mediaType} · ${
                         (target.mediaType === 'MANGA'
                           ? MANGA_STATUS_LABELS[target.entry.status || '']
@@ -1419,12 +1423,13 @@ export function MediaDossier({
                         ? 'Série'
                         : 'Anime'}{' '}
                     ·{' '}
-                    {watchMeta.providers.includes('crunchyroll') &&
-                    watchMeta.providers.includes('jellyfin')
-                      ? `Crunchyroll & ${watchMeta.libraryName || 'Jellyfin'}`
-                      : watchMeta.providers.includes('jellyfin')
-                        ? watchMeta.libraryName || 'Jellyfin'
-                        : 'Crunchyroll'}
+                    {watchMeta.providers
+                      .map((p) =>
+                        p === 'jellyfin' && watchMeta.libraryName
+                          ? watchMeta.libraryName
+                          : formatWatchProviderLabel(p),
+                      )
+                      .join(' & ')}
                   </strong>
                 </div>
                 <div>

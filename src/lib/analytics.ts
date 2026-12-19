@@ -1,6 +1,7 @@
 import {
   computeMean,
   findBestAnimeEntryForSeries,
+  formatWatchProviderLabel,
   fuzzyToDate,
   getCriticalMean,
   resolveCoverUrl,
@@ -1036,7 +1037,7 @@ export function buildAtlasWrapped(params: {
       crunchyMinutes += mins;
       if (hasDur) crunchyConfirmedMinutes += mins;
 
-      const providerLabel = w.provider === 'jellyfin' ? 'Jellyfin' : 'Crunchyroll';
+      const providerLabel = formatWatchProviderLabel(w.provider);
       const provSlot = watchProviderAccum.get(providerLabel) || { episodes: 0, minutes: 0 };
       provSlot.episodes += 1;
       provSlot.minutes += mins;

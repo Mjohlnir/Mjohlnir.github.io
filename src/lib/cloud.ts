@@ -249,7 +249,15 @@ export function normalizeWatchRecord(raw: Record<string, unknown>): WatchEvent {
         ? raw.source.trim().toLowerCase()
         : idStr.startsWith('jf:') || idStr.startsWith('jf-csv:')
           ? 'jellyfin'
-          : 'crunchyroll';
+          : idStr.startsWith('nf:')
+            ? 'netflix'
+            : idStr.startsWith('pv:')
+              ? 'primevideo'
+              : idStr.startsWith('dp:')
+                ? 'disneyplus'
+                : idStr.startsWith('max:')
+                  ? 'max'
+                  : 'crunchyroll';
 
   const rawKind = raw.media_kind;
   const mediaKind =
@@ -822,7 +830,7 @@ export async function importAniListFileToCloud(
 
 async function importWatchRowsForSource(
   userId: string,
-  source: 'crunchyroll' | 'jellyfin',
+  source: string,
   rows: Record<string, unknown>[],
   onStatus?: (text: string) => void,
 ): Promise<number> {
@@ -858,7 +866,7 @@ async function importWatchRowsForSource(
     const msg = err instanceof Error ? err.message : String((err as { message?: string })?.message || err);
     const code = (err as { code?: string })?.code;
     // Fallback gracefully if remote Supabase watch_events table restricts `source` via CHECK constraint
-    if (source === 'jellyfin' && (code === '23514' || /check constraint|watch_events_source/i.test(msg))) {
+    if (source !== 'crunchyroll' && (code === '23514' || /check constraint|watch_events_source/i.test(msg))) {
       const fallbackRows = unique.map((item) => ({ ...item, source: 'crunchyroll' }));
       await upsertBatched('watch_events', fallbackRows, 'user_id,source,source_event_id', (done, total) => {
         onStatus?.(`Importando reproduções: ${done}/${total}`);
@@ -884,6 +892,15 @@ export async function importJellyfinRowsToCloud(
   onStatus?: (text: string) => void,
 ): Promise<number> {
   return importWatchRowsForSource(userId, 'jellyfin', rows, onStatus);
+}
+
+export async function importStreamingRowsToCloud(
+  userId: string,
+  platform: 'netflix' | 'primevideo' | 'disneyplus' | 'max',
+  rows: Record<string, unknown>[],
+  onStatus?: (text: string) => void,
+): Promise<number> {
+  return importWatchRowsForSource(userId, platform, rows, onStatus);
 }
 
 export async function importCrunchyrollFileToCloud(

@@ -4292,4 +4292,95 @@ test('MobLand não rotula título PT-BR como original, convite aceito exibe nome
   assert.match(usersHtml, /Auditoria de Dados/);
 });
 
+test('Importador genérico CSV/JSON reconhece Netflix, Prime Video, Disney+ e Max/HBO e separa séries/filmes corretamente', async () => {
+  const { parseStreamingHistoryFile, convertStreamingRecordsToWatchRows } = loadTsModule(
+    'src/lib/streamingImport.ts',
+  );
+  const { classifyWatchGroupKind, formatWatchProviderLabel, groupWatchEventsBySeries } =
+    loadTsModule('src/lib/mediaHelpers.ts');
 
+  // 1) Netflix ViewingActivity.csv (multiple profiles + trailer filtered + series & movie)
+  const netflixCsv = [
+    'Profile Name,Start Time,Duration,Attributes,Title,Supplemental Video Type,Device Type,Bookmark,Latest Bookmark,Country',
+    'Rodrigo,2026-12-10 21:00:00,00:48:12,,Severance: Season 1: Episode 1 - Good News About Hell,,Web,00:48:12,00:48:12,BR',
+    'Rodrigo,2026-12-10 21:50:00,00:45:00,,Severance: Season 1: Episode 2 - Half Loop,,Web,00:45:00,00:45:00,BR',
+    'Rodrigo,2026-12-11 20:00:00,00:02:15,,Severance: Season 1 (Trailer),TRAILER,Web,00:02:15,00:02:15,BR',
+    'Rodrigo,2026-12-12 22:00:00,02:15:00,,Dune: Part Two,,Web,02:15:00,02:15:00,BR',
+    'Kids,2026-12-12 15:00:00,00:20:00,,Peppa Pig: Temporada 1: Muddy Puddles,,TV,00:20:00,00:20:00,BR',
+  ].join('\n');
+
+  const nfPreview = parseStreamingHistoryFile('ViewingActivity.csv', netflixCsv);
+  assert.equal(nfPreview.detectedPlatform, 'netflix');
+  assert.equal(nfPreview.skippedExtrasCount, 1);
+  assert.deepEqual(nfPreview.profiles, ['Kids', 'Rodrigo']);
+
+  const nfRows = convertStreamingRecordsToWatchRows(nfPreview.records, 'netflix', ['Rodrigo']);
+  assert.equal(nfRows.length, 3);
+  const nfGroups = groupWatchEventsBySeries(nfRows);
+  const severance = nfGroups.find((g) => /Severance/i.test(g.title));
+  const dune = nfGroups.find((g) => /Dune/i.test(g.title));
+  assert.ok(severance && dune);
+  assert.equal(classifyWatchGroupKind(severance, [], {}, {}, {}), 'series');
+  assert.equal(classifyWatchGroupKind(dune, [], {}, {}, {}), 'movie');
+  assert.equal(formatWatchProviderLabel('netflix'), 'Netflix');
+
+  // 2) Netflix ViewingHistory.csv simple format with repeated two-part show promotion
+  const nfSimple = [
+    'Title,Date',
+    'Black Mirror: Nosedive,18/12/2026',
+    'Black Mirror: Playtest,17/12/2026',
+    'Glass Onion,16/12/2026',
+  ].join('\n');
+  const nfSimplePreview = parseStreamingHistoryFile('NetflixViewingHistory.csv', nfSimple);
+  assert.equal(nfSimplePreview.detectedPlatform, 'netflix');
+  assert.equal(nfSimplePreview.uniqueSeriesCount, 1);
+  assert.equal(nfSimplePreview.seriesEpisodeCount, 2);
+  assert.equal(nfSimplePreview.movieCount, 1);
+
+  // 3) Prime Video CSV
+  const primeCsv = [
+    'Show,Title,Season,Episode,Date,Content Type,ASIN',
+    'The Boys,The Name of the Game,1,1,2026-11-15,Episode,B07XYZ',
+    ',Interstellar,,,2026-11-16,Movie,B00ABC',
+  ].join('\n');
+  const pvPreview = parseStreamingHistoryFile('PrimeVideo.ViewingHistory.csv', primeCsv);
+  assert.equal(pvPreview.detectedPlatform, 'primevideo');
+  assert.equal(pvPreview.seriesEpisodeCount, 1);
+  assert.equal(pvPreview.movieCount, 1);
+  assert.equal(formatWatchProviderLabel('primevideo'), 'Prime Video');
+
+  // 4) Disney+ JSON
+  const disneyJson = JSON.stringify({
+    viewingHistory: [
+      { series: 'Andor', season: 1, episode: 1, title: 'Kassa', timestamp: '2026-10-01T20:00:00Z', programType: 'Series' },
+      { title: 'Soul', timestamp: '2026-10-02T20:00:00Z', programType: 'Movie', duration: '01:40:00' },
+    ],
+  });
+  const dpPreview = parseStreamingHistoryFile('disneyplus-history.json', disneyJson);
+  assert.equal(dpPreview.detectedPlatform, 'disneyplus');
+  assert.equal(dpPreview.seriesEpisodeCount, 1);
+  assert.equal(dpPreview.movieCount, 1);
+  assert.equal(formatWatchProviderLabel('disneyplus'), 'Disney+');
+
+  // 5) Max / HBO CSV with semicolon delimiter (PT-BR Excel style)
+  const maxCsv = [
+    'Série;Temporada;Episódio;Título;Data;Tipo',
+    'The Last of Us;1;1;When You Are Lost in the Darkness;15/12/2026;Série',
+    ';;;Cidade de Deus;16/12/2026;Filme',
+  ].join('\n');
+  const maxPreview = parseStreamingHistoryFile('hbo_max_export.csv', maxCsv);
+  assert.equal(maxPreview.detectedPlatform, 'max');
+  assert.equal(maxPreview.seriesEpisodeCount, 1);
+  assert.equal(maxPreview.movieCount, 1);
+  const maxRows = convertStreamingRecordsToWatchRows(maxPreview.records, 'max');
+  const maxGroups = groupWatchEventsBySeries(maxRows);
+  assert.equal(
+    classifyWatchGroupKind(maxGroups.find((g) => /Last of Us/i.test(g.title)), [], {}, {}, {}),
+    'series',
+  );
+  assert.equal(
+    classifyWatchGroupKind(maxGroups.find((g) => /Cidade de Deus/i.test(g.title)), [], {}, {}, {}),
+    'movie',
+  );
+  assert.equal(formatWatchProviderLabel('max'), 'Max');
+});

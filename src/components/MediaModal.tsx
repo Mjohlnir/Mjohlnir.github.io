@@ -13,6 +13,7 @@ import {
   computeMean,
   CRITICAL_DIMENSIONS,
   formatIsoDate,
+  formatWatchProviderLabel,
   MANGA_STATUS_LABELS,
   normalizeCriticalDimensions,
   publicationLabel,
@@ -133,18 +134,16 @@ export function MediaModal({
         ? resolveEffectiveSeriesMetadata(group.rows, meta, localDossier, tmdbCached)
         : meta;
     const model = computeAnimeWatchProgress(group.rows, effectiveMeta);
-    const hasJellyfin = group.rows.some((r) => r.provider === 'jellyfin');
-    const hasCrunchy = group.rows.some((r) => r.provider !== 'jellyfin');
+    const uniqueProviderLabels = [
+      ...new Set(group.rows.map((r) => formatWatchProviderLabel(r.provider))),
+    ];
+    const providerLabelText = uniqueProviderLabels.join(' & ').toUpperCase();
     const headerEyebrow =
       effectiveKind === 'movie'
-        ? 'FILME · JELLYFIN'
+        ? `FILME · ${providerLabelText}`
         : effectiveKind === 'series'
-          ? 'SÉRIE · JELLYFIN'
-          : hasJellyfin && hasCrunchy
-            ? 'ANIME · CRUNCHYROLL & JELLYFIN'
-            : hasJellyfin
-              ? 'ANIME · JELLYFIN'
-              : 'ANIME · HISTÓRICO CRUNCHYROLL';
+          ? `SÉRIE · ${providerLabelText}`
+          : `ANIME · ${providerLabelText}`;
     const watchExternalLinks = buildWatchGroupExternalLinks({
       group,
       resolvedTitle,

@@ -1,0 +1,1016 @@
+export type StreamingPlatformId = 'netflix' | 'primevideo' | 'disneyplus' | 'max';
+
+export interface StreamingPlatformMeta {
+  id: StreamingPlatformId;
+  label: string;
+  shortLabel: string;
+  idPrefix: string;
+  seriesPrefix: string;
+  moviePrefix: string;
+  accentHex: string;
+}
+
+export const STREAMING_PLATFORMS: Record<StreamingPlatformId, StreamingPlatformMeta> = {
+  netflix: {
+    id: 'netflix',
+    label: 'Netflix',
+    shortLabel: 'Netflix',
+    idPrefix: 'nf:',
+    seriesPrefix: 'nf-series:',
+    moviePrefix: 'nf-movie:',
+    accentHex: '#e50914',
+  },
+  primevideo: {
+    id: 'primevideo',
+    label: 'Prime Video',
+    shortLabel: 'Prime Video',
+    idPrefix: 'pv:',
+    seriesPrefix: 'pv-series:',
+    moviePrefix: 'pv-movie:',
+    accentHex: '#00a8e1',
+  },
+  disneyplus: {
+    id: 'disneyplus',
+    label: 'Disney+',
+    shortLabel: 'Disney+',
+    idPrefix: 'dp:',
+    seriesPrefix: 'dp-series:',
+    moviePrefix: 'dp-movie:',
+    accentHex: '#3b82f6',
+  },
+  max: {
+    id: 'max',
+    label: 'Max / HBO',
+    shortLabel: 'Max',
+    idPrefix: 'max:',
+    seriesPrefix: 'max-series:',
+    moviePrefix: 'max-movie:',
+    accentHex: '#8b5cf6',
+  },
+};
+
+export interface ParsedStreamingRecord {
+  platform: StreamingPlatformId;
+  seriesTitle: string;
+  episodeTitle: string;
+  season: number | null;
+  episode: number | null;
+  date: string | null;
+  durationMs: number | null;
+  kind: 'series' | 'movie';
+  profileName: string | null;
+  rawId: string | null;
+  hasStructuredEpisode: boolean;
+}
+
+export interface StreamingImportPreview {
+  detectedPlatform: StreamingPlatformId | 'generic';
+  format: 'csv' | 'json';
+  fileName: string;
+  records: ParsedStreamingRecord[];
+  profiles: string[];
+  skippedExtrasCount: number;
+  skippedInvalidCount: number;
+  seriesEpisodeCount: number;
+  uniqueSeriesCount: number;
+  movieCount: number;
+  warnings: string[];
+}
+
+export const MAX_STREAMING_IMPORT_BYTES = 35 * 1024 * 1024;
+export const MAX_STREAMING_IMPORT_ROWS = 50_000;
+
+function slugifyIdPart(raw: string): string {
+  return raw
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 72);
+}
+
+function cleanText(raw: unknown, maxLen = 220): string {
+  if (raw == null) return '';
+  return String(raw)
+    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen);
+}
+
+function normalizeHeader(raw: string): string {
+  return raw
+    .replace(/^\uFEFF/, '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+}
+
+function detectDelimiter(text: string): ',' | ';' | '\t' {
+  const firstLine = text.replace(/^\uFEFF/, '').split(/\r?\n/, 1)[0] || '';
+  let inQuotes = false;
+  let commas = 0;
+  let semicolons = 0;
+  let tabs = 0;
+  for (let i = 0; i < firstLine.length; i++) {
+    const ch = firstLine[i];
+    if (ch === '"') {
+      if (inQuotes && firstLine[i + 1] === '"') {
+        i++;
+      } else {
+        inQuotes = !inQuotes;
+      }
+      continue;
+    }
+    if (inQuotes) continue;
+    if (ch === ',') commas++;
+    else if (ch === ';') semicolons++;
+    else if (ch === '\t') tabs++;
+  }
+  if (tabs > commas && tabs > semicolons) return '\t';
+  if (semicolons > commas) return ';';
+  return ',';
+}
+
+function parseDelimitedMatrix(text: string, delimiter: string): string[][] {
+  const clean = text.replace(/^\uFEFF/, '');
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let field = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < clean.length; i++) {
+    const ch = clean[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (clean[i + 1] === '"') {
+          field += '"';
+          i++;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        field += ch;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === delimiter) {
+      row.push(field);
+      field = '';
+    } else if (ch === '\r') {
+      if (clean[i + 1] === '\n') i++;
+      row.push(field);
+      if (row.some((c) => c.trim() !== '')) rows.push(row);
+      row = [];
+      field = '';
+      if (rows.length > MAX_STREAMING_IMPORT_ROWS + 5) break;
+    } else if (ch === '\n') {
+      row.push(field);
+      if (row.some((c) => c.trim() !== '')) rows.push(row);
+      row = [];
+      field = '';
+      if (rows.length > MAX_STREAMING_IMPORT_ROWS + 5) break;
+    } else {
+      field += ch;
+    }
+  }
+
+  if ((field.length > 0 || row.length > 0) && rows.length <= MAX_STREAMING_IMPORT_ROWS + 5) {
+    row.push(field);
+    if (row.some((c) => c.trim() !== '')) rows.push(row);
+  }
+  return rows;
+}
+
+export function parseFlexibleDateToIso(
+  raw: unknown,
+  dateOrderPreference: 'dmy' | 'mdy' = 'dmy',
+): string | null {
+  if (raw == null || raw === '') return null;
+
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    const ms = raw > 1e12 ? raw : raw * 1000;
+    const d = new Date(ms);
+    return Number.isFinite(d.getTime()) && d.getUTCFullYear() >= 1995 && d.getUTCFullYear() <= 2100
+      ? d.toISOString()
+      : null;
+  }
+
+  const s = cleanText(raw, 80);
+  if (!s) return null;
+
+  // Numeric timestamp string
+  if (/^\d{10,13}$/.test(s)) {
+    const num = Number(s);
+    const d = new Date(num > 1e12 ? num : num * 1000);
+    return Number.isFinite(d.getTime()) ? d.toISOString() : null;
+  }
+
+  // ISO-like YYYY-MM-DD or YYYY/MM/DD with optional time
+  const isoMatch = s.match(
+    /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[T\s](\d{1,2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?(Z|[+-]\d{2}:?\d{2})?)?$/,
+  );
+  if (isoMatch) {
+    const [, y, m, d, hh = '12', mm = '00', ss = '00', tz] = isoMatch;
+    const isoCandidate = tz
+      ? `${y}-${m.padStart(2, '0')}-${d.padStart(2, '0')}T${hh.padStart(2, '0')}:${mm}:${ss}${tz}`
+      : `${y}-${m.padStart(2, '0')}-${d.padStart(2, '0')}T${hh.padStart(2, '0')}:${mm}:${ss}.000Z`;
+    const parsed = new Date(isoCandidate);
+    if (Number.isFinite(parsed.getTime())) return parsed.toISOString();
+  }
+
+  // Slash or dash date DD/MM/YY(YY) or MM/DD/YY(YY)
+  const slashMatch = s.match(
+    /^(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$/,
+  );
+  if (slashMatch) {
+    const a = Number(slashMatch[1]);
+    const b = Number(slashMatch[2]);
+    let year = Number(slashMatch[3]);
+    if (year < 100) year += year >= 70 ? 1900 : 2000;
+    const hh = Number(slashMatch[4] ?? 12);
+    const mm = Number(slashMatch[5] ?? 0);
+    const ss = Number(slashMatch[6] ?? 0);
+
+    let day = a;
+    let month = b;
+    if (a > 12 && b <= 12) {
+      day = a;
+      month = b;
+    } else if (b > 12 && a <= 12) {
+      month = a;
+      day = b;
+    } else if (dateOrderPreference === 'mdy') {
+      month = a;
+      day = b;
+    }
+
+    if (month >= 1 && month <= 12 && day >= 1 && day <= 31 && year >= 1995 && year <= 2100) {
+      const parsed = new Date(Date.UTC(year, month - 1, day, hh, mm, ss));
+      if (Number.isFinite(parsed.getTime())) return parsed.toISOString();
+    }
+  }
+
+  // Fallback native parse
+  const nativeTs = Date.parse(s);
+  if (Number.isFinite(nativeTs)) {
+    const d = new Date(nativeTs);
+    if (d.getUTCFullYear() >= 1995 && d.getUTCFullYear() <= 2100) {
+      return d.toISOString();
+    }
+  }
+  return null;
+}
+
+function parseDurationMs(raw: unknown): number | null {
+  if (raw == null || raw === '') return null;
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    if (raw > 36_000_000) return Math.round(raw); // already ms
+    if (raw > 600) return Math.round(raw * 1000); // seconds
+    return Math.round(raw * 60_000); // minutes
+  }
+  const s = cleanText(raw, 40);
+  if (!s) return null;
+
+  const hms = s.match(/^(\d{1,2}):(\d{2}):(\d{2})$/);
+  if (hms) {
+    const totalSec = Number(hms[1]) * 3600 + Number(hms[2]) * 60 + Number(hms[3]);
+    return totalSec > 0 ? totalSec * 1000 : null;
+  }
+  const ms = s.match(/^(\d{1,3}):(\d{2})$/);
+  if (ms) {
+    const totalSec = Number(ms[1]) * 60 + Number(ms[2]);
+    return totalSec > 0 ? totalSec * 1000 : null;
+  }
+  const minMatch = s.match(/^(\d+(?:\.\d+)?)\s*(?:min|m|mins|minutes|minutos)$/i);
+  if (minMatch) return Math.round(Number(minMatch[1]) * 60_000);
+
+  const secMatch = s.match(/^(\d+(?:\.\d+)?)\s*(?:s|sec|secs|seconds|segundos)$/i);
+  if (secMatch) return Math.round(Number(secMatch[1]) * 1000);
+
+  const numeric = Number(s.replace(',', '.'));
+  if (Number.isFinite(numeric) && numeric > 0) {
+    if (numeric > 36_000_000) return Math.round(numeric);
+    if (numeric > 600) return Math.round(numeric * 1000);
+    return Math.round(numeric * 60_000);
+  }
+  return null;
+}
+
+function parsePositiveInt(raw: unknown): number | null {
+  if (raw == null || raw === '') return null;
+  const s = String(raw).trim();
+  const match = s.match(/\d+/);
+  if (!match) return null;
+  const n = Number(match[0]);
+  return Number.isInteger(n) && n >= 0 && n <= 10_000 ? n : null;
+}
+
+function detectPlatformFromContext(
+  fileName: string,
+  headers: string[],
+  sampleValues: string,
+): StreamingPlatformId | 'generic' {
+  const f = normalizeHeader(fileName);
+  const hSet = new Set(headers);
+  const sLower = sampleValues.toLowerCase();
+
+  // Filename signals (strongest)
+  if (/netflix|viewing_?activity|netflixviewinghistory/.test(f)) return 'netflix';
+  if (/prime_?video|amazon|digital_?video|primevideo/.test(f)) return 'primevideo';
+  if (/disney|dplus|disneyplus/.test(f)) return 'disneyplus';
+  if (/\b(max|hbo|hbomax|warner)\b|hbo_?max|max_?history/.test(f)) return 'max';
+
+  // Header signatures
+  if (
+    hSet.has('supplemental_video_type') ||
+    (hSet.has('profile_name') && hSet.has('start_time') && hSet.has('bookmark')) ||
+    (hSet.has('title') && hSet.has('date') && hSet.size <= 3 && !hSet.has('type') && !hSet.has('season'))
+  ) {
+    if (hSet.has('supplemental_video_type') || hSet.has('latest_bookmark')) {
+      return 'netflix';
+    }
+    if (/(season|temporada|volume|minisserie|limited series|parte \d)/i.test(sampleValues)) {
+      return 'netflix';
+    }
+  }
+
+  if (
+    hSet.has('asin') ||
+    hSet.has('marketplace') ||
+    hSet.has('playback_date') ||
+    hSet.has('content_asin') ||
+    (hSet.has('video_type') && hSet.has('title')) ||
+    /prime\s*video|amazon/.test(sLower)
+  ) {
+    return 'primevideo';
+  }
+
+  if (
+    hSet.has('disney_profile') ||
+    hSet.has('program_type') ||
+    hSet.has('product_type') ||
+    /disney\+|disneyplus|disney plus/.test(sLower)
+  ) {
+    return 'disneyplus';
+  }
+
+  if (
+    hSet.has('hbo_id') ||
+    hSet.has('max_id') ||
+    hSet.has('brand_name') ||
+    /\b(hbo|hbo max)\b/.test(sLower)
+  ) {
+    return 'max';
+  }
+
+  // Exact two-column NetflixViewingHistory.csv (`Title,Date` or `Título,Data`)
+  if (
+    hSet.size === 2 &&
+    (hSet.has('title') || hSet.has('titulo')) &&
+    (hSet.has('date') || hSet.has('data'))
+  ) {
+    return 'netflix';
+  }
+
+  return 'generic';
+}
+
+function isExtraOrTrailer(supplemental: string, contentType: string): boolean {
+  const s = supplemental.trim().toUpperCase();
+  if (s && s !== 'NONE' && s !== 'EPISODE' && s !== 'MOVIE' && s !== 'FILM') {
+    if (/TRAILER|TEASER|HOOK|RECAP|PREVIEW|PROMO|BONUS|CLIP|EXTRA|FEATURETTE|INTRO/.test(s)) {
+      return true;
+    }
+  }
+  const c = contentType.trim().toLowerCase();
+  if (/^(trailer|teaser|promo|preview|clip|extra|bonus|featurette|recap|hook)$/.test(c)) {
+    return true;
+  }
+  return false;
+}
+
+const SEASON_PART_RE =
+  /^(?:season|temporada|s|temp\.?|series|vol\.?|volume|part|parte|book|livro|chapter|capitulo|capítulo|limited series|minissérie|minisserie|collection|coleção|colecao)\s*(\d+)?$/i;
+
+const EPISODE_PREFIX_RE =
+  /^(?:episode|episodio|episódio|ep\.?|chapter|capitulo|capítulo|part|parte)\s*(\d+)(?:\s*[-:.]\s*(.+))?$/i;
+
+const SXXEXX_RE = /\bS(\d{1,2})\s*E(\d{1,3})\b(?:\s*[-:.]\s*(.+))?/i;
+
+function splitNetflixCompoundTitle(rawTitle: string): {
+  seriesTitle: string;
+  season: number | null;
+  episode: number | null;
+  episodeTitle: string;
+  hasSeasonMarker: boolean;
+  twoPartPrefix: string | null;
+} {
+  const title = cleanText(rawTitle, 260);
+  if (!title) {
+    return {
+      seriesTitle: '',
+      season: null,
+      episode: null,
+      episodeTitle: '',
+      hasSeasonMarker: false,
+      twoPartPrefix: null,
+    };
+  }
+
+  // Handle explicit S01E02 anywhere in title
+  const sxex = title.match(SXXEXX_RE);
+  if (sxex && sxex.index !== undefined && sxex.index > 0) {
+    const show = title.slice(0, sxex.index).replace(/[:\-–\s]+$/, '').trim();
+    if (show) {
+      return {
+        seriesTitle: show,
+        season: Number(sxex[1]),
+        episode: Number(sxex[2]),
+        episodeTitle: cleanText(sxex[3] || ''),
+        hasSeasonMarker: true,
+        twoPartPrefix: null,
+      };
+    }
+  }
+
+  const parts = title.split(/:\s+/).map((p) => p.trim()).filter(Boolean);
+  if (parts.length >= 3) {
+    const maybeSeason = parts[1];
+    const seasonMatch = maybeSeason.match(SEASON_PART_RE);
+    if (seasonMatch) {
+      const seasonNum = seasonMatch[1] ? Number(seasonMatch[1]) : 1;
+      const epRaw = parts.slice(2).join(': ');
+      const epMatch = epRaw.match(EPISODE_PREFIX_RE);
+      return {
+        seriesTitle: parts[0],
+        season: seasonNum,
+        episode: epMatch ? Number(epMatch[1]) : null,
+        episodeTitle: epMatch ? cleanText(epMatch[2] || epRaw) : epRaw,
+        hasSeasonMarker: true,
+        twoPartPrefix: null,
+      };
+    }
+    // Check if the third part itself starts with "Episode N"
+    const thirdEpMatch = parts[2].match(EPISODE_PREFIX_RE);
+    if (thirdEpMatch) {
+      return {
+        seriesTitle: parts[0],
+        season: 1,
+        episode: Number(thirdEpMatch[1]),
+        episodeTitle: cleanText(thirdEpMatch[2] || parts[2]),
+        hasSeasonMarker: true,
+        twoPartPrefix: null,
+      };
+    }
+    // Check if second part contains "Season N" or "Temporada N" embedded
+    const embeddedSeason = maybeSeason.match(/(?:season|temporada|temp\.?)\s*(\d+)/i);
+    if (embeddedSeason) {
+      const epRaw = parts.slice(2).join(': ');
+      const epMatch = epRaw.match(EPISODE_PREFIX_RE);
+      return {
+        seriesTitle: parts[0],
+        season: Number(embeddedSeason[1]),
+        episode: epMatch ? Number(epMatch[1]) : null,
+        episodeTitle: epMatch ? cleanText(epMatch[2] || epRaw) : epRaw,
+        hasSeasonMarker: true,
+        twoPartPrefix: null,
+      };
+    }
+  }
+
+  if (parts.length === 2) {
+    const secondEpMatch = parts[1].match(EPISODE_PREFIX_RE);
+    if (secondEpMatch) {
+      return {
+        seriesTitle: parts[0],
+        season: 1,
+        episode: Number(secondEpMatch[1]),
+        episodeTitle: cleanText(secondEpMatch[2] || parts[1]),
+        hasSeasonMarker: true,
+        twoPartPrefix: null,
+      };
+    }
+    // Could be either a movie with subtitle ("Dune: Part Two") or a single-season show ("Black Mirror: Nosedive")
+    return {
+      seriesTitle: title,
+      season: null,
+      episode: null,
+      episodeTitle: 'Filme',
+      hasSeasonMarker: false,
+      twoPartPrefix: parts[0],
+    };
+  }
+
+  return {
+    seriesTitle: title,
+    season: null,
+    episode: null,
+    episodeTitle: 'Filme',
+    hasSeasonMarker: false,
+    twoPartPrefix: null,
+  };
+}
+
+function getField(row: Record<string, unknown>, keys: string[]): unknown {
+  for (const key of keys) {
+    if (key in row && row[key] !== undefined && row[key] !== null && String(row[key]).trim() !== '') {
+      return row[key];
+    }
+  }
+  return undefined;
+}
+
+function extractNormalizedObjectsFromJson(parsed: unknown): Record<string, unknown>[] {
+  const candidates: unknown[] = [];
+  if (Array.isArray(parsed)) {
+    candidates.push(...parsed);
+  } else if (parsed && typeof parsed === 'object') {
+    const root = parsed as Record<string, unknown>;
+    const arrayKeys = [
+      'viewingActivity',
+      'viewing_activity',
+      'viewingHistory',
+      'viewing_history',
+      'watchHistory',
+      'watch_history',
+      'playEvents',
+      'play_events',
+      'history',
+      'items',
+      'entries',
+      'records',
+      'events',
+      'data',
+      'videos',
+      'movies',
+      'series',
+    ];
+    let found = false;
+    for (const k of arrayKeys) {
+      if (Array.isArray(root[k])) {
+        candidates.push(...(root[k] as unknown[]));
+        found = true;
+        break;
+      }
+    }
+    if (!found && root.data && typeof root.data === 'object') {
+      const nested = root.data as Record<string, unknown>;
+      for (const k of arrayKeys) {
+        if (Array.isArray(nested[k])) {
+          candidates.push(...(nested[k] as unknown[]));
+          break;
+        }
+      }
+    }
+  }
+
+  const out: Record<string, unknown>[] = [];
+  for (const entry of candidates.slice(0, MAX_STREAMING_IMPORT_ROWS)) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const norm: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(entry as Record<string, unknown>)) {
+      norm[normalizeHeader(k)] = v;
+    }
+    out.push(norm);
+  }
+  return out;
+}
+
+function inferDateOrder(rows: Record<string, unknown>[]): 'dmy' | 'mdy' {
+  let dmyVotes = 0;
+  let mdyVotes = 0;
+  for (const r of rows.slice(0, 200)) {
+    const raw = getField(r, [
+      'date',
+      'data',
+      'start_time',
+      'watched_at',
+      'played_at',
+      'playback_date',
+      'date_watched',
+      'last_watched',
+      'timestamp',
+      'viewed_at',
+      'watch_date',
+    ]);
+    if (typeof raw !== 'string') continue;
+    const m = raw.trim().match(/^(\d{1,2})[/-](\d{1,2})[/-]\d{2,4}/);
+    if (!m) continue;
+    const a = Number(m[1]);
+    const b = Number(m[2]);
+    if (a > 12 && b <= 12) dmyVotes++;
+    else if (b > 12 && a <= 12) mdyVotes++;
+  }
+  return mdyVotes > dmyVotes ? 'mdy' : 'dmy';
+}
+
+function mapRawStreamingRow(
+  row: Record<string, unknown>,
+  platform: StreamingPlatformId,
+  dateOrder: 'dmy' | 'mdy',
+): { record: ParsedStreamingRecord; twoPartPrefix: string | null } | 'extra' | 'invalid' {
+  const supplemental = cleanText(
+    getField(row, ['supplemental_video_type', 'supplemental_type', 'video_subtype']),
+    60,
+  );
+  const contentType = cleanText(
+    getField(row, [
+      'content_type',
+      'program_type',
+      'asset_type',
+      'product_type',
+      'video_type',
+      'media_type',
+      'entity_type',
+      'type',
+      'tipo',
+      'categoria',
+      'category',
+      'kind',
+    ]),
+    60,
+  );
+
+  if (isExtraOrTrailer(supplemental, contentType)) {
+    return 'extra';
+  }
+
+  const rawTitle = cleanText(
+    getField(row, ['title', 'titulo', 'name', 'nome', 'content_title', 'video_title', 'item_title']),
+    260,
+  );
+  const explicitSeries = cleanText(
+    getField(row, [
+      'series',
+      'serie',
+      'series_title',
+      'series_name',
+      'show',
+      'show_name',
+      'show_title',
+      'program_title',
+      'program_name',
+      'franchise',
+    ]),
+    220,
+  );
+  const explicitEpisodeTitle = cleanText(
+    getField(row, ['episode_title', 'episode_name', 'nome_episodio', 'ep_title', 'sub_title', 'subtitle']),
+    220,
+  );
+  const rawEpisodeField = getField(row, ['episode', 'episodio', 'episode_number', 'ep', 'ep_number', 'numero_episodio']);
+  const rawSeasonField = getField(row, ['season', 'temporada', 'season_number', 'season_no', 'temp']);
+  const rawDate = getField(row, [
+    'start_time',
+    'date',
+    'data',
+    'watched_at',
+    'played_at',
+    'playback_date',
+    'date_watched',
+    'last_watched',
+    'viewed_at',
+    'watch_date',
+    'timestamp',
+    'datetime',
+    'created_at',
+    'event_time',
+  ]);
+  const rawDuration = getField(row, [
+    'duration',
+    'duracao',
+    'duration_ms',
+    'watch_duration',
+    'runtime',
+    'length',
+    'playback_duration',
+  ]);
+  const profileName =
+    cleanText(
+      getField(row, ['profile_name', 'profile', 'perfil', 'viewer_profile', 'account_profile']),
+      80,
+    ) || null;
+  const rawId =
+    cleanText(
+      getField(row, ['id', 'content_id', 'asin', 'video_id', 'asset_id', 'media_id', 'imdb_id', 'tmdb_id']),
+      80,
+    ) || null;
+
+  if (!rawTitle && !explicitSeries) {
+    return 'invalid';
+  }
+
+  const parsedDate = parseFlexibleDateToIso(rawDate, dateOrder);
+  const durationMs = parseDurationMs(rawDuration);
+
+  // Explicit series/season/episode metadata takes priority
+  const seasonFromCol = parsePositiveInt(rawSeasonField);
+  let episodeFromCol = parsePositiveInt(rawEpisodeField);
+  let epTitle = explicitEpisodeTitle;
+
+  if (typeof rawEpisodeField === 'string' && rawEpisodeField.trim()) {
+    const epStr = cleanText(rawEpisodeField, 180);
+    const sx = epStr.match(SXXEXX_RE);
+    if (sx) {
+      episodeFromCol = Number(sx[2]);
+      if (!epTitle && sx[3]) epTitle = cleanText(sx[3]);
+    } else if (!episodeFromCol) {
+      const m = epStr.match(EPISODE_PREFIX_RE);
+      if (m) {
+        episodeFromCol = Number(m[1]);
+        if (!epTitle && m[2]) epTitle = cleanText(m[2]);
+      } else if (!epTitle && !/^(filme|movie|film)$/i.test(epStr)) {
+        epTitle = epStr;
+      }
+    }
+  }
+
+  const lowerType = contentType.toLowerCase();
+  const explicitlyMovie =
+    /^(movie|film|filme|feature|feature_film|feature film|longa)$/.test(lowerType) ||
+    (typeof rawEpisodeField === 'string' && /^(movie|film|filme)$/i.test(rawEpisodeField.trim()));
+  const explicitlySeries =
+    /^(episode|series|show|tv|tv_show|tv show|tv_series|tv series|serie|série|episodio|episódio|season|miniseries|minisserie)$/.test(
+      lowerType,
+    );
+
+  // Try parsing compound title when no explicit series column is provided
+  const compound = !explicitSeries
+    ? splitNetflixCompoundTitle(rawTitle)
+    : {
+        seriesTitle: explicitSeries,
+        season: seasonFromCol,
+        episode: episodeFromCol,
+        episodeTitle: epTitle || (rawTitle && rawTitle !== explicitSeries ? rawTitle : ''),
+        hasSeasonMarker: Boolean(seasonFromCol != null || episodeFromCol != null || epTitle),
+        twoPartPrefix: null,
+      };
+
+  const finalSeason = seasonFromCol ?? compound.season;
+  const finalEpisode = episodeFromCol ?? compound.episode;
+  const finalSeriesTitle = (explicitSeries || compound.seriesTitle || rawTitle).trim();
+  const hasEpisodeSignals =
+    explicitlySeries ||
+    compound.hasSeasonMarker ||
+    finalSeason != null ||
+    finalEpisode != null ||
+    Boolean(explicitSeries && (explicitEpisodeTitle || (rawTitle && rawTitle !== explicitSeries)));
+
+  const isMovie = explicitlyMovie || !hasEpisodeSignals;
+  const finalEpTitle = isMovie
+    ? 'Filme'
+    : cleanText(epTitle || compound.episodeTitle || (explicitSeries && rawTitle !== explicitSeries ? rawTitle : '') || 'Episódio');
+
+  return {
+    record: {
+      platform,
+      seriesTitle: finalSeriesTitle,
+      episodeTitle: finalEpTitle,
+      season: isMovie ? 1 : finalSeason,
+      episode: isMovie ? 1 : finalEpisode,
+      date: parsedDate,
+      durationMs,
+      kind: isMovie ? 'movie' : 'series',
+      profileName,
+      rawId,
+      hasStructuredEpisode: !isMovie && finalSeason != null && finalEpisode != null,
+    },
+    twoPartPrefix: isMovie && !explicitlyMovie ? compound.twoPartPrefix : null,
+  };
+}
+
+export function parseStreamingHistoryFile(
+  fileName: string,
+  content: string,
+  forcedPlatform?: StreamingPlatformId,
+): StreamingImportPreview {
+  const trimmed = content.trim();
+  if (!trimmed) {
+    throw new Error('O arquivo selecionado está vazio.');
+  }
+
+  const isJson =
+    /\.json$/i.test(fileName) || trimmed.startsWith('[') || trimmed.startsWith('{');
+
+  let rawObjects: Record<string, unknown>[] = [];
+  let headers: string[] = [];
+
+  if (isJson) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      throw new Error('O arquivo JSON não pôde ser interpretado. Verifique se o conteúdo está válido.');
+    }
+    rawObjects = extractNormalizedObjectsFromJson(parsed);
+    if (!rawObjects.length) {
+      throw new Error('Nenhum registro de histórico reconhecível foi encontrado neste JSON.');
+    }
+    const headerSet = new Set<string>();
+    for (const obj of rawObjects.slice(0, 50)) {
+      for (const k of Object.keys(obj)) headerSet.add(k);
+    }
+    headers = [...headerSet];
+  } else {
+    const delimiter = detectDelimiter(trimmed);
+    const matrix = parseDelimitedMatrix(trimmed, delimiter);
+    if (matrix.length < 2) {
+      throw new Error('O arquivo CSV precisa ter cabeçalho e ao menos uma linha de histórico.');
+    }
+    headers = matrix[0].map((c) => normalizeHeader(c));
+    const hasRecognizableCol = headers.some((h) =>
+      /(title|titulo|name|nome|series|serie|show|episode|episodio)/.test(h),
+    );
+    if (!hasRecognizableCol) {
+      throw new Error(
+        'Não encontramos colunas reconhecíveis (como Title/Título, Series/Série ou Episode/Episódio) no cabeçalho do CSV.',
+      );
+    }
+    for (let i = 1; i < matrix.length && rawObjects.length < MAX_STREAMING_IMPORT_ROWS; i++) {
+      const cols = matrix[i];
+      const obj: Record<string, unknown> = {};
+      for (let c = 0; c < headers.length; c++) {
+        if (headers[c]) obj[headers[c]] = cols[c] ?? '';
+      }
+      rawObjects.push(obj);
+    }
+  }
+
+  const sampleTitles = rawObjects
+    .slice(0, 60)
+    .map((o) =>
+      String(
+        getField(o, ['title', 'titulo', 'series', 'show_name', 'platform', 'service', 'brand']) || '',
+      ),
+    )
+    .join(' ');
+
+  const detectedPlatform =
+    forcedPlatform || detectPlatformFromContext(fileName, headers, sampleTitles);
+  const effectivePlatform: StreamingPlatformId =
+    detectedPlatform === 'generic' ? 'netflix' : detectedPlatform;
+
+  const dateOrder = inferDateOrder(rawObjects);
+  const mappedEntries: Array<{ record: ParsedStreamingRecord; twoPartPrefix: string | null }> = [];
+  let skippedExtrasCount = 0;
+  let skippedInvalidCount = 0;
+
+  for (const row of rawObjects) {
+    const result = mapRawStreamingRow(row, effectivePlatform, dateOrder);
+    if (result === 'extra') {
+      skippedExtrasCount++;
+    } else if (result === 'invalid') {
+      skippedInvalidCount++;
+    } else {
+      mappedEntries.push(result);
+    }
+  }
+
+  if (!mappedEntries.length) {
+    throw new Error('Nenhum filme ou episódio válido foi encontrado após filtrar trailers e linhas vazias.');
+  }
+
+  // Promote repeated two-part "Show: Episode Title" entries to series automatically
+  // (e.g., Netflix single-season shows exported without "Season 1" in the string)
+  const prefixCounts = new Map<string, Set<string>>();
+  for (const entry of mappedEntries) {
+    if (!entry.twoPartPrefix) continue;
+    const key = entry.twoPartPrefix.toLowerCase();
+    const set = prefixCounts.get(key) || new Set<string>();
+    set.add(entry.record.seriesTitle.toLowerCase());
+    prefixCounts.set(key, set);
+  }
+
+  const records = mappedEntries.map(({ record, twoPartPrefix }) => {
+    if (twoPartPrefix) {
+      const variants = prefixCounts.get(twoPartPrefix.toLowerCase());
+      if (variants && variants.size >= 2) {
+        const suffix = record.seriesTitle.slice(twoPartPrefix.length).replace(/^:\s*/, '').trim();
+        return {
+          ...record,
+          seriesTitle: twoPartPrefix,
+          episodeTitle: suffix || 'Episódio',
+          season: 1,
+          episode: null,
+          kind: 'series' as const,
+          hasStructuredEpisode: false,
+        };
+      }
+    }
+    return record;
+  });
+
+  const profileSet = new Set<string>();
+  const uniqueSeries = new Set<string>();
+  let seriesEpisodeCount = 0;
+  let movieCount = 0;
+
+  for (const r of records) {
+    if (r.profileName) profileSet.add(r.profileName);
+    if (r.kind === 'movie') {
+      movieCount++;
+    } else {
+      seriesEpisodeCount++;
+      uniqueSeries.add(r.seriesTitle.toLowerCase());
+    }
+  }
+
+  const warnings: string[] = [];
+  if (rawObjects.length >= MAX_STREAMING_IMPORT_ROWS) {
+    warnings.push(`Apenas os primeiros ${MAX_STREAMING_IMPORT_ROWS.toLocaleString('pt-BR')} registros foram carregados.`);
+  }
+  if (detectedPlatform === 'generic' && !forcedPlatform) {
+    warnings.push('Plataforma não identificada automaticamente pelo cabeçalho — confirme abaixo antes de importar.');
+  }
+
+  return {
+    detectedPlatform,
+    format: isJson ? 'json' : 'csv',
+    fileName,
+    records,
+    profiles: [...profileSet].sort((a, b) => a.localeCompare(b, 'pt-BR')),
+    skippedExtrasCount,
+    skippedInvalidCount,
+    seriesEpisodeCount,
+    uniqueSeriesCount: uniqueSeries.size,
+    movieCount,
+    warnings,
+  };
+}
+
+export function convertStreamingRecordsToWatchRows(
+  records: ParsedStreamingRecord[],
+  platform: StreamingPlatformId,
+  selectedProfiles: string[] | null = null,
+): Record<string, unknown>[] {
+  const meta = STREAMING_PLATFORMS[platform];
+  const profileFilter =
+    selectedProfiles && selectedProfiles.length > 0 ? new Set(selectedProfiles) : null;
+
+  const filtered = profileFilter
+    ? records.filter((r) => !r.profileName || profileFilter.has(r.profileName))
+    : records;
+
+  // Deduplicate deterministic IDs within the batch while keeping chronological stability
+  const byId = new Map<string, Record<string, unknown>>();
+
+  for (const r of filtered) {
+    const seriesSlug = slugifyIdPart(r.seriesTitle) || 'titulo';
+    const isMovie = r.kind === 'movie';
+    const dayKey = r.date ? r.date.slice(0, 10) : 'nodate';
+
+    let eventId: string;
+    if (isMovie) {
+      eventId = r.rawId
+        ? `${meta.idPrefix}movie:${slugifyIdPart(r.rawId) || seriesSlug}`
+        : `${meta.idPrefix}movie:${seriesSlug}`;
+    } else if (r.season != null && r.episode != null) {
+      eventId = `${meta.idPrefix}${seriesSlug}:s${r.season}e${r.episode}`;
+    } else {
+      const epSlug = slugifyIdPart(r.episodeTitle) || 'ep';
+      eventId = r.rawId
+        ? `${meta.idPrefix}${seriesSlug}:${slugifyIdPart(r.rawId) || epSlug}`
+        : `${meta.idPrefix}${seriesSlug}:${epSlug}:${dayKey}`;
+    }
+
+    const row: Record<string, unknown> = {
+      id: eventId,
+      episode_id: eventId,
+      series_id: isMovie ? `${meta.moviePrefix}${seriesSlug}` : `${meta.seriesPrefix}${seriesSlug}`,
+      series: r.seriesTitle,
+      season: isMovie ? 1 : r.season,
+      episode: isMovie ? 1 : r.episode,
+      title: isMovie ? 'Filme' : r.episodeTitle,
+      date: r.date,
+      duration_ms: r.durationMs,
+      completed: true,
+      provider: platform,
+      metadata: isMovie || r.hasStructuredEpisode,
+      media_kind: isMovie ? 'movie' : 'series',
+      jellyfin_library: meta.label,
+    };
+
+    const existing = byId.get(eventId);
+    if (!existing) {
+      byId.set(eventId, row);
+    } else {
+      // Prefer newer watch date and preserve duration when available
+      const prevTs = typeof existing.date === 'string' ? Date.parse(existing.date) : 0;
+      const nextTs = r.date ? Date.parse(r.date) : 0;
+      byId.set(eventId, {
+        ...existing,
+        ...(nextTs >= prevTs && r.date ? { date: r.date } : {}),
+        ...(existing.duration_ms == null && r.durationMs != null ? { duration_ms: r.durationMs } : {}),
+      });
+    }
+  }
+
+  return [...byId.values()];
+}

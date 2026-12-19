@@ -10,6 +10,7 @@ import {
   findBestAniListCandidate,
   findBestAnimeEntryForSeries,
   formatIsoDate,
+  formatWatchProviderLabel,
   getGroupLatestThumbnail,
   inferGroupSingleSeason,
   isSafeHttpUrl,
@@ -357,7 +358,7 @@ export function TrackingHubView({
       const providers = new Set<string>(['AniList']);
       for (const r of streamingRows) {
         latestStreamingTs = Math.max(latestStreamingTs, parseWatchTs(r.date));
-        providers.add(r.provider === 'jellyfin' ? 'Jellyfin' : 'Crunchyroll');
+        providers.add(formatWatchProviderLabel(r.provider));
       }
 
       const pub = publishedAnimeCount(entry.media);
@@ -410,7 +411,7 @@ export function TrackingHubView({
           : 0;
       const providers = new Set<string>();
       for (const r of g.rows) {
-        providers.add(r.provider === 'jellyfin' ? 'Jellyfin' : 'Crunchyroll');
+        providers.add(formatWatchProviderLabel(r.provider));
       }
       const coverUrl =
         (cached?.url && isSafeHttpUrl(cached.url) ? cached.url : '') ||

@@ -42,6 +42,7 @@ import {
   importCrunchyrollFileToCloud,
   importCrunchyrollRowsToCloud,
   importJellyfinRowsToCloud,
+  importStreamingRowsToCloud,
   loadAllAnimeSeriesMetadata,
   loadCriticalRatings,
   loadLibraryEntries,
@@ -455,11 +456,20 @@ export default function App() {
   }, [animeGroups, animeEntries, animeCoverCache, aliases, categoryOverrides]);
 
   const existingCrunchyrollCount = useMemo(
-    () => watchEvents.filter((w) => w.provider !== 'jellyfin').length,
+    () => watchEvents.filter((w) => !w.provider || w.provider === 'crunchyroll').length,
     [watchEvents],
   );
   const existingJellyfinCount = useMemo(
     () => watchEvents.filter((w) => w.provider === 'jellyfin').length,
+    [watchEvents],
+  );
+  const existingStreamingCounts = useMemo(
+    () => ({
+      netflix: watchEvents.filter((w) => w.provider === 'netflix').length,
+      primevideo: watchEvents.filter((w) => w.provider === 'primevideo').length,
+      disneyplus: watchEvents.filter((w) => w.provider === 'disneyplus').length,
+      max: watchEvents.filter((w) => w.provider === 'max').length,
+    }),
     [watchEvents],
   );
 
@@ -1783,6 +1793,7 @@ export default function App() {
               googleProviderToken={googleProviderToken}
               existingCrunchyrollCount={existingCrunchyrollCount}
               existingJellyfinCount={existingJellyfinCount}
+              existingStreamingCounts={existingStreamingCounts}
               onSyncAniList={async (name, mediaType) => {
                 await handleSyncAniList(name, mediaType);
               }}
@@ -1868,6 +1879,32 @@ export default function App() {
                     : alreadySaved > 0
                       ? `${count} reproduções Jellyfin (${newlyAdded} novas, ${alreadySaved} já salvas).`
                       : `${count} novas reproduções do Jellyfin sincronizadas.`,
+                  'success',
+                );
+                return count;
+              }}
+              onImportStreamingRows={async (platform, rows) => {
+                const prevIds = new Set(watchEventIdsRef.current);
+                const count = await importStreamingRowsToCloud(user.id, platform, rows);
+                const watch = await loadWatchEvents(user.id);
+                watchEventIdsRef.current = new Set(watch.map((w) => w.id));
+                setWatchEvents(watch);
+                const newlyAdded = watch.filter((w) => !prevIds.has(w.id)).length;
+                const alreadySaved = Math.max(0, count - newlyAdded);
+                const label =
+                  platform === 'netflix'
+                    ? 'Netflix'
+                    : platform === 'primevideo'
+                      ? 'Prime Video'
+                      : platform === 'disneyplus'
+                        ? 'Disney+'
+                        : 'Max';
+                pushToast(
+                  newlyAdded === 0
+                    ? `Todas as ${count} reproduções da ${label} já estavam salvas.`
+                    : alreadySaved > 0
+                      ? `${count} reproduções da ${label} (${newlyAdded} novas, ${alreadySaved} já salvas).`
+                      : `${count} novas reproduções da ${label} importadas.`,
                   'success',
                 );
                 return count;

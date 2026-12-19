@@ -27,6 +27,7 @@ import {
   findBestAniListCandidate,
   findBestAnimeEntryForSeries,
   formatIsoDate,
+  formatWatchProviderLabel,
   getGroupLatestThumbnail,
   inferGroupSingleSeason,
   isSafeHttpUrl,
@@ -152,7 +153,7 @@ export function AnimeWorkspace({
     }
     for (const [id, groupsList] of grouped.entries()) {
       const rows = groupsList.flatMap((g) => g.rows);
-      const providers = [...new Set(rows.map((r) => (r.provider === 'jellyfin' ? 'Jellyfin' : 'Crunchyroll')))];
+      const providers = [...new Set(rows.map((r) => formatWatchProviderLabel(r.provider)))];
       map.set(id, {
         watchedCount: countUniqueCompletedEpisodes(rows).count,
         providers,

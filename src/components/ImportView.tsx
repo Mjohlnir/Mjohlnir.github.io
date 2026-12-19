@@ -5,6 +5,7 @@ import {
   Cloud,
   Download,
   ExternalLink,
+  Film,
   Mail,
   RefreshCw,
   Server,
@@ -36,6 +37,14 @@ import {
   type JellyfinSession,
 } from '@/src/lib/jellyfin';
 import { isSafeHttpUrl } from '@/src/lib/mediaHelpers';
+import {
+  convertStreamingRecordsToWatchRows,
+  MAX_STREAMING_IMPORT_BYTES,
+  parseStreamingHistoryFile,
+  STREAMING_PLATFORMS,
+  type StreamingImportPreview,
+  type StreamingPlatformId,
+} from '@/src/lib/streamingImport';
 import type { BackupPreview, MediaType } from '@/src/types/atlas';
 
 interface ImportViewProps {
@@ -44,12 +53,17 @@ interface ImportViewProps {
   googleProviderToken?: string | null;
   existingCrunchyrollCount?: number;
   existingJellyfinCount?: number;
+  existingStreamingCounts?: Partial<Record<StreamingPlatformId, number>>;
   onSyncAniList: (username: string, mediaType: MediaType) => Promise<void>;
   onSyncMyAnimeList?: (username: string, mediaType: MediaType) => Promise<void>;
   onImportAniListFile: (file: File) => Promise<void>;
   onImportCrunchyrollFile: (file: File) => Promise<void>;
   onImportCrunchyrollRows: (rows: Record<string, unknown>[]) => Promise<number>;
   onImportJellyfinRows?: (rows: Record<string, unknown>[]) => Promise<number>;
+  onImportStreamingRows?: (
+    platform: StreamingPlatformId,
+    rows: Record<string, unknown>[],
+  ) => Promise<number>;
   onExportFullBackup: () => Promise<void>;
   onGetFullBackupData?: () => Promise<Record<string, unknown>>;
   onRestoreBackup: (preview: BackupPreview) => Promise<{
@@ -69,12 +83,14 @@ export function ImportView({
   googleProviderToken = null,
   existingCrunchyrollCount = 0,
   existingJellyfinCount = 0,
+  existingStreamingCounts = {},
   onSyncAniList,
   onSyncMyAnimeList,
   onImportAniListFile,
   onImportCrunchyrollFile,
   onImportCrunchyrollRows,
   onImportJellyfinRows,
+  onImportStreamingRows,
   onExportFullBackup,
   onGetFullBackupData,
   onRestoreBackup,
@@ -116,6 +132,16 @@ export function ImportView({
   const [jellyStatus, setJellyStatus] = useState<{ text: string; tone: 'info' | 'error' | 'success' } | null>(null);
   const [jellyCsvFile, setJellyCsvFile] = useState<File | null>(null);
   const [showJellyCsv, setShowJellyCsv] = useState(false);
+
+  // Generic streaming CSV/JSON importer (Netflix, Prime Video, Disney+, Max/HBO)
+  const streamingFileInputRef = useRef<HTMLInputElement | null>(null);
+  const [streamingPreview, setStreamingPreview] = useState<StreamingImportPreview | null>(null);
+  const [streamingPlatform, setStreamingPlatform] = useState<StreamingPlatformId>('netflix');
+  const [streamingSelectedProfiles, setStreamingSelectedProfiles] = useState<string[]>([]);
+  const [streamingStatus, setStreamingStatus] = useState<{
+    text: string;
+    tone: 'info' | 'error' | 'success';
+  } | null>(null);
 
   // Validated backup restore preview
   const [backupPreview, setBackupPreview] = useState<BackupPreview | null>(null);
@@ -429,6 +455,78 @@ export function ImportView({
       prev.includes(libId) ? prev.filter((id) => id !== libId) : [...prev, libId],
     );
   }
+
+  async function handleSelectStreamingFile(file: File | null) {
+    setStreamingStatus(null);
+    setStreamingPreview(null);
+    setStreamingSelectedProfiles([]);
+    if (!file) return;
+    try {
+      if (file.size > MAX_STREAMING_IMPORT_BYTES) {
+        throw new Error('Arquivo acima do limite de 35 MB.');
+      }
+      const text = await file.text();
+      const preview = parseStreamingHistoryFile(file.name, text);
+      setStreamingPreview(preview);
+      setStreamingPlatform(
+        preview.detectedPlatform === 'generic' ? 'netflix' : preview.detectedPlatform,
+      );
+      setStreamingSelectedProfiles(preview.profiles.length === 1 ? preview.profiles : []);
+    } catch (err) {
+      setStreamingStatus({
+        text: err instanceof Error ? err.message : 'Não foi possível ler o arquivo selecionado.',
+        tone: 'error',
+      });
+    }
+  }
+
+  function toggleStreamingProfile(profile: string) {
+    setStreamingSelectedProfiles((prev) =>
+      prev.includes(profile) ? prev.filter((p) => p !== profile) : [...prev, profile],
+    );
+  }
+
+  async function handleConfirmStreamingImport() {
+    if (!streamingPreview) return;
+    setBusy('streaming-import');
+    setStreamingStatus(null);
+    try {
+      const rows = convertStreamingRecordsToWatchRows(
+        streamingPreview.records,
+        streamingPlatform,
+        streamingPreview.profiles.length > 1 && streamingSelectedProfiles.length > 0
+          ? streamingSelectedProfiles
+          : null,
+      );
+      if (!rows.length) {
+        throw new Error('Nenhum registro restante com os filtros selecionados.');
+      }
+      const saved = onImportStreamingRows
+        ? await onImportStreamingRows(streamingPlatform, rows)
+        : await importJellyRows(rows);
+      const label = STREAMING_PLATFORMS[streamingPlatform].label;
+      setStreamingStatus({
+        text: `${saved} reproduções da ${label} processadas (séries e filmes separados automaticamente no Atlas).`,
+        tone: 'success',
+      });
+      setStreamingPreview(null);
+      setStreamingSelectedProfiles([]);
+      if (streamingFileInputRef.current) streamingFileInputRef.current.value = '';
+    } catch (err) {
+      setStreamingStatus({
+        text: err instanceof Error ? err.message : 'Falha ao importar histórico de streaming.',
+        tone: 'error',
+      });
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  const totalExistingStreaming =
+    (existingStreamingCounts.netflix || 0) +
+    (existingStreamingCounts.primevideo || 0) +
+    (existingStreamingCounts.disneyplus || 0) +
+    (existingStreamingCounts.max || 0);
 
   return (
     <div className="space-y-8">
@@ -918,6 +1016,281 @@ export function ImportView({
             </div>
           </div>
         )}
+      </section>
+
+      {/* Generic Streaming CSV/JSON Importer Card */}
+      <section className="space-y-4 rounded-2xl border border-sky-400/25 bg-[#111824] p-6">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2">
+              <Film className="h-4 w-4 text-sky-300" aria-hidden="true" />
+              <h2 className="font-display text-lg font-semibold text-white">
+                Importar histórico de outros streamings (CSV ou JSON)
+              </h2>
+            </div>
+            <p className="mt-1 text-xs leading-relaxed text-[#9eb0c7]">
+              Reconhece automaticamente exportações da{' '}
+              <strong className="text-white">Netflix</strong>,{' '}
+              <strong className="text-white">Prime Video</strong>,{' '}
+              <strong className="text-white">Disney+</strong> e{' '}
+              <strong className="text-white">Max / HBO</strong>, filtra trailers e separa séries e
+              filmes automaticamente nas seções do Atlas.
+            </p>
+            {totalExistingStreaming > 0 && (
+              <p className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 tabular-nums text-[11px] font-medium text-sky-300">
+                {(Object.keys(STREAMING_PLATFORMS) as StreamingPlatformId[]).map((pid) => {
+                  const count = existingStreamingCounts[pid] || 0;
+                  if (!count) return null;
+                  return (
+                    <span key={pid}>
+                      {STREAMING_PLATFORMS[pid].shortLabel}: {count.toLocaleString('pt-BR')}
+                    </span>
+                  );
+                })}
+              </p>
+            )}
+          </div>
+          <div className="flex flex-wrap gap-1.5 text-[11px] font-semibold">
+            {(Object.keys(STREAMING_PLATFORMS) as StreamingPlatformId[]).map((pid) => (
+              <span
+                key={pid}
+                className="rounded-md border border-white/10 bg-[#0b1019] px-2 py-0.5 text-[#cbd5e1]"
+              >
+                {STREAMING_PLATFORMS[pid].shortLabel}
+              </span>
+            ))}
+          </div>
+        </div>
+
+        {streamingStatus && (
+          <p
+            role="status"
+            className={`rounded-xl border px-3.5 py-2.5 text-xs ${
+              streamingStatus.tone === 'error'
+                ? 'border-rose-500/30 bg-rose-500/10 text-rose-200'
+                : streamingStatus.tone === 'success'
+                  ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-200'
+                  : 'border-sky-400/25 bg-sky-500/10 text-sky-200'
+            }`}
+          >
+            {streamingStatus.text}
+          </p>
+        )}
+
+        <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+          <input
+            ref={streamingFileInputRef}
+            type="file"
+            accept=".csv,.tsv,.json,text/csv,application/json"
+            onChange={(e) => void handleSelectStreamingFile(e.target.files?.[0] ?? null)}
+            className="flex-1 rounded-xl border border-white/15 bg-[#090d14] px-3 py-2 text-xs text-[#cbd5e1] file:mr-3 file:rounded-md file:border-0 file:bg-sky-400/15 file:px-3 file:py-1 file:text-xs file:font-semibold file:text-sky-200"
+          />
+          {streamingPreview && (
+            <button
+              type="button"
+              onClick={() => {
+                setStreamingPreview(null);
+                setStreamingSelectedProfiles([]);
+                if (streamingFileInputRef.current) streamingFileInputRef.current.value = '';
+              }}
+              className="rounded-xl border border-white/10 px-3 py-2 text-xs font-medium text-[#9eb0c7] hover:text-white"
+            >
+              Limpar arquivo
+            </button>
+          )}
+        </div>
+
+        {streamingPreview && (() => {
+          const activeRecords =
+            streamingPreview.profiles.length > 1 && streamingSelectedProfiles.length > 0
+              ? streamingPreview.records.filter(
+                  (r) => !r.profileName || streamingSelectedProfiles.includes(r.profileName),
+                )
+              : streamingPreview.records;
+          const activeSeriesSet = new Set<string>();
+          let activeEpisodes = 0;
+          let activeMovies = 0;
+          for (const rec of activeRecords) {
+            if (rec.kind === 'movie') activeMovies++;
+            else {
+              activeEpisodes++;
+              activeSeriesSet.add(rec.seriesTitle.toLowerCase());
+            }
+          }
+          const previewSamples = activeRecords.slice(0, 6);
+
+          return (
+            <div className="space-y-4 rounded-xl border border-white/[0.08] bg-[#0b1019] p-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="space-y-0.5 text-xs">
+                  <p className="font-semibold text-white">
+                    Arquivo: <span className="font-mono text-sky-300">{streamingPreview.fileName}</span>{' '}
+                    ({streamingPreview.format.toUpperCase()})
+                  </p>
+                  <p className="text-[11px] text-[#8d9fb6]">
+                    {streamingPreview.detectedPlatform === 'generic'
+                      ? 'Formato genérico detectado — selecione a plataforma ao lado:'
+                      : `Detectado automaticamente como ${STREAMING_PLATFORMS[streamingPreview.detectedPlatform].label}.`}
+                  </p>
+                </div>
+
+                <label className="flex items-center gap-2 text-xs font-semibold text-[#cbd5e1]">
+                  Plataforma:
+                  <select
+                    value={streamingPlatform}
+                    onChange={(e) => setStreamingPlatform(e.target.value as StreamingPlatformId)}
+                    className="rounded-lg border border-white/15 bg-[#090d14] px-2.5 py-1.5 text-xs text-white outline-none focus:border-sky-400"
+                  >
+                    {(Object.keys(STREAMING_PLATFORMS) as StreamingPlatformId[]).map((pid) => (
+                      <option key={pid} value={pid}>
+                        {STREAMING_PLATFORMS[pid].label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+
+              {streamingPreview.warnings.map((w, idx) => (
+                <p
+                  key={idx}
+                  className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200"
+                >
+                  {w}
+                </p>
+              ))}
+
+              <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                <div className="rounded-lg border border-white/[0.06] bg-[#111824] p-3">
+                  <span className="block text-[10px] uppercase tracking-wider text-[#8d9fb6]">
+                    Séries detectadas
+                  </span>
+                  <strong className="mt-0.5 block tabular-nums text-base text-white">
+                    {activeSeriesSet.size.toLocaleString('pt-BR')}
+                  </strong>
+                </div>
+                <div className="rounded-lg border border-white/[0.06] bg-[#111824] p-3">
+                  <span className="block text-[10px] uppercase tracking-wider text-[#8d9fb6]">
+                    Episódios
+                  </span>
+                  <strong className="mt-0.5 block tabular-nums text-base text-sky-300">
+                    {activeEpisodes.toLocaleString('pt-BR')}
+                  </strong>
+                </div>
+                <div className="rounded-lg border border-white/[0.06] bg-[#111824] p-3">
+                  <span className="block text-[10px] uppercase tracking-wider text-[#8d9fb6]">
+                    Filmes
+                  </span>
+                  <strong className="mt-0.5 block tabular-nums text-base text-[#eab56b]">
+                    {activeMovies.toLocaleString('pt-BR')}
+                  </strong>
+                </div>
+                <div className="rounded-lg border border-white/[0.06] bg-[#111824] p-3">
+                  <span className="block text-[10px] uppercase tracking-wider text-[#8d9fb6]">
+                    Trailers ignorados
+                  </span>
+                  <strong className="mt-0.5 block tabular-nums text-base text-[#9eb0c7]">
+                    {streamingPreview.skippedExtrasCount.toLocaleString('pt-BR')}
+                  </strong>
+                </div>
+              </div>
+
+              {streamingPreview.profiles.length > 1 && (
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <p className="text-[11px] font-semibold uppercase tracking-wider text-[#8d9fb6]">
+                      Perfis encontrados ({streamingSelectedProfiles.length > 0 ? `${streamingSelectedProfiles.length}/${streamingPreview.profiles.length}` : 'todos'})
+                    </p>
+                    {streamingSelectedProfiles.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setStreamingSelectedProfiles([])}
+                        className="text-[11px] text-sky-300 hover:underline"
+                      >
+                        Incluir todos
+                      </button>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {streamingPreview.profiles.map((prof) => {
+                      const active = streamingSelectedProfiles.includes(prof);
+                      return (
+                        <button
+                          key={prof}
+                          type="button"
+                          onClick={() => toggleStreamingProfile(prof)}
+                          className={`rounded-lg px-2.5 py-1 text-xs font-medium transition ${
+                            active
+                              ? 'bg-sky-400 font-semibold text-[#06131f]'
+                              : 'border border-white/10 bg-[#121a2a] text-[#cbd5e1] hover:border-sky-400/40'
+                          }`}
+                        >
+                          {prof}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {previewSamples.length > 0 && (
+                <div className="space-y-1.5">
+                  <p className="text-[11px] font-semibold text-[#8d9fb6]">
+                    Prévia dos primeiros registros:
+                  </p>
+                  <div className="divide-y divide-white/[0.05] rounded-lg border border-white/[0.06] bg-[#090d14]">
+                    {previewSamples.map((rec, idx) => (
+                      <div
+                        key={idx}
+                        className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 text-[11px]"
+                      >
+                        <div className="min-w-0 truncate text-[#e2e8f0]">
+                          <strong className="font-semibold text-white">{rec.seriesTitle}</strong>
+                          {rec.kind === 'series' && (
+                            <span className="text-[#8d9fb6]">
+                              {' '}
+                              ·{' '}
+                              {rec.season != null && rec.episode != null
+                                ? `T${rec.season}E${rec.episode}`
+                                : rec.season != null
+                                  ? `T${rec.season}`
+                                  : 'Série'}{' '}
+                              — {rec.episodeTitle}
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex shrink-0 items-center gap-2">
+                          <span className="text-[10px] font-semibold uppercase tracking-wide text-sky-300">
+                            {rec.kind === 'movie' ? 'Filme' : 'Série'}
+                          </span>
+                          <span className="tabular-nums text-[#7c8da5]">
+                            {rec.date ? new Date(rec.date).toLocaleDateString('pt-BR') : 'sem data'}
+                          </span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                <p className="text-[11px] text-[#7c8da5]">
+                  Títulos já existentes são atualizados sem duplicar episódios. Animes reconhecidos no seu catálogo permanecem em Animes.
+                </p>
+                <button
+                  type="button"
+                  disabled={busy !== null || activeRecords.length === 0}
+                  onClick={handleConfirmStreamingImport}
+                  className="inline-flex items-center gap-2 rounded-xl bg-sky-400 px-4 py-2.5 text-xs font-bold text-[#06131f] transition hover:brightness-105 disabled:opacity-50"
+                >
+                  <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                  {busy === 'streaming-import'
+                    ? 'Importando…'
+                    : `Confirmar importação (${activeRecords.length.toLocaleString('pt-BR')})`}
+                </button>
+              </div>
+            </div>
+          );
+        })()}
       </section>
 
       {/* JSON Importers Card */}
