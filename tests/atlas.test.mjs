@@ -553,8 +553,8 @@ test('renderização SSR das novas views principais ocorre sem exceções', asyn
   );
 
   assert.match(html, /Central de Acompanhamento|Acompanhamento/);
-  assert.match(html, /Sincronizar Crunchyroll automaticamente/);
-  assert.match(html, /Sync Jellyfin/);
+  assert.match(html, /Sincronizar automaticamente com o Crunchyroll/);
+  assert.match(html, /Sincronizar com o Jellyfin/);
   assert.match(html, /Conectar ao Jellyfin/);
   assert.match(html, /https:\/\/jellyfin\.porthunt\.xyz/);
   assert.match(html, /2 de 389 avaliadas/);
@@ -4028,41 +4028,92 @@ test('TMDB series: regra geral resolve total por temporada concluída, em exibi�
 });
 
 test('episódios do mesmo dia em ordem, textos sem auditoria e matching indexado rápido', async () => {
-  // 1) Same-day episode sorting (Chernobyl case: Ep 1,2,4,5,3 -> Ep 1,2,3,4,5)
+  // 1) Same-day episode sorting: newest on top, earliest at bottom (MobLand case: 19/12 Ep5 -> 18/12 Ep4,3,2,1)
   const unsorted = [
-    { id: 'c1', season: 1, episode: 1, date: '2026-12-02T23:50:00Z' },
-    { id: 'c2', season: 1, episode: 2, date: '2026-12-02T23:40:00Z' },
-    { id: 'c4', season: 1, episode: 4, date: '2026-12-02T23:30:00Z' },
-    { id: 'c5', season: 1, episode: 5, date: '2026-12-02T23:20:00Z' },
-    { id: 'c3', season: 1, episode: 3, date: '2026-12-02T23:10:00Z' },
-    { id: 'd1', season: 1, episode: 6, date: '2026-12-05T10:00:00Z' },
+    { id: 'c1', season: 1, episode: 1, date: '2026-12-18T23:50:00Z' },
+    { id: 'c2', season: 1, episode: 2, date: '2026-12-18T23:40:00Z' },
+    { id: 'c4', season: 1, episode: 4, date: '2026-12-18T23:30:00Z' },
+    { id: 'c3', season: 1, episode: 3, date: '2026-12-18T23:10:00Z' },
+    { id: 'd1', season: 1, episode: 5, date: '2026-12-19T10:00:00Z' },
   ];
   const sorted = unsorted.slice().sort(mediaHelpers.compareWatchEventsByDayAndEpisode);
   assert.deepEqual(
     sorted.map((r) => r.episode),
-    [6, 1, 2, 3, 4, 5],
+    [5, 4, 3, 2, 1],
   );
 
-  // 2) ImportView removes "com datas reais" and verification fluff while keeping technical copy
+  // 2) ImportView removes "com datas reais", standardizes sync labels, adds MAL selector and Drive/Email backup
   const React = (await import('react')).default;
   const { renderToStaticMarkup } = await import('react-dom/server');
   const { ImportView } = loadTsModule('src/components/ImportView.tsx');
   const importHtml = renderToStaticMarkup(
     React.createElement(ImportView, {
       savedUsername: 'demo',
+      googleEmail: 'demo@gmail.com',
       onSyncAniList: async () => {},
+      onSyncMyAnimeList: async () => {},
       onImportAniListFile: async () => {},
       onImportCrunchyrollFile: async () => {},
       onImportCrunchyrollRows: async () => 0,
       onExportFullBackup: async () => {},
+      onGetFullBackupData: async () => ({}),
       onRestoreBackup: async () => ({ library: 0, watch: 0, ratings: 0, preferences: 0 }),
     }),
   );
   assert.doesNotMatch(importHtml, /com datas reais/i);
   assert.doesNotMatch(importHtml, /validados sem perda/i);
   assert.match(importHtml, /Sua senha nunca é salva/);
+  assert.match(importHtml, /Sincronizar com AniList/);
+  assert.match(importHtml, /MyAnimeList/);
+  assert.match(importHtml, /Sincronizar automaticamente com o Crunchyroll/);
+  assert.match(importHtml, /Sincronizar com o Jellyfin/);
+  assert.match(importHtml, /Salvar no Google Drive/);
+  assert.match(importHtml, /Enviar cópia por e-mail/);
+  assert.match(importHtml, /Importar do Google Drive/);
 
-  // 3) Indexed findBestAnimeEntryForSeries matches accurately and fast across large libraries
+  // 3) resolvePreferredTmdbTitle: English unless Brazilian or Japanese
+  const tmdbHelpers = loadTsModule('src/lib/tmdb.ts');
+  assert.equal(
+    tmdbHelpers.resolvePreferredTmdbTitle({
+      title: 'Terra da Máfia',
+      originalTitle: 'MobLand',
+      originalLanguage: 'en',
+      originCountries: ['GB', 'US'],
+    }),
+    'MobLand',
+  );
+  assert.equal(
+    tmdbHelpers.resolvePreferredTmdbTitle({
+      title: 'Cidade de Deus',
+      originalTitle: 'Cidade de Deus',
+      englishTitle: 'City of God',
+      originalLanguage: 'pt',
+      originCountries: ['BR'],
+    }),
+    'Cidade de Deus',
+  );
+  assert.equal(
+    tmdbHelpers.resolvePreferredTmdbTitle({
+      title: 'Shōgun',
+      originalTitle: '将軍',
+      englishTitle: 'Shōgun',
+      originalLanguage: 'ja',
+      originCountries: ['JP'],
+    }),
+    '将軍',
+  );
+  assert.equal(
+    tmdbHelpers.resolvePreferredTmdbTitle({
+      title: 'Round 6',
+      originalTitle: '오징어 게임',
+      englishTitle: 'Squid Game',
+      originalLanguage: 'ko',
+      originCountries: ['KR'],
+    }),
+    'Squid Game',
+  );
+
+  // 4) Indexed findBestAnimeEntryForSeries matches accurately and fast across large libraries
   const bigLib = Array.from({ length: 500 }, (_, i) => ({
     media_type: 'ANIME',
     anilist_id: i + 1,

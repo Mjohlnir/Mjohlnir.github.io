@@ -63,6 +63,7 @@ import {
   findCrossMediaAnimeMangaMatches,
   readTmdbCoverCache,
   resolveEffectiveSeriesMetadata,
+  resolvePreferredTmdbTitle,
   searchTmdbCloud,
   TMDB_MATCHER_VERSION,
   translateTmdbJob,
@@ -924,13 +925,18 @@ export function MediaDossier({
           : crunchyBaseMedia;
 
   const tmdbPreview = target.kind === 'tmdb' ? target.preview : undefined;
+  const preferredTmdbDossierTitle = resolvePreferredTmdbTitle(
+    tmdbDossier ||
+      tmdbPreview ||
+      (cachedTmdbCover && !cachedTmdbCover.unmatched ? cachedTmdbCover : null),
+  );
   const pageTitle =
     target.kind === 'anilist'
       ? resolveMediaTitle(primaryMedia, aliases)
       : target.kind === 'tmdb'
-        ? tmdbDossier?.title || tmdbPreview?.title || 'Obra TMDB'
+        ? preferredTmdbDossierTitle || tmdbDossier?.title || tmdbPreview?.title || 'Obra TMDB'
         : isNonAnimeWatch
-          ? tmdbDossier?.title ||
+          ? preferredTmdbDossierTitle ||
             resolveWatchGroupTitle(target.group, animeMetadata[target.group.id], null, null, aliases)
           : resolveWatchGroupTitle(
               target.group,
@@ -963,9 +969,9 @@ export function MediaDossier({
 
   const altTitles = isTmdbMode
     ? [
+        tmdbDossier?.title,
         tmdbDossier?.originalTitle,
         target.kind === 'crunchyroll' &&
-        tmdbDossier?.title !== target.group.title &&
         !isUnidentifiedWatchTitle(target.group.title)
           ? target.group.title
           : null,

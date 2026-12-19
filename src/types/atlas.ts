@@ -186,6 +186,9 @@ export interface TmdbSummaryItem {
   mediaType: TmdbMediaType;
   title: string;
   originalTitle?: string | null;
+  englishTitle?: string | null;
+  originalLanguage?: string | null;
+  originCountries?: string[];
   overview?: string | null;
   posterUrl?: string | null;
   backdropUrl?: string | null;
@@ -238,6 +241,7 @@ export interface TmdbDossier {
   mediaType: TmdbMediaType;
   title: string;
   originalTitle?: string | null;
+  englishTitle?: string | null;
   tagline?: string | null;
   overview?: string | null;
   posterUrl?: string | null;
@@ -286,6 +290,10 @@ export interface TmdbCoverCacheItem {
   url: string | null;
   backdropUrl?: string | null;
   title?: string;
+  originalTitle?: string | null;
+  englishTitle?: string | null;
+  originalLanguage?: string | null;
+  originCountries?: string[];
   overview?: string | null;
   genres?: string[];
   voteAverage?: number | null;

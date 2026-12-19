@@ -33,6 +33,7 @@ import {
   hasTmdbSeriesEpisodeMeta,
   readCachedTmdbDossier,
   resolveEffectiveSeriesMetadata,
+  resolvePreferredTmdbTitle,
   searchTmdbCloud,
   TMDB_MATCHER_VERSION,
 } from '@/src/lib/tmdb';
@@ -149,10 +150,9 @@ export function SeriesMoviesWorkspace({
         ),
       ].sort((a, b) => a - b);
 
-      const latest = g.rows.reduce<WatchEvent | null>(
-        (best, cur) => (!best || (cur.date || '') > (best.date || '') ? cur : best),
-        null,
-      );
+      const latest = g.rows.length
+        ? g.rows.slice().sort(compareWatchEventsByDayAndEpisode)[0] ?? null
+        : null;
 
       const tmdbId = savedMeta?.tmdbId ?? (hasTmdbMatch ? tmdbCached?.id : undefined);
       const localDossier =
@@ -171,11 +171,21 @@ export function SeriesMoviesWorkspace({
         (localDossier?.posterUrl && isSafeHttpUrl(localDossier.posterUrl) ? localDossier.posterUrl : '') ||
         getGroupLatestThumbnail(g.rows);
 
+      const preferredTmdbTitle = hasTmdbMatch
+        ? resolvePreferredTmdbTitle({
+            title: localDossier?.title || tmdbCached?.title,
+            originalTitle: localDossier?.originalTitle || tmdbCached?.originalTitle,
+            englishTitle: localDossier?.englishTitle || tmdbCached?.englishTitle,
+            originalLanguage: localDossier?.originalLanguage || tmdbCached?.originalLanguage,
+            originCountries: localDossier?.originCountries || tmdbCached?.originCountries,
+          })
+        : '';
+
       const displayTitle = resolveWatchGroupTitle(
         g,
         savedMeta,
         null,
-        hasTmdbMatch ? { url: null, title: tmdbCached?.title } : null,
+        preferredTmdbTitle ? { url: null, title: preferredTmdbTitle } : null,
         {},
       );
 
@@ -194,18 +204,22 @@ export function SeriesMoviesWorkspace({
     });
   }, [groups, animeMetadata, tmdbCoverCache, isSeries]);
 
-  // Background TMDB enrichment for TV series missing episode/season totals
+  // Background TMDB enrichment for TV series & movies missing episode meta or outdated artwork version
   useEffect(() => {
-    if (!isSeries || !onUpdateTmdbRef.current || tmdbUnavailableRef.current) return;
+    if (!onUpdateTmdbRef.current || tmdbUnavailableRef.current) return;
 
     const candidates = groups
       .filter((g) => {
         if (attemptedTmdbRef.current.has(g.id)) return false;
         const savedMeta = animeMetadata[g.id];
+        const cached = tmdbCoverCache?.[g.id];
+        if (cached?.unmatched && (cached.matcherVersion ?? 1) >= TMDB_MATCHER_VERSION) return false;
+        const needsArtworkUpgrade =
+          Boolean(cached && !cached.unmatched && cached.id && (cached.matcherVersion ?? 1) < TMDB_MATCHER_VERSION);
+        if (needsArtworkUpgrade) return true;
+        if (!isSeries) return false;
         if (savedMeta?.userStatus === 'COMPLETED') return false;
         if (savedMeta?.confirmed && savedMeta.episodes && savedMeta.episodes > 0) return false;
-        const cached = tmdbCoverCache?.[g.id];
-        if (cached?.unmatched) return false;
         if (hasTmdbSeriesEpisodeMeta(cached)) return false;
         if (isUnidentifiedWatchTitle(g.title) && !savedMeta?.tmdbId && !cached?.id) return false;
         return true;
@@ -223,10 +237,13 @@ export function SeriesMoviesWorkspace({
 
         const savedMeta = animeMetadata[g.id];
         const cached = tmdbCoverCache?.[g.id];
+        const targetMediaType = isSeries ? 'tv' : 'movie';
+        const needsArtworkUpgrade =
+          Boolean(cached && !cached.unmatched && cached.id && (cached.matcherVersion ?? 1) < TMDB_MATCHER_VERSION);
         let targetId = savedMeta?.tmdbId ?? (!cached?.unmatched ? cached?.id : undefined);
 
-        if (targetId) {
-          const local = readCachedTmdbDossier('tv', targetId);
+        if (targetId && !needsArtworkUpgrade) {
+          const local = readCachedTmdbDossier(targetMediaType, targetId);
           if (local) {
             onUpdateTmdbRef.current?.({ [g.id]: buildTmdbCoverCacheItem(local) });
             continue;
@@ -240,21 +257,21 @@ export function SeriesMoviesWorkspace({
             const first = queries[0];
             if (!first || first.query.length < 2) continue;
 
-            const searchRes = await searchTmdbCloud(first.query, 'tv', first.year);
+            const searchRes = await searchTmdbCloud(first.query, targetMediaType, first.year);
             if (cancelled) break;
             if (!searchRes.configured) {
               tmdbUnavailableRef.current = true;
               break;
             }
-            let best = findBestTmdbCandidate(g.title, first.year, 'tv', searchRes.results);
+            let best = findBestTmdbCandidate(g.title, first.year, targetMediaType, searchRes.results);
             if (!best && queries[1]) {
-              const secondRes = await searchTmdbCloud(queries[1].query, 'tv', queries[1].year);
+              const secondRes = await searchTmdbCloud(queries[1].query, targetMediaType, queries[1].year);
               if (cancelled) break;
               if (!secondRes.configured) {
                 tmdbUnavailableRef.current = true;
                 break;
               }
-              best = findBestTmdbCandidate(g.title, first.year, 'tv', secondRes.results);
+              best = findBestTmdbCandidate(g.title, first.year, targetMediaType, secondRes.results);
             }
             if (!best) {
               onUpdateTmdbRef.current?.({
@@ -269,7 +286,9 @@ export function SeriesMoviesWorkspace({
             targetId = best.id;
           }
 
-          const dossierRes = await fetchTmdbDossierCloud(targetId, 'tv');
+          const dossierRes = await fetchTmdbDossierCloud(targetId, targetMediaType, {
+            skipCache: needsArtworkUpgrade,
+          });
           if (cancelled) break;
           if (!dossierRes.configured) {
             tmdbUnavailableRef.current = true;

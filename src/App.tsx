@@ -64,6 +64,7 @@ import {
   setPreference,
   syncAniListActivitiesCloudFirst,
   syncAniListToCloud,
+  syncMyAnimeListToCloud,
   updateLibraryEntryMediaStaffInCloud,
   uploadBannerFile,
 } from '@/src/lib/cloud';
@@ -235,6 +236,7 @@ export default function App() {
   const [authError, setAuthError] = useState('');
   const [user, setUser] = useState<User | null>(null);
   const [userRole, setUserRole] = useState<AtlasUserRole>('member');
+  const [googleProviderToken, setGoogleProviderToken] = useState<string | null>(null);
   const [loadingAccount, setLoadingAccount] = useState(false);
 
   const [section, setSection] = useState<MainSection>('perfil');
@@ -814,6 +816,7 @@ export default function App() {
         } else {
           const sessionUser = data.session?.user ?? null;
           setUser(sessionUser);
+          setGoogleProviderToken(data.session?.provider_token ?? null);
           if (sessionUser && loadedUserId.current !== sessionUser.id) {
             loadedUserId.current = sessionUser.id;
             void syncRoleAndInvite(sessionUser);
@@ -826,10 +829,14 @@ export default function App() {
     const { data: subscription } = db.auth.onAuthStateChange((event, session) => {
       const nextUser = session?.user ?? null;
       setUser(nextUser);
+      if (session?.provider_token) {
+        setGoogleProviderToken(session.provider_token);
+      }
       if (event === 'SIGNED_OUT' || !nextUser) {
         loadedUserId.current = '';
         autoActivityAttemptedKey.current = '';
         autoStaffAttemptedKey.current = '';
+        setGoogleProviderToken(null);
         setUserRole('member');
         setAccountHydratedForUid('');
         setMangaEntries([]);
@@ -1744,10 +1751,32 @@ export default function App() {
           ) : (
             <ImportView
               savedUsername={username}
+              googleEmail={user.email ?? ''}
+              googleProviderToken={googleProviderToken}
               existingCrunchyrollCount={existingCrunchyrollCount}
               existingJellyfinCount={existingJellyfinCount}
               onSyncAniList={async (name, mediaType) => {
                 await handleSyncAniList(name, mediaType);
+              }}
+              onSyncMyAnimeList={async (malName, mediaType) => {
+                const { synced, unmatched } = await syncMyAnimeListToCloud(
+                  malName,
+                  mediaType,
+                  (msg) => pushToast(msg, 'info'),
+                );
+                const lib = await loadLibraryEntries(user.id);
+                setMangaEntries(hydrateEntriesWithLocalStaff(lib.mangas, activitiesRef.current));
+                setAnimeEntries(lib.animes);
+                setAnimeLastSync(lib.animeLastSync);
+                const label = mediaType === 'MANGA' ? 'mangás' : 'animes';
+                const unmatchedNote =
+                  unmatched && unmatched > 0
+                    ? ` (${unmatched} sem correspondência no catálogo)`
+                    : '';
+                pushToast(
+                  `${synced} ${label} sincronizados do MyAnimeList${unmatchedNote}.`,
+                  'success',
+                );
               }}
               onImportAniListFile={async (file) => {
                 const count = await importAniListFileToCloud(user.id, file, (msg) =>
@@ -1818,6 +1847,7 @@ export default function App() {
                 downloadJsonFile('manga-atlas-backup-completo.json', data);
                 pushToast('Backup completo baixado.', 'success');
               }}
+              onGetFullBackupData={async () => exportFullAccountBackup(user.id)}
               onRestoreBackup={async (preview) => {
                 const res = await restoreAccountBackup(user.id, preview, (msg) =>
                   pushToast(msg, 'info'),

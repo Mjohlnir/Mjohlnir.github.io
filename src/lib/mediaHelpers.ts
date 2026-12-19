@@ -1292,21 +1292,21 @@ export function compareWatchEventsByDayAndEpisode(a: WatchEvent, b: WatchEvent):
   const seasonA =
     a.season != null && Number.isFinite(Number(a.season))
       ? Number(a.season)
-      : Number.MAX_SAFE_INTEGER;
+      : Number.MIN_SAFE_INTEGER;
   const seasonB =
     b.season != null && Number.isFinite(Number(b.season))
       ? Number(b.season)
-      : Number.MAX_SAFE_INTEGER;
-  if (seasonA !== seasonB) return seasonA - seasonB;
+      : Number.MIN_SAFE_INTEGER;
+  if (seasonA !== seasonB) return seasonB - seasonA;
   const epA =
     a.episode != null && Number.isFinite(Number(a.episode))
       ? Number(a.episode)
-      : Number.MAX_SAFE_INTEGER;
+      : Number.MIN_SAFE_INTEGER;
   const epB =
     b.episode != null && Number.isFinite(Number(b.episode))
       ? Number(b.episode)
-      : Number.MAX_SAFE_INTEGER;
-  if (epA !== epB) return epA - epB;
+      : Number.MIN_SAFE_INTEGER;
+  if (epA !== epB) return epB - epA;
   return String(b.date || '').localeCompare(String(a.date || ''));
 }
 

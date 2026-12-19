@@ -17,9 +17,59 @@ import type {
 } from '@/src/types/atlas';
 
 export const TMDB_COVER_CACHE_KEY = 'atlas-tmdb-covers-v1';
-export const TMDB_DOSSIER_CACHE_KEY = 'atlas-tmdb-dossiers-v1';
-export const TMDB_MATCHER_VERSION = 2;
+export const TMDB_DOSSIER_CACHE_KEY = 'atlas-tmdb-dossiers-v2';
+export const TMDB_MATCHER_VERSION = 3;
 const TMDB_DOSSIER_TTL_MS = 24 * 60 * 60 * 1000;
+
+const LATIN_TITLE_RE = /^[\x20-\x7E\u00C0-\u024F\u2010-\u2027]+$/;
+
+export function isBrazilianOrJapaneseOrigin(info?: {
+  originalLanguage?: string | null;
+  originCountries?: string[];
+} | null): boolean {
+  if (!info) return false;
+  const lang = String(info.originalLanguage || '').trim().toLowerCase();
+  if (lang === 'pt' || lang === 'ja') return true;
+  const countries = Array.isArray(info.originCountries) ? info.originCountries : [];
+  return countries.some((c) => {
+    const up = String(c || '').trim().toUpperCase();
+    return up === 'BR' || up === 'JP';
+  });
+}
+
+export function resolvePreferredTmdbTitle(info?: {
+  title?: string | null;
+  originalTitle?: string | null;
+  englishTitle?: string | null;
+  originalLanguage?: string | null;
+  originCountries?: string[];
+} | null): string {
+  if (!info) return '';
+  const lang = String(info.originalLanguage || '').trim().toLowerCase();
+  const countries = Array.isArray(info.originCountries)
+    ? info.originCountries.map((c) => String(c || '').trim().toUpperCase())
+    : [];
+  const isBrazilian = lang === 'pt' || countries.includes('BR');
+  const isJapanese = lang === 'ja' || countries.includes('JP');
+
+  const title = String(info.title || '').trim();
+  const original = String(info.originalTitle || '').trim();
+  const english = String(info.englishTitle || '').trim();
+
+  if (isBrazilian) {
+    return title || original || english;
+  }
+  if (isJapanese) {
+    return original || title || english;
+  }
+  if (english) {
+    return english;
+  }
+  if (original && (lang === 'en' || LATIN_TITLE_RE.test(original))) {
+    return original;
+  }
+  return title || original;
+}
 
 function stripTitleNoise(raw: string): { clean: string; year: number | null } {
   let text = String(raw || '')
@@ -340,7 +390,11 @@ export function buildTmdbCoverCacheItem(dossier: TmdbDossier): TmdbCoverCacheIte
     mediaType: dossier.mediaType,
     url: dossier.posterUrl || null,
     backdropUrl: dossier.backdropUrl || null,
-    title: dossier.title,
+    title: resolvePreferredTmdbTitle(dossier) || dossier.title,
+    originalTitle: dossier.originalTitle ?? null,
+    englishTitle: dossier.englishTitle ?? null,
+    originalLanguage: dossier.originalLanguage ?? null,
+    originCountries: dossier.originCountries ?? [],
     overview: dossier.overview || null,
     genres: dossier.genres,
     voteAverage: dossier.voteAverage ?? null,
@@ -595,6 +649,13 @@ export function mergeTmdbCoverCaches(
       merged[key] = {
         ...secondary,
         ...primary,
+        originalTitle: primary.originalTitle ?? secondary.originalTitle,
+        englishTitle: primary.englishTitle ?? secondary.englishTitle,
+        originalLanguage: primary.originalLanguage ?? secondary.originalLanguage,
+        originCountries:
+          Array.isArray(primary.originCountries) && primary.originCountries.length > 0
+            ? primary.originCountries
+            : secondary.originCountries,
         seasons:
           Array.isArray(primary.seasons) && primary.seasons.length > 0
             ? primary.seasons

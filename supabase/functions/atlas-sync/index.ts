@@ -240,6 +240,278 @@ async function syncUserCollection(
   return { synced: rows.length, removed };
 }
 
+function mapMalStatusToAniList(rawStatus: unknown): string {
+  const s = typeof rawStatus === 'string' ? rawStatus.toLowerCase() : Number(rawStatus);
+  if (s === 1 || s === 'watching' || s === 'reading') return 'CURRENT';
+  if (s === 2 || s === 'completed') return 'COMPLETED';
+  if (s === 3 || s === 'on_hold') return 'PAUSED';
+  if (s === 4 || s === 'dropped') return 'DROPPED';
+  return 'PLANNING';
+}
+
+function parseMalDate(raw: unknown): { year: number | null; month: number | null; day: number | null } {
+  if (typeof raw !== 'string') return { year: null, month: null, day: null };
+  // MAL XML/load.json uses MM-DD-YY or YYYY-MM-DD
+  const iso = raw.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (iso) {
+    return { year: Number(iso[1]) || null, month: Number(iso[2]) || null, day: Number(iso[3]) || null };
+  }
+  const us = raw.match(/^(\d{2})-(\d{2})-(\d{2})$/);
+  if (us) {
+    const yy = Number(us[3]);
+    const year = yy >= 50 ? 1900 + yy : 2000 + yy;
+    return { year, month: Number(us[1]) || null, day: Number(us[2]) || null };
+  }
+  return { year: null, month: null, day: null };
+}
+
+interface NormalizedMalRow {
+  malId: number;
+  status: string;
+  progress: number;
+  progressVolumes: number;
+  score: number | null;
+  startedAt: { year: number | null; month: number | null; day: number | null };
+  completedAt: { year: number | null; month: number | null; day: number | null };
+  title: string;
+}
+
+async function fetchMalPublicList(
+  username: string,
+  mediaType: 'MANGA' | 'ANIME',
+): Promise<NormalizedMalRow[]> {
+  const listKind = mediaType === 'MANGA' ? 'mangalist' : 'animelist';
+  const collected: NormalizedMalRow[] = [];
+
+  for (let offset = 0; offset <= 3000; offset += 300) {
+    const url = `https://myanimelist.net/${listKind}/${encodeURIComponent(username)}/load.json?status=7&offset=${offset}`;
+    const res = await fetch(url, {
+      headers: {
+        Accept: 'application/json',
+        'User-Agent': 'MangaAtlas-EdgeSync/1.0',
+      },
+      signal: AbortSignal.timeout(15000),
+    });
+    if (res.status === 404) {
+      throw new Error('Usuário MyAnimeList não encontrado ou lista privada.');
+    }
+    if (res.status === 400 || res.status === 403) {
+      throw new Error('Lista do MyAnimeList está privada ou bloqueada.');
+    }
+    if (!res.ok) {
+      throw new Error(`MyAnimeList HTTP ${res.status}`);
+    }
+    const batch = (await res.json().catch(() => null)) as Array<Record<string, unknown>> | null;
+    if (!Array.isArray(batch) || !batch.length) break;
+
+    for (const item of batch) {
+      const malId = Number(mediaType === 'MANGA' ? item.manga_id : item.anime_id);
+      if (!Number.isSafeInteger(malId) || malId <= 0) continue;
+      const rawScore = Number(item.score);
+      const score = Number.isFinite(rawScore) && rawScore > 0 ? Math.min(10, rawScore) : null;
+      const progress = Math.max(
+        0,
+        Math.round(
+          Number(mediaType === 'MANGA' ? item.num_read_chapters : item.num_watched_episodes) || 0,
+        ),
+      );
+      const progressVolumes =
+        mediaType === 'MANGA' ? Math.max(0, Math.round(Number(item.num_read_volumes) || 0)) : 0;
+      const title = String(
+        (mediaType === 'MANGA' ? item.manga_title : item.anime_title) || '',
+      ).trim();
+
+      collected.push({
+        malId,
+        status: mapMalStatusToAniList(item.status),
+        progress,
+        progressVolumes,
+        score,
+        startedAt: parseMalDate(item.start_date_string),
+        completedAt: parseMalDate(item.finish_date_string),
+        title,
+      });
+    }
+
+    if (batch.length < 300) break;
+  }
+
+  return collected;
+}
+
+async function fetchMalApiV2List(
+  username: string,
+  mediaType: 'MANGA' | 'ANIME',
+  clientId: string,
+): Promise<NormalizedMalRow[]> {
+  const endpoint = mediaType === 'MANGA' ? 'mangalist' : 'animelist';
+  const collected: NormalizedMalRow[] = [];
+  let nextUrl: string | null =
+    `https://api.myanimelist.net/v2/users/${encodeURIComponent(username)}/${endpoint}?fields=list_status&limit=1000&nsfw=true`;
+
+  for (let page = 0; page < 10 && nextUrl; page++) {
+    const res = await fetch(nextUrl, {
+      headers: {
+        Accept: 'application/json',
+        'X-MAL-CLIENT-ID': clientId,
+      },
+      signal: AbortSignal.timeout(15000),
+    });
+    if (res.status === 404) {
+      throw new Error('Usuário MyAnimeList não encontrado.');
+    }
+    if (res.status === 403) {
+      throw new Error('Lista do MyAnimeList está privada.');
+    }
+    if (!res.ok) {
+      throw new Error(`MyAnimeList API HTTP ${res.status}`);
+    }
+    const json = (await res.json().catch(() => null)) as {
+      data?: Array<{ node?: { id?: number; title?: string }; list_status?: Record<string, unknown> }>;
+      paging?: { next?: string };
+    } | null;
+    const rows = Array.isArray(json?.data) ? json!.data! : [];
+    for (const row of rows) {
+      const malId = Number(row.node?.id);
+      if (!Number.isSafeInteger(malId) || malId <= 0) continue;
+      const st = row.list_status || {};
+      const rawScore = Number(st.score);
+      const score = Number.isFinite(rawScore) && rawScore > 0 ? Math.min(10, rawScore) : null;
+      const progress = Math.max(
+        0,
+        Math.round(
+          Number(mediaType === 'MANGA' ? st.num_chapters_read : st.num_episodes_watched) || 0,
+        ),
+      );
+      const progressVolumes =
+        mediaType === 'MANGA' ? Math.max(0, Math.round(Number(st.num_volumes_read) || 0)) : 0;
+
+      collected.push({
+        malId,
+        status: mapMalStatusToAniList(st.status),
+        progress,
+        progressVolumes,
+        score,
+        startedAt: parseMalDate(st.start_date),
+        completedAt: parseMalDate(st.finish_date),
+        title: String(row.node?.title || '').trim(),
+      });
+    }
+    nextUrl = json?.paging?.next || null;
+  }
+
+  return collected;
+}
+
+async function syncMalUserCollection(
+  admin: SupabaseClient,
+  userId: string,
+  username: string,
+  mediaType: 'MANGA' | 'ANIME',
+): Promise<{ synced: number; removed: number; unmatched: number }> {
+  const clientId = (Deno.env.get('MAL_CLIENT_ID') || '').trim();
+  const malRows = clientId
+    ? await fetchMalApiV2List(username, mediaType, clientId)
+    : await fetchMalPublicList(username, mediaType);
+
+  if (!malRows.length) {
+    throw new Error('Nenhuma obra encontrada na lista pública do MyAnimeList.');
+  }
+
+  const fields = mediaType === 'MANGA' ? MANGA_FIELDS : ANIME_FIELDS;
+  const byMalId = new Map<number, Record<string, unknown>>();
+  const malIds = [...new Set(malRows.map((r) => r.malId))];
+
+  for (let i = 0; i < malIds.length; i += 50) {
+    const slice = malIds.slice(i, i + 50);
+    const data = await queryAniList<{
+      Page?: { media?: Array<Record<string, unknown> & { idMal?: number }> };
+    }>(
+      `query($ids:[Int],$type:MediaType){
+        Page(perPage:50){
+          media(idMal_in:$ids,type:$type){
+            idMal
+            ${fields}
+          }
+        }
+      }`,
+      { ids: slice, type: mediaType },
+    );
+    for (const m of data.Page?.media || []) {
+      if (m.idMal && Number.isSafeInteger(Number(m.idMal))) {
+        byMalId.set(Number(m.idMal), m);
+      }
+    }
+  }
+
+  const { data: existingRows, error: existingErr } = await admin
+    .from('library_entries')
+    .select('anilist_id,payload')
+    .eq('user_id', userId)
+    .eq('media_type', mediaType);
+  if (existingErr) throw existingErr;
+
+  const staffCache = new Map<number, unknown>();
+  for (const row of existingRows || []) {
+    const r = row as { anilist_id: number; payload?: { media?: { staff?: { edges?: unknown[] } } } };
+    if (r.payload?.media?.staff?.edges?.length) {
+      staffCache.set(Number(r.anilist_id), r.payload.media.staff);
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+  const upsertByAnilist = new Map<number, Record<string, unknown>>();
+  let unmatched = 0;
+
+  for (const entry of malRows) {
+    const media = byMalId.get(entry.malId);
+    const id = Number(media?.id);
+    if (!media || !Number.isSafeInteger(id) || id <= 0) {
+      unmatched++;
+      continue;
+    }
+    const existingStaff = staffCache.get(id);
+    const staff = (media.staff as { edges?: unknown[] } | undefined)?.edges?.length
+      ? media.staff
+      : existingStaff ?? media.staff;
+    upsertByAnilist.set(id, {
+      user_id: userId,
+      media_type: mediaType,
+      anilist_id: id,
+      status: entry.status,
+      progress: entry.progress,
+      personal_score: entry.score,
+      payload: {
+        status: entry.status,
+        progress: entry.progress,
+        progressVolumes: entry.progressVolumes,
+        score: entry.score ?? 0,
+        startedAt: entry.startedAt,
+        completedAt: entry.completedAt,
+        source: 'myanimelist',
+        malId: entry.malId,
+        media: { ...media, staff },
+      },
+      updated_at: nowIso,
+    });
+  }
+
+  const rows = [...upsertByAnilist.values()];
+  for (let i = 0; i < rows.length; i += 100) {
+    const { error: upsertErr } = await admin
+      .from('library_entries')
+      .upsert(rows.slice(i, i + 100), { onConflict: 'user_id,media_type,anilist_id' });
+    if (upsertErr) throw upsertErr;
+  }
+
+  await admin.from('sync_state').upsert(
+    { user_id: userId, media_type: mediaType, last_success: nowIso },
+    { onConflict: 'user_id,media_type' },
+  );
+
+  return { synced: rows.length, removed: 0, unmatched };
+}
+
 interface CompactAct {
   id: number;
   createdAt: number;
@@ -982,6 +1254,43 @@ async function tmdbFetch<T = Record<string, unknown>>(
   return json;
 }
 
+const LATIN_TITLE_RE = /^[\x20-\x7E\u00C0-\u024F\u2010-\u2027]+$/;
+
+function isBrazilianOrJapaneseTmdb(
+  originalLanguage: string | null,
+  originCountries: string[],
+): { isBrazilian: boolean; isJapanese: boolean } {
+  const lang = (originalLanguage || '').trim().toLowerCase();
+  const countries = originCountries.map((c) => c.trim().toUpperCase());
+  return {
+    isBrazilian: lang === 'pt' || countries.includes('BR'),
+    isJapanese: lang === 'ja' || countries.includes('JP'),
+  };
+}
+
+function resolveTmdbTitleForServer(opts: {
+  ptTitle: string;
+  originalTitle: string | null;
+  englishTitle?: string | null;
+  originalLanguage: string | null;
+  originCountries: string[];
+}): string {
+  const { isBrazilian, isJapanese } = isBrazilianOrJapaneseTmdb(
+    opts.originalLanguage,
+    opts.originCountries,
+  );
+  if (isBrazilian) return opts.ptTitle || opts.originalTitle || opts.englishTitle || 'Sem título';
+  if (isJapanese) return opts.originalTitle || opts.ptTitle || opts.englishTitle || 'Sem título';
+  if (opts.englishTitle) return opts.englishTitle;
+  if (
+    opts.originalTitle &&
+    (opts.originalLanguage === 'en' || LATIN_TITLE_RE.test(opts.originalTitle))
+  ) {
+    return opts.originalTitle;
+  }
+  return opts.ptTitle || opts.originalTitle || 'Sem título';
+}
+
 function normalizeTmdbSummary(
   item: Record<string, unknown>,
   fallbackType?: 'movie' | 'tv',
@@ -1002,11 +1311,29 @@ function normalizeTmdbSummary(
       ? Math.round(Number(item.vote_average) * 10) / 10
       : null;
 
+  const originalLanguage =
+    typeof item.original_language === 'string' ? item.original_language : null;
+  const originCountries = Array.isArray(item.origin_country)
+    ? (item.origin_country as string[]).filter(Boolean)
+    : [];
+  const ptTitle = String(
+    item.title || item.name || item.original_title || item.original_name || '',
+  ).trim();
+  const originalTitle =
+    String(item.original_title || item.original_name || '').trim() || null;
+
   return {
     id,
     mediaType: rawType,
-    title: String(item.title || item.name || item.original_title || item.original_name || '').trim() || 'Sem título',
-    originalTitle: String(item.original_title || item.original_name || '').trim() || null,
+    title: resolveTmdbTitleForServer({
+      ptTitle,
+      originalTitle,
+      originalLanguage,
+      originCountries,
+    }),
+    originalTitle,
+    originalLanguage,
+    originCountries,
     overview: typeof item.overview === 'string' && item.overview.trim() ? item.overview.trim() : null,
     posterUrl: tmdbImg(item.poster_path, 'w500'),
     backdropUrl: tmdbImg(item.backdrop_path, 'w1280'),
@@ -1110,7 +1437,7 @@ async function fetchAndCacheTmdbDossier(
   tmdbId: number,
   mediaType: 'movie' | 'tv',
 ): Promise<Record<string, unknown>> {
-  const cacheKey = `tmdb:v1:${mediaType}:${tmdbId}`;
+  const cacheKey = `tmdb:v2:${mediaType}:${tmdbId}`;
   try {
     const { data: cached } = await admin
       .from('atlas_media_cache')
@@ -1135,22 +1462,45 @@ async function fetchAndCacheTmdbDossier(
     append_to_response: append,
   });
 
+  const originCountries = Array.isArray(raw.origin_country)
+    ? (raw.origin_country as string[]).filter(Boolean)
+    : Array.isArray(raw.production_countries)
+      ? (raw.production_countries as Array<{ iso_3166_1?: string }>)
+          .map((c) => String(c?.iso_3166_1 || '').trim())
+          .filter(Boolean)
+      : [];
+  const originalLanguage =
+    typeof raw.original_language === 'string' ? raw.original_language : null;
+  const { isBrazilian, isJapanese } = isBrazilianOrJapaneseTmdb(originalLanguage, originCountries);
+
   let overview = typeof raw.overview === 'string' && raw.overview.trim() ? raw.overview.trim() : null;
   let tagline = typeof raw.tagline === 'string' && raw.tagline.trim() ? raw.tagline.trim() : null;
-  if (!overview) {
+  let englishTitle: string | null = null;
+  let englishPosterPath: string | null = null;
+  let englishBackdropPath: string | null = null;
+
+  // Fetch en-US metadata when we need English title/artwork OR when PT-BR overview/tagline is missing
+  if ((!isBrazilian && !isJapanese) || !overview) {
     try {
-      const enRaw = await tmdbFetch<{ overview?: string; tagline?: string }>(
-        `/${mediaType}/${tmdbId}`,
-        { language: 'en-US' },
-      );
-      if (typeof enRaw.overview === 'string' && enRaw.overview.trim()) {
+      const enRaw = await tmdbFetch<Record<string, unknown>>(`/${mediaType}/${tmdbId}`, {
+        language: 'en-US',
+      });
+      if (!overview && typeof enRaw.overview === 'string' && enRaw.overview.trim()) {
         overview = enRaw.overview.trim();
       }
       if (!tagline && typeof enRaw.tagline === 'string' && enRaw.tagline.trim()) {
         tagline = enRaw.tagline.trim();
       }
+      const enName = String(enRaw.title || enRaw.name || '').trim();
+      if (enName) englishTitle = enName;
+      if (typeof enRaw.poster_path === 'string' && enRaw.poster_path.startsWith('/')) {
+        englishPosterPath = enRaw.poster_path;
+      }
+      if (typeof enRaw.backdrop_path === 'string' && enRaw.backdrop_path.startsWith('/')) {
+        englishBackdropPath = enRaw.backdrop_path;
+      }
     } catch {
-      // keep empty overview if fallback fails
+      // keep PT-BR data if en-US fallback fails
     }
   }
 
@@ -1381,15 +1731,33 @@ async function fetchAndCacheTmdbDossier(
       ? (raw.next_episode_to_air as Record<string, unknown>)
       : null;
 
+  const ptTitle = String(
+    raw.title || raw.name || raw.original_title || raw.original_name || '',
+  ).trim();
+  const originalTitle =
+    String(raw.original_title || raw.original_name || '').trim() || null;
+  const resolvedTitle = resolveTmdbTitleForServer({
+    ptTitle,
+    originalTitle,
+    englishTitle,
+    originalLanguage,
+    originCountries,
+  });
+  const preferredPosterPath =
+    !isBrazilian && !isJapanese && englishPosterPath ? englishPosterPath : raw.poster_path;
+  const preferredBackdropPath =
+    !isBrazilian && !isJapanese && englishBackdropPath ? englishBackdropPath : raw.backdrop_path;
+
   const dossier: Record<string, unknown> = {
     id: tmdbId,
     mediaType,
-    title: String(raw.title || raw.name || raw.original_title || raw.original_name || '').trim() || 'Sem título',
-    originalTitle: String(raw.original_title || raw.original_name || '').trim() || null,
+    title: resolvedTitle,
+    originalTitle,
+    englishTitle,
     tagline,
     overview,
-    posterUrl: tmdbImg(raw.poster_path, 'w500'),
-    backdropUrl: tmdbImg(raw.backdrop_path, 'w1280'),
+    posterUrl: tmdbImg(preferredPosterPath, 'w500'),
+    backdropUrl: tmdbImg(preferredBackdropPath, 'w1280'),
     status: typeof raw.status === 'string' ? raw.status : null,
     releaseDate,
     lastAirDate,
@@ -1437,14 +1805,8 @@ async function fetchAndCacheTmdbDossier(
           .filter(Boolean)
           .slice(0, 4)
       : [],
-    originCountries: Array.isArray(raw.origin_country)
-      ? (raw.origin_country as string[]).filter(Boolean)
-      : Array.isArray(raw.production_countries)
-        ? (raw.production_countries as Array<{ iso_3166_1?: string }>)
-            .map((c) => String(c?.iso_3166_1 || '').trim())
-            .filter(Boolean)
-        : [],
-    originalLanguage: typeof raw.original_language === 'string' ? raw.original_language : null,
+    originCountries,
+    originalLanguage,
     imdbId,
     tmdbUrl: `https://www.themoviedb.org/${mediaType}/${tmdbId}`,
     trailerUrl: pickedVideo ? `https://www.youtube.com/watch?v=${pickedVideo.key}` : null,
@@ -1742,6 +2104,16 @@ Deno.serve(async (req: Request) => {
         return Response.json({ error: 'Nome de usuário AniList inválido.' }, { status: 400, headers });
       }
       const res = await syncUserCollection(admin, user.id, username, mediaType);
+      return Response.json({ ok: true, ...res }, { headers });
+    }
+
+    if (action === 'sync_mal_library') {
+      const username = String(body.username || '').trim();
+      const mediaType = body.mediaType === 'ANIME' ? 'ANIME' : 'MANGA';
+      if (!/^[\w-]{2,50}$/.test(username)) {
+        return Response.json({ error: 'Nome de usuário MyAnimeList inválido.' }, { status: 400, headers });
+      }
+      const res = await syncMalUserCollection(admin, user.id, username, mediaType);
       return Response.json({ ok: true, ...res }, { headers });
     }
 

@@ -2,14 +2,27 @@ import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
+  Cloud,
   Download,
   ExternalLink,
+  Mail,
   RefreshCw,
   Server,
   ShieldCheck,
   Upload,
+  X,
 } from 'lucide-react';
 import { validateAccountBackup } from '@/src/lib/backup';
+import {
+  buildBackupFileName,
+  downloadGoogleDriveBackup,
+  GoogleWorkspaceAuthError,
+  listGoogleDriveBackups,
+  requestGoogleWorkspaceAccess,
+  sendBackupEmailViaGmail,
+  uploadBackupToGoogleDrive,
+  type GoogleDriveBackupFile,
+} from '@/src/lib/googleBackup';
 import {
   authenticateJellyfin,
   clearJellyfinSession,
@@ -22,18 +35,23 @@ import {
   type JellyfinLibraryView,
   type JellyfinSession,
 } from '@/src/lib/jellyfin';
+import { isSafeHttpUrl } from '@/src/lib/mediaHelpers';
 import type { BackupPreview, MediaType } from '@/src/types/atlas';
 
 interface ImportViewProps {
   savedUsername: string;
+  googleEmail?: string;
+  googleProviderToken?: string | null;
   existingCrunchyrollCount?: number;
   existingJellyfinCount?: number;
   onSyncAniList: (username: string, mediaType: MediaType) => Promise<void>;
+  onSyncMyAnimeList?: (username: string, mediaType: MediaType) => Promise<void>;
   onImportAniListFile: (file: File) => Promise<void>;
   onImportCrunchyrollFile: (file: File) => Promise<void>;
   onImportCrunchyrollRows: (rows: Record<string, unknown>[]) => Promise<number>;
   onImportJellyfinRows?: (rows: Record<string, unknown>[]) => Promise<number>;
   onExportFullBackup: () => Promise<void>;
+  onGetFullBackupData?: () => Promise<Record<string, unknown>>;
   onRestoreBackup: (preview: BackupPreview) => Promise<{
     library: number;
     watch: number;
@@ -47,17 +65,23 @@ const PROTOCOL = 'atlas-crunchy-v1';
 
 export function ImportView({
   savedUsername,
+  googleEmail = '',
+  googleProviderToken = null,
   existingCrunchyrollCount = 0,
   existingJellyfinCount = 0,
   onSyncAniList,
+  onSyncMyAnimeList,
   onImportAniListFile,
   onImportCrunchyrollFile,
   onImportCrunchyrollRows,
   onImportJellyfinRows,
   onExportFullBackup,
+  onGetFullBackupData,
   onRestoreBackup,
 }: ImportViewProps) {
+  const [listProvider, setListProvider] = useState<'anilist' | 'mal'>('anilist');
   const [username, setUsername] = useState(savedUsername);
+  const [malUsername, setMalUsername] = useState('');
   const [busy, setBusy] = useState<string | null>(null);
   const [anilistFile, setAnilistFile] = useState<File | null>(null);
   const [crunchyFile, setCrunchyFile] = useState<File | null>(null);
@@ -97,9 +121,27 @@ export function ImportView({
   const [backupPreview, setBackupPreview] = useState<BackupPreview | null>(null);
   const [backupFileName, setBackupFileName] = useState('');
 
+  // Google Drive & Gmail backup state
+  const [backupNotice, setBackupNotice] = useState<{
+    text: string;
+    tone: 'info' | 'error' | 'success';
+    needsReconnect?: boolean;
+    driveLink?: string;
+    externalAuthUrl?: string;
+  } | null>(null);
+  const [driveFiles, setDriveFiles] = useState<GoogleDriveBackupFile[] | null>(null);
+  const [emailModalOpen, setEmailModalOpen] = useState(false);
+  const [emailRecipient, setEmailRecipient] = useState(googleEmail);
+
   useEffect(() => {
     setUsername(savedUsername);
   }, [savedUsername]);
+
+  useEffect(() => {
+    if (googleEmail && !emailRecipient) {
+      setEmailRecipient(googleEmail);
+    }
+  }, [googleEmail, emailRecipient]);
 
   // Preload Jellyfin libraries automatically if user already has a saved session token
   useEffect(() => {
@@ -419,54 +461,144 @@ export function ImportView({
       )}
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
-        {/* AniList Sync Card */}
+        {/* AniList / MyAnimeList Sync Card */}
         <section className="rounded-2xl border border-white/[0.08] bg-[#111824] p-6">
-          <h2 className="font-display text-lg font-semibold text-white">
-            Sincronizar direto do AniList
-          </h2>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <h2 className="font-display text-lg font-semibold text-white">
+              {listProvider === 'anilist'
+                ? 'Sincronizar com AniList'
+                : 'Sincronizar com MyAnimeList'}
+            </h2>
+            <div
+              role="group"
+              aria-label="Selecionar plataforma de lista"
+              className="inline-flex rounded-lg border border-white/10 bg-[#090d14] p-0.5"
+            >
+              <button
+                type="button"
+                aria-pressed={listProvider === 'anilist'}
+                onClick={() => setListProvider('anilist')}
+                className={`rounded-md px-3 py-1 text-xs font-semibold transition ${
+                  listProvider === 'anilist'
+                    ? 'bg-[#eab56b] text-[#140e06]'
+                    : 'text-[#8d9fb6] hover:text-white'
+                }`}
+              >
+                AniList
+              </button>
+              <button
+                type="button"
+                aria-pressed={listProvider === 'mal'}
+                onClick={() => setListProvider('mal')}
+                className={`rounded-md px-3 py-1 text-xs font-semibold transition ${
+                  listProvider === 'mal'
+                    ? 'bg-[#43c9bf] text-[#081314]'
+                    : 'text-[#8d9fb6] hover:text-white'
+                }`}
+              >
+                MyAnimeList
+              </button>
+            </div>
+          </div>
+
           <p className="mt-1.5 text-xs leading-relaxed text-[#9eb0c7]">
-            Atualiza sua biblioteca preservando avaliações críticas em 9 dimensões, aliases e referências
-            de capítulos salvas no Supabase.
+            {listProvider === 'anilist'
+              ? 'Atualiza sua biblioteca preservando avaliações críticas em 9 dimensões, aliases e referências de capítulos salvas na nuvem.'
+              : 'Importa sua lista pública de mangás e animes do MyAnimeList, preservando avaliações críticas e preferências já salvas no Atlas.'}
           </p>
 
-          <label className="mt-5 block text-xs font-semibold text-[#cbd5e1]">
-            Nome de usuário AniList
-            <input
-              type="text"
-              value={username}
-              onChange={(e) => setUsername(e.target.value)}
-              placeholder="ex.: Mjohlnir"
-              className="mt-1.5 w-full rounded-xl border border-white/15 bg-[#090d14] px-3.5 py-2.5 text-sm text-white outline-none focus:border-[#eab56b]"
-            />
-          </label>
+          {listProvider === 'anilist' ? (
+            <>
+              <label className="mt-5 block text-xs font-semibold text-[#cbd5e1]">
+                Nome de usuário AniList
+                <input
+                  type="text"
+                  value={username}
+                  onChange={(e) => setUsername(e.target.value)}
+                  placeholder="ex.: Mjohlnir"
+                  className="mt-1.5 w-full rounded-xl border border-white/15 bg-[#090d14] px-3.5 py-2.5 text-sm text-white outline-none focus:border-[#eab56b]"
+                />
+              </label>
 
-          <div className="mt-4 flex flex-wrap gap-3">
-            <button
-              type="button"
-              disabled={busy !== null || !username.trim()}
-              onClick={() => runTask('sync-manga', () => onSyncAniList(username, 'MANGA'))}
-              className="inline-flex items-center gap-2 rounded-xl bg-[#eab56b] px-4 py-2.5 text-xs font-bold text-[#140e06] transition hover:brightness-105 disabled:opacity-50"
-            >
-              <RefreshCw
-                className={`h-3.5 w-3.5 ${busy === 'sync-manga' ? 'animate-spin' : ''}`}
-                aria-hidden="true"
-              />
-              {busy === 'sync-manga' ? 'Sincronizando mangás…' : 'Sincronizar Mangás'}
-            </button>
+              <div className="mt-4 flex flex-wrap gap-3">
+                <button
+                  type="button"
+                  disabled={busy !== null || !username.trim()}
+                  onClick={() => runTask('sync-manga', () => onSyncAniList(username, 'MANGA'))}
+                  className="inline-flex items-center gap-2 rounded-xl bg-[#eab56b] px-4 py-2.5 text-xs font-bold text-[#140e06] transition hover:brightness-105 disabled:opacity-50"
+                >
+                  <RefreshCw
+                    className={`h-3.5 w-3.5 ${busy === 'sync-manga' ? 'animate-spin' : ''}`}
+                    aria-hidden="true"
+                  />
+                  {busy === 'sync-manga' ? 'Sincronizando mangás…' : 'Sincronizar Mangás'}
+                </button>
 
-            <button
-              type="button"
-              disabled={busy !== null || !username.trim()}
-              onClick={() => runTask('sync-anime', () => onSyncAniList(username, 'ANIME'))}
-              className="inline-flex items-center gap-2 rounded-xl bg-[#43c9bf] px-4 py-2.5 text-xs font-bold text-[#081314] transition hover:brightness-105 disabled:opacity-50"
-            >
-              <RefreshCw
-                className={`h-3.5 w-3.5 ${busy === 'sync-anime' ? 'animate-spin' : ''}`}
-                aria-hidden="true"
-              />
-              {busy === 'sync-anime' ? 'Sincronizando animes…' : 'Sincronizar Animes'}
-            </button>
-          </div>
+                <button
+                  type="button"
+                  disabled={busy !== null || !username.trim()}
+                  onClick={() => runTask('sync-anime', () => onSyncAniList(username, 'ANIME'))}
+                  className="inline-flex items-center gap-2 rounded-xl bg-[#43c9bf] px-4 py-2.5 text-xs font-bold text-[#081314] transition hover:brightness-105 disabled:opacity-50"
+                >
+                  <RefreshCw
+                    className={`h-3.5 w-3.5 ${busy === 'sync-anime' ? 'animate-spin' : ''}`}
+                    aria-hidden="true"
+                  />
+                  {busy === 'sync-anime' ? 'Sincronizando animes…' : 'Sincronizar Animes'}
+                </button>
+              </div>
+            </>
+          ) : (
+            <>
+              <label className="mt-5 block text-xs font-semibold text-[#cbd5e1]">
+                Nome de usuário MyAnimeList
+                <input
+                  type="text"
+                  value={malUsername}
+                  onChange={(e) => setMalUsername(e.target.value)}
+                  placeholder="ex.: seu_usuario_mal"
+                  className="mt-1.5 w-full rounded-xl border border-white/15 bg-[#090d14] px-3.5 py-2.5 text-sm text-white outline-none focus:border-[#43c9bf]"
+                />
+              </label>
+
+              <div className="mt-4 flex flex-wrap gap-3">
+                <button
+                  type="button"
+                  disabled={busy !== null || !malUsername.trim() || !onSyncMyAnimeList}
+                  onClick={() =>
+                    onSyncMyAnimeList &&
+                    runTask('sync-mal-manga', () => onSyncMyAnimeList(malUsername, 'MANGA'))
+                  }
+                  className="inline-flex items-center gap-2 rounded-xl bg-[#eab56b] px-4 py-2.5 text-xs font-bold text-[#140e06] transition hover:brightness-105 disabled:opacity-50"
+                >
+                  <RefreshCw
+                    className={`h-3.5 w-3.5 ${busy === 'sync-mal-manga' ? 'animate-spin' : ''}`}
+                    aria-hidden="true"
+                  />
+                  {busy === 'sync-mal-manga' ? 'Sincronizando mangás…' : 'Sincronizar Mangás'}
+                </button>
+
+                <button
+                  type="button"
+                  disabled={busy !== null || !malUsername.trim() || !onSyncMyAnimeList}
+                  onClick={() =>
+                    onSyncMyAnimeList &&
+                    runTask('sync-mal-anime', () => onSyncMyAnimeList(malUsername, 'ANIME'))
+                  }
+                  className="inline-flex items-center gap-2 rounded-xl bg-[#43c9bf] px-4 py-2.5 text-xs font-bold text-[#081314] transition hover:brightness-105 disabled:opacity-50"
+                >
+                  <RefreshCw
+                    className={`h-3.5 w-3.5 ${busy === 'sync-mal-anime' ? 'animate-spin' : ''}`}
+                    aria-hidden="true"
+                  />
+                  {busy === 'sync-mal-anime' ? 'Sincronizando animes…' : 'Sincronizar Animes'}
+                </button>
+              </div>
+              <p className="mt-3 text-[11px] text-[#7c8da5]">
+                Deixe sua lista definida como pública nas configurações de privacidade do MyAnimeList.
+              </p>
+            </>
+          )}
         </section>
 
         {/* Itamae Direct Sync Card */}
@@ -474,7 +606,7 @@ export function ImportView({
           <div className="space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="font-display text-lg font-semibold text-white">
-                Sync automático Crunchyroll
+                Sincronizar automaticamente com o Crunchyroll
               </h2>
               <button
                 type="button"
@@ -599,7 +731,7 @@ export function ImportView({
             <div className="flex items-center gap-2">
               <Server className="h-4 w-4 text-violet-300" aria-hidden="true" />
               <h2 className="font-display text-lg font-semibold text-white">
-                Sync Jellyfin (servidor ou CSV do Jelly.sh)
+                Sincronizar com o Jellyfin
               </h2>
             </div>
             <p className="mt-1 text-xs leading-relaxed text-[#9eb0c7]">
@@ -656,7 +788,7 @@ export function ImportView({
 
             {jellyLibraries.length > 0 && (
               <div className="space-y-2">
-                <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center justify-start gap-3">
                   <p className="text-[11px] font-semibold uppercase tracking-wider text-[#8d9fb6]">
                     Bibliotecas para importar
                     {jellySelectedLibIds.length > 0
@@ -672,7 +804,7 @@ export function ImportView({
                           : jellyLibraries.map((lib) => lib.id),
                       )
                     }
-                    className="text-[11px] font-semibold text-violet-300 hover:underline"
+                    className="rounded-md border border-violet-400/35 bg-violet-500/10 px-2 py-0.5 text-[11px] font-semibold text-violet-200 transition hover:bg-violet-500/20"
                   >
                     {jellySelectedLibIds.length === jellyLibraries.length
                       ? 'Limpar seleção'
@@ -899,41 +1031,281 @@ export function ImportView({
 
       {/* Full Backup Export & Validated Restore */}
       <section className="space-y-5 rounded-2xl border border-white/[0.08] bg-[#111824] p-6">
-        <div className="flex flex-wrap items-center justify-between gap-4 border-b border-white/[0.07] pb-5">
+        <div className="flex flex-wrap items-start justify-between gap-4 border-b border-white/[0.07] pb-5">
           <div>
             <h2 className="font-display text-base font-semibold text-white">
-              Backup completo e restauração validada
+              Backup completo e restauração
             </h2>
             <p className="mt-1 text-xs text-[#9eb0c7]">
-              Exporte toda a sua biblioteca, reproduções, avaliações críticas e preferências em um JSON
-              ou faça pré-visualização segura antes de restaurar na nuvem.
+              Exporte sua biblioteca, reproduções, avaliações e preferências para arquivo local,
+              Google Drive ou envie uma cópia por e-mail.
             </p>
           </div>
 
-          <button
-            type="button"
-            disabled={busy !== null}
-            onClick={() => runTask('backup', onExportFullBackup)}
-            className="inline-flex items-center gap-2 rounded-xl border border-white/15 bg-[#172030] px-4 py-2.5 text-xs font-semibold text-white transition hover:border-[#eab56b]/60"
-          >
-            <Download className="h-3.5 w-3.5 text-[#eab56b]" aria-hidden="true" />
-            Baixar backup completo (.json)
-          </button>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              disabled={busy !== null}
+              onClick={() => runTask('backup', onExportFullBackup)}
+              className="inline-flex items-center gap-2 rounded-xl border border-white/15 bg-[#172030] px-4 py-2.5 text-xs font-semibold text-white transition hover:border-[#eab56b]/60 disabled:opacity-50"
+            >
+              <Download className="h-3.5 w-3.5 text-[#eab56b]" aria-hidden="true" />
+              Baixar backup (.json)
+            </button>
+
+            <button
+              type="button"
+              disabled={busy !== null || !onGetFullBackupData}
+              onClick={async () => {
+                if (!onGetFullBackupData) return;
+                setBackupNotice(null);
+                if (!googleProviderToken) {
+                  setBackupNotice({
+                    text: 'Conecte sua conta Google com permissão para salvar e importar backups no Google Drive.',
+                    tone: 'info',
+                    needsReconnect: true,
+                  });
+                  return;
+                }
+                setBusy('backup-drive');
+                try {
+                  const data = await onGetFullBackupData();
+                  const file = await uploadBackupToGoogleDrive(googleProviderToken, data);
+                  setBackupNotice({
+                    text: `Backup salvo no Google Drive: ${file.name}.`,
+                    tone: 'success',
+                    driveLink: file.webViewLink && isSafeHttpUrl(file.webViewLink) ? file.webViewLink : undefined,
+                  });
+                } catch (err) {
+                  setBackupNotice({
+                    text: err instanceof Error ? err.message : 'Falha ao salvar no Google Drive.',
+                    tone: 'error',
+                    needsReconnect: err instanceof GoogleWorkspaceAuthError,
+                  });
+                } finally {
+                  setBusy(null);
+                }
+              }}
+              className="inline-flex items-center gap-2 rounded-xl border border-[#43c9bf]/40 bg-[#43c9bf]/10 px-4 py-2.5 text-xs font-semibold text-[#43c9bf] transition hover:bg-[#43c9bf]/20 disabled:opacity-50"
+            >
+              <Cloud className="h-3.5 w-3.5" aria-hidden="true" />
+              {busy === 'backup-drive' ? 'Salvando no Drive…' : 'Salvar no Google Drive'}
+            </button>
+
+            <button
+              type="button"
+              disabled={busy !== null || !onGetFullBackupData}
+              onClick={() => {
+                setEmailRecipient((prev) => prev || googleEmail);
+                setBackupNotice(null);
+                setEmailModalOpen(true);
+              }}
+              className="inline-flex items-center gap-2 rounded-xl border border-[#eab56b]/40 bg-[#eab56b]/10 px-4 py-2.5 text-xs font-semibold text-[#eab56b] transition hover:bg-[#eab56b]/20 disabled:opacity-50"
+            >
+              <Mail className="h-3.5 w-3.5" aria-hidden="true" />
+              Enviar cópia por e-mail
+            </button>
+          </div>
         </div>
 
+        {backupNotice && (
+          <div
+            role="status"
+            className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3 text-xs ${
+              backupNotice.tone === 'error'
+                ? 'border-rose-500/30 bg-rose-500/10 text-rose-200'
+                : backupNotice.tone === 'success'
+                  ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-200'
+                  : 'border-[#43c9bf]/30 bg-[#43c9bf]/10 text-[#cbd5e1]'
+            }`}
+          >
+            <div className="space-y-1">
+              <p>{backupNotice.text}</p>
+              {backupNotice.driveLink && (
+                <a
+                  href={backupNotice.driveLink}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 font-semibold text-[#43c9bf] underline"
+                >
+                  Abrir arquivo no Google Drive
+                  <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                </a>
+              )}
+              {backupNotice.externalAuthUrl && isSafeHttpUrl(backupNotice.externalAuthUrl) && (
+                <a
+                  href={backupNotice.externalAuthUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 font-semibold text-[#eab56b] underline"
+                >
+                  Autorizar Google Drive e Gmail em nova aba
+                  <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                </a>
+              )}
+            </div>
+
+            {backupNotice.needsReconnect && (
+              <button
+                type="button"
+                disabled={busy !== null}
+                onClick={async () => {
+                  setBusy('google-reconnect');
+                  try {
+                    const res = await requestGoogleWorkspaceAccess();
+                    if (res.externalAuthUrl) {
+                      setBackupNotice({
+                        text: 'Abra o link ao lado para liberar acesso ao Google Drive e Gmail na sua conta Google.',
+                        tone: 'info',
+                        externalAuthUrl: res.externalAuthUrl,
+                      });
+                    }
+                  } catch (err) {
+                    setBackupNotice({
+                      text:
+                        err instanceof Error
+                          ? err.message
+                          : 'Não foi possível iniciar a autorização do Google.',
+                      tone: 'error',
+                    });
+                  } finally {
+                    setBusy(null);
+                  }
+                }}
+                className="shrink-0 rounded-lg bg-white px-3 py-1.5 text-xs font-bold text-[#111827] hover:bg-[#e2e8f0]"
+              >
+                Conectar Google Drive e Gmail
+              </button>
+            )}
+          </div>
+        )}
+
         <div className="space-y-3">
-          <label className="block text-xs font-semibold text-[#cbd5e1]">
-            Restaurar a partir de backup (.json) com validação prévia
-            <input
-              type="file"
-              accept="application/json"
-              onChange={(e) => {
-                void handleSelectBackupFile(e.target.files?.[0] ?? null);
-                e.target.value = '';
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="text-xs font-semibold text-[#cbd5e1]">
+              Restaurar a partir de backup (.json) ou importar do Google Drive
+            </p>
+            <button
+              type="button"
+              disabled={busy !== null}
+              onClick={async () => {
+                setBackupNotice(null);
+                if (!googleProviderToken) {
+                  setBackupNotice({
+                    text: 'Conecte sua conta Google com permissão para listar e importar seus backups do Google Drive.',
+                    tone: 'info',
+                    needsReconnect: true,
+                  });
+                  return;
+                }
+                setBusy('drive-list');
+                try {
+                  const files = await listGoogleDriveBackups(googleProviderToken);
+                  setDriveFiles(files);
+                  if (!files.length) {
+                    setBackupNotice({
+                      text: 'Nenhum arquivo de backup do Manga Atlas encontrado no seu Google Drive.',
+                      tone: 'info',
+                    });
+                  }
+                } catch (err) {
+                  setBackupNotice({
+                    text:
+                      err instanceof Error ? err.message : 'Falha ao listar arquivos do Google Drive.',
+                    tone: 'error',
+                    needsReconnect: err instanceof GoogleWorkspaceAuthError,
+                  });
+                } finally {
+                  setBusy(null);
+                }
               }}
-              className="mt-2 block w-full rounded-xl border border-white/10 bg-[#090d14] px-3 py-2 text-xs text-[#cbd5e1] file:mr-3 file:rounded-md file:border-0 file:bg-white/10 file:px-3 file:py-1 file:text-xs file:text-white"
-            />
-          </label>
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#43c9bf]/35 bg-[#43c9bf]/10 px-3 py-1.5 text-[11px] font-semibold text-[#43c9bf] transition hover:bg-[#43c9bf]/20 disabled:opacity-50"
+            >
+              <Cloud className="h-3.5 w-3.5" aria-hidden="true" />
+              {busy === 'drive-list' ? 'Buscando no Drive…' : 'Importar do Google Drive'}
+            </button>
+          </div>
+
+          <input
+            type="file"
+            aria-label="Selecionar arquivo de backup JSON"
+            accept="application/json"
+            onChange={(e) => {
+              void handleSelectBackupFile(e.target.files?.[0] ?? null);
+              e.target.value = '';
+            }}
+            className="block w-full rounded-xl border border-white/10 bg-[#090d14] px-3 py-2 text-xs text-[#cbd5e1] file:mr-3 file:rounded-md file:border-0 file:bg-white/10 file:px-3 file:py-1 file:text-xs file:text-white"
+          />
+
+          {driveFiles && driveFiles.length > 0 && (
+            <div className="space-y-2 rounded-xl border border-[#43c9bf]/25 bg-[#0c121c] p-3.5">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs font-semibold text-white">
+                  Backups encontrados no Google Drive ({driveFiles.length})
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setDriveFiles(null)}
+                  className="text-[11px] text-[#8d9fb6] hover:text-white"
+                >
+                  Fechar
+                </button>
+              </div>
+              <div className="divide-y divide-white/[0.06]">
+                {driveFiles.map((file) => (
+                  <div
+                    key={file.id}
+                    className="flex flex-wrap items-center justify-between gap-2 py-2 text-xs"
+                  >
+                    <div className="min-w-0">
+                      <p className="truncate font-medium text-white">{file.name}</p>
+                      <p className="tabular-nums text-[11px] text-[#8d9fb6]">
+                        {file.modifiedTime
+                          ? new Date(file.modifiedTime).toLocaleString('pt-BR')
+                          : 'Data indisponível'}
+                        {file.size
+                          ? ` · ${(Number(file.size) / (1024 * 1024)).toFixed(2)} MB`
+                          : ''}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={busy !== null}
+                      onClick={async () => {
+                        if (!googleProviderToken) return;
+                        setBusy('drive-download');
+                        setBackupNotice(null);
+                        try {
+                          const parsed = await downloadGoogleDriveBackup(
+                            googleProviderToken,
+                            file.id,
+                          );
+                          const preview = validateAccountBackup(parsed);
+                          setBackupFileName(file.name);
+                          setBackupPreview(preview);
+                          setDriveFiles(null);
+                        } catch (err) {
+                          setBackupNotice({
+                            text:
+                              err instanceof Error
+                                ? err.message
+                                : 'Não foi possível ler o backup do Google Drive.',
+                            tone: 'error',
+                            needsReconnect: err instanceof GoogleWorkspaceAuthError,
+                          });
+                        } finally {
+                          setBusy(null);
+                        }
+                      }}
+                      className="shrink-0 rounded-lg bg-[#43c9bf] px-3 py-1.5 text-[11px] font-bold text-[#081314] hover:brightness-105 disabled:opacity-50"
+                    >
+                      {busy === 'drive-download' ? 'Carregando…' : 'Carregar prévia'}
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
 
           {backupPreview && (
             <div className="space-y-3 rounded-xl border border-white/10 bg-[#0c121c] p-4">
@@ -1012,6 +1384,105 @@ export function ImportView({
           )}
         </div>
       </section>
+
+      {emailModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Confirmar envio de backup por e-mail"
+          onClick={() => setEmailModalOpen(false)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md space-y-4 rounded-2xl border border-white/15 bg-[#101622] p-6 shadow-2xl"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="font-display text-lg font-bold text-white">Enviar backup por e-mail</h3>
+              <button
+                type="button"
+                aria-label="Fechar"
+                onClick={() => setEmailModalOpen(false)}
+                className="rounded-lg p-1.5 text-[#9eb0c7] hover:bg-white/10 hover:text-white"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
+
+            <p className="text-xs leading-relaxed text-[#9eb0c7]">
+              Uma cópia completa do seu backup (<span className="font-mono text-white">{buildBackupFileName()}</span>)
+              será enviada pela sua conta Google (Gmail) para o endereço abaixo.
+            </p>
+
+            <label className="block text-xs font-semibold text-[#cbd5e1]">
+              E-mail de destino
+              <input
+                type="email"
+                value={emailRecipient}
+                onChange={(e) => setEmailRecipient(e.target.value)}
+                placeholder="voce@gmail.com"
+                className="mt-1.5 w-full rounded-xl border border-white/15 bg-[#090d14] px-3.5 py-2.5 text-sm text-white outline-none focus:border-[#eab56b]"
+              />
+            </label>
+
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setEmailModalOpen(false)}
+                className="rounded-xl border border-white/10 px-4 py-2 text-xs font-medium text-[#cbd5e1] hover:bg-white/[0.05]"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                disabled={busy !== null || !emailRecipient.trim()}
+                onClick={async () => {
+                  if (!onGetFullBackupData) return;
+                  if (!googleProviderToken) {
+                    setEmailModalOpen(false);
+                    setBackupNotice({
+                      text: 'Conecte sua conta Google com permissão para enviar a cópia de backup pelo Gmail.',
+                      tone: 'info',
+                      needsReconnect: true,
+                    });
+                    return;
+                  }
+                  setBusy('backup-email');
+                  try {
+                    const data = await onGetFullBackupData();
+                    await sendBackupEmailViaGmail(
+                      googleProviderToken,
+                      emailRecipient,
+                      data,
+                    );
+                    setEmailModalOpen(false);
+                    setBackupNotice({
+                      text: `Cópia de backup enviada para ${emailRecipient.trim()}.`,
+                      tone: 'success',
+                    });
+                  } catch (err) {
+                    setEmailModalOpen(false);
+                    setBackupNotice({
+                      text:
+                        err instanceof Error
+                          ? err.message
+                          : 'Não foi possível enviar o backup por e-mail.',
+                      tone: 'error',
+                      needsReconnect: err instanceof GoogleWorkspaceAuthError,
+                    });
+                  } finally {
+                    setBusy(null);
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[#eab56b] px-4 py-2 text-xs font-bold text-[#140e06] transition hover:brightness-105 disabled:opacity-50"
+              >
+                <Mail className="h-3.5 w-3.5" aria-hidden="true" />
+                {busy === 'backup-email' ? 'Enviando…' : 'Confirmar e enviar'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

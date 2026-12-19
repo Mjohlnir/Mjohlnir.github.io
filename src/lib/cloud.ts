@@ -418,6 +418,7 @@ export function computeStaleLibraryIds(
 export async function invokeAtlasSyncEdge<T = Record<string, unknown>>(
   action:
     | 'sync_library'
+    | 'sync_mal_library'
     | 'sync_activities'
     | 'backfill_missing_staff'
     | 'media_dossier'
@@ -507,6 +508,38 @@ export async function saveSyncedTmdbCoverCache(
 ): Promise<void> {
   const entries = Object.entries(cache || {}).slice(0, 600);
   await setPreference(userId, 'tmdb_covers_cache', Object.fromEntries(entries));
+}
+
+export async function syncMyAnimeListToCloud(
+  rawUsername: string,
+  mediaType: MediaType,
+  onStatus?: (text: string) => void,
+): Promise<{ synced: number; removed: number; unmatched?: number }> {
+  const username = rawUsername.trim();
+  if (!/^[\w-]{2,50}$/.test(username)) {
+    throw new Error('Informe um nome de usuário válido do MyAnimeList.');
+  }
+  onStatus?.(
+    `Sincronizando ${mediaType === 'MANGA' ? 'mangás' : 'animes'} do MyAnimeList (${username})…`,
+  );
+  const edge = await invokeAtlasSyncEdge<{
+    ok?: boolean;
+    synced?: number;
+    removed?: number;
+    unmatched?: number;
+    error?: string;
+  }>('sync_mal_library', { username, mediaType });
+  if (!edge.supported) {
+    throw new Error(
+      edge.error ||
+        'A sincronização com o MyAnimeList requer o servidor atlas-sync atualizado no Supabase.',
+    );
+  }
+  return {
+    synced: Number(edge.data.synced) || 0,
+    removed: Number(edge.data.removed) || 0,
+    unmatched: Number(edge.data.unmatched) || 0,
+  };
 }
 
 export async function syncAniListToCloud(
