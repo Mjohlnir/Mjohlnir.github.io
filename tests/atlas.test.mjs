@@ -4137,3 +4137,159 @@ test('episódios do mesmo dia em ordem, textos sem auditoria e matching indexado
   assert.ok(elapsedMs < 200, `Expected fast indexed lookup, took ${elapsedMs.toFixed(1)}ms`);
 });
 
+test('MobLand não rotula título PT-BR como original, convite aceito exibe nome/e-mail/data, SidebarNav e AdminUsersView restringem admin', async () => {
+  const React = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { MediaDossier } = loadTsModule('src/components/MediaDossier.tsx');
+  const { DataAuditView } = loadTsModule('src/components/DataAuditView.tsx');
+  const { AdminUsersView } = loadTsModule('src/components/AdminUsersView.tsx');
+  const { SidebarNav } = loadTsModule('src/components/SidebarNav.tsx');
+  const tmdbHelpers = loadTsModule('src/lib/tmdb.ts');
+
+  assert.equal(tmdbHelpers.TMDB_DOSSIER_CACHE_KEY, 'atlas-tmdb-dossiers-v3');
+  assert.equal(tmdbHelpers.TMDB_MATCHER_VERSION, 4);
+
+  // 1) MobLand dossier must NOT display "Título original: Terra da Máfia"
+  const moblandHtml = renderToStaticMarkup(
+    React.createElement(MediaDossier, {
+      target: {
+        kind: 'tmdb',
+        tmdbId: 247718,
+        mediaType: 'tv',
+        preview: {
+          id: 247718,
+          mediaType: 'tv',
+          title: 'Terra da Máfia',
+          originalTitle: 'MobLand',
+          originalLanguage: 'en',
+          originCountries: ['GB', 'US'],
+        },
+      },
+      allMangaEntries: [],
+      allAnimeEntries: [],
+      aliases: {},
+      chapterRefs: {},
+      chapterSources: {},
+      animeMetadata: {},
+      mangaRatings: {},
+      animeRatings: {},
+      onBack: () => {},
+      onEditModal: () => {},
+      onSaveCrunchyMetadata: async () => {},
+      onOpenManga: () => {},
+      onOpenAnimeAniList: () => {},
+    }),
+  );
+  assert.match(moblandHtml, /MobLand/);
+  assert.doesNotMatch(moblandHtml, /Título original:\s*Terra da Máfia/i);
+
+  // 2) Accepted invite renders accepter name, email and acceptance timestamp
+  const auditHtml = renderToStaticMarkup(
+    React.createElement(DataAuditView, {
+      issues: [],
+      adminInvitesEnabled: true,
+      initialInvites: [
+        {
+          id: 'inv-1',
+          code: 'ATLAS-9XLWAUXAW3',
+          email: null,
+          note: 'Convidado FDS',
+          role: 'member',
+          status: 'accepted',
+          created_at: '2026-12-18T12:00:00Z',
+          expires_at: '2026-12-26T12:00:00Z',
+          accepted_at: '2026-12-19T15:30:00Z',
+          accepted_by: 'usr-2',
+          accepted_by_name: 'Maria Silva',
+          accepted_by_email: 'maria@exemplo.com',
+        },
+      ],
+      onRefreshMissingStaff: async () => {},
+      onRefreshChapterSources: async () => {},
+      onOpenManga: () => {},
+      onOpenAnimeAniList: () => {},
+      onOpenAnimeSeries: () => {},
+    }),
+  );
+  assert.match(auditHtml, /ATLAS-9XLWAUXAW3/);
+  assert.match(auditHtml, /Aceito por Maria Silva \(maria@exemplo\.com\) em /);
+  assert.doesNotMatch(auditHtml, /Expira em 26\/12\/2026/);
+
+  // 3) SidebarNav shows Usuários only for admin
+  const baseSidebarProps = {
+    section: 'perfil',
+    onSelectSection: () => {},
+    collapsed: false,
+    onToggleCollapse: () => {},
+    userEmail: 'rodrigotomasi.sl@gmail.com',
+    username: 'Mjohlnir',
+    syncing: false,
+    onSyncAniList: () => {},
+    onEditProfile: () => {},
+    onSignOut: () => {},
+    counts: { mangas: 1, animes: 1, ongoingPending: 0, auditIssues: 0 },
+    contextualTitle: 'Meu Perfil',
+  };
+  const adminNavHtml = renderToStaticMarkup(
+    React.createElement(SidebarNav, { ...baseSidebarProps, userRole: 'admin' }),
+  );
+  const memberNavHtml = renderToStaticMarkup(
+    React.createElement(SidebarNav, { ...baseSidebarProps, userRole: 'member' }),
+  );
+  assert.match(adminNavHtml, /Usuários/);
+  assert.doesNotMatch(memberNavHtml, />Usuários</);
+
+  // 4) AdminUsersView renders users, owner protection, role & permissions controls
+  const usersHtml = renderToStaticMarkup(
+    React.createElement(AdminUsersView, {
+      initialUsers: [
+        {
+          user_id: 'owner-1',
+          email: 'rodrigotomasi.sl@gmail.com',
+          display_name: 'Rodrigo Tomasi',
+          role: 'admin',
+          status: 'active',
+          permissions: {
+            canAccessDiscover: true,
+            canImportExternal: true,
+            canSyncLists: true,
+            canManageInvites: true,
+            canAccessAudit: true,
+          },
+          isOwner: true,
+          created_at: '2026-12-01T10:00:00Z',
+          updated_at: '2026-12-19T10:00:00Z',
+          last_sign_in_at: '2026-12-19T12:00:00Z',
+        },
+        {
+          user_id: 'usr-2',
+          email: 'maria@exemplo.com',
+          display_name: 'Maria Silva',
+          role: 'member',
+          status: 'active',
+          permissions: {
+            canAccessDiscover: true,
+            canImportExternal: true,
+            canSyncLists: true,
+            canManageInvites: false,
+            canAccessAudit: false,
+          },
+          isOwner: false,
+          created_at: '2026-12-18T10:00:00Z',
+          updated_at: '2026-12-18T10:00:00Z',
+          last_sign_in_at: '2026-12-19T15:30:00Z',
+        },
+      ],
+    }),
+  );
+  assert.match(usersHtml, /Gestão de usuários e permissões/);
+  assert.match(usersHtml, /Rodrigo Tomasi/);
+  assert.match(usersHtml, /Dono/);
+  assert.match(usersHtml, /Maria Silva/);
+  assert.match(usersHtml, /Usuário comum/);
+  assert.match(usersHtml, /Descobrir Obras/);
+  assert.match(usersHtml, /Gerar Convites/);
+  assert.match(usersHtml, /Auditoria de Dados/);
+});
+
+

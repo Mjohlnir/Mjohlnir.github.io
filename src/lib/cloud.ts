@@ -19,7 +19,10 @@ import type {
   AnimeCoverCacheItem,
   AnimeSeriesMetadata,
   AtlasInviteRecord,
+  AtlasUserPermissions,
+  AtlasUserRecord,
   AtlasUserRole,
+  AtlasUserStatus,
   BackupPreview,
   BannerPreference,
   BannerScope,
@@ -429,7 +432,9 @@ export async function invokeAtlasSyncEdge<T = Record<string, unknown>>(
     | 'redeem_invite'
     | 'admin_list_invites'
     | 'admin_create_invite'
-    | 'admin_revoke_invite',
+    | 'admin_revoke_invite'
+    | 'admin_list_users'
+    | 'admin_update_user',
   payload: Record<string, unknown>,
 ): Promise<{ supported: true; data: T } | { supported: false; status?: number; error?: string }> {
   try {
@@ -514,7 +519,7 @@ export async function syncMyAnimeListToCloud(
   rawUsername: string,
   mediaType: MediaType,
   onStatus?: (text: string) => void,
-): Promise<{ synced: number; removed: number; unmatched?: number }> {
+): Promise<{ synced: number; removed: number; unmatched?: number; merged?: number }> {
   const username = rawUsername.trim();
   if (!/^[\w-]{2,50}$/.test(username)) {
     throw new Error('Informe um nome de usuário válido do MyAnimeList.');
@@ -527,6 +532,7 @@ export async function syncMyAnimeListToCloud(
     synced?: number;
     removed?: number;
     unmatched?: number;
+    merged?: number;
     error?: string;
   }>('sync_mal_library', { username, mediaType });
   if (!edge.supported) {
@@ -539,6 +545,7 @@ export async function syncMyAnimeListToCloud(
     synced: Number(edge.data.synced) || 0,
     removed: Number(edge.data.removed) || 0,
     unmatched: Number(edge.data.unmatched) || 0,
+    merged: Number(edge.data.merged) || 0,
   };
 }
 
@@ -547,13 +554,17 @@ export async function syncAniListToCloud(
   rawUsername: string,
   mediaType: MediaType,
   onStatus?: (text: string) => void,
-): Promise<{ synced: number; removed: number }> {
+): Promise<{ synced: number; removed: number; merged?: number }> {
   const username = await saveAniListUsername(userId, rawUsername);
   onStatus?.(
     `Sincronizando ${mediaType === 'MANGA' ? 'mangás' : 'animes'} de ${username} no servidor…`,
   );
 
-  const edgeRes = await invokeAtlasSyncEdge<{ synced?: number; removed?: number }>('sync_library', {
+  const edgeRes = await invokeAtlasSyncEdge<{
+    synced?: number;
+    removed?: number;
+    merged?: number;
+  }>('sync_library', {
     username,
     mediaType,
   });
@@ -561,6 +572,7 @@ export async function syncAniListToCloud(
     return {
       synced: Number(edgeRes.data.synced) || 0,
       removed: Number(edgeRes.data.removed) || 0,
+      merged: Number(edgeRes.data.merged) || 0,
     };
   }
 
@@ -580,24 +592,76 @@ export async function syncAniListToCloud(
     }
   }
 
+  const existingById = new Map<number, RawDbLibraryRow>();
+  for (const r of existingRows) {
+    if ((r.media_type === 'ANIME' ? 'ANIME' : 'MANGA') === mediaType) {
+      existingById.set(Number(r.anilist_id), r);
+    }
+  }
+
+  let mergedCount = 0;
   const normalized = entries
     .filter((e) => Number.isSafeInteger(Number(e?.media?.id)) && Number(e.media.id) > 0)
     .map((e) => {
+      const id = Number(e.media.id);
       const score = convertScoreToTen(e.score, scoreFormat);
       const progress = Math.max(0, Math.round(Number(e.progress) || 0));
-      const existingStaff = existingStaffByKey.get(`${mediaType}:${Number(e.media.id)}`);
+      const existing = existingById.get(id);
+      const exPayload = (existing?.payload || {}) as Record<string, unknown>;
+      const exProgress = Math.max(0, Math.round(Number(existing?.progress ?? exPayload.progress ?? 0) || 0));
+      const chosenProgress = Math.max(exProgress, progress);
+      const exScoreRaw = Number(existing?.personal_score ?? exPayload.score ?? 0);
+      const exScore = Number.isFinite(exScoreRaw) && exScoreRaw > 0 ? exScoreRaw : null;
+      const inScore = score !== null && score > 0 ? score : null;
+      const chosenScore = inScore ?? exScore ?? null;
+      const existingStaff = existingStaffByKey.get(`${mediaType}:${id}`);
       const mergedMedia: AniListMedia =
         e.media.staff?.edges?.length || !existingStaff
           ? e.media
           : { ...e.media, staff: existingStaff };
+      const exSources = Array.isArray(exPayload.sources)
+        ? (exPayload.sources as string[]).filter((s) => typeof s === 'string')
+        : [];
+      if (typeof exPayload.source === 'string' && exPayload.source) {
+        exSources.push(exPayload.source);
+      }
+      const sources = [...new Set([...exSources, 'anilist'])];
+      if (existing) mergedCount++;
+      const statusRank: Record<string, number> = {
+        COMPLETED: 5,
+        REPEATING: 5,
+        CURRENT: 4,
+        PAUSED: 3,
+        DROPPED: 2,
+        PLANNING: 1,
+      };
+      const exStatus = existing?.status ?? (typeof exPayload.status === 'string' ? exPayload.status : null);
+      const inStatus = e.status || null;
+      const chosenStatus =
+        exProgress > progress
+          ? exStatus || inStatus
+          : progress > exProgress
+            ? inStatus || exStatus
+            : (statusRank[inStatus || ''] ?? 0) >= (statusRank[exStatus || ''] ?? 0)
+              ? inStatus || exStatus
+              : exStatus || inStatus;
       return {
         user_id: userId,
         media_type: mediaType,
-        anilist_id: Number(e.media.id),
-        status: e.status || null,
-        progress,
-        personal_score: score,
-        payload: { ...e, score: score ?? 0, media: mergedMedia },
+        anilist_id: id,
+        status: chosenStatus,
+        progress: chosenProgress,
+        personal_score: chosenScore,
+        payload: {
+          ...exPayload,
+          ...e,
+          status: chosenStatus,
+          progress: chosenProgress,
+          score: chosenScore ?? 0,
+          source: 'anilist',
+          sources,
+          media: mergedMedia,
+        },
         updated_at: new Date().toISOString(),
       };
     });
@@ -613,10 +677,16 @@ export async function syncAniListToCloud(
     onStatus?.(`Salvando registros: ${done}/${total}`);
   });
 
-  // Remove entries that were deleted from AniList (ratings & preferences in separate tables are preserved)
+  // Remove entries deleted from AniList, but keep MAL-imported entries intact
   const db = getSupabase();
   const existingIds = existingRows
-    .filter((r) => (r.media_type === 'ANIME' ? 'ANIME' : 'MANGA') === mediaType)
+    .filter((r) => {
+      if ((r.media_type === 'ANIME' ? 'ANIME' : 'MANGA') !== mediaType) return false;
+      const p = (r.payload || {}) as Record<string, unknown>;
+      const src = typeof p.source === 'string' ? p.source.toLowerCase() : '';
+      const srcs = Array.isArray(p.sources) ? p.sources.map((s) => String(s).toLowerCase()) : [];
+      return src !== 'myanimelist' && !srcs.includes('myanimelist');
+    })
     .map((r) => Number(r.anilist_id));
   const staleIds = computeStaleLibraryIds(
     existingIds,
@@ -661,7 +731,7 @@ export async function syncAniListToCloud(
     });
   }
 
-  return { synced: unique.length, removed: staleIds.length };
+  return { synced: unique.length, removed: staleIds.length, merged: mergedCount };
 }
 
 export async function removeSingleLibraryEntry(
@@ -1116,23 +1186,82 @@ export async function refreshMissingMangaStaffInCloud(
 
 const ADMIN_OWNER_EMAIL = 'rodrigotomasi.sl@gmail.com';
 
+export const DEFAULT_ADMIN_PERMISSIONS: AtlasUserPermissions = {
+  canAccessDiscover: true,
+  canImportExternal: true,
+  canSyncLists: true,
+  canManageInvites: true,
+  canAccessAudit: true,
+};
+
+export const DEFAULT_MEMBER_PERMISSIONS: AtlasUserPermissions = {
+  canAccessDiscover: true,
+  canImportExternal: true,
+  canSyncLists: true,
+  canManageInvites: false,
+  canAccessAudit: false,
+};
+
+export function normalizeUserPermissions(
+  role: AtlasUserRole,
+  raw: unknown,
+): AtlasUserPermissions {
+  if (role === 'admin') return { ...DEFAULT_ADMIN_PERMISSIONS };
+  const src = raw && typeof raw === 'object' && !Array.isArray(raw)
+    ? (raw as Record<string, unknown>)
+    : {};
+  return {
+    canAccessDiscover:
+      typeof src.canAccessDiscover === 'boolean'
+        ? src.canAccessDiscover
+        : DEFAULT_MEMBER_PERMISSIONS.canAccessDiscover,
+    canImportExternal:
+      typeof src.canImportExternal === 'boolean'
+        ? src.canImportExternal
+        : DEFAULT_MEMBER_PERMISSIONS.canImportExternal,
+    canSyncLists:
+      typeof src.canSyncLists === 'boolean'
+        ? src.canSyncLists
+        : DEFAULT_MEMBER_PERMISSIONS.canSyncLists,
+    canManageInvites:
+      typeof src.canManageInvites === 'boolean'
+        ? src.canManageInvites
+        : DEFAULT_MEMBER_PERMISSIONS.canManageInvites,
+    canAccessAudit:
+      typeof src.canAccessAudit === 'boolean'
+        ? src.canAccessAudit
+        : DEFAULT_MEMBER_PERMISSIONS.canAccessAudit,
+  };
+}
+
 export async function fetchAtlasAccessProfile(userEmail?: string | null): Promise<{
   role: AtlasUserRole;
+  status: AtlasUserStatus;
+  permissions: AtlasUserPermissions;
   tablesReady: boolean;
 }> {
   const edgeRes = await invokeAtlasSyncEdge<{
     role?: AtlasUserRole;
+    status?: AtlasUserStatus;
+    permissions?: Partial<AtlasUserPermissions>;
     tablesReady?: boolean;
   }>('profile_status', {});
   if (edgeRes.supported && edgeRes.data?.role) {
+    const role: AtlasUserRole = edgeRes.data.role === 'admin' ? 'admin' : 'member';
+    const status: AtlasUserStatus = edgeRes.data.status === 'suspended' ? 'suspended' : 'active';
     return {
-      role: edgeRes.data.role === 'admin' ? 'admin' : 'member',
+      role,
+      status,
+      permissions: normalizeUserPermissions(role, edgeRes.data.permissions),
       tablesReady: Boolean(edgeRes.data.tablesReady),
     };
   }
   const cleanEmail = (userEmail || '').trim().toLowerCase();
+  const role: AtlasUserRole = cleanEmail === ADMIN_OWNER_EMAIL ? 'admin' : 'member';
   return {
-    role: cleanEmail === ADMIN_OWNER_EMAIL ? 'admin' : 'member',
+    role,
+    status: 'active',
+    permissions: normalizeUserPermissions(role, null),
     tablesReady: false,
   };
 }
@@ -1195,9 +1324,9 @@ export async function listAdminInvites(): Promise<{
   const db = getSupabase();
   const { data, error } = await db
     .from('atlas_invites')
-    .select('id, code, email, note, role, status, created_at, expires_at, accepted_at')
+    .select('id, code, email, note, role, status, created_at, expires_at, accepted_at, accepted_by')
     .order('created_at', { ascending: false })
-    .limit(50);
+    .limit(100);
 
   if (isMissingRelationError(error)) {
     return { tablesReady: false, invites: [] };
@@ -1208,10 +1337,144 @@ export async function listAdminInvites(): Promise<{
     }
     throw new Error(error.message || res.error || 'Não foi possível listar convites.');
   }
+
+  const rawInvites = Array.isArray(data) ? (data as AtlasInviteRecord[]) : [];
+  const accepterIds = [
+    ...new Set(rawInvites.map((inv) => inv.accepted_by || '').filter(Boolean)),
+  ];
+  if (accepterIds.length > 0) {
+    const { data: profiles } = await db
+      .from('atlas_profiles')
+      .select('user_id, email')
+      .in('user_id', accepterIds);
+    const emailById = new Map<string, string>();
+    for (const p of (profiles || []) as Array<{ user_id: string; email?: string }>) {
+      if (p.user_id && p.email) emailById.set(p.user_id, p.email);
+    }
+    return {
+      tablesReady: true,
+      invites: rawInvites.map((inv) => ({
+        ...inv,
+        accepted_by_email: inv.accepted_by ? emailById.get(inv.accepted_by) || null : null,
+      })),
+    };
+  }
+
   return {
     tablesReady: true,
-    invites: Array.isArray(data) ? (data as AtlasInviteRecord[]) : [],
+    invites: rawInvites,
   };
+}
+
+const USERS_MIGRATION_HINT =
+  'Aplique a migração SQL de permissões de usuários (20261219120000_admin_user_permissions.sql) no Supabase e execute o deploy de atlas-sync.';
+
+export async function listAdminUsers(): Promise<{
+  tablesReady: boolean;
+  migrationReady: boolean;
+  users: AtlasUserRecord[];
+}> {
+  const res = await invokeAtlasSyncEdge<{
+    tablesReady?: boolean;
+    migrationReady?: boolean;
+    users?: AtlasUserRecord[];
+  }>('admin_list_users', {});
+
+  if (res.supported) {
+    return {
+      tablesReady: Boolean(res.data.tablesReady),
+      migrationReady: res.data.migrationReady !== false,
+      users: Array.isArray(res.data.users) ? res.data.users : [],
+    };
+  }
+
+  if (res.status === 403) {
+    throw new Error(res.error || 'Acesso restrito ao administrador.');
+  }
+
+  const db = getSupabase();
+  let migrationReady = true;
+  let rawRows: Array<Record<string, unknown>> = [];
+
+  const fullRes = await db
+    .from('atlas_profiles')
+    .select('user_id, email, display_name, role, status, permissions, created_at, updated_at')
+    .order('created_at', { ascending: true })
+    .limit(300);
+
+  if (
+    fullRes.error &&
+    (/column .* (display_name|status|permissions)/i.test(String(fullRes.error.message || '')) ||
+      fullRes.error.code === '42703')
+  ) {
+    migrationReady = false;
+    const legacyRes = await db
+      .from('atlas_profiles')
+      .select('user_id, email, role, created_at, updated_at')
+      .order('created_at', { ascending: true })
+      .limit(300);
+    if (isMissingRelationError(legacyRes.error)) {
+      return { tablesReady: false, migrationReady: false, users: [] };
+    }
+    if (legacyRes.error) {
+      throw new Error(legacyRes.error.message || res.error || USERS_MIGRATION_HINT);
+    }
+    rawRows = (legacyRes.data || []) as Array<Record<string, unknown>>;
+  } else if (isMissingRelationError(fullRes.error)) {
+    return { tablesReady: false, migrationReady: false, users: [] };
+  } else if (fullRes.error) {
+    throw new Error(fullRes.error.message || res.error || 'Não foi possível listar usuários.');
+  } else {
+    rawRows = (fullRes.data || []) as Array<Record<string, unknown>>;
+  }
+
+  const users: AtlasUserRecord[] = rawRows
+    .map((r) => {
+      const email = String(r.email || '').trim().toLowerCase();
+      const isOwner = email === ADMIN_OWNER_EMAIL;
+      const role: AtlasUserRole = isOwner || r.role === 'admin' ? 'admin' : 'member';
+      const status: AtlasUserStatus =
+        isOwner ? 'active' : r.status === 'suspended' ? 'suspended' : 'active';
+      return {
+        user_id: String(r.user_id || ''),
+        email,
+        display_name: typeof r.display_name === 'string' ? r.display_name : null,
+        role,
+        status,
+        permissions: normalizeUserPermissions(role, r.permissions),
+        isOwner,
+        created_at: (r.created_at as string | null) ?? null,
+        updated_at: (r.updated_at as string | null) ?? null,
+        last_sign_in_at: null,
+      };
+    })
+    .sort((a, b) => {
+      if (a.isOwner !== b.isOwner) return a.isOwner ? -1 : 1;
+      if (a.role !== b.role) return a.role === 'admin' ? -1 : 1;
+      return a.email.localeCompare(b.email);
+    });
+
+  return { tablesReady: true, migrationReady, users };
+}
+
+export async function updateAdminUser(payload: {
+  userId: string;
+  role: AtlasUserRole;
+  status: AtlasUserStatus;
+  permissions: AtlasUserPermissions;
+}): Promise<AtlasUserRecord> {
+  const res = await invokeAtlasSyncEdge<{ user?: AtlasUserRecord }>('admin_update_user', {
+    userId: payload.userId,
+    role: payload.role,
+    status: payload.status,
+    permissions: payload.permissions,
+  });
+
+  if (res.supported && res.data.user) {
+    return res.data.user;
+  }
+
+  throw new Error((!res.supported ? res.error : undefined) || USERS_MIGRATION_HINT);
 }
 
 export async function createAdminInvite(input: {

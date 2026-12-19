@@ -17,8 +17,8 @@ import type {
 } from '@/src/types/atlas';
 
 export const TMDB_COVER_CACHE_KEY = 'atlas-tmdb-covers-v1';
-export const TMDB_DOSSIER_CACHE_KEY = 'atlas-tmdb-dossiers-v2';
-export const TMDB_MATCHER_VERSION = 3;
+export const TMDB_DOSSIER_CACHE_KEY = 'atlas-tmdb-dossiers-v3';
+export const TMDB_MATCHER_VERSION = 4;
 const TMDB_DOSSIER_TTL_MS = 24 * 60 * 60 * 1000;
 
 const LATIN_TITLE_RE = /^[\x20-\x7E\u00C0-\u024F\u2010-\u2027]+$/;

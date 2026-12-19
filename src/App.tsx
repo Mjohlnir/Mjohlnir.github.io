@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { User } from '@supabase/supabase-js';
 import { X } from 'lucide-react';
+import { AdminUsersView } from '@/src/components/AdminUsersView';
 import { AnimeWorkspace } from '@/src/components/AnimeWorkspace';
 import { AuthGate, PENDING_INVITE_STORAGE_KEY } from '@/src/components/AuthGate';
 import { DataAuditView } from '@/src/components/DataAuditView';
@@ -92,6 +93,7 @@ import type {
   AnimeCoverCacheItem,
   AnimeSeriesGroup,
   AnimeSeriesMetadata,
+  AtlasUserPermissions,
   AtlasUserRole,
   BannerPreference,
   BannerScope,
@@ -168,6 +170,10 @@ const SECTION_META: Record<MainSection, { title: string; subtitle: string }> = {
     title: 'Auditoria de Dados',
     subtitle: 'Diagnóstico de consistência de progresso, autoria e metadados',
   },
+  usuarios: {
+    title: 'Usuários e Permissões',
+    subtitle: 'Controle administrativo de perfis, status e acessos individuais',
+  },
 };
 
 function readChapterCache(): Record<string, ChapterReference> {
@@ -236,6 +242,7 @@ export default function App() {
   const [authError, setAuthError] = useState('');
   const [user, setUser] = useState<User | null>(null);
   const [userRole, setUserRole] = useState<AtlasUserRole>('member');
+  const [userPermissions, setUserPermissions] = useState<AtlasUserPermissions | null>(null);
   const [googleProviderToken, setGoogleProviderToken] = useState<string | null>(null);
   const [loadingAccount, setLoadingAccount] = useState(false);
 
@@ -778,13 +785,18 @@ export default function App() {
       }
     }
     if (errParam) {
-      setAuthError(errParam);
+      const friendly =
+        /access_denied|not completed the google verification|fase de testes/i.test(errParam)
+          ? 'Acesso bloqueado pelo Google OAuth (Erro 403: access_denied). O app ainda está em modo "Em teste" no Google Cloud Console — adicione este e-mail em Usuários de teste ou publique o app em Público-alvo.'
+          : errParam;
+      setAuthError(friendly);
       window.history.replaceState({}, '', window.location.pathname);
     }
 
     const syncRoleAndInvite = async (sessionUser: User | null) => {
       if (!sessionUser) {
         setUserRole('member');
+        setUserPermissions(null);
         return;
       }
       try {
@@ -803,9 +815,12 @@ export default function App() {
           (sessionUser.email || '').trim().toLowerCase() === 'rodrigotomasi.sl@gmail.com'
             ? ('admin' as const)
             : ('member' as const),
+        status: 'active' as const,
+        permissions: null,
         tablesReady: false,
       }));
       setUserRole(access.role);
+      setUserPermissions(access.permissions);
     };
 
     db.auth
@@ -838,6 +853,7 @@ export default function App() {
         autoStaffAttemptedKey.current = '';
         setGoogleProviderToken(null);
         setUserRole('member');
+        setUserPermissions(null);
         setAccountHydratedForUid('');
         setMangaEntries([]);
         setAnimeEntries([]);
@@ -862,10 +878,18 @@ export default function App() {
   }, [loadAccountData]);
 
   useEffect(() => {
-    if (section === 'auditoria' && userRole !== 'admin') {
+    if ((section === 'auditoria' || section === 'usuarios') && userRole !== 'admin') {
       setSection('perfil');
     }
-  }, [section, userRole]);
+    if (
+      section === 'descobrir' &&
+      userRole !== 'admin' &&
+      userPermissions &&
+      !userPermissions.canAccessDiscover
+    ) {
+      setSection('perfil');
+    }
+  }, [section, userRole, userPermissions]);
 
   // Load AniList reading & anime activity feed when username is present (backend-first, cached 1x/day auto)
   const refreshActivity = useCallback(
@@ -1119,7 +1143,7 @@ export default function App() {
     }
     setSyncing(true);
     try {
-      const { synced, removed } = await syncAniListToCloud(user.id, nameToUse, mediaType, (msg) =>
+      const { synced, removed, merged } = await syncAniListToCloud(user.id, nameToUse, mediaType, (msg) =>
         pushToast(msg, 'info'),
       );
       setUsername(nameToUse);
@@ -1128,9 +1152,11 @@ export default function App() {
       setAnimeEntries(lib.animes);
       setAnimeLastSync(lib.animeLastSync);
       const label = mediaType === 'MANGA' ? 'mangás' : 'animes';
-      const removedNote =
-        removed > 0 ? ` (${removed} removido${removed > 1 ? 's' : ''} da lista)` : '';
-      pushToast(`${synced} ${label} sincronizados com sucesso${removedNote}.`, 'success');
+      const notes: string[] = [];
+      if (merged && merged > 0) notes.push(`${merged} mesclado${merged > 1 ? 's' : ''}`);
+      if (removed > 0) notes.push(`${removed} removido${removed > 1 ? 's' : ''} da lista`);
+      const extraNote = notes.length ? ` (${notes.join(' · ')})` : '';
+      pushToast(`${synced} ${label} sincronizados com sucesso${extraNote}.`, 'success');
 
       if (mediaType === 'MANGA') {
         chapterLookupAbort.current?.abort();
@@ -1738,6 +1764,8 @@ export default function App() {
                 else openMangaDossier(media.id, media);
               }}
             />
+          ) : section === 'usuarios' && userRole === 'admin' ? (
+            <AdminUsersView onNotify={pushToast} />
           ) : section === 'auditoria' && userRole === 'admin' ? (
             <DataAuditView
               issues={auditIssues}
@@ -1759,7 +1787,7 @@ export default function App() {
                 await handleSyncAniList(name, mediaType);
               }}
               onSyncMyAnimeList={async (malName, mediaType) => {
-                const { synced, unmatched } = await syncMyAnimeListToCloud(
+                const { synced, unmatched, merged } = await syncMyAnimeListToCloud(
                   malName,
                   mediaType,
                   (msg) => pushToast(msg, 'info'),
@@ -1769,12 +1797,14 @@ export default function App() {
                 setAnimeEntries(lib.animes);
                 setAnimeLastSync(lib.animeLastSync);
                 const label = mediaType === 'MANGA' ? 'mangás' : 'animes';
-                const unmatchedNote =
-                  unmatched && unmatched > 0
-                    ? ` (${unmatched} sem correspondência no catálogo)`
-                    : '';
+                const notes: string[] = [];
+                if (merged && merged > 0) notes.push(`${merged} mesclado${merged > 1 ? 's' : ''}`);
+                if (unmatched && unmatched > 0) {
+                  notes.push(`${unmatched} sem correspondência no catálogo`);
+                }
+                const extraNote = notes.length ? ` (${notes.join(' · ')})` : '';
                 pushToast(
-                  `${synced} ${label} sincronizados do MyAnimeList${unmatchedNote}.`,
+                  `${synced} ${label} sincronizados do MyAnimeList${extraNote}.`,
                   'success',
                 );
               }}

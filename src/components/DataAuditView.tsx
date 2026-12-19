@@ -26,6 +26,7 @@ interface DataAuditViewProps {
   onOpenAnimeAniList: (id: number) => void;
   onOpenAnimeSeries: (seriesId: string) => void;
   adminInvitesEnabled?: boolean;
+  initialInvites?: AtlasInviteRecord[];
 }
 
 export function DataAuditView({
@@ -36,12 +37,13 @@ export function DataAuditView({
   onOpenAnimeAniList,
   onOpenAnimeSeries,
   adminInvitesEnabled = true,
+  initialInvites,
 }: DataAuditViewProps) {
   const [severityFilter, setSeverityFilter] = useState<'all' | 'error' | 'warning' | 'info'>('all');
   const [categoryFilter, setCategoryFilter] = useState<string>('all');
   const [busy, setBusy] = useState<string | null>(null);
 
-  const [invites, setInvites] = useState<AtlasInviteRecord[]>([]);
+  const [invites, setInvites] = useState<AtlasInviteRecord[]>(initialInvites || []);
   const [invitesReady, setInvitesReady] = useState(true);
   const [loadingInvites, setLoadingInvites] = useState(false);
   const [inviteEmail, setInviteEmail] = useState('');
@@ -287,12 +289,39 @@ export function DataAuditView({
                         {inv.email && <span className="text-[#9eb0c7]">{inv.email}</span>}
                       </div>
                       <p className="text-[11px] text-[#7c8da5]">
-                        {[
-                          inv.note,
-                          inv.expires_at ? `Expira em ${formatIsoDate(inv.expires_at)}` : '',
-                        ]
-                          .filter(Boolean)
-                          .join(' · ')}
+                        {(() => {
+                          if (inv.status === 'accepted') {
+                            const name = (inv.accepted_by_name || '').trim();
+                            const mail = (inv.accepted_by_email || inv.email || '').trim();
+                            const who =
+                              name && mail && name.toLowerCase() !== mail.toLowerCase()
+                                ? `${name} (${mail})`
+                                : name || mail || 'Usuário identificado';
+                            const whenDate = inv.accepted_at ? new Date(inv.accepted_at) : null;
+                            const whenStr =
+                              whenDate && !Number.isNaN(whenDate.getTime())
+                                ? whenDate.toLocaleString('pt-BR', {
+                                    day: '2-digit',
+                                    month: '2-digit',
+                                    year: 'numeric',
+                                    hour: '2-digit',
+                                    minute: '2-digit',
+                                  })
+                                : '';
+                            return [
+                              inv.note,
+                              whenStr ? `Aceito por ${who} em ${whenStr}` : `Aceito por ${who}`,
+                            ]
+                              .filter(Boolean)
+                              .join(' · ');
+                          }
+                          return [
+                            inv.note,
+                            inv.expires_at ? `Expira em ${formatIsoDate(inv.expires_at)}` : '',
+                          ]
+                            .filter(Boolean)
+                            .join(' · ');
+                        })()}
                       </p>
                     </div>
 

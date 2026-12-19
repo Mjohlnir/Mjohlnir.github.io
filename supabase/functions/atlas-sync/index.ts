@@ -114,12 +114,250 @@ const ANIME_FIELDS = `
   staff(perPage:10){edges{role node{id name{full}}}}
 `;
 
+const LIST_STATUS_RANK: Record<string, number> = {
+  COMPLETED: 5,
+  REPEATING: 5,
+  CURRENT: 4,
+  PAUSED: 3,
+  DROPPED: 2,
+  PLANNING: 1,
+};
+
+type FuzzyDateLike = { year?: number | null; month?: number | null; day?: number | null } | null | undefined;
+
+function fuzzyDateScore(d: FuzzyDateLike): number {
+  if (!d || typeof d !== 'object') return 0;
+  let score = 0;
+  if (Number(d.year) > 0) score += 4;
+  if (Number(d.month) > 0) score += 2;
+  if (Number(d.day) > 0) score += 1;
+  return score;
+}
+
+function mergeFuzzyDates(existing: FuzzyDateLike, incoming: FuzzyDateLike): FuzzyDateLike {
+  const exScore = fuzzyDateScore(existing);
+  const inScore = fuzzyDateScore(incoming);
+  if (inScore === 0 && exScore === 0) return incoming ?? existing ?? null;
+  if (inScore > exScore) return incoming;
+  if (exScore > inScore) return existing;
+  return incoming ?? existing ?? null;
+}
+
+function extractSourceList(payload: Record<string, unknown> | null | undefined, fallback?: string): string[] {
+  const set = new Set<string>();
+  if (payload && Array.isArray(payload.sources)) {
+    for (const s of payload.sources) {
+      if (typeof s === 'string' && s.trim()) set.add(s.trim().toLowerCase());
+    }
+  }
+  if (payload && typeof payload.source === 'string' && payload.source.trim()) {
+    set.add(payload.source.trim().toLowerCase());
+  }
+  if (fallback) set.add(fallback);
+  return [...set];
+}
+
+function mediaRichnessScore(m: Record<string, unknown> | null | undefined): number {
+  if (!m || typeof m !== 'object') return 0;
+  let score = 0;
+  const staffEdges = (m.staff as { edges?: unknown[] } | undefined)?.edges;
+  if (Array.isArray(staffEdges) && staffEdges.length > 0) score += 10 + Math.min(10, staffEdges.length);
+  if (Array.isArray(m.genres) && m.genres.length > 0) score += 3;
+  if (Array.isArray(m.tags) && m.tags.length > 0) score += 3;
+  if (typeof m.description === 'string' && m.description.trim().length > 20) score += 4;
+  if (m.coverImage && typeof m.coverImage === 'object') score += 2;
+  if (typeof m.bannerImage === 'string' && m.bannerImage.trim()) score += 2;
+  if (Number(m.chapters) > 0 || Number(m.episodes) > 0) score += 2;
+  return score;
+}
+
+function mergeLibraryMedia(
+  existingMedia: Record<string, unknown> | null | undefined,
+  incomingMedia: Record<string, unknown> | null | undefined,
+): Record<string, unknown> {
+  const ex = existingMedia && typeof existingMedia === 'object' ? existingMedia : {};
+  const inc = incomingMedia && typeof incomingMedia === 'object' ? incomingMedia : {};
+  const preferIncoming = mediaRichnessScore(inc) >= mediaRichnessScore(ex);
+  const base = preferIncoming ? { ...ex, ...inc } : { ...inc, ...ex };
+
+  const exStaff = (ex.staff as { edges?: unknown[] } | undefined)?.edges;
+  const inStaff = (inc.staff as { edges?: unknown[] } | undefined)?.edges;
+  if ((inStaff?.length || 0) >= (exStaff?.length || 0) && inStaff?.length) {
+    base.staff = inc.staff;
+  } else if (exStaff?.length) {
+    base.staff = ex.staff;
+  }
+
+  if (!Array.isArray(base.genres) || !base.genres.length) {
+    base.genres = Array.isArray(inc.genres) && inc.genres.length ? inc.genres : ex.genres;
+  }
+  if (!Array.isArray(base.tags) || !base.tags.length) {
+    base.tags = Array.isArray(inc.tags) && inc.tags.length ? inc.tags : ex.tags;
+  }
+  if (!base.description || String(base.description).trim().length < 20) {
+    base.description = inc.description || ex.description;
+  }
+  if (!base.bannerImage) {
+    base.bannerImage = inc.bannerImage || ex.bannerImage;
+  }
+  return base;
+}
+
+interface ExistingLibraryRow {
+  anilist_id: number;
+  status?: string | null;
+  progress?: number | null;
+  personal_score?: number | null;
+  payload?: Record<string, unknown> | null;
+  updated_at?: string | null;
+}
+
+function mergeLibraryEntryRecords(opts: {
+  userId: string;
+  mediaType: 'MANGA' | 'ANIME';
+  anilistId: number;
+  existing?: ExistingLibraryRow | null;
+  incoming: {
+    status: string | null;
+    progress: number;
+    progressVolumes?: number;
+    score: number | null;
+    updatedAt?: number | null;
+    notes?: string | null;
+    startedAt?: FuzzyDateLike;
+    completedAt?: FuzzyDateLike;
+    media: Record<string, unknown>;
+    payloadExtra?: Record<string, unknown>;
+    source: 'anilist' | 'myanimelist';
+  };
+  nowIso: string;
+}): { row: Record<string, unknown>; merged: boolean } {
+  const { existing, incoming } = opts;
+  if (!existing) {
+    return {
+      merged: false,
+      row: {
+        user_id: opts.userId,
+        media_type: opts.mediaType,
+        anilist_id: opts.anilistId,
+        status: incoming.status,
+        progress: incoming.progress,
+        personal_score: incoming.score,
+        payload: {
+          ...(incoming.payloadExtra || {}),
+          status: incoming.status,
+          progress: incoming.progress,
+          progressVolumes: incoming.progressVolumes ?? 0,
+          score: incoming.score ?? 0,
+          updatedAt: incoming.updatedAt ?? Math.floor(Date.now() / 1000),
+          notes: incoming.notes ?? null,
+          startedAt: incoming.startedAt ?? null,
+          completedAt: incoming.completedAt ?? null,
+          source: incoming.source,
+          sources: [incoming.source],
+          media: incoming.media,
+        },
+        updated_at: opts.nowIso,
+      },
+    };
+  }
+
+  const exPayload = (existing.payload || {}) as Record<string, unknown>;
+  const exProgress = Math.max(0, Math.round(Number(existing.progress ?? exPayload.progress ?? 0) || 0));
+  const inProgress = Math.max(0, Math.round(Number(incoming.progress) || 0));
+  const exVolumes = Math.max(0, Math.round(Number(exPayload.progressVolumes ?? 0) || 0));
+  const inVolumes = Math.max(0, Math.round(Number(incoming.progressVolumes ?? 0) || 0));
+
+  const exScoreRaw = Number(existing.personal_score ?? exPayload.score ?? 0);
+  const exScore = Number.isFinite(exScoreRaw) && exScoreRaw > 0 ? exScoreRaw : null;
+  const inScoreRaw = Number(incoming.score ?? 0);
+  const inScore = Number.isFinite(inScoreRaw) && inScoreRaw > 0 ? inScoreRaw : null;
+
+  const exUpdated = Number(exPayload.updatedAt) || (existing.updated_at ? Math.floor(Date.parse(existing.updated_at) / 1000) : 0);
+  const inUpdated = Number(incoming.updatedAt) || 0;
+  const incomingIsNewer = inUpdated > 0 && inUpdated >= exUpdated;
+
+  const exStatus = String(existing.status ?? exPayload.status ?? '').trim() || null;
+  const inStatus = incoming.status;
+  const exRank = exStatus ? LIST_STATUS_RANK[exStatus] ?? 0 : 0;
+  const inRank = inStatus ? LIST_STATUS_RANK[inStatus] ?? 0 : 0;
+
+  let chosenStatus = inStatus ?? exStatus;
+  if (inProgress > exProgress) {
+    chosenStatus = inStatus ?? exStatus;
+  } else if (exProgress > inProgress) {
+    chosenStatus = exStatus ?? inStatus;
+  } else if (exRank > inRank) {
+    chosenStatus = exStatus;
+  } else if (inRank > exRank) {
+    chosenStatus = inStatus;
+  } else {
+    chosenStatus = incomingIsNewer ? (inStatus ?? exStatus) : (exStatus ?? inStatus);
+  }
+
+  const chosenProgress = Math.max(exProgress, inProgress);
+  const chosenVolumes = Math.max(exVolumes, inVolumes);
+  const chosenScore =
+    inScore !== null && exScore !== null
+      ? incomingIsNewer
+        ? inScore
+        : exScore
+      : inScore ?? exScore ?? null;
+  const chosenNotes =
+    typeof incoming.notes === 'string' && incoming.notes.trim()
+      ? incoming.notes
+      : typeof exPayload.notes === 'string' && exPayload.notes.trim()
+        ? exPayload.notes
+        : null;
+  const chosenStartedAt = mergeFuzzyDates(exPayload.startedAt as FuzzyDateLike, incoming.startedAt);
+  const chosenCompletedAt = mergeFuzzyDates(exPayload.completedAt as FuzzyDateLike, incoming.completedAt);
+  const chosenUpdatedAt = Math.max(exUpdated, inUpdated) || Math.floor(Date.now() / 1000);
+  const sources = [
+    ...new Set([
+      ...extractSourceList(exPayload, 'anilist'),
+      incoming.source,
+    ]),
+  ];
+  const mergedMedia = mergeLibraryMedia(
+    exPayload.media as Record<string, unknown> | undefined,
+    incoming.media,
+  );
+
+  return {
+    merged: true,
+    row: {
+      user_id: opts.userId,
+      media_type: opts.mediaType,
+      anilist_id: opts.anilistId,
+      status: chosenStatus,
+      progress: chosenProgress,
+      personal_score: chosenScore,
+      payload: {
+        ...exPayload,
+        ...(incoming.payloadExtra || {}),
+        status: chosenStatus,
+        progress: chosenProgress,
+        progressVolumes: chosenVolumes,
+        score: chosenScore ?? 0,
+        updatedAt: chosenUpdatedAt,
+        notes: chosenNotes,
+        startedAt: chosenStartedAt,
+        completedAt: chosenCompletedAt,
+        source: incoming.source,
+        sources,
+        media: mergedMedia,
+      },
+      updated_at: opts.nowIso,
+    },
+  };
+}
+
 async function syncUserCollection(
   admin: SupabaseClient,
   userId: string,
   username: string,
   mediaType: 'MANGA' | 'ANIME',
-): Promise<{ synced: number; removed: number }> {
+): Promise<{ synced: number; removed: number; merged: number }> {
   const uRes = await queryAniList<{
     User?: { id: number; mediaListOptions?: { scoreFormat?: string } };
   }>(`query($name:String){User(name:$name){id mediaListOptions{scoreFormat}}}`, { name: username });
@@ -152,7 +390,7 @@ async function syncUserCollection(
 
   const { data: existingRows, error: existingErr } = await admin
     .from('library_entries')
-    .select('anilist_id,payload')
+    .select('anilist_id,status,progress,personal_score,payload,updated_at')
     .eq('user_id', userId)
     .eq('media_type', mediaType);
 
@@ -160,15 +398,14 @@ async function syncUserCollection(
     throw existingErr;
   }
 
-  const staffCache = new Map<number, unknown>();
+  const existingById = new Map<number, ExistingLibraryRow>();
   for (const row of existingRows || []) {
-    const r = row as { anilist_id: number; payload?: { media?: { staff?: { edges?: unknown[] } } } };
-    if (r.payload?.media?.staff?.edges?.length) {
-      staffCache.set(Number(r.anilist_id), r.payload.media.staff);
-    }
+    const r = row as ExistingLibraryRow;
+    existingById.set(Number(r.anilist_id), r);
   }
 
   const nowIso = new Date().toISOString();
+  let mergedCount = 0;
   const rows = entries
     .map((e) => {
       const m = e.media as Record<string, unknown> | undefined;
@@ -176,27 +413,42 @@ async function syncUserCollection(
       if (!Number.isSafeInteger(id) || id <= 0) return null;
       const score = convertScoreToTen(e.score, scoreFormat);
       const progress = Math.max(0, Math.round(Number(e.progress) || 0));
-      const existingStaff = staffCache.get(id);
-      const staff = (m?.staff as { edges?: unknown[] } | undefined)?.edges?.length
-        ? m?.staff
-        : existingStaff ?? m?.staff;
-      return {
-        user_id: userId,
-        media_type: mediaType,
-        anilist_id: id,
-        status: (e.status as string | null) ?? null,
-        progress,
-        personal_score: score,
-        payload: { ...e, score: score ?? 0, media: { ...m, staff } },
-        updated_at: nowIso,
-      };
+      const existing = existingById.get(id);
+      const result = mergeLibraryEntryRecords({
+        userId,
+        mediaType,
+        anilistId: id,
+        existing,
+        incoming: {
+          status: (e.status as string | null) ?? null,
+          progress,
+          progressVolumes: Math.max(0, Math.round(Number(e.progressVolumes) || 0)),
+          score,
+          updatedAt: Number(e.updatedAt) || null,
+          notes: typeof e.notes === 'string' ? e.notes : null,
+          startedAt: e.startedAt as FuzzyDateLike,
+          completedAt: e.completedAt as FuzzyDateLike,
+          media: m || {},
+          payloadExtra: { ...e },
+          source: 'anilist',
+        },
+        nowIso,
+      });
+      if (result.merged) mergedCount++;
+      return result.row;
     })
     .filter((x): x is NonNullable<typeof x> => x !== null);
 
-  const keptIds = new Set(rows.map((r) => r.anilist_id));
+  const keptIds = new Set(rows.map((r) => Number(r.anilist_id)));
   const staleIds = (existingRows || [])
-    .map((r: { anilist_id: number }) => Number(r.anilist_id))
-    .filter((id: number) => Number.isFinite(id) && !keptIds.has(id));
+    .filter((r: ExistingLibraryRow) => {
+      const id = Number(r.anilist_id);
+      if (!Number.isFinite(id) || keptIds.has(id)) return false;
+      const sources = extractSourceList(r.payload);
+      // Preserve entries imported from MyAnimeList so AniList sync never deletes them
+      return !sources.includes('myanimelist');
+    })
+    .map((r: ExistingLibraryRow) => Number(r.anilist_id));
 
   for (let i = 0; i < rows.length; i += 100) {
     const { error: upsertErr } = await admin.from('library_entries').upsert(rows.slice(i, i + 100), {
@@ -237,7 +489,7 @@ async function syncUserCollection(
     throw syncErr;
   }
 
-  return { synced: rows.length, removed };
+  return { synced: rows.length, removed, merged: mergedCount };
 }
 
 function mapMalStatusToAniList(rawStatus: unknown): string {
@@ -408,7 +660,7 @@ async function syncMalUserCollection(
   userId: string,
   username: string,
   mediaType: 'MANGA' | 'ANIME',
-): Promise<{ synced: number; removed: number; unmatched: number }> {
+): Promise<{ synced: number; removed: number; unmatched: number; merged: number }> {
   const clientId = (Deno.env.get('MAL_CLIENT_ID') || '').trim();
   const malRows = clientId
     ? await fetchMalApiV2List(username, mediaType, clientId)
@@ -446,22 +698,21 @@ async function syncMalUserCollection(
 
   const { data: existingRows, error: existingErr } = await admin
     .from('library_entries')
-    .select('anilist_id,payload')
+    .select('anilist_id,status,progress,personal_score,payload,updated_at')
     .eq('user_id', userId)
     .eq('media_type', mediaType);
   if (existingErr) throw existingErr;
 
-  const staffCache = new Map<number, unknown>();
+  const existingById = new Map<number, ExistingLibraryRow>();
   for (const row of existingRows || []) {
-    const r = row as { anilist_id: number; payload?: { media?: { staff?: { edges?: unknown[] } } } };
-    if (r.payload?.media?.staff?.edges?.length) {
-      staffCache.set(Number(r.anilist_id), r.payload.media.staff);
-    }
+    const r = row as ExistingLibraryRow;
+    existingById.set(Number(r.anilist_id), r);
   }
 
   const nowIso = new Date().toISOString();
   const upsertByAnilist = new Map<number, Record<string, unknown>>();
   let unmatched = 0;
+  let mergedCount = 0;
 
   for (const entry of malRows) {
     const media = byMalId.get(entry.malId);
@@ -470,30 +721,27 @@ async function syncMalUserCollection(
       unmatched++;
       continue;
     }
-    const existingStaff = staffCache.get(id);
-    const staff = (media.staff as { edges?: unknown[] } | undefined)?.edges?.length
-      ? media.staff
-      : existingStaff ?? media.staff;
-    upsertByAnilist.set(id, {
-      user_id: userId,
-      media_type: mediaType,
-      anilist_id: id,
-      status: entry.status,
-      progress: entry.progress,
-      personal_score: entry.score,
-      payload: {
+    const existing = existingById.get(id);
+    const result = mergeLibraryEntryRecords({
+      userId,
+      mediaType,
+      anilistId: id,
+      existing,
+      incoming: {
         status: entry.status,
         progress: entry.progress,
         progressVolumes: entry.progressVolumes,
-        score: entry.score ?? 0,
+        score: entry.score,
         startedAt: entry.startedAt,
         completedAt: entry.completedAt,
+        media,
+        payloadExtra: { malId: entry.malId },
         source: 'myanimelist',
-        malId: entry.malId,
-        media: { ...media, staff },
       },
-      updated_at: nowIso,
+      nowIso,
     });
+    if (result.merged) mergedCount++;
+    upsertByAnilist.set(id, result.row);
   }
 
   const rows = [...upsertByAnilist.values()];
@@ -509,7 +757,7 @@ async function syncMalUserCollection(
     { onConflict: 'user_id,media_type' },
   );
 
-  return { synced: rows.length, removed: 0, unmatched };
+  return { synced: rows.length, removed: 0, unmatched, merged: mergedCount };
 }
 
 interface CompactAct {
@@ -848,6 +1096,95 @@ function generateInviteCode(): string {
   return out;
 }
 
+interface AtlasUserPermissions {
+  canAccessDiscover: boolean;
+  canImportExternal: boolean;
+  canSyncLists: boolean;
+  canManageInvites: boolean;
+  canAccessAudit: boolean;
+}
+
+const DEFAULT_ADMIN_PERMISSIONS: AtlasUserPermissions = {
+  canAccessDiscover: true,
+  canImportExternal: true,
+  canSyncLists: true,
+  canManageInvites: true,
+  canAccessAudit: true,
+};
+
+const DEFAULT_MEMBER_PERMISSIONS: AtlasUserPermissions = {
+  canAccessDiscover: true,
+  canImportExternal: true,
+  canSyncLists: true,
+  canManageInvites: false,
+  canAccessAudit: false,
+};
+
+function normalizeUserPermissions(
+  role: 'admin' | 'member',
+  raw: unknown,
+): AtlasUserPermissions {
+  if (role === 'admin') {
+    return { ...DEFAULT_ADMIN_PERMISSIONS };
+  }
+  const src = raw && typeof raw === 'object' && !Array.isArray(raw)
+    ? (raw as Record<string, unknown>)
+    : {};
+  return {
+    canAccessDiscover:
+      typeof src.canAccessDiscover === 'boolean'
+        ? src.canAccessDiscover
+        : DEFAULT_MEMBER_PERMISSIONS.canAccessDiscover,
+    canImportExternal:
+      typeof src.canImportExternal === 'boolean'
+        ? src.canImportExternal
+        : DEFAULT_MEMBER_PERMISSIONS.canImportExternal,
+    canSyncLists:
+      typeof src.canSyncLists === 'boolean'
+        ? src.canSyncLists
+        : DEFAULT_MEMBER_PERMISSIONS.canSyncLists,
+    canManageInvites:
+      typeof src.canManageInvites === 'boolean'
+        ? src.canManageInvites
+        : DEFAULT_MEMBER_PERMISSIONS.canManageInvites,
+    canAccessAudit:
+      typeof src.canAccessAudit === 'boolean'
+        ? src.canAccessAudit
+        : DEFAULT_MEMBER_PERMISSIONS.canAccessAudit,
+  };
+}
+
+function extractUserDisplayName(user: {
+  user_metadata?: Record<string, unknown> | null;
+} | null | undefined): string | null {
+  const meta = user?.user_metadata;
+  if (!meta || typeof meta !== 'object') return null;
+  const raw = meta.full_name ?? meta.name ?? meta.preferred_username ?? null;
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim().slice(0, 120);
+  return trimmed || null;
+}
+
+async function upsertProfileSafe(
+  admin: SupabaseClient,
+  row: Record<string, unknown>,
+): Promise<void> {
+  const { error } = await admin.from('atlas_profiles').upsert(row, { onConflict: 'user_id' });
+  if (!error) return;
+  const msg = String(error.message || '');
+  // Gracefully fall back if migration 20261219120000_admin_user_permissions.sql is not yet applied
+  if (/column .* (display_name|status|permissions)/i.test(msg) || error.code === '42703' || error.code === 'PGRST204') {
+    const basic: Record<string, unknown> = {
+      user_id: row.user_id,
+      email: row.email,
+      role: row.role,
+      updated_at: row.updated_at,
+    };
+    if ('invited_by' in row) basic.invited_by = row.invited_by;
+    await admin.from('atlas_profiles').upsert(basic, { onConflict: 'user_id' });
+  }
+}
+
 async function resolveUserAccess(
   admin: SupabaseClient,
   user: {
@@ -856,24 +1193,51 @@ async function resolveUserAccess(
     email_confirmed_at?: string | null;
     confirmed_at?: string | null;
     app_metadata?: { provider?: string };
+    user_metadata?: Record<string, unknown>;
   },
 ): Promise<{
   role: 'admin' | 'member';
+  status: 'active' | 'suspended';
+  permissions: AtlasUserPermissions;
   accessAllowed: boolean;
   tablesReady: boolean;
 }> {
   const owner = isVerifiedOwner(user);
   const cleanEmail = (user.email || '').trim().toLowerCase();
+  const displayName = extractUserDisplayName(user);
 
-  const { data: profileRow, error: profileErr } = await admin
+  let profileRow: Record<string, unknown> | null = null;
+  let profileErr: { code?: string; message?: string } | null = null;
+
+  const fullQuery = await admin
     .from('atlas_profiles')
-    .select('user_id, role, email')
+    .select('user_id, role, email, display_name, status, permissions')
     .eq('user_id', user.id)
     .maybeSingle();
 
+  if (
+    fullQuery.error &&
+    (/column .* (display_name|status|permissions)/i.test(String(fullQuery.error.message || '')) ||
+      fullQuery.error.code === '42703')
+  ) {
+    const legacyQuery = await admin
+      .from('atlas_profiles')
+      .select('user_id, role, email')
+      .eq('user_id', user.id)
+      .maybeSingle();
+    profileRow = legacyQuery.data as Record<string, unknown> | null;
+    profileErr = legacyQuery.error;
+  } else {
+    profileRow = fullQuery.data as Record<string, unknown> | null;
+    profileErr = fullQuery.error;
+  }
+
   if (isMissingTableError(profileErr)) {
+    const role = owner ? 'admin' : 'member';
     return {
-      role: owner ? 'admin' : 'member',
+      role,
+      status: 'active',
+      permissions: normalizeUserPermissions(role, null),
       accessAllowed: true,
       tablesReady: false,
     };
@@ -885,32 +1249,54 @@ async function resolveUserAccess(
     .select('id')
     .limit(1);
   if (isMissingTableError(invitesProbeErr)) {
+    const role = owner ? 'admin' : 'member';
     return {
-      role: owner ? 'admin' : 'member',
+      role,
+      status: 'active',
+      permissions: normalizeUserPermissions(role, null),
       accessAllowed: true,
       tablesReady: false,
     };
   }
 
   if (owner) {
-    if (!profileRow || profileRow.role !== 'admin') {
-      await admin.from('atlas_profiles').upsert(
-        {
-          user_id: user.id,
-          email: cleanEmail || ADMIN_OWNER_EMAIL,
-          role: 'admin',
-          updated_at: new Date().toISOString(),
-        },
-        { onConflict: 'user_id' },
-      );
+    if (!profileRow || profileRow.role !== 'admin' || (displayName && !profileRow.display_name)) {
+      await upsertProfileSafe(admin, {
+        user_id: user.id,
+        email: cleanEmail || ADMIN_OWNER_EMAIL,
+        role: 'admin',
+        status: 'active',
+        display_name: displayName ?? (profileRow?.display_name as string | null) ?? null,
+        permissions: DEFAULT_ADMIN_PERMISSIONS,
+        updated_at: new Date().toISOString(),
+      });
     }
-    return { role: 'admin', accessAllowed: true, tablesReady: true };
+    return {
+      role: 'admin',
+      status: 'active',
+      permissions: { ...DEFAULT_ADMIN_PERMISSIONS },
+      accessAllowed: true,
+      tablesReady: true,
+    };
   }
 
   if (profileRow) {
+    if (displayName && !profileRow.display_name) {
+      await upsertProfileSafe(admin, {
+        user_id: user.id,
+        email: cleanEmail || String(profileRow.email || user.id),
+        role: profileRow.role === 'admin' ? 'admin' : 'member',
+        display_name: displayName,
+        updated_at: new Date().toISOString(),
+      });
+    }
+    const role = profileRow.role === 'admin' ? 'admin' : 'member';
+    const status = profileRow.status === 'suspended' ? 'suspended' : 'active';
     return {
-      role: profileRow.role === 'admin' ? 'admin' : 'member',
-      accessAllowed: true,
+      role,
+      status,
+      permissions: normalizeUserPermissions(role, profileRow.permissions),
+      accessAllowed: status !== 'suspended',
       tablesReady: true,
     };
   }
@@ -940,31 +1326,43 @@ async function resolveUserAccess(
         })
         .eq('id', matchingInvite.id);
 
-      await admin.from('atlas_profiles').upsert(
-        {
-          user_id: user.id,
-          email: cleanEmail,
-          role: assignedRole,
-          invited_by: matchingInvite.created_by ?? null,
-          updated_at: new Date().toISOString(),
-        },
-        { onConflict: 'user_id' },
-      );
-      return { role: assignedRole, accessAllowed: true, tablesReady: true };
+      await upsertProfileSafe(admin, {
+        user_id: user.id,
+        email: cleanEmail,
+        display_name: displayName,
+        role: assignedRole,
+        status: 'active',
+        permissions: normalizeUserPermissions(assignedRole, null),
+        invited_by: matchingInvite.created_by ?? null,
+        updated_at: new Date().toISOString(),
+      });
+      return {
+        role: assignedRole,
+        status: 'active',
+        permissions: normalizeUserPermissions(assignedRole, null),
+        accessAllowed: true,
+        tablesReady: true,
+      };
     }
   }
 
-  await admin.from('atlas_profiles').upsert(
-    {
-      user_id: user.id,
-      email: cleanEmail || user.id,
-      role: 'member',
-      updated_at: new Date().toISOString(),
-    },
-    { onConflict: 'user_id' },
-  );
+  await upsertProfileSafe(admin, {
+    user_id: user.id,
+    email: cleanEmail || user.id,
+    display_name: displayName,
+    role: 'member',
+    status: 'active',
+    permissions: DEFAULT_MEMBER_PERMISSIONS,
+    updated_at: new Date().toISOString(),
+  });
 
-  return { role: 'member', accessAllowed: true, tablesReady: true };
+  return {
+    role: 'member',
+    status: 'active',
+    permissions: { ...DEFAULT_MEMBER_PERMISSIONS },
+    accessAllowed: true,
+    tablesReady: true,
+  };
 }
 
 async function backfillMissingMangaStaff(
@@ -1432,12 +1830,41 @@ function extractContentRating(
   return findCert('BR') || findCert('US') || null;
 }
 
+function pickBestTmdbImagePath(
+  images: unknown,
+  preferredLang: 'en' | 'pt' | 'ja',
+  fallbackPath: unknown,
+): string | null {
+  if (Array.isArray(images) && images.length > 0) {
+    const list = images as Array<{
+      file_path?: string;
+      iso_639_1?: string | null;
+      vote_average?: number;
+      vote_count?: number;
+    }>;
+    const score = (img: { vote_average?: number; vote_count?: number }) =>
+      (Number(img.vote_count) || 0) > 0
+        ? (Number(img.vote_average) || 0) * 10 + Math.min(20, Number(img.vote_count) || 0)
+        : 0;
+    const matchingLang = list
+      .filter((img) => typeof img.file_path === 'string' && img.file_path.startsWith('/') && img.iso_639_1 === preferredLang)
+      .sort((a, b) => score(b) - score(a));
+    if (matchingLang[0]?.file_path) return matchingLang[0].file_path;
+
+    const textless = list
+      .filter((img) => typeof img.file_path === 'string' && img.file_path.startsWith('/') && img.iso_639_1 == null)
+      .sort((a, b) => score(b) - score(a));
+    if (textless[0]?.file_path) return textless[0].file_path;
+  }
+  return typeof fallbackPath === 'string' && fallbackPath.startsWith('/') ? fallbackPath : null;
+}
+
 async function fetchAndCacheTmdbDossier(
   admin: SupabaseClient,
   tmdbId: number,
   mediaType: 'movie' | 'tv',
 ): Promise<Record<string, unknown>> {
-  const cacheKey = `tmdb:v2:${mediaType}:${tmdbId}`;
+  const cacheKey = `tmdb:v3:${mediaType}:${tmdbId}`;
   try {
     const { data: cached } = await admin
       .from('atlas_media_cache')
@@ -1479,11 +1906,13 @@ async function fetchAndCacheTmdbDossier(
   let englishPosterPath: string | null = null;
   let englishBackdropPath: string | null = null;
 
-  // Fetch en-US metadata when we need English title/artwork OR when PT-BR overview/tagline is missing
+  // Fetch en-US metadata + images when we need English title/artwork OR when PT-BR overview/tagline is missing
   if ((!isBrazilian && !isJapanese) || !overview) {
     try {
       const enRaw = await tmdbFetch<Record<string, unknown>>(`/${mediaType}/${tmdbId}`, {
         language: 'en-US',
+        append_to_response: 'images',
+        include_image_language: 'en,null',
       });
       if (!overview && typeof enRaw.overview === 'string' && enRaw.overview.trim()) {
         overview = enRaw.overview.trim();
@@ -1493,12 +1922,9 @@ async function fetchAndCacheTmdbDossier(
       }
       const enName = String(enRaw.title || enRaw.name || '').trim();
       if (enName) englishTitle = enName;
-      if (typeof enRaw.poster_path === 'string' && enRaw.poster_path.startsWith('/')) {
-        englishPosterPath = enRaw.poster_path;
-      }
-      if (typeof enRaw.backdrop_path === 'string' && enRaw.backdrop_path.startsWith('/')) {
-        englishBackdropPath = enRaw.backdrop_path;
-      }
+      const enImages = enRaw.images as { posters?: unknown[]; backdrops?: unknown[] } | undefined;
+      englishPosterPath = pickBestTmdbImagePath(enImages?.posters, 'en', enRaw.poster_path);
+      englishBackdropPath = pickBestTmdbImagePath(enImages?.backdrops, 'en', enRaw.backdrop_path);
     } catch {
       // keep PT-BR data if en-US fallback fails
     }
@@ -1974,16 +2400,16 @@ Deno.serve(async (req: Request) => {
         })
         .eq('id', invite.id);
 
-      await admin.from('atlas_profiles').upsert(
-        {
-          user_id: user.id,
-          email: cleanEmail || user.id,
-          role: assignedRole,
-          invited_by: invite.created_by ?? null,
-          updated_at: new Date().toISOString(),
-        },
-        { onConflict: 'user_id' },
-      );
+      await upsertProfileSafe(admin, {
+        user_id: user.id,
+        email: cleanEmail || user.id,
+        display_name: extractUserDisplayName(user),
+        role: assignedRole,
+        status: 'active',
+        permissions: normalizeUserPermissions(assignedRole, null),
+        invited_by: invite.created_by ?? null,
+        updated_at: new Date().toISOString(),
+      });
 
       return Response.json({ ok: true, role: assignedRole }, { headers });
     }
@@ -1998,9 +2424,9 @@ Deno.serve(async (req: Request) => {
       }
       const { data: invites, error: listErr } = await admin
         .from('atlas_invites')
-        .select('id, code, email, note, role, status, created_at, expires_at, accepted_at')
+        .select('id, code, email, note, role, status, created_at, expires_at, accepted_at, accepted_by')
         .order('created_at', { ascending: false })
-        .limit(50);
+        .limit(100);
       if (isMissingTableError(listErr)) {
         return Response.json({ ok: true, tablesReady: false, invites: [] }, { headers });
       }
@@ -2010,7 +2436,257 @@ Deno.serve(async (req: Request) => {
           { status: 500, headers },
         );
       }
-      return Response.json({ ok: true, tablesReady: true, invites: invites || [] }, { headers });
+
+      const rawInvites = (invites || []) as Array<Record<string, unknown>>;
+      const accepterIds = [
+        ...new Set(
+          rawInvites
+            .map((inv) => (typeof inv.accepted_by === 'string' ? inv.accepted_by : ''))
+            .filter(Boolean),
+        ),
+      ];
+
+      const profileMap = new Map<string, { email?: string | null; display_name?: string | null }>();
+      if (accepterIds.length > 0) {
+        const profRes = await admin
+          .from('atlas_profiles')
+          .select('user_id, email, display_name')
+          .in('user_id', accepterIds);
+        if (profRes.error && (/display_name/i.test(String(profRes.error.message || '')) || profRes.error.code === '42703')) {
+          const fallbackRes = await admin
+            .from('atlas_profiles')
+            .select('user_id, email')
+            .in('user_id', accepterIds);
+          for (const p of (fallbackRes.data || []) as Array<{ user_id: string; email?: string | null }>) {
+            profileMap.set(p.user_id, { email: p.email ?? null, display_name: null });
+          }
+        } else {
+          for (const p of (profRes.data || []) as Array<{
+            user_id: string;
+            email?: string | null;
+            display_name?: string | null;
+          }>) {
+            profileMap.set(p.user_id, { email: p.email ?? null, display_name: p.display_name ?? null });
+          }
+        }
+
+        // Fill any missing name/email from auth.users
+        for (const uid of accepterIds) {
+          const existing = profileMap.get(uid);
+          if (existing?.email && existing?.display_name) continue;
+          try {
+            const { data: authUserData } = await admin.auth.admin.getUserById(uid);
+            const authUser = authUserData?.user;
+            if (authUser) {
+              profileMap.set(uid, {
+                email: existing?.email || authUser.email || null,
+                display_name: existing?.display_name || extractUserDisplayName(authUser),
+              });
+            }
+          } catch {
+            // non-fatal fallback
+          }
+        }
+      }
+
+      const enrichedInvites = rawInvites.map((inv) => {
+        const uid = typeof inv.accepted_by === 'string' ? inv.accepted_by : '';
+        const accepter = uid ? profileMap.get(uid) : undefined;
+        return {
+          ...inv,
+          accepted_by_email: accepter?.email ?? null,
+          accepted_by_name: accepter?.display_name ?? null,
+        };
+      });
+
+      return Response.json({ ok: true, tablesReady: true, invites: enrichedInvites }, { headers });
+    }
+
+    if (action === 'admin_list_users') {
+      const access = await resolveUserAccess(admin, user);
+      if (access.role !== 'admin') {
+        return Response.json({ error: 'Acesso restrito ao administrador.' }, { status: 403, headers });
+      }
+      if (!access.tablesReady) {
+        return Response.json({ ok: true, tablesReady: false, migrationReady: false, users: [] }, { headers });
+      }
+
+      let migrationReady = true;
+      let rows: Array<Record<string, unknown>> = [];
+      const fullRes = await admin
+        .from('atlas_profiles')
+        .select('user_id, email, display_name, role, status, permissions, created_at, updated_at')
+        .order('created_at', { ascending: true })
+        .limit(300);
+
+      if (
+        fullRes.error &&
+        (/column .* (display_name|status|permissions)/i.test(String(fullRes.error.message || '')) ||
+          fullRes.error.code === '42703')
+      ) {
+        migrationReady = false;
+        const legacyRes = await admin
+          .from('atlas_profiles')
+          .select('user_id, email, role, created_at, updated_at')
+          .order('created_at', { ascending: true })
+          .limit(300);
+        if (legacyRes.error) {
+          return Response.json(
+            { error: extractErrorMessage(legacyRes.error, 'Erro ao listar usuários.') },
+            { status: 500, headers },
+          );
+        }
+        rows = (legacyRes.data || []) as Array<Record<string, unknown>>;
+      } else if (fullRes.error) {
+        return Response.json(
+          { error: extractErrorMessage(fullRes.error, 'Erro ao listar usuários.') },
+          { status: 500, headers },
+        );
+      } else {
+        rows = (fullRes.data || []) as Array<Record<string, unknown>>;
+      }
+
+      const authMap = new Map<string, { display_name: string | null; email: string | null; last_sign_in_at: string | null }>();
+      try {
+        const { data: authList } = await admin.auth.admin.listUsers({ perPage: 200 });
+        for (const u of authList?.users || []) {
+          authMap.set(u.id, {
+            display_name: extractUserDisplayName(u),
+            email: u.email ?? null,
+            last_sign_in_at: u.last_sign_in_at ?? null,
+          });
+        }
+      } catch {
+        // non-fatal enrichment fallback
+      }
+
+      const users = rows
+        .map((r) => {
+          const uid = String(r.user_id || '');
+          const authMeta = authMap.get(uid);
+          const email = String(r.email || authMeta?.email || '').trim().toLowerCase();
+          const isOwner = email === ADMIN_OWNER_EMAIL;
+          const role: 'admin' | 'member' = isOwner || r.role === 'admin' ? 'admin' : 'member';
+          const status: 'active' | 'suspended' =
+            isOwner ? 'active' : r.status === 'suspended' ? 'suspended' : 'active';
+          return {
+            user_id: uid,
+            email,
+            display_name:
+              (typeof r.display_name === 'string' && r.display_name.trim()) ||
+              authMeta?.display_name ||
+              null,
+            role,
+            status,
+            permissions: normalizeUserPermissions(role, r.permissions),
+            isOwner,
+            created_at: (r.created_at as string | null) ?? null,
+            updated_at: (r.updated_at as string | null) ?? null,
+            last_sign_in_at: authMeta?.last_sign_in_at ?? null,
+          };
+        })
+        .sort((a, b) => {
+          if (a.isOwner !== b.isOwner) return a.isOwner ? -1 : 1;
+          if (a.role !== b.role) return a.role === 'admin' ? -1 : 1;
+          return a.email.localeCompare(b.email);
+        });
+
+      return Response.json({ ok: true, tablesReady: true, migrationReady, users }, { headers });
+    }
+
+    if (action === 'admin_update_user') {
+      const access = await resolveUserAccess(admin, user);
+      if (access.role !== 'admin') {
+        return Response.json({ error: 'Acesso restrito ao administrador.' }, { status: 403, headers });
+      }
+      const targetUserId = String(body.userId || '').trim();
+      if (!/^[0-9a-f-]{36}$/i.test(targetUserId)) {
+        return Response.json({ error: 'Identificador de usuário inválido.' }, { status: 400, headers });
+      }
+
+      const { data: targetRow, error: targetErr } = await admin
+        .from('atlas_profiles')
+        .select('user_id, email, role')
+        .eq('user_id', targetUserId)
+        .maybeSingle();
+
+      if (isMissingTableError(targetErr)) {
+        return Response.json(
+          { error: 'Aplique a migração SQL de permissões de usuários no Supabase primeiro.' },
+          { status: 400, headers },
+        );
+      }
+      if (!targetRow) {
+        return Response.json({ error: 'Usuário não encontrado.' }, { status: 404, headers });
+      }
+
+      const targetEmail = String(targetRow.email || '').trim().toLowerCase();
+      const isTargetOwner = targetEmail === ADMIN_OWNER_EMAIL;
+      const requestedRole: 'admin' | 'member' =
+        body.role === 'admin' ? 'admin' : body.role === 'member' ? 'member' : (targetRow.role === 'admin' ? 'admin' : 'member');
+      const requestedStatus: 'active' | 'suspended' =
+        body.status === 'suspended' ? 'suspended' : 'active';
+
+      if (isTargetOwner && (requestedRole !== 'admin' || requestedStatus !== 'active')) {
+        return Response.json(
+          { error: 'A conta proprietária não pode ser rebaixada nem suspensa.' },
+          { status: 400, headers },
+        );
+      }
+
+      const permissions = normalizeUserPermissions(requestedRole, body.permissions);
+      const nowIso = new Date().toISOString();
+
+      const updateRes = await admin
+        .from('atlas_profiles')
+        .update({
+          role: requestedRole,
+          status: requestedStatus,
+          permissions,
+          updated_at: nowIso,
+        })
+        .eq('user_id', targetUserId)
+        .select('user_id, email, display_name, role, status, permissions, created_at, updated_at')
+        .single();
+
+      if (updateRes.error) {
+        if (
+          /column .* (status|permissions)/i.test(String(updateRes.error.message || '')) ||
+          updateRes.error.code === '42703'
+        ) {
+          return Response.json(
+            { error: 'Aplique a migração SQL 20261219120000_admin_user_permissions.sql no Supabase para salvar status e permissões.' },
+            { status: 400, headers },
+          );
+        }
+        return Response.json(
+          { error: extractErrorMessage(updateRes.error, 'Falha ao atualizar usuário.') },
+          { status: 500, headers },
+        );
+      }
+
+      const updated = updateRes.data as Record<string, unknown>;
+      return Response.json(
+        {
+          ok: true,
+          user: {
+            user_id: String(updated.user_id),
+            email: String(updated.email || '').trim().toLowerCase(),
+            display_name: (updated.display_name as string | null) ?? null,
+            role: updated.role === 'admin' ? 'admin' : 'member',
+            status: updated.status === 'suspended' ? 'suspended' : 'active',
+            permissions: normalizeUserPermissions(
+              updated.role === 'admin' ? 'admin' : 'member',
+              updated.permissions,
+            ),
+            isOwner: isTargetOwner,
+            created_at: (updated.created_at as string | null) ?? null,
+            updated_at: (updated.updated_at as string | null) ?? null,
+            last_sign_in_at: null,
+          },
+        },
+        { headers },
+      );
     }
 
     if (action === 'admin_create_invite') {

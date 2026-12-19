@@ -19,6 +19,7 @@ import {
   Tv,
   User,
   UserCog,
+  Users,
   X,
 } from 'lucide-react';
 import type { AtlasUserRole, MainSection } from '@/src/types/atlas';
@@ -141,6 +142,11 @@ export function SidebarNav({
         { id: 'importar', label: 'Importar e Backup', icon: DatabaseBackup },
         ...(userRole === 'admin'
           ? [
+              {
+                id: 'usuarios' as const,
+                label: 'Usuários',
+                icon: Users,
+              },
               {
                 id: 'auditoria' as const,
                 label: 'Auditoria de Dados',

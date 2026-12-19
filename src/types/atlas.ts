@@ -10,13 +10,36 @@ export type MainSection =
   | 'retrospectiva'
   | 'descobrir'
   | 'importar'
-  | 'auditoria';
+  | 'auditoria'
+  | 'usuarios';
 
 export type MangaSubTab = 'biblioteca' | 'estatisticas' | 'descobrir';
 export type LayoutMode = 'large' | 'medium' | 'compact' | 'list';
 export type MediaType = 'MANGA' | 'ANIME';
 export type WatchMediaKind = 'anime' | 'series' | 'movie';
 export type AtlasUserRole = 'admin' | 'member';
+export type AtlasUserStatus = 'active' | 'suspended';
+
+export interface AtlasUserPermissions {
+  canAccessDiscover: boolean;
+  canImportExternal: boolean;
+  canSyncLists: boolean;
+  canManageInvites: boolean;
+  canAccessAudit: boolean;
+}
+
+export interface AtlasUserRecord {
+  user_id: string;
+  email: string;
+  display_name: string | null;
+  role: AtlasUserRole;
+  status: AtlasUserStatus;
+  permissions: AtlasUserPermissions;
+  isOwner: boolean;
+  created_at: string | null;
+  updated_at: string | null;
+  last_sign_in_at: string | null;
+}
 
 export interface AtlasInviteRecord {
   id: string;
@@ -28,6 +51,9 @@ export interface AtlasInviteRecord {
   created_at: string;
   expires_at: string | null;
   accepted_at: string | null;
+  accepted_by?: string | null;
+  accepted_by_email?: string | null;
+  accepted_by_name?: string | null;
 }
 
 export interface FuzzyDate {

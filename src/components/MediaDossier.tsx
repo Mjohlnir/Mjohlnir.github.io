@@ -483,7 +483,14 @@ export function MediaDossier({
           };
         }
         setLoading(true);
-        fetchTmdbDossierCloud(resolvedTmdbId, resolvedTmdbType)
+        const needsEnglishArtworkRefresh = Boolean(
+          cachedTmdbCover &&
+            !cachedTmdbCover.unmatched &&
+            (cachedTmdbCover.matcherVersion ?? 1) < TMDB_MATCHER_VERSION,
+        );
+        fetchTmdbDossierCloud(resolvedTmdbId, resolvedTmdbType, {
+          skipCache: needsEnglishArtworkRefresh,
+        })
           .then((res) => {
             if (cancelled) return;
             if (!res.configured) {
@@ -969,14 +976,9 @@ export function MediaDossier({
 
   const altTitles = isTmdbMode
     ? [
-        tmdbDossier?.title,
-        tmdbDossier?.originalTitle,
-        target.kind === 'crunchyroll' &&
-        !isUnidentifiedWatchTitle(target.group.title)
-          ? target.group.title
-          : null,
+        tmdbDossier?.originalTitle || tmdbPreview?.originalTitle || cachedTmdbCover?.originalTitle,
       ]
-        .filter((t): t is string => Boolean(t && t !== pageTitle))
+        .filter((t): t is string => Boolean(t && t.trim() && t.trim().toLowerCase() !== pageTitle.trim().toLowerCase()))
         .filter((t, i, arr) => arr.indexOf(t) === i)
     : [
         primaryMedia?.title?.english,
