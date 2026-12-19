@@ -252,14 +252,16 @@ export function computeAnimeWatchProgress(
   else if (base.caughtUp) health = 'caught_up';
   else health = 'pending';
 
+  const sourceName = metadata?.sourceLabel?.trim() || 'AniList';
+
   return {
     ...base,
     unidentified,
     health,
     reference: hasScope
-      ? `Temporada ${metadata?.season} · AniList`
+      ? `Temporada ${metadata?.season} · ${sourceName}`
       : wholeSeriesConfirmedTotal || seriesWideEpisodes
-        ? 'Série completa · AniList'
+        ? `Série completa · ${sourceName}`
         : total
           ? 'Episódios exibidos na série'
           : null,

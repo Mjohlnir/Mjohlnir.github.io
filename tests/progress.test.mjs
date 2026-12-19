@@ -136,3 +136,40 @@ test('anime multitemporada calcula percentual com seriesEpisodes e usa exibidos 
   assert.doesNotMatch(singleSeasonOnly.reference || '', /publica/i);
 });
 
+test('computeAnimeWatchProgress respeita sourceLabel customizado (TMDB) sem alterar padrão AniList', () => {
+  const s1Rows = [1, 2, 3, 4].map((ep) => ({
+    id: `m-${ep}`,
+    completed: true,
+    season: 1,
+    episode: ep,
+  }));
+  const tmdbSeason = computeAnimeWatchProgress(s1Rows, {
+    userStatus: null,
+    confirmed: true,
+    season: 1,
+    episodes: 10,
+    sourceLabel: 'TMDB',
+  });
+  assert.equal(tmdbSeason.amount, 4);
+  assert.equal(tmdbSeason.total, 10);
+  assert.equal(tmdbSeason.percent, 40);
+  assert.equal(tmdbSeason.reference, 'Temporada 1 · TMDB');
+
+  const airingSeason = computeAnimeWatchProgress(s1Rows, {
+    userStatus: null,
+    confirmed: true,
+    season: 1,
+    episodes: 4,
+    sourceLabel: 'exibidos · TMDB',
+  });
+  assert.equal(airingSeason.reference, 'Temporada 1 · exibidos · TMDB');
+  assert.equal(airingSeason.caughtUp, true);
+
+  const defaultAniList = computeAnimeWatchProgress(s1Rows, {
+    userStatus: null,
+    confirmed: true,
+    season: 1,
+    episodes: 10,
+  });
+  assert.equal(defaultAniList.reference, 'Temporada 1 · AniList');
+});

@@ -1634,6 +1634,7 @@ export default function App() {
               groups={watchGroupClassification.seriesGroups}
               animeMetadata={animeMetadata}
               tmdbCoverCache={tmdbCoverCache}
+              onUpdateTmdbCoverCache={handleUpdateTmdbCoverCache}
               bannerPref={banners.series}
               onSaveBanner={async (pref) => {
                 const updated = await saveBanner(user.id, 'series', pref);
@@ -1651,6 +1652,7 @@ export default function App() {
               groups={watchGroupClassification.movieGroups}
               animeMetadata={animeMetadata}
               tmdbCoverCache={tmdbCoverCache}
+              onUpdateTmdbCoverCache={handleUpdateTmdbCoverCache}
               bannerPref={banners.filmes}
               onSaveBanner={async (pref) => {
                 const updated = await saveBanner(user.id, 'filmes', pref);
@@ -1925,6 +1927,7 @@ export default function App() {
         chapterRefs={chapterRefs}
         chapterSources={chapterSources}
         animeMetadata={animeMetadata}
+        tmdbCoverCache={tmdbCoverCache}
         onClose={() => setModalTarget(null)}
         onSaveAlias={async (id, alias) => {
           const next = { ...aliases };

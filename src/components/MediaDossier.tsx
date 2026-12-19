@@ -55,11 +55,13 @@ import {
   writeAnimeCoverCache,
 } from '@/src/lib/mediaHelpers';
 import {
+  buildTmdbCoverCacheItem,
   extractTmdbSearchQueries,
   fetchTmdbDossierCloud,
   findBestTmdbCandidate,
   findCrossMediaAnimeMangaMatches,
   readTmdbCoverCache,
+  resolveEffectiveSeriesMetadata,
   searchTmdbCloud,
   TMDB_MATCHER_VERSION,
   translateTmdbJob,
@@ -493,19 +495,7 @@ export function MediaDossier({
             if (res.dossier) {
               setTmdbDossier(res.dossier);
               if (target.kind === 'crunchyroll') {
-                saveTmdbCoverPatch(target.group.id, {
-                  id: res.dossier.id,
-                  mediaType: res.dossier.mediaType,
-                  url: res.dossier.posterUrl || null,
-                  backdropUrl: res.dossier.backdropUrl || null,
-                  title: res.dossier.title,
-                  overview: res.dossier.overview || null,
-                  genres: res.dossier.genres,
-                  voteAverage: res.dossier.voteAverage ?? null,
-                  year: res.dossier.year ?? null,
-                  imdbId: res.dossier.imdbId ?? null,
-                  matcherVersion: TMDB_MATCHER_VERSION,
-                });
+                saveTmdbCoverPatch(target.group.id, buildTmdbCoverCacheItem(res.dossier));
               }
             }
           })
@@ -892,19 +882,7 @@ export function MediaDossier({
       const dossier = res.dossier;
       if (dossier) {
         setTmdbDossier(dossier);
-        const patchItem: TmdbCoverCacheItem = {
-          id: dossier.id,
-          mediaType: dossier.mediaType,
-          url: dossier.posterUrl || null,
-          backdropUrl: dossier.backdropUrl || null,
-          title: dossier.title,
-          overview: dossier.overview || null,
-          genres: dossier.genres,
-          voteAverage: dossier.voteAverage ?? null,
-          year: dossier.year ?? null,
-          imdbId: dossier.imdbId ?? null,
-          matcherVersion: TMDB_MATCHER_VERSION,
-        };
+        const patchItem = buildTmdbCoverCacheItem(dossier);
         if (onUpdateTmdbCoverCacheRef.current) {
           onUpdateTmdbCoverCacheRef.current({ [target.group.id]: patchItem });
         } else {
@@ -1492,7 +1470,12 @@ export function MediaDossier({
                     model={computeAnimeWatchProgress(
                       target.group.rows,
                       isNonAnimeWatch
-                        ? animeMetadata[target.group.id]
+                        ? resolveEffectiveSeriesMetadata(
+                            target.group.rows,
+                            animeMetadata[target.group.id],
+                            tmdbDossier,
+                            cachedTmdbCover,
+                          )
                         : resolveEffectiveAnimeMetadata(
                             target.group.rows,
                             animeMetadata[target.group.id],

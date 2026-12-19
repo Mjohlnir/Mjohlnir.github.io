@@ -22,12 +22,14 @@ import {
   resolveWatchGroupTitle,
 } from '@/src/lib/mediaHelpers';
 import { computeAnimeWatchProgress, computeMangaProgress, computeProgress, publishedAnimeCount } from '@/src/lib/progress';
+import { readCachedTmdbDossier, resolveEffectiveSeriesMetadata } from '@/src/lib/tmdb';
 import type {
   AnimeSeriesGroup,
   AnimeSeriesMetadata,
   ChapterReference,
   LibraryEntry,
   MediaType,
+  TmdbCoverCacheItem,
   TmdbMediaType,
   TmdbSummaryItem,
   WatchMediaKind,
@@ -46,6 +48,7 @@ interface MediaModalProps {
   chapterRefs: Record<string, number>;
   chapterSources: Record<string, ChapterReference>;
   animeMetadata: Record<string, AnimeSeriesMetadata>;
+  tmdbCoverCache?: Record<string, TmdbCoverCacheItem>;
   onClose: () => void;
   onSaveAlias: (id: number, alias: string) => Promise<void>;
   onSaveRating: (mediaType: MediaType, id: number, dimensions: Record<string, number>) => Promise<void>;
@@ -63,6 +66,7 @@ export function MediaModal({
   chapterRefs,
   chapterSources,
   animeMetadata,
+  tmdbCoverCache,
   onClose,
   onSaveAlias,
   onSaveRating,
@@ -110,7 +114,6 @@ export function MediaModal({
     const { group } = target;
     const meta = animeMetadata[group.id];
     const resolvedTitle = resolveWatchGroupTitle(group, meta, null, null, aliases);
-    const model = computeAnimeWatchProgress(group.rows, meta);
     const isCompleted = meta?.userStatus === 'COMPLETED';
     const effectiveKind: WatchMediaKind =
       watchGroupKind ??
@@ -120,6 +123,15 @@ export function MediaModal({
           ? 'series'
           : 'anime');
     const isNonAnime = effectiveKind === 'series' || effectiveKind === 'movie';
+    const tmdbCached = effectiveKind === 'series' ? tmdbCoverCache?.[group.id] : undefined;
+    const tmdbId = meta?.tmdbId ?? (!tmdbCached?.unmatched ? tmdbCached?.id : undefined);
+    const localDossier =
+      effectiveKind === 'series' && tmdbId ? readCachedTmdbDossier('tv', tmdbId) : null;
+    const effectiveMeta =
+      effectiveKind === 'series'
+        ? resolveEffectiveSeriesMetadata(group.rows, meta, localDossier, tmdbCached)
+        : meta;
+    const model = computeAnimeWatchProgress(group.rows, effectiveMeta);
     const hasJellyfin = group.rows.some((r) => r.provider === 'jellyfin');
     const hasCrunchy = group.rows.some((r) => r.provider !== 'jellyfin');
     const headerEyebrow =

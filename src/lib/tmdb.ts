@@ -1,17 +1,24 @@
 import { invokeAtlasSyncEdge } from '@/src/lib/cloud';
-import { resolveMediaTitle, translateGenre } from '@/src/lib/mediaHelpers';
-import { normalizeSearchText } from '@/src/lib/progress';
+import {
+  inferGroupSingleSeason,
+  resolveMediaTitle,
+  translateGenre,
+} from '@/src/lib/mediaHelpers';
+import { countUniqueCompletedEpisodes, normalizeSearchText } from '@/src/lib/progress';
 import type {
+  AnimeSeriesMetadata,
   LibraryEntry,
   TmdbCoverCacheItem,
+  TmdbCoverSeasonSummary,
   TmdbDossier,
   TmdbMediaType,
   TmdbSummaryItem,
+  WatchEvent,
 } from '@/src/types/atlas';
 
 export const TMDB_COVER_CACHE_KEY = 'atlas-tmdb-covers-v1';
 export const TMDB_DOSSIER_CACHE_KEY = 'atlas-tmdb-dossiers-v1';
-export const TMDB_MATCHER_VERSION = 1;
+export const TMDB_MATCHER_VERSION = 2;
 const TMDB_DOSSIER_TTL_MS = 24 * 60 * 60 * 1000;
 
 function stripTitleNoise(raw: string): { clean: string; year: number | null } {
@@ -317,6 +324,246 @@ export function writeTmdbCoverCache(cache: Record<string, TmdbCoverCacheItem>): 
   }
 }
 
+export function buildTmdbCoverCacheItem(dossier: TmdbDossier): TmdbCoverCacheItem {
+  const seasons: TmdbCoverSeasonSummary[] | undefined =
+    dossier.mediaType === 'tv' && Array.isArray(dossier.seasons) && dossier.seasons.length > 0
+      ? dossier.seasons.map((s) => ({
+          seasonNumber: s.seasonNumber,
+          episodeCount: s.episodeCount,
+          airDate: s.airDate ?? null,
+          name: s.name,
+        }))
+      : undefined;
+
+  return {
+    id: dossier.id,
+    mediaType: dossier.mediaType,
+    url: dossier.posterUrl || null,
+    backdropUrl: dossier.backdropUrl || null,
+    title: dossier.title,
+    overview: dossier.overview || null,
+    genres: dossier.genres,
+    voteAverage: dossier.voteAverage ?? null,
+    year: dossier.year ?? null,
+    imdbId: dossier.imdbId ?? null,
+    status: dossier.status ?? null,
+    lastAirDate: dossier.lastAirDate ?? null,
+    numberOfSeasons: dossier.numberOfSeasons ?? null,
+    numberOfEpisodes: dossier.numberOfEpisodes ?? null,
+    ...(seasons ? { seasons } : {}),
+    lastAiredSeason: dossier.lastAiredSeason ?? null,
+    lastAiredEpisode: dossier.lastAiredEpisode ?? null,
+    nextAiredSeason: dossier.nextAiredSeason ?? null,
+    nextAiredEpisode: dossier.nextAiredEpisode ?? null,
+    matcherVersion: TMDB_MATCHER_VERSION,
+  };
+}
+
+export function hasTmdbSeriesEpisodeMeta(item?: TmdbCoverCacheItem | null): boolean {
+  if (!item || item.unmatched) return false;
+  if (item.mediaType === 'movie') return true;
+  if (Array.isArray(item.seasons) && item.seasons.length > 0) return true;
+  if (typeof item.numberOfEpisodes === 'number' && item.numberOfEpisodes > 0 && item.numberOfSeasons === 1) {
+    return true;
+  }
+  return false;
+}
+
+function parseIsoDateMs(dateStr?: string | null): number | null {
+  if (!dateStr || typeof dateStr !== 'string') return null;
+  const ts = Date.parse(dateStr.includes('T') ? dateStr : `${dateStr}T00:00:00Z`);
+  return Number.isFinite(ts) ? ts : null;
+}
+
+export function resolveEffectiveSeriesMetadata(
+  rows: WatchEvent[],
+  savedMeta?: AnimeSeriesMetadata | null,
+  tmdbDossier?: TmdbDossier | null,
+  tmdbCached?: TmdbCoverCacheItem | null,
+  nowMs = Date.now(),
+): AnimeSeriesMetadata | undefined {
+  if (savedMeta?.confirmed && savedMeta.episodes && savedMeta.episodes > 0) {
+    return savedMeta;
+  }
+
+  const hasDossier = Boolean(tmdbDossier && tmdbDossier.mediaType === 'tv');
+  const hasCached = Boolean(tmdbCached && !tmdbCached.unmatched && tmdbCached.mediaType !== 'movie');
+  if (!hasDossier && !hasCached) {
+    return savedMeta ?? undefined;
+  }
+
+  const tmdbId = hasDossier ? tmdbDossier!.id : tmdbCached?.id ?? savedMeta?.tmdbId;
+  const status = (hasDossier ? tmdbDossier!.status : tmdbCached?.status) ?? null;
+  const numberOfSeasons =
+    (hasDossier ? tmdbDossier!.numberOfSeasons : tmdbCached?.numberOfSeasons) ?? null;
+  const numberOfEpisodes =
+    (hasDossier ? tmdbDossier!.numberOfEpisodes : tmdbCached?.numberOfEpisodes) ?? null;
+  const seasons: TmdbCoverSeasonSummary[] =
+    hasDossier && Array.isArray(tmdbDossier!.seasons) && tmdbDossier!.seasons.length > 0
+      ? tmdbDossier!.seasons
+      : Array.isArray(tmdbCached?.seasons)
+        ? tmdbCached!.seasons
+        : [];
+  const nextAiredSeason =
+    (hasDossier ? tmdbDossier!.nextAiredSeason : tmdbCached?.nextAiredSeason) ?? null;
+  const nextAiredEpisode =
+    (hasDossier ? tmdbDossier!.nextAiredEpisode : tmdbCached?.nextAiredEpisode) ?? null;
+  const lastAiredSeason =
+    (hasDossier ? tmdbDossier!.lastAiredSeason : tmdbCached?.lastAiredSeason) ?? null;
+  const lastAiredEpisode =
+    (hasDossier ? tmdbDossier!.lastAiredEpisode : tmdbCached?.lastAiredEpisode) ?? null;
+  const lastAirDate = (hasDossier ? tmdbDossier!.lastAirDate : tmdbCached?.lastAirDate) ?? null;
+
+  const watchedCount = countUniqueCompletedEpisodes(rows).count;
+  const singleSeason = inferGroupSingleSeason(rows);
+
+  if (singleSeason !== null) {
+    const matchedSeason = seasons.find(
+      (s) => s.seasonNumber === singleSeason && Number(s.episodeCount) > 0,
+    );
+
+    if (
+      nextAiredSeason === singleSeason &&
+      typeof nextAiredEpisode === 'number' &&
+      nextAiredEpisode > 1
+    ) {
+      const airedSoFar = nextAiredEpisode - 1;
+      if (airedSoFar >= watchedCount || status === 'Ended' || status === 'Canceled') {
+        return {
+          userStatus: savedMeta?.userStatus ?? null,
+          confirmed: true,
+          season: singleSeason,
+          episodes: airedSoFar,
+          tmdbId,
+          tmdbMediaType: 'tv',
+          customTitle: savedMeta?.customTitle ?? null,
+          sourceLabel: 'exibidos · TMDB',
+        };
+      }
+    }
+
+    if (matchedSeason && matchedSeason.episodeCount > 0) {
+      const airMs = parseIsoDateMs(matchedSeason.airDate);
+      const isFutureUnreleased = airMs !== null && airMs > nowMs + 86400000;
+      const isConfirmedEnded =
+        status === 'Ended' ||
+        status === 'Canceled' ||
+        (lastAiredSeason !== null && lastAiredSeason > singleSeason) ||
+        (lastAiredSeason === singleSeason &&
+          lastAiredEpisode !== null &&
+          lastAiredEpisode >= matchedSeason.episodeCount);
+      if (
+        (!isFutureUnreleased || watchedCount > 0) &&
+        (matchedSeason.episodeCount >= watchedCount || isConfirmedEnded)
+      ) {
+        return {
+          userStatus: savedMeta?.userStatus ?? null,
+          confirmed: true,
+          season: singleSeason,
+          episodes: matchedSeason.episodeCount,
+          seriesEpisodes:
+            typeof numberOfEpisodes === 'number' && numberOfEpisodes > 0
+              ? numberOfEpisodes
+              : undefined,
+          tmdbId,
+          tmdbMediaType: 'tv',
+          customTitle: savedMeta?.customTitle ?? null,
+          sourceLabel: 'TMDB',
+        };
+      }
+    }
+
+    // Fallback when TMDB has only 1 season (seasons array missing from older cache)
+    if (
+      singleSeason === 1 &&
+      numberOfSeasons === 1 &&
+      typeof numberOfEpisodes === 'number' &&
+      numberOfEpisodes > 0 &&
+      numberOfEpisodes >= watchedCount
+    ) {
+      return {
+        userStatus: savedMeta?.userStatus ?? null,
+        confirmed: true,
+        season: 1,
+        episodes: numberOfEpisodes,
+        seriesEpisodes: numberOfEpisodes,
+        tmdbId,
+        tmdbMediaType: 'tv',
+        customTitle: savedMeta?.customTitle ?? null,
+        sourceLabel: 'TMDB',
+      };
+    }
+
+    return savedMeta ?? undefined;
+  }
+
+  // Multi-season or mixed rows: resolve total aired episodes across regular seasons
+  const watchedSeasons = new Set<number>(
+    rows
+      .map((r) => (r.season != null && Number.isFinite(Number(r.season)) ? Number(r.season) : null))
+      .filter((s): s is number => s !== null && s >= 0),
+  );
+  const includesSpecials = watchedSeasons.has(0);
+
+  const regularSeasons = seasons.filter((s) => s.seasonNumber > 0 && s.episodeCount > 0);
+  let airedTotal: number | null = null;
+  let hasActiveAiring = false;
+
+  if (regularSeasons.length > 0) {
+    let sum = 0;
+    for (const s of regularSeasons) {
+      const airMs = parseIsoDateMs(s.airDate);
+      if (nextAiredSeason !== null && nextAiredEpisode !== null && nextAiredEpisode > 1) {
+        if (s.seasonNumber < nextAiredSeason) {
+          sum += s.episodeCount;
+        } else if (s.seasonNumber === nextAiredSeason) {
+          sum += nextAiredEpisode - 1;
+          hasActiveAiring = true;
+        }
+      } else if (airMs === null || airMs <= nowMs + 86400000) {
+        sum += s.episodeCount;
+      }
+    }
+    if (sum > 0) {
+      airedTotal = sum;
+    }
+    if (includesSpecials && airedTotal !== null && airedTotal < watchedCount) {
+      const specials = seasons.find((s) => s.seasonNumber === 0 && s.episodeCount > 0);
+      if (specials) airedTotal += specials.episodeCount;
+    }
+  }
+
+  const lastAirMs = parseIsoDateMs(lastAirDate);
+  const fallbackSeriesTotal =
+    typeof numberOfEpisodes === 'number' &&
+    numberOfEpisodes > 0 &&
+    (status === 'Ended' || status === 'Canceled' || (lastAirMs !== null && lastAirMs <= nowMs + 86400000))
+      ? numberOfEpisodes
+      : null;
+
+  const resolvedTotal =
+    airedTotal !== null && airedTotal >= watchedCount
+      ? airedTotal
+      : fallbackSeriesTotal !== null && fallbackSeriesTotal >= watchedCount
+        ? fallbackSeriesTotal
+        : null;
+
+  if (resolvedTotal !== null && resolvedTotal > 0) {
+    return {
+      userStatus: savedMeta?.userStatus ?? null,
+      confirmed: true,
+      episodes: resolvedTotal,
+      seriesEpisodes: resolvedTotal,
+      tmdbId,
+      tmdbMediaType: 'tv',
+      customTitle: savedMeta?.customTitle ?? null,
+      sourceLabel: hasActiveAiring ? 'exibidos · TMDB' : 'TMDB',
+    };
+  }
+
+  return savedMeta ?? undefined;
+}
+
 export function mergeTmdbCoverCaches(
   local: Record<string, TmdbCoverCacheItem>,
   remote: Record<string, TmdbCoverCacheItem>,
@@ -337,15 +584,36 @@ export function mergeTmdbCoverCaches(
     }
     const aMatched = !a.unmatched && Boolean(a.id || a.url);
     const bMatched = !b.unmatched && Boolean(b.id || b.url);
-    if (aMatched && !bMatched) merged[key] = a;
-    else if (bMatched && !aMatched) merged[key] = b;
-    else if ((b.matcherVersion ?? 1) > (a.matcherVersion ?? 1)) merged[key] = b;
-    else merged[key] = { ...b, ...a };
+    if (aMatched && !bMatched) {
+      merged[key] = a;
+    } else if (bMatched && !aMatched) {
+      merged[key] = b;
+    } else {
+      const preferB = (b.matcherVersion ?? 1) > (a.matcherVersion ?? 1);
+      const primary = preferB ? b : a;
+      const secondary = preferB ? a : b;
+      merged[key] = {
+        ...secondary,
+        ...primary,
+        seasons:
+          Array.isArray(primary.seasons) && primary.seasons.length > 0
+            ? primary.seasons
+            : secondary.seasons,
+        numberOfEpisodes: primary.numberOfEpisodes ?? secondary.numberOfEpisodes,
+        numberOfSeasons: primary.numberOfSeasons ?? secondary.numberOfSeasons,
+        status: primary.status ?? secondary.status,
+        lastAirDate: primary.lastAirDate ?? secondary.lastAirDate,
+        lastAiredSeason: primary.lastAiredSeason ?? secondary.lastAiredSeason,
+        lastAiredEpisode: primary.lastAiredEpisode ?? secondary.lastAiredEpisode,
+        nextAiredSeason: primary.nextAiredSeason ?? secondary.nextAiredSeason,
+        nextAiredEpisode: primary.nextAiredEpisode ?? secondary.nextAiredEpisode,
+      };
+    }
   }
   return merged;
 }
 
-function readCachedTmdbDossier(mediaType: TmdbMediaType, tmdbId: number): TmdbDossier | null {
+export function readCachedTmdbDossier(mediaType: TmdbMediaType, tmdbId: number): TmdbDossier | null {
   if (typeof window === 'undefined') return null;
   try {
     const raw = JSON.parse(localStorage.getItem(TMDB_DOSSIER_CACHE_KEY) || '{}') as Record<

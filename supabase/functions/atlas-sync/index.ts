@@ -1372,6 +1372,15 @@ async function fetchAndCacheTmdbDossier(
         : null
       : episodeRunTimes[0] ?? null;
 
+  const lastEpRaw =
+    mediaType === 'tv' && raw.last_episode_to_air && typeof raw.last_episode_to_air === 'object'
+      ? (raw.last_episode_to_air as Record<string, unknown>)
+      : null;
+  const nextEpRaw =
+    mediaType === 'tv' && raw.next_episode_to_air && typeof raw.next_episode_to_air === 'object'
+      ? (raw.next_episode_to_air as Record<string, unknown>)
+      : null;
+
   const dossier: Record<string, unknown> = {
     id: tmdbId,
     mediaType,
@@ -1393,6 +1402,22 @@ async function fetchAndCacheTmdbDossier(
     numberOfEpisodes:
       mediaType === 'tv' && Number.isFinite(Number(raw.number_of_episodes))
         ? Number(raw.number_of_episodes)
+        : null,
+    lastAiredSeason:
+      lastEpRaw && Number.isFinite(Number(lastEpRaw.season_number))
+        ? Number(lastEpRaw.season_number)
+        : null,
+    lastAiredEpisode:
+      lastEpRaw && Number.isFinite(Number(lastEpRaw.episode_number))
+        ? Number(lastEpRaw.episode_number)
+        : null,
+    nextAiredSeason:
+      nextEpRaw && Number.isFinite(Number(nextEpRaw.season_number))
+        ? Number(nextEpRaw.season_number)
+        : null,
+    nextAiredEpisode:
+      nextEpRaw && Number.isFinite(Number(nextEpRaw.episode_number))
+        ? Number(nextEpRaw.episode_number)
         : null,
     voteAverage:
       raw.vote_average != null && Number.isFinite(Number(raw.vote_average)) && Number(raw.vote_average) > 0

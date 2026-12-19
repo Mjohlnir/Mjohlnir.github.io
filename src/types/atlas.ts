@@ -249,6 +249,10 @@ export interface TmdbDossier {
   runtimeMinutes?: number | null;
   numberOfSeasons?: number | null;
   numberOfEpisodes?: number | null;
+  lastAiredSeason?: number | null;
+  lastAiredEpisode?: number | null;
+  nextAiredSeason?: number | null;
+  nextAiredEpisode?: number | null;
   voteAverage?: number | null;
   voteCount?: number | null;
   contentRating?: string | null;
@@ -269,6 +273,13 @@ export interface TmdbDossier {
   similar: TmdbSummaryItem[];
 }
 
+export interface TmdbCoverSeasonSummary {
+  seasonNumber: number;
+  episodeCount: number;
+  airDate?: string | null;
+  name?: string;
+}
+
 export interface TmdbCoverCacheItem {
   id?: number;
   mediaType?: TmdbMediaType;
@@ -280,6 +291,15 @@ export interface TmdbCoverCacheItem {
   voteAverage?: number | null;
   year?: number | null;
   imdbId?: string | null;
+  status?: string | null;
+  lastAirDate?: string | null;
+  numberOfSeasons?: number | null;
+  numberOfEpisodes?: number | null;
+  seasons?: TmdbCoverSeasonSummary[];
+  lastAiredSeason?: number | null;
+  lastAiredEpisode?: number | null;
+  nextAiredSeason?: number | null;
+  nextAiredEpisode?: number | null;
   unmatched?: boolean;
   matcherVersion?: number;
 }
@@ -294,6 +314,7 @@ export interface AnimeSeriesMetadata {
   anilistId?: number;
   tmdbId?: number;
   tmdbMediaType?: TmdbMediaType;
+  sourceLabel?: string;
 }
 
 export interface AnimeSeriesGroup {

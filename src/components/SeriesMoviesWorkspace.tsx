@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronDown,
   ChevronUp,
@@ -19,10 +19,22 @@ import {
   formatIsoDate,
   getGroupLatestThumbnail,
   isSafeHttpUrl,
+  isUnidentifiedWatchTitle,
   resolveWatchGroupTitle,
   translateGenre,
 } from '@/src/lib/mediaHelpers';
 import { collator, computeAnimeWatchProgress, matchesSearch } from '@/src/lib/progress';
+import {
+  buildTmdbCoverCacheItem,
+  extractTmdbSearchQueries,
+  fetchTmdbDossierCloud,
+  findBestTmdbCandidate,
+  hasTmdbSeriesEpisodeMeta,
+  readCachedTmdbDossier,
+  resolveEffectiveSeriesMetadata,
+  searchTmdbCloud,
+  TMDB_MATCHER_VERSION,
+} from '@/src/lib/tmdb';
 import type {
   AnimeSeriesGroup,
   AnimeSeriesMetadata,
@@ -37,6 +49,7 @@ interface SeriesMoviesWorkspaceProps {
   groups: AnimeSeriesGroup[];
   animeMetadata: Record<string, AnimeSeriesMetadata>;
   tmdbCoverCache?: Record<string, TmdbCoverCacheItem>;
+  onUpdateTmdbCoverCache?: (patch: Record<string, TmdbCoverCacheItem>) => void;
   bannerPref: BannerPreference;
   onSaveBanner: (pref: BannerPreference) => Promise<void>;
   onUploadBanner: (file: File) => Promise<void>;
@@ -57,6 +70,7 @@ export function SeriesMoviesWorkspace({
   groups,
   animeMetadata,
   tmdbCoverCache,
+  onUpdateTmdbCoverCache,
   bannerPref,
   onSaveBanner,
   onUploadBanner,
@@ -64,6 +78,10 @@ export function SeriesMoviesWorkspace({
 }: SeriesMoviesWorkspaceProps) {
   const isSeries = mode === 'series';
   const storageKey = isSeries ? 'atlas-series-layout' : 'atlas-filmes-layout';
+  const attemptedTmdbRef = useRef<Set<string>>(new Set());
+  const tmdbUnavailableRef = useRef(false);
+  const onUpdateTmdbRef = useRef(onUpdateTmdbCoverCache);
+  onUpdateTmdbRef.current = onUpdateTmdbCoverCache;
 
   const [layout, setLayout] = useState<LayoutMode>(() => {
     try {
@@ -135,11 +153,21 @@ export function SeriesMoviesWorkspace({
         null,
       );
 
-      const model = isSeries ? computeAnimeWatchProgress(g.rows, savedMeta) : null;
+      const tmdbId = savedMeta?.tmdbId ?? (hasTmdbMatch ? tmdbCached?.id : undefined);
+      const localDossier =
+        isSeries && tmdbId && !hasTmdbSeriesEpisodeMeta(tmdbCached)
+          ? readCachedTmdbDossier('tv', tmdbId)
+          : null;
+      const effectiveSeriesMeta = isSeries
+        ? resolveEffectiveSeriesMetadata(g.rows, savedMeta, localDossier, tmdbCached)
+        : savedMeta;
+
+      const model = isSeries ? computeAnimeWatchProgress(g.rows, effectiveSeriesMeta) : null;
       const hasIncompleteRow = g.rows.some((r) => r.completed !== true);
       const isMarkedComplete = savedMeta?.userStatus === 'COMPLETED' || model?.complete === true;
       const coverUrl =
         (hasTmdbMatch && isSafeHttpUrl(tmdbCached?.url) ? tmdbCached!.url! : '') ||
+        (localDossier?.posterUrl && isSafeHttpUrl(localDossier.posterUrl) ? localDossier.posterUrl : '') ||
         getGroupLatestThumbnail(g.rows);
 
       const displayTitle = resolveWatchGroupTitle(
@@ -164,6 +192,108 @@ export function SeriesMoviesWorkspace({
       };
     });
   }, [groups, animeMetadata, tmdbCoverCache, isSeries]);
+
+  // Background TMDB enrichment for TV series missing episode/season totals
+  useEffect(() => {
+    if (!isSeries || !onUpdateTmdbRef.current || tmdbUnavailableRef.current) return;
+
+    const candidates = groups
+      .filter((g) => {
+        if (attemptedTmdbRef.current.has(g.id)) return false;
+        const savedMeta = animeMetadata[g.id];
+        if (savedMeta?.userStatus === 'COMPLETED') return false;
+        if (savedMeta?.confirmed && savedMeta.episodes && savedMeta.episodes > 0) return false;
+        const cached = tmdbCoverCache?.[g.id];
+        if (cached?.unmatched) return false;
+        if (hasTmdbSeriesEpisodeMeta(cached)) return false;
+        if (isUnidentifiedWatchTitle(g.title) && !savedMeta?.tmdbId && !cached?.id) return false;
+        return true;
+      })
+      .sort((a, b) => String(b.latestDate || '').localeCompare(String(a.latestDate || '')))
+      .slice(0, 12);
+
+    if (!candidates.length) return;
+
+    let cancelled = false;
+    const run = async () => {
+      for (const g of candidates) {
+        if (cancelled || tmdbUnavailableRef.current) break;
+        attemptedTmdbRef.current.add(g.id);
+
+        const savedMeta = animeMetadata[g.id];
+        const cached = tmdbCoverCache?.[g.id];
+        let targetId = savedMeta?.tmdbId ?? (!cached?.unmatched ? cached?.id : undefined);
+
+        if (targetId) {
+          const local = readCachedTmdbDossier('tv', targetId);
+          if (local) {
+            onUpdateTmdbRef.current?.({ [g.id]: buildTmdbCoverCacheItem(local) });
+            continue;
+          }
+        }
+
+        try {
+          if (!targetId) {
+            const baseMeta = aggregateWatchGroupMeta(g);
+            const queries = extractTmdbSearchQueries(g.title, baseMeta.year ?? null);
+            const first = queries[0];
+            if (!first || first.query.length < 2) continue;
+
+            const searchRes = await searchTmdbCloud(first.query, 'tv', first.year);
+            if (cancelled) break;
+            if (!searchRes.configured) {
+              tmdbUnavailableRef.current = true;
+              break;
+            }
+            let best = findBestTmdbCandidate(g.title, first.year, 'tv', searchRes.results);
+            if (!best && queries[1]) {
+              const secondRes = await searchTmdbCloud(queries[1].query, 'tv', queries[1].year);
+              if (cancelled) break;
+              if (!secondRes.configured) {
+                tmdbUnavailableRef.current = true;
+                break;
+              }
+              best = findBestTmdbCandidate(g.title, first.year, 'tv', secondRes.results);
+            }
+            if (!best) {
+              onUpdateTmdbRef.current?.({
+                [g.id]: {
+                  url: null,
+                  unmatched: true,
+                  matcherVersion: TMDB_MATCHER_VERSION,
+                },
+              });
+              continue;
+            }
+            targetId = best.id;
+          }
+
+          const dossierRes = await fetchTmdbDossierCloud(targetId, 'tv');
+          if (cancelled) break;
+          if (!dossierRes.configured) {
+            tmdbUnavailableRef.current = true;
+            break;
+          }
+          if (dossierRes.dossier) {
+            onUpdateTmdbRef.current?.({
+              [g.id]: buildTmdbCoverCacheItem(dossierRes.dossier),
+            });
+          }
+        } catch {
+          // ignore transient network error; user can retry on next visit or in dossier
+        }
+
+        if (!cancelled) {
+          await new Promise((r) => setTimeout(r, 250));
+        }
+      }
+    };
+
+    void run();
+    return () => {
+      cancelled = true;
+    };
+  }, [isSeries, groups, animeMetadata, tmdbCoverCache]);
 
   const filterOptions = useMemo(() => {
     const genres = [...new Set(enriched.flatMap((x) => x.meta.genres))].sort((a, b) =>

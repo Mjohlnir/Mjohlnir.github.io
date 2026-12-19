@@ -3906,4 +3906,123 @@ test('Descobrir Obras: colapsa Episode of/Film por âncora externa, oculta franq
   assert.doesNotMatch(ygoProgress.reference || '', /sem total/);
 });
 
+test('TMDB series: regra geral resolve total por temporada concluída, em exibição e multitemporada', async () => {
+  const nowMs = Date.parse('2026-12-18T12:00:00Z');
+  const moblandRows = [1, 2, 3, 4].map((ep) => ({
+    id: `jf-mob-${ep}`,
+    episode_id: `jf-mob-${ep}`,
+    series_id: 'jf-series:mobland',
+    series: 'MobLand',
+    season: 1,
+    episode: ep,
+    title: `Ep ${ep}`,
+    date: `2026-12-0${ep}T20:00:00Z`,
+    completed: true,
+    metadata: true,
+    provider: 'jellyfin',
+    media_kind: 'series',
+  }));
 
+  // Returning Series where Season 1 finished in 2025 (10 eps) and Season 2 is future/announced
+  const moblandCache = tmdb.buildTmdbCoverCacheItem({
+    id: 247718,
+    mediaType: 'tv',
+    title: 'MobLand',
+    status: 'Returning Series',
+    numberOfSeasons: 2,
+    numberOfEpisodes: 20,
+    lastAirDate: '2025-06-01',
+    genres: ['Crime', 'Drama'],
+    tmdbUrl: 'https://www.themoviedb.org/tv/247718',
+    cast: [],
+    crew: [],
+    recommendations: [],
+    similar: [],
+    seasons: [
+      { id: 1, seasonNumber: 1, name: 'Temporada 1', episodeCount: 10, airDate: '2025-03-30' },
+      { id: 2, seasonNumber: 2, name: 'Temporada 2', episodeCount: 10, airDate: '2027-02-01' },
+    ],
+  });
+
+  const mobMeta = tmdb.resolveEffectiveSeriesMetadata(moblandRows, null, null, moblandCache, nowMs);
+  assert.equal(mobMeta?.season, 1);
+  assert.equal(mobMeta?.episodes, 10);
+  assert.equal(mobMeta?.sourceLabel, 'TMDB');
+  const mobProg = progress.computeAnimeWatchProgress(moblandRows, mobMeta);
+  assert.equal(mobProg.amount, 4);
+  assert.equal(mobProg.total, 10);
+  assert.equal(mobProg.percent, 40);
+  assert.equal(mobProg.reference, 'Temporada 1 · TMDB');
+
+  // Active weekly airing season uses nextAiredEpisode - 1
+  const airingRows = moblandRows.slice(0, 4).map((r) => ({ ...r, season: 2 }));
+  const airingCache = {
+    ...moblandCache,
+    nextAiredSeason: 2,
+    nextAiredEpisode: 6,
+    seasons: [
+      { seasonNumber: 1, episodeCount: 10, airDate: '2025-03-30' },
+      { seasonNumber: 2, episodeCount: 10, airDate: '2026-11-15' },
+    ],
+  };
+  const airingMeta = tmdb.resolveEffectiveSeriesMetadata(airingRows, null, null, airingCache, nowMs);
+  assert.equal(airingMeta?.season, 2);
+  assert.equal(airingMeta?.episodes, 5);
+  assert.equal(airingMeta?.sourceLabel, 'exibidos · TMDB');
+
+  // Multi-season series watching across S1 + S2 while S2 is airing
+  const multiRows = [...moblandRows, ...airingRows];
+  const multiMeta = tmdb.resolveEffectiveSeriesMetadata(multiRows, null, null, airingCache, nowMs);
+  assert.equal(multiMeta?.episodes, 15);
+  assert.equal(multiMeta?.seriesEpisodes, 15);
+  assert.equal(multiMeta?.sourceLabel, 'exibidos · TMDB');
+
+  // Manual confirmed override always wins
+  const manualMeta = tmdb.resolveEffectiveSeriesMetadata(
+    moblandRows,
+    { userStatus: null, confirmed: true, season: 1, episodes: 8 },
+    null,
+    moblandCache,
+    nowMs,
+  );
+  assert.equal(manualMeta?.episodes, 8);
+
+  // mergeTmdbCoverCaches keeps season metadata when merging older cache entry with enriched entry
+  const mergedCache = tmdb.mergeTmdbCoverCaches(
+    { 'jf-series:mobland': { id: 247718, mediaType: 'tv', url: 'https://image.tmdb.org/t/p/w500/mob.jpg', matcherVersion: 1 } },
+    { 'jf-series:mobland': moblandCache },
+  );
+  assert.equal(tmdb.hasTmdbSeriesEpisodeMeta(mergedCache['jf-series:mobland']), true);
+  assert.equal(mergedCache['jf-series:mobland'].seasons?.[0]?.episodeCount, 10);
+
+  // SSR: SeriesMoviesWorkspace renders 4/10 · 40% · Temporada 1 · TMDB (never "sem total de episódios")
+  const React = (await import('react')).default;
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { SeriesMoviesWorkspace } = loadTsModule('src/components/SeriesMoviesWorkspace.tsx');
+  const html = renderToStaticMarkup(
+    React.createElement(SeriesMoviesWorkspace, {
+      mode: 'series',
+      groups: [
+        {
+          id: 'jf-series:mobland',
+          title: 'MobLand',
+          rows: moblandRows,
+          completeCount: 4,
+          uniqueEpisodeCount: 4,
+          years: new Set(['2026']),
+          latestDate: '2026-12-04T20:00:00Z',
+        },
+      ],
+      animeMetadata: {},
+      tmdbCoverCache: { 'jf-series:mobland': moblandCache },
+      bannerPref: { mode: 'automatic' },
+      onSaveBanner: async () => {},
+      onUploadBanner: async () => {},
+      onOpenGroup: () => {},
+    }),
+  );
+  assert.match(html, /4\/10 episódios assistidos/);
+  assert.match(html, /40%/);
+  assert.match(html, /Temporada 1 · TMDB/);
+  assert.doesNotMatch(html, /sem total de episódios/);
+});
