@@ -1,31 +1,62 @@
-name: Deploy Supabase Backend
+name: Deploy Supabase Backend (Migrations & Edge Functions)
 
 on:
   push:
-    branches: [ main ]
-  schedule:
-    - cron: '45 6 * * *'
+    branches: [main]
+    paths:
+      - 'supabase/functions/**'
+      - '.github/workflows/deploy-supabase.yml'
   workflow_dispatch:
+  schedule:
+    - cron: '0 6 * * *'
 
 jobs:
   deploy-functions:
+    if: github.repository != 'Mjohlnir/Atlas-AI-Studio'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: supabase/setup-cli@v1
+        if: github.event_name != 'schedule'
+        with:
+          version: latest
       - name: Sync Edge Function Secrets (TMDB)
-        if: env.SUPABASE_ACCESS_TOKEN != ''
+        if: github.event_name != 'schedule'
         env:
           SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
           TMDB_READ_TOKEN: ${{ secrets.TMDB_READ_TOKEN }}
+          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
         run: |
+          if [ -z "$SUPABASE_ACCESS_TOKEN" ]; then
+            echo "::error::Configure SUPABASE_ACCESS_TOKEN em Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
           if [ -n "$TMDB_READ_TOKEN" ]; then
-            supabase secrets set --yes --project-ref "${SUPABASE_PROJECT_REF:-wxhgj jhxvnhagully}" "TMDB_READ_TOKEN=$TMDB_READ_TOKEN" || true
+            supabase secrets set --project-ref wxvbhgjjhxvunhagwliy "TMDB_READ_TOKEN=${TMDB_READ_TOKEN}"
+          fi
+          if [ -n "$TMDB_API_KEY" ]; then
+            supabase secrets set --project-ref wxvbhgjjhxvunhagwliy "TMDB_API_KEY=${TMDB_API_KEY}"
           fi
       - name: Deploy Edge Functions
-        if: env.SUPABASE_ACCESS_TOKEN != ''
+        if: github.event_name != 'schedule'
         env:
           SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
         run: |
-          supabase link --project-ref "${SUPABASE_PROJECT_REF:-wxhgj jhxvnhagully}" || true
-          supabase functions deploy atlas-sync --no-verify-jwt || true
+          if [ -z "$SUPABASE_ACCESS_TOKEN" ]; then
+            echo "::error::Configure SUPABASE_ACCESS_TOKEN em Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+          supabase functions deploy atlas-chapters --remote=wxvbhgjjhxvunhagwliy --no-verify-jwt --yes
+          supabase functions deploy atlas-sync --remote=wxvbhgjjhxvunhagwliy --no-verify-jwt --yes
+      - name: Trigger Daily Background Sync
+        env:
+          ATLAS_CRON_SECRET: ${{ secrets.ATLAS_CRON_SECRET }}
+        run: |
+          if [ -z "$ATLAS_CRON_SECRET" ]; then
+            echo "ATLAS_CRON_SECRET nao configurado; pulando sincronizacao agendada."
+            exit 0
+          fi
+          curl -sf -X POST "https://wxvbhgjjhxvunhagwliy.supabase.co/functions/v1/atlas-sync" \
+            -H "Content-Type: application/json" \
+            -H "x-cron-secret: ${ATLAS_CRON_SECRET}" \
+            -d '{"action":"cron"}'

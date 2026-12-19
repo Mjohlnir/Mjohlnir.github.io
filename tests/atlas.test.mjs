@@ -3765,3 +3765,145 @@ test('Admin badge, restrição de Auditoria de Dados, painel de convites e windo
   );
 });
 
+test('Descobrir Obras: colapsa Episode of/Film por âncora externa, oculta franquia já possuída e filtra época/formato; Yu-Gi-Oh! resolve 224 eps', async () => {
+  const React = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { DiscoverView } = loadTsModule('src/components/DiscoverView.tsx');
+
+  // 1) One Piece Film: Red + Episode of Nami + Episode of Merry all collapse into 1 group via anchor #21
+  const opGroup = mediaHelpers.deduplicateDiscoverByFranchise(
+    [
+      {
+        id: 21001,
+        type: 'ANIME',
+        format: 'MOVIE',
+        seasonYear: 2022,
+        title: { english: 'One Piece Film: Red' },
+        relations: { edges: [{ relationType: 'SIDE_STORY', node: { id: 21 } }] },
+      },
+      {
+        id: 21002,
+        type: 'ANIME',
+        format: 'TV',
+        seasonYear: 2012,
+        title: { english: 'ONE PIECE: Episode of Nami - Koukaishi no Namida to Nakama no Kizuna' },
+        relations: { edges: [{ relationType: 'SIDE_STORY', node: { id: 21 } }] },
+      },
+      {
+        id: 21003,
+        type: 'ANIME',
+        format: 'TV',
+        seasonYear: 2013,
+        title: { english: 'One Piece: Episode of Merry - The Tale of One More Friend' },
+        relations: { edges: [{ relationType: 'PARENT', node: { id: 21 } }] },
+      },
+    ],
+    {},
+  );
+  assert.equal(opGroup.length, 1);
+  assert.equal(opGroup[0].siblings.length, 2);
+
+  // 2) DiscoverView hides One Piece movies/specials when user already owns One Piece (#21)
+  //    and shows modern/recent candidates + era/format filters + release years
+  const discoverHtml = renderToStaticMarkup(
+    React.createElement(DiscoverView, {
+      mangaEntries: [],
+      animeEntries: [
+        {
+          id: 1,
+          anilist_id: 21,
+          media_type: 'ANIME',
+          status: 'CURRENT',
+          progress: 1000,
+          score: 9,
+          media: {
+            id: 21,
+            type: 'ANIME',
+            genres: ['Action', 'Adventure', 'Fantasy'],
+            title: { english: 'One Piece', romaji: 'One Piece' },
+            tags: [{ name: 'Pirates', rank: 90 }],
+          },
+        },
+      ],
+      aliases: {},
+      initialMediaType: 'ANIME',
+      initialCandidates: [
+        {
+          id: 21001,
+          type: 'ANIME',
+          format: 'MOVIE',
+          seasonYear: 2022,
+          averageScore: 78,
+          genres: ['Action', 'Adventure'],
+          title: { english: 'One Piece Film: Red' },
+          relations: { edges: [{ relationType: 'SIDE_STORY', node: { id: 21 } }] },
+        },
+        {
+          id: 21002,
+          type: 'ANIME',
+          format: 'SPECIAL',
+          seasonYear: 2012,
+          averageScore: 78,
+          genres: ['Action', 'Adventure'],
+          title: { english: 'ONE PIECE: Episode of Nami' },
+          relations: { edges: [{ relationType: 'SIDE_STORY', node: { id: 21 } }] },
+        },
+        {
+          id: 154587,
+          type: 'ANIME',
+          format: 'TV',
+          seasonYear: 2024,
+          averageScore: 91,
+          popularity: 350000,
+          genres: ['Adventure', 'Fantasy'],
+          title: { english: 'Frieren: Beyond Journey’s End' },
+        },
+      ],
+      onOpenDiscoverMedia: () => {},
+    }),
+  );
+  assert.doesNotMatch(discoverHtml, /One Piece Film: Red/);
+  assert.doesNotMatch(discoverHtml, /Episode of Nami/);
+  assert.match(discoverHtml, /Frieren: Beyond Journey/);
+  assert.match(discoverHtml, /TV · 2024 · 91\/100/);
+  assert.match(discoverHtml, /Todas as épocas/);
+  assert.match(discoverHtml, /Recentes \(2023\+\)/);
+
+  // 3) Multi-season Jellyfin Yu-Gi-Oh! Duel Monsters (224 eps) resolves total immediately from single 224-ep AniList entry
+  const ygoRows = [
+    cloud.normalizeWatchRecord({
+      id: 'jf:ygo:1',
+      series_id: 'jf-ygo',
+      series: 'Yu-Gi-Oh! Duel Monsters',
+      season: 1,
+      episode: 1,
+      date: '2026-12-01T10:00:00Z',
+      completed: true,
+      metadata: true,
+      provider: 'jellyfin',
+    }),
+    cloud.normalizeWatchRecord({
+      id: 'jf:ygo:224',
+      series_id: 'jf-ygo',
+      series: 'Yu-Gi-Oh! Duel Monsters',
+      season: 5,
+      episode: 224,
+      date: '2026-12-06T10:00:00Z',
+      completed: true,
+      metadata: true,
+      provider: 'jellyfin',
+    }),
+  ];
+  const ygoMeta = mediaHelpers.resolveEffectiveAnimeMetadata(
+    ygoRows,
+    null,
+    null,
+    { id: 481, url: 'https://s4.anilist.co/ygo.jpg', status: 'FINISHED', episodes: 224 },
+  );
+  assert.equal(ygoMeta?.episodes, 224);
+  const ygoProgress = progress.computeAnimeWatchProgress(ygoRows, ygoMeta);
+  assert.equal(ygoProgress.total, 224);
+  assert.doesNotMatch(ygoProgress.reference || '', /sem total/);
+});
+
+

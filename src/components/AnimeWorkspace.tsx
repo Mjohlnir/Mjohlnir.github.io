@@ -122,6 +122,7 @@ export function AnimeWorkspace({
   const coverCache = syncedCoverCache ?? localCoverCache;
   const attemptedGroupLookupRef = useRef<Set<string>>(new Set());
   const attemptedSeriesTotalRef = useRef<Set<string>>(new Set());
+  const [seriesTotalTick, setSeriesTotalTick] = useState(0);
   const jellyfinServerUrl = useMemo(() => loadSavedJellyfinSession()?.serverUrl || null, []);
 
   const matchedEntryByGroupId = useMemo(() => {
@@ -267,6 +268,7 @@ export function AnimeWorkspace({
 
     for (const g of targets) attemptedSeriesTotalRef.current.add(g.id);
     let cancelled = false;
+    let timerId: number | undefined;
     Promise.all(
       targets.map(async (g) => {
         const aniId =
@@ -301,11 +303,17 @@ export function AnimeWorkspace({
           });
         }
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) {
+          timerId = window.setTimeout(() => setSeriesTotalTick((t) => t + 1), 450);
+        }
+      });
     return () => {
       cancelled = true;
+      if (timerId) window.clearTimeout(timerId);
     };
-  }, [animeGroups, animeMetadata, coverCache, matchedEntryByGroupId, onUpdateAnimeCoverCache]);
+  }, [animeGroups, animeMetadata, coverCache, matchedEntryByGroupId, onUpdateAnimeCoverCache, seriesTotalTick]);
 
   const aniListFilterOptions = useMemo(() => {
     const sortAlpha = (arr: string[]) =>

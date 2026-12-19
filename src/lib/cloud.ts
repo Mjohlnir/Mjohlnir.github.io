@@ -1117,6 +1117,32 @@ export async function redeemAtlasInvite(code: string): Promise<{ ok: boolean; ro
   return { ok: true, role: res.data.role || 'member' };
 }
 
+function isMissingRelationError(err: { code?: string; message?: string } | null | undefined): boolean {
+  if (!err) return false;
+  const code = String(err.code || '').toUpperCase();
+  const msg = String(err.message || '');
+  return (
+    code === '42P01' ||
+    code === 'PGRST205' ||
+    code === 'PGRST204' ||
+    /does not exist|could not find the table|schema cache|migração sql/i.test(msg)
+  );
+}
+
+function generateLocalInviteCode(): string {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const bytes = new Uint8Array(10);
+  globalThis.crypto.getRandomValues(bytes);
+  let out = 'ATLAS-';
+  for (let i = 0; i < bytes.length; i++) {
+    out += alphabet[bytes[i] % alphabet.length];
+  }
+  return out;
+}
+
+const INVITE_MIGRATION_HINT =
+  'Aplique a migração SQL de perfis e convites (20261218000000_atlas_admin_and_invites.sql) no Supabase e execute "Deploy Supabase Backend" no GitHub Actions.';
+
 export async function listAdminInvites(): Promise<{
   tablesReady: boolean;
   invites: AtlasInviteRecord[];
@@ -1125,12 +1151,33 @@ export async function listAdminInvites(): Promise<{
     tablesReady?: boolean;
     invites?: AtlasInviteRecord[];
   }>('admin_list_invites', {});
-  if (!res.supported) {
-    throw new Error(res.error || 'Não foi possível listar convites.');
+  if (res.supported) {
+    return {
+      tablesReady: Boolean(res.data.tablesReady),
+      invites: Array.isArray(res.data.invites) ? res.data.invites : [],
+    };
+  }
+
+  // Fallback directly to RLS-protected Supabase table (restricted by public.is_atlas_admin())
+  const db = getSupabase();
+  const { data, error } = await db
+    .from('atlas_invites')
+    .select('id, code, email, note, role, status, created_at, expires_at, accepted_at')
+    .order('created_at', { ascending: false })
+    .limit(50);
+
+  if (isMissingRelationError(error)) {
+    return { tablesReady: false, invites: [] };
+  }
+  if (error) {
+    if (res.error && /sync failed|unknown action/i.test(res.error)) {
+      throw new Error(INVITE_MIGRATION_HINT);
+    }
+    throw new Error(error.message || res.error || 'Não foi possível listar convites.');
   }
   return {
-    tablesReady: Boolean(res.data.tablesReady),
-    invites: Array.isArray(res.data.invites) ? res.data.invites : [],
+    tablesReady: true,
+    invites: Array.isArray(data) ? (data as AtlasInviteRecord[]) : [],
   };
 }
 
@@ -1139,21 +1186,83 @@ export async function createAdminInvite(input: {
   note?: string;
   expiresDays?: number;
 }): Promise<AtlasInviteRecord> {
-  const res = await invokeAtlasSyncEdge<{ invite?: AtlasInviteRecord }>('admin_create_invite', {
-    email: input.email?.trim() || '',
-    note: input.note?.trim() || '',
-    expiresDays: input.expiresDays ?? 7,
-  });
-  if (!res.supported || !res.data.invite) {
-    throw new Error(res.supported ? 'Convite não retornado.' : res.error || 'Falha ao gerar convite.');
+  const email = input.email?.trim().toLowerCase() || '';
+  if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    throw new Error('E-mail de convidado inválido.');
   }
-  return res.data.invite;
+  const note = input.note?.trim().slice(0, 160) || '';
+  const expiresDays = Math.min(30, Math.max(1, Math.round(Number(input.expiresDays) || 7)));
+
+  const res = await invokeAtlasSyncEdge<{ invite?: AtlasInviteRecord }>('admin_create_invite', {
+    email,
+    note,
+    expiresDays,
+  });
+  if (res.supported && res.data.invite) {
+    return res.data.invite;
+  }
+
+  const edgeStatus = !res.supported ? res.status : undefined;
+  const edgeError = !res.supported ? res.error : undefined;
+
+  // Do not silently bypass explicit admin/validation rejections (403/400) unless it is an outdated Edge Function error
+  if (edgeStatus === 403 || (edgeStatus === 400 && edgeError && !/unknown action/i.test(edgeError))) {
+    throw new Error(edgeError || 'Não foi possível gerar o convite.');
+  }
+
+  // Fallback directly to RLS-protected Supabase insert (enforced by public.is_atlas_admin())
+  const db = getSupabase();
+  const {
+    data: { user },
+  } = await db.auth.getUser();
+  if (!user) {
+    throw new Error('Sessão expirada. Faça login novamente.');
+  }
+  const expiresAt = new Date(Date.now() + expiresDays * 86400000).toISOString();
+  const { data: created, error } = await db
+    .from('atlas_invites')
+    .insert({
+      code: generateLocalInviteCode(),
+      email: email || null,
+      note: note || null,
+      role: 'member',
+      status: 'pending',
+      created_by: user.id,
+      expires_at: expiresAt,
+    })
+    .select('id, code, email, note, role, status, created_at, expires_at, accepted_at')
+    .single();
+
+  if (isMissingRelationError(error)) {
+    throw new Error(INVITE_MIGRATION_HINT);
+  }
+  if (error || !created) {
+    if (edgeError && /sync failed|unknown action/i.test(edgeError)) {
+      throw new Error(INVITE_MIGRATION_HINT);
+    }
+    throw new Error(error?.message || edgeError || 'Falha ao gerar convite.');
+  }
+  return created as AtlasInviteRecord;
 }
 
 export async function revokeAdminInvite(inviteId: string): Promise<void> {
   const res = await invokeAtlasSyncEdge('admin_revoke_invite', { inviteId });
-  if (!res.supported) {
+  if (res.supported) return;
+
+  if (res.status === 403 || (res.status === 400 && res.error && !/unknown action/i.test(res.error))) {
     throw new Error(res.error || 'Falha ao revogar convite.');
+  }
+
+  const db = getSupabase();
+  const { error } = await db
+    .from('atlas_invites')
+    .update({ status: 'revoked' })
+    .eq('id', inviteId);
+  if (isMissingRelationError(error)) {
+    throw new Error(INVITE_MIGRATION_HINT);
+  }
+  if (error) {
+    throw new Error(error.message || res.error || 'Falha ao revogar convite.');
   }
 }
 

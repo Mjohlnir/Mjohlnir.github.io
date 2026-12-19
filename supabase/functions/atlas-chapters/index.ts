@@ -1,4 +1,4 @@
-import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.49.1';
+import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.57.4';
 
 const MANGABAKA_BASE = 'https://api.mangabaka.org/v1';
 const KITSU_BASE = 'https://kitsu.io/api/edge';
@@ -123,11 +123,24 @@ Deno.serve(async (req: Request) => {
     return Response.json({ error: 'Method not allowed' }, { status: 405, headers });
   }
 
-  const supabaseUrl = Deno.env.get('SUPABASE_URL') || '';
-  const anonKey = Deno.env.get('SUPABASE_ANON_KEY') || '';
-  const serviceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '';
+  const supabaseUrl = (Deno.env.get('SUPABASE_URL') || '').trim();
+  const anonKey = (Deno.env.get('SUPABASE_ANON_KEY') || '').trim();
+  const serviceKey = (
+    Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ||
+    Deno.env.get('SUPABASE_SECRET_KEY') ||
+    ''
+  ).trim();
   if (!supabaseUrl || !anonKey || !serviceKey) {
-    return Response.json({ error: 'Server configuration missing' }, { status: 500, headers });
+    return Response.json(
+      { error: 'Configuração do servidor ausente (SUPABASE_URL / ANON / SERVICE_ROLE_KEY).' },
+      { status: 500, headers },
+    );
+  }
+  if (serviceKey.startsWith('sb_publishable_') || serviceKey === anonKey) {
+    return Response.json(
+      { error: 'SUPABASE_SERVICE_ROLE_KEY está configurada com uma chave pública (publishable/anon) em vez da chave service_role/secret.' },
+      { status: 500, headers },
+    );
   }
 
   const authHeader = req.headers.get('authorization') || '';
@@ -137,7 +150,7 @@ Deno.serve(async (req: Request) => {
   }
 
   const authClient = createClient(supabaseUrl, anonKey, {
-    auth: { persistSession: false },
+    auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
   });
   const {
     data: { user },
@@ -148,7 +161,7 @@ Deno.serve(async (req: Request) => {
   }
 
   const admin = createClient(supabaseUrl, serviceKey, {
-    auth: { persistSession: false },
+    auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
   });
 
   const body = (await req.json().catch(() => ({}))) as { force?: boolean; maxItems?: number };

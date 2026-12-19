@@ -48,6 +48,7 @@ export function DataAuditView({
   const [inviteNote, setInviteNote] = useState('');
   const [inviteDays, setInviteDays] = useState(7);
   const [inviteStatus, setInviteStatus] = useState('');
+  const [inviteError, setInviteError] = useState('');
   const [copiedCode, setCopiedCode] = useState('');
 
   const loadInvites = useCallback(async () => {
@@ -57,9 +58,9 @@ export function DataAuditView({
       const res = await listAdminInvites();
       setInvitesReady(res.tablesReady);
       setInvites(res.invites);
-      setInviteStatus('');
+      setInviteError('');
     } catch (err) {
-      setInviteStatus(
+      setInviteError(
         err instanceof Error ? err.message : 'Não foi possível carregar convites.',
       );
     } finally {
@@ -75,6 +76,7 @@ export function DataAuditView({
     e.preventDefault();
     setBusy('invite');
     setInviteStatus('');
+    setInviteError('');
     try {
       const created = await createAdminInvite({
         email: inviteEmail,
@@ -82,11 +84,12 @@ export function DataAuditView({
         expiresDays: inviteDays,
       });
       setInvites((prev) => [created, ...prev]);
+      setInvitesReady(true);
       setInviteEmail('');
       setInviteNote('');
       setInviteStatus(`Convite ${created.code} gerado.`);
     } catch (err) {
-      setInviteStatus(err instanceof Error ? err.message : 'Falha ao gerar convite.');
+      setInviteError(err instanceof Error ? err.message : 'Falha ao gerar convite.');
     } finally {
       setBusy(null);
     }
@@ -237,6 +240,15 @@ export function DataAuditView({
               {busy === 'invite' ? 'Gerando…' : 'Gerar convite'}
             </button>
           </form>
+
+          {inviteError && (
+            <p
+              role="alert"
+              className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-200"
+            >
+              {inviteError}
+            </p>
+          )}
 
           {inviteStatus && (
             <p role="status" className="text-xs text-[#43c9bf]">

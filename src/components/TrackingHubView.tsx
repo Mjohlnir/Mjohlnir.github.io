@@ -1,10 +1,13 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Check, Clock, Film, PauseCircle, RefreshCw } from 'lucide-react';
 import { MediaImage } from '@/src/components/MediaImage';
 import { ProgressBar } from '@/src/components/ProgressBar';
+import { batchLookupAnimeCovers, fetchMainlineSeriesEpisodes } from '@/src/lib/anilist';
 import {
+  ANIME_MATCHER_VERSION,
   ANIME_STATUS_LABELS,
   classifyMangaOrigin,
+  findBestAniListCandidate,
   findBestAnimeEntryForSeries,
   formatIsoDate,
   getGroupLatestThumbnail,
@@ -45,6 +48,7 @@ interface TrackingHubViewProps {
   animeGroups?: AnimeSeriesGroup[];
   animeMetadata?: Record<string, AnimeSeriesMetadata>;
   animeCoverCache?: Record<string, AnimeCoverCacheItem>;
+  onUpdateAnimeCoverCache?: (patch: Record<string, AnimeCoverCacheItem>) => void;
   aliases: Record<string, string>;
   chapterRefs: Record<string, number>;
   chapterSources: Record<string, ChapterReference>;
@@ -109,6 +113,7 @@ export function TrackingHubView({
   animeGroups = [],
   animeMetadata = {},
   animeCoverCache = {},
+  onUpdateAnimeCoverCache,
   aliases,
   chapterRefs,
   chapterSources,
@@ -125,6 +130,160 @@ export function TrackingHubView({
   const [refreshing, setRefreshing] = useState(false);
   const [editingId, setEditingId] = useState<number | null>(null);
   const [manualInput, setManualInput] = useState('');
+  const [enrichTick, setEnrichTick] = useState(0);
+  const attemptedLookupRef = useRef<Set<string>>(new Set());
+  const attemptedSeriesTotalRef = useRef<Set<string>>(new Set());
+
+  // Progressively enrich missing AniList metadata and whole-series episode totals right inside Tracking Hub
+  useEffect(() => {
+    if (!onUpdateAnimeCoverCache || !animeGroups.length) return;
+    let cancelled = false;
+    let timerId: number | undefined;
+
+    const missingMetaGroups = animeGroups
+      .filter((g) => {
+        if (animeMetadata[g.id]?.userStatus === 'COMPLETED') return false;
+        const candidateTitle = animeMetadata[g.id]?.customTitle?.trim() || g.title;
+        if (isUnidentifiedWatchTitle(candidateTitle)) return false;
+        if (attemptedLookupRef.current.has(g.id)) return false;
+        const matched = findBestAnimeEntryForSeries(
+          candidateTitle,
+          animeEntries,
+          aliases,
+          inferGroupSingleSeason(g.rows),
+        );
+        if (matched) return false;
+        return !animeCoverCache[g.id];
+      })
+      .slice(0, 4);
+
+    if (missingMetaGroups.length > 0) {
+      for (const g of missingMetaGroups) attemptedLookupRef.current.add(g.id);
+      const queryTitles = missingMetaGroups.map((g) => animeMetadata[g.id]?.customTitle?.trim() || g.title);
+      batchLookupAnimeCovers(queryTitles)
+        .then((res) => {
+          if (cancelled) return;
+          const patch: Record<string, AnimeCoverCacheItem> = {};
+          for (let i = 0; i < missingMetaGroups.length; i++) {
+            const g = missingMetaGroups[i];
+            const qTitle = queryTitles[i];
+            const match = findBestAniListCandidate(
+              qTitle,
+              res[qTitle] || [],
+              aliases,
+              inferGroupSingleSeason(g.rows),
+            );
+            if (match) {
+              patch[g.id] = {
+                url: match.coverImage?.extraLarge || match.coverImage?.large || null,
+                bannerImage: match.bannerImage || undefined,
+                id: match.id,
+                title: resolveMediaTitle(match, aliases),
+                averageScore: match.averageScore ?? null,
+                genres: match.genres || undefined,
+                format: match.format || undefined,
+                seasonYear: match.seasonYear || undefined,
+                status: match.status || undefined,
+                episodes: match.episodes ?? null,
+                nextAiringEpisode: match.nextAiringEpisode ?? null,
+                popularity: match.popularity || undefined,
+                siteUrl: match.siteUrl || undefined,
+                matcherVersion: ANIME_MATCHER_VERSION,
+              };
+            } else {
+              patch[g.id] = {
+                url: null,
+                averageScore: null,
+                unmatched: true,
+                matcherVersion: ANIME_MATCHER_VERSION,
+              };
+            }
+          }
+          if (Object.keys(patch).length) onUpdateAnimeCoverCache(patch);
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (!cancelled) {
+            timerId = window.setTimeout(() => setEnrichTick((t) => t + 1), 450);
+          }
+        });
+      return () => {
+        cancelled = true;
+        if (timerId) window.clearTimeout(timerId);
+      };
+    }
+
+    const missingTotalGroups = animeGroups
+      .filter((g) => {
+        if (animeMetadata[g.id]?.userStatus === 'COMPLETED') return false;
+        if (inferGroupSingleSeason(g.rows) != null) return false;
+        if ((animeMetadata[g.id]?.seriesEpisodes ?? 0) > 0) return false;
+        if ((animeCoverCache[g.id]?.seriesEpisodes ?? 0) > 0) return false;
+        if (attemptedSeriesTotalRef.current.has(g.id)) return false;
+        const candidateTitle = animeMetadata[g.id]?.customTitle?.trim() || g.title;
+        const matched = !isUnidentifiedWatchTitle(candidateTitle)
+          ? findBestAnimeEntryForSeries(candidateTitle, animeEntries, aliases, null)
+          : null;
+        const aniId =
+          animeMetadata[g.id]?.anilistId ??
+          matched?.anilist_id ??
+          (!animeCoverCache[g.id]?.unmatched ? animeCoverCache[g.id]?.id : undefined);
+        return Boolean(aniId);
+      })
+      .slice(0, 4);
+
+    if (!missingTotalGroups.length) return;
+    for (const g of missingTotalGroups) attemptedSeriesTotalRef.current.add(g.id);
+
+    Promise.all(
+      missingTotalGroups.map(async (g) => {
+        const candidateTitle = animeMetadata[g.id]?.customTitle?.trim() || g.title;
+        const matched = !isUnidentifiedWatchTitle(candidateTitle)
+          ? findBestAnimeEntryForSeries(candidateTitle, animeEntries, aliases, null)
+          : null;
+        const aniId =
+          animeMetadata[g.id]?.anilistId ??
+          matched?.anilist_id ??
+          animeCoverCache[g.id]?.id;
+        if (!aniId) return null;
+        const total = await fetchMainlineSeriesEpisodes(aniId).catch(() => null);
+        return total && total > 0 ? { g, aniId, total } : null;
+      }),
+    )
+      .then((results) => {
+        if (cancelled) return;
+        const patch: Record<string, AnimeCoverCacheItem> = {};
+        for (const r of results) {
+          if (!r) continue;
+          const base = animeCoverCache[r.g.id] || {
+            url: null,
+            id: r.aniId,
+            matcherVersion: ANIME_MATCHER_VERSION,
+          };
+          patch[r.g.id] = { ...base, id: r.aniId, seriesEpisodes: r.total };
+        }
+        if (Object.keys(patch).length) onUpdateAnimeCoverCache(patch);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) {
+          timerId = window.setTimeout(() => setEnrichTick((t) => t + 1), 450);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+      if (timerId) window.clearTimeout(timerId);
+    };
+  }, [
+    animeGroups,
+    animeEntries,
+    animeMetadata,
+    animeCoverCache,
+    aliases,
+    onUpdateAnimeCoverCache,
+    enrichTick,
+  ]);
 
   const mangaRows = useMemo<MangaTrackingRow[]>(() => {
     return mangaEntries

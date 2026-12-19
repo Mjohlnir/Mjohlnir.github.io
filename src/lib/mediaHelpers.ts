@@ -751,7 +751,12 @@ export function explainAffinity(
   const personal = combinedPersonal.length ? computeMean(combinedPersonal) : 5;
   const pub = (media.averageScore || 0) / 10;
   const pop = Math.min(10, Math.log10(Math.max(1, media.popularity || 1)) * 2);
-  const score = 0.52 * personal + 0.38 * pub + 0.1 * pop;
+  const year = media.seasonYear || media.startDate?.year || 0;
+  // Gentle freshness adjustment so recent acclaimed releases appear alongside older classics
+  const freshness =
+    year >= 2022 ? 0.35 : year >= 2018 ? 0.2 : year >= 2010 ? 0.0 : year > 0 ? -0.15 : 0;
+  const tagBonus = Math.min(0.3, matchedTags.length * 0.1);
+  const score = 0.48 * personal + 0.4 * pub + 0.12 * pop + freshness + tagBonus;
 
   const reasons: string[] = [];
   if (matchedGenres.length) {
@@ -1143,6 +1148,31 @@ export function resolveEffectiveAnimeMetadata(
     }
     if (savedMeta?.confirmed && savedMeta.episodes && savedMeta.episodes > 0) {
       return savedMeta;
+    }
+    // Safe immediate fallback for single long-running AniList entries (e.g. Yu-Gi-Oh! Duel Monsters 224 eps)
+    // when Jellyfin splits the show into multiple local seasons before seriesEpisodes finishes loading.
+    const publishedSingle =
+      publishedAnimeCount(matchedMedia) ??
+      (cached && !cached.unmatched
+        ? publishedAnimeCount({
+            status: cached.status,
+            episodes: cached.episodes,
+            nextAiringEpisode: cached.nextAiringEpisode,
+          })
+        : null);
+    const maxObservedEp = rows.reduce((max, r) => {
+      const ep = Number(r.episode);
+      return Number.isFinite(ep) && ep > max ? ep : max;
+    }, 0);
+    if (publishedSingle && publishedSingle >= 100 && publishedSingle >= maxObservedEp) {
+      return {
+        userStatus: savedMeta?.userStatus ?? null,
+        confirmed: true,
+        episodes: publishedSingle,
+        seriesEpisodes: publishedSingle,
+        anilistId: matchedMedia?.id ?? cached?.id ?? savedMeta?.anilistId,
+        customTitle: savedMeta?.customTitle ?? null,
+      };
     }
     return savedMeta ?? undefined;
   }
@@ -1723,7 +1753,7 @@ export function resolveTrailerEmbedUrl(
 
 const SPINOFF_TITLE_HINT_RE = /\b(spin[\s-]?off|gaiden|side\s*story|another\s*story|sword\s*oratoria|shorts?)\b/i;
 
-function normalizeDiscoverFranchiseRoot(title: string): string {
+export function normalizeDiscoverFranchiseRoot(title: string): string {
   let clean = title
     .toLowerCase()
     .normalize('NFD')
@@ -1731,18 +1761,29 @@ function normalizeDiscoverFranchiseRoot(title: string): string {
     .replace(/\([^)]*\)/g, ' ')
     .replace(/\[[^\]]*\]/g, ' ');
 
-  // Strip season/part/chapter/movie/film/sequel suffixes while keeping core franchise title
+  // Strip season/part/chapter/movie/film/special/episode-of suffixes while keeping core franchise title
   clean = clean
-    .replace(/[:\-–—]\s*(?:season|temporada|part|parte|cour|arc|chapter|cap|capt\.?|film|movie|oav|ova|special|especial|final\s+season|the\s+final|the\s+movie)\b.*$/i, '')
+    .replace(/[:\-–—]\s*(?:season|temporada|part|parte|cour|arc|chapter|cap|capt\.?|film|movie|oav|ova|special|especial|episode\s+of|heart\s+of|strong\s+world|stampede|3d2y|final\s+season|the\s+final|the\s+movie)\b.*$/i, '')
     .replace(/\b(?:season|temporada|part|parte|chapter|arc)\s*\d+\b.*$/i, '')
     .replace(/\b(?:\d+(?:st|nd|rd|th))\s+season\b.*$/i, '')
-    .replace(/\b(?:film|movie)\s*[:\-–—]?\s*[a-z0-9].*$/i, '')
+    .replace(/\b(?:film|movie|episode\s+of|special)\s*[:\-–—]?\s*[a-z0-9].*$/i, '')
     .replace(/\b(ova|ona|special|specials|the\s+movie)\b$/i, '')
     .replace(/\s+(?:ii|iii|iv|v|vi|2|3|4|5)$/i, '')
     .replace(/[^a-z0-9]+/g, ' ')
     .trim();
 
   return clean;
+}
+
+export function isDiscoverSpinOffCandidate(
+  media: Partial<AniListMedia>,
+  aliases: Record<string, string> = {},
+): boolean {
+  const title = resolveMediaTitle(media, aliases);
+  if (SPINOFF_TITLE_HINT_RE.test(title)) return true;
+  return Boolean(
+    media.relations?.edges?.some((e) => String(e?.relationType || '').toUpperCase() === 'SPIN_OFF'),
+  );
 }
 
 function getDiscoverFormatPriority(format?: string | null): number {
@@ -1809,30 +1850,46 @@ export function deduplicateDiscoverByFranchise<T extends AniListMedia>(
     }
   });
 
-  // 2) Connect non-spinoff franchise relations (SEQUEL, PREQUEL, ADAPTATION, ALTERNATIVE, SUMMARY, SIDE_STORY if not spinoff, PARENT)
+  // 2) Connect non-spinoff franchise relations AND items sharing a common external franchise parent ID
+  // (e.g. One Piece Film: Red, Episode of Nami & Episode of Merry all link to One Piece #21 via SIDE_STORY/PARENT).
   const COLLAPSE_RELATIONS = new Set([
     'SEQUEL',
     'PREQUEL',
     'ADAPTATION',
     'ALTERNATIVE',
     'PARENT',
+    'SIDE_STORY',
     'SUMMARY',
     'COMPILATION',
     'CONTAINS',
     'OTHER',
   ]);
+  const externalAnchorBucket = new Map<number, number>();
   items.forEach((item, idx) => {
+    const title = resolveMediaTitle(item, aliases);
+    const isSpinTitle = SPINOFF_TITLE_HINT_RE.test(title);
     for (const edge of item.relations?.edges || []) {
       const rel = String(edge?.relationType || '').toUpperCase();
       const targetId = edge?.node?.id;
       if (!targetId || !COLLAPSE_RELATIONS.has(rel)) continue;
       const targetIdx = idToIndex.get(targetId);
-      if (targetIdx == null || spinOffPairSet.has(pairKey(idx, targetIdx))) continue;
-      union(idx, targetIdx);
+      if (targetIdx != null) {
+        if (spinOffPairSet.has(pairKey(idx, targetIdx))) continue;
+        const targetTitle = resolveMediaTitle(items[targetIdx], aliases);
+        if (isSpinTitle || SPINOFF_TITLE_HINT_RE.test(targetTitle)) continue;
+        union(idx, targetIdx);
+      } else if (!isSpinTitle) {
+        const anchorOwner = externalAnchorBucket.get(targetId);
+        if (anchorOwner == null) {
+          externalAnchorBucket.set(targetId, idx);
+        } else if (!spinOffPairSet.has(pairKey(idx, anchorOwner))) {
+          union(idx, anchorOwner);
+        }
+      }
     }
   });
 
-  // 3) Also collapse by normalized franchise title root (e.g. "Re:ZERO -Starting Life in Another World- Chapter 2/3/4", "One Piece Film: Red/Gold/Z")
+  // 3) Also collapse by normalized franchise title root (e.g. "Re:ZERO Chapter 2/3/4", "One Piece Film: Red/Gold/Z", "One Piece: Episode of Nami")
   const titleRoots = items.map((item) => {
     const title = resolveMediaTitle(item, aliases);
     const isSpin = SPINOFF_TITLE_HINT_RE.test(title);
@@ -1844,8 +1901,6 @@ export function deduplicateDiscoverByFranchise<T extends AniListMedia>(
   items.forEach((item, idx) => {
     const { isSpin, root } = titleRoots[idx];
     if (isSpin || root.length < 4) return;
-    // Key includes media type? Keep MANGA and ANIME separate inside their own Discover tabs anyway,
-    // and inside the same tab, root collides cleanly across sequels/movies/chapters.
     const bucketKey = `${item.type || 'ANY'}:${root}`;
     const existing = rootBucket.get(bucketKey);
     if (existing == null) {

@@ -1,4 +1,4 @@
-import { createClient, type SupabaseClient } from 'https://esm.sh/@supabase/supabase-js@2.49.1';
+import { createClient, type SupabaseClient } from 'https://esm.sh/@supabase/supabase-js@2.57.4';
 
 const ANILIST_ENDPOINT = 'https://graphql.anilist.co';
 const DAILY_TTL_MS = 24 * 60 * 60 * 1000;
@@ -150,11 +150,15 @@ async function syncUserCollection(
     if (!data.Page?.pageInfo?.hasNextPage) break;
   }
 
-  const { data: existingRows } = await admin
+  const { data: existingRows, error: existingErr } = await admin
     .from('library_entries')
     .select('anilist_id,payload')
     .eq('user_id', userId)
     .eq('media_type', mediaType);
+
+  if (existingErr) {
+    throw existingErr;
+  }
 
   const staffCache = new Map<number, unknown>();
   for (const row of existingRows || []) {
@@ -195,27 +199,33 @@ async function syncUserCollection(
     .filter((id: number) => Number.isFinite(id) && !keptIds.has(id));
 
   for (let i = 0; i < rows.length; i += 100) {
-    await admin.from('library_entries').upsert(rows.slice(i, i + 100), {
+    const { error: upsertErr } = await admin.from('library_entries').upsert(rows.slice(i, i + 100), {
       onConflict: 'user_id,media_type,anilist_id',
     });
+    if (upsertErr) {
+      throw upsertErr;
+    }
   }
 
   let removed = 0;
   if (staleIds.length > 0 && rows.length > 0) {
     for (let i = 0; i < staleIds.length; i += 75) {
       const slice = staleIds.slice(i, i + 75);
-      const { data: delRows } = await admin
+      const { data: delRows, error: delErr } = await admin
         .from('library_entries')
         .delete()
         .eq('user_id', userId)
         .eq('media_type', mediaType)
         .in('anilist_id', slice)
         .select('anilist_id');
+      if (delErr) {
+        throw delErr;
+      }
       removed += Array.isArray(delRows) ? delRows.length : 0;
     }
   }
 
-  await admin.from('sync_state').upsert(
+  const { error: syncErr } = await admin.from('sync_state').upsert(
     {
       user_id: userId,
       media_type: mediaType,
@@ -223,6 +233,9 @@ async function syncUserCollection(
     },
     { onConflict: 'user_id,media_type' },
   );
+  if (syncErr) {
+    throw syncErr;
+  }
 
   return { synced: rows.length, removed };
 }
@@ -508,7 +521,35 @@ const ADMIN_OWNER_EMAIL = 'rodrigotomasi.sl@gmail.com';
 
 function isMissingTableError(err: { code?: string; message?: string } | null | undefined): boolean {
   if (!err) return false;
-  return err.code === '42P01' || /does not exist|relation .* does not exist/i.test(err.message || '');
+  const code = String(err.code || '').toUpperCase();
+  const msg = String(err.message || '');
+  return (
+    code === '42P01' ||
+    code === 'PGRST205' ||
+    code === 'PGRST204' ||
+    /does not exist|relation .* does not exist|could not find the table|schema cache/i.test(msg)
+  );
+}
+
+function extractErrorMessage(err: unknown, fallback = 'Sync failed'): string {
+  const formatMsg = (msg: string, code: string) => {
+    if (code === '42501' || /permission denied|row-level security/i.test(msg)) {
+      return `Permissão negada no banco (${code || '42501'}): ${msg}. Verifique as permissões GRANT/RLS e se SUPABASE_SERVICE_ROLE_KEY está configurada corretamente no Supabase.`;
+    }
+    return code ? `${msg} (${code})` : msg;
+  };
+  if (err instanceof Error && err.message) {
+    return formatMsg(err.message, '');
+  }
+  if (err && typeof err === 'object') {
+    const rec = err as { message?: unknown; details?: unknown; hint?: unknown; code?: unknown };
+    const msg = typeof rec.message === 'string' && rec.message.trim() ? rec.message.trim() : '';
+    const code = typeof rec.code === 'string' && rec.code.trim() ? rec.code.trim() : '';
+    if (msg) {
+      return formatMsg(msg, code);
+    }
+  }
+  return fallback;
 }
 
 function isVerifiedOwner(user: {
@@ -559,6 +600,19 @@ async function resolveUserAccess(
     .maybeSingle();
 
   if (isMissingTableError(profileErr)) {
+    return {
+      role: owner ? 'admin' : 'member',
+      accessAllowed: true,
+      tablesReady: false,
+    };
+  }
+
+  // Also ensure atlas_invites table exists before reporting tablesReady
+  const { error: invitesProbeErr } = await admin
+    .from('atlas_invites')
+    .select('id')
+    .limit(1);
+  if (isMissingTableError(invitesProbeErr)) {
     return {
       role: owner ? 'admin' : 'member',
       accessAllowed: true,
@@ -658,7 +712,7 @@ async function backfillMissingMangaStaff(
     .eq('media_type', 'MANGA');
 
   if (error || !rows) {
-    throw new Error(error?.message || 'Falha ao consultar biblioteca de mangás.');
+    throw error || new Error('Falha ao consultar biblioteca de mangás.');
   }
 
   type RowShape = {
@@ -1408,16 +1462,31 @@ Deno.serve(async (req: Request) => {
     return Response.json({ error: 'Method not allowed' }, { status: 405, headers });
   }
 
-  const supabaseUrl = Deno.env.get('SUPABASE_URL') || '';
-  const anonKey = Deno.env.get('SUPABASE_ANON_KEY') || '';
-  const serviceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '';
+  const supabaseUrl = (Deno.env.get('SUPABASE_URL') || '').trim();
+  const anonKey = (Deno.env.get('SUPABASE_ANON_KEY') || '').trim();
+  const serviceKey = (
+    Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ||
+    Deno.env.get('SUPABASE_SECRET_KEY') ||
+    ''
+  ).trim();
   if (!supabaseUrl || !anonKey || !serviceKey) {
-    return Response.json({ error: 'Server configuration missing' }, { status: 500, headers });
+    return Response.json(
+      { error: 'Configuração do servidor ausente (SUPABASE_URL / ANON / SERVICE_ROLE_KEY).' },
+      { status: 500, headers },
+    );
+  }
+  if (serviceKey.startsWith('sb_publishable_') || serviceKey === anonKey) {
+    return Response.json(
+      { error: 'SUPABASE_SERVICE_ROLE_KEY está configurada com uma chave pública (publishable/anon) em vez da chave service_role/secret.' },
+      { status: 500, headers },
+    );
   }
 
   const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
   const action = String(body.action || '');
-  const admin = createClient(supabaseUrl, serviceKey, { auth: { persistSession: false } });
+  const admin = createClient(supabaseUrl, serviceKey, {
+    auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+  });
 
   // Cron mode (for pg_cron or scheduled GitHub Actions)
   if (action === 'cron') {
@@ -1457,7 +1526,9 @@ Deno.serve(async (req: Request) => {
     return Response.json({ error: 'Unauthorized' }, { status: 401, headers });
   }
 
-  const authClient = createClient(supabaseUrl, anonKey, { auth: { persistSession: false } });
+  const authClient = createClient(supabaseUrl, anonKey, {
+    auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+  });
   const {
     data: { user },
     error: authError,
@@ -1543,7 +1614,15 @@ Deno.serve(async (req: Request) => {
         .select('id, code, email, note, role, status, created_at, expires_at, accepted_at')
         .order('created_at', { ascending: false })
         .limit(50);
-      if (listErr) throw listErr;
+      if (isMissingTableError(listErr)) {
+        return Response.json({ ok: true, tablesReady: false, invites: [] }, { headers });
+      }
+      if (listErr) {
+        return Response.json(
+          { error: extractErrorMessage(listErr, 'Erro ao listar convites.') },
+          { status: 500, headers },
+        );
+      }
       return Response.json({ ok: true, tablesReady: true, invites: invites || [] }, { headers });
     }
 
@@ -1564,24 +1643,42 @@ Deno.serve(async (req: Request) => {
       }
       const note = String(body.note || '').trim().slice(0, 160) || null;
       const days = Math.min(30, Math.max(1, Math.round(Number(body.expiresDays) || 7)));
-      const code = generateInviteCode();
       const expiresAt = new Date(Date.now() + days * 86400000).toISOString();
 
-      const { data: created, error: createErr } = await admin
-        .from('atlas_invites')
-        .insert({
-          code,
-          email: email || null,
-          note,
-          role: 'member',
-          status: 'pending',
-          created_by: user.id,
-          expires_at: expiresAt,
-        })
-        .select('id, code, email, note, role, status, created_at, expires_at, accepted_at')
-        .single();
+      let created = null;
+      let createErr: { code?: string; message?: string } | null = null;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const code = generateInviteCode();
+        const insertRes = await admin
+          .from('atlas_invites')
+          .insert({
+            code,
+            email: email || null,
+            note,
+            role: 'member',
+            status: 'pending',
+            created_by: user.id,
+            expires_at: expiresAt,
+          })
+          .select('id, code, email, note, role, status, created_at, expires_at, accepted_at')
+          .single();
+        created = insertRes.data;
+        createErr = insertRes.error;
+        if (!createErr || createErr.code !== '23505') break;
+      }
 
-      if (createErr) throw createErr;
+      if (isMissingTableError(createErr)) {
+        return Response.json(
+          { error: 'Aplique a migração SQL de perfis e convites no Supabase primeiro.' },
+          { status: 400, headers },
+        );
+      }
+      if (createErr || !created) {
+        return Response.json(
+          { error: extractErrorMessage(createErr, 'Falha ao gravar convite no banco.') },
+          { status: 500, headers },
+        );
+      }
       return Response.json({ ok: true, invite: created }, { headers });
     }
 
@@ -1598,7 +1695,18 @@ Deno.serve(async (req: Request) => {
         .from('atlas_invites')
         .update({ status: 'revoked' })
         .eq('id', inviteId);
-      if (revErr) throw revErr;
+      if (isMissingTableError(revErr)) {
+        return Response.json(
+          { error: 'Aplique a migração SQL de perfis e convites no Supabase primeiro.' },
+          { status: 400, headers },
+        );
+      }
+      if (revErr) {
+        return Response.json(
+          { error: extractErrorMessage(revErr, 'Falha ao revogar convite.') },
+          { status: 500, headers },
+        );
+      }
       return Response.json({ ok: true }, { headers });
     }
 
@@ -1698,7 +1806,7 @@ Deno.serve(async (req: Request) => {
     return Response.json({ error: 'Unknown action' }, { status: 400, headers });
   } catch (err) {
     return Response.json(
-      { error: err instanceof Error ? err.message : 'Sync failed' },
+      { error: extractErrorMessage(err, 'Falha interna ao processar solicitação.') },
       { status: 500, headers },
     );
   }

@@ -1576,6 +1576,7 @@ export default function App() {
               animeGroups={watchGroupClassification.animeOnlyGroups}
               animeMetadata={animeMetadata}
               animeCoverCache={animeCoverCache}
+              onUpdateAnimeCoverCache={handleUpdateAnimeCoverCache}
               aliases={aliases}
               chapterRefs={chapterRefs}
               chapterSources={chapterSources}

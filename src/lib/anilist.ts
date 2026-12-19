@@ -1086,51 +1086,89 @@ export async function fetchRemainingStaffEdges(
 }
 
 export async function fetchDiscoverManga(genres: string[]): Promise<AniListMedia[]> {
-  const all: AniListMedia[] = [];
+  const currentYear = new Date().getFullYear();
+  const recentStart = (currentYear - 3) * 10000;
+  const modernStart = (currentYear - 8) * 10000;
   const genreTag = genres.join(',');
-  for (let page = 1; page <= 2; page++) {
-    const data = await anilistQuery<{ Page?: { media?: AniListMedia[] } }>(
-      `query($page:Int,$genres:[String]){
-        Page(page:$page,perPage:50){
-          media(type:MANGA,sort:[SCORE_DESC,POPULARITY_DESC],genre_in:$genres,isAdult:false){
-            id type title{romaji english native} synonyms
-            coverImage{extraLarge large medium}
-            description(asHtml:false)
-            format status countryOfOrigin startDate{year month day}
-            chapters genres tags{name rank} averageScore popularity siteUrl
-            staff(perPage:6){edges{role node{name{full}}}}
-            relations{edges{relationType node{id type format title{english romaji native}}}}
-          }
-        }
-      }`,
-      { page, genres: genres.length ? genres : null },
-      { persistKey: `discover:v2:MANGA:p${page}:${genreTag}`, ttlMs: ANILIST_DAILY_TTL_MS },
-    );
-    all.push(...(data.Page?.media || []));
-  }
-  return all;
-}
+  const fields = `
+    id type title{romaji english native} synonyms
+    coverImage{extraLarge large medium}
+    description(asHtml:false)
+    format status countryOfOrigin startDate{year month day}
+    chapters genres tags{name rank} averageScore popularity siteUrl
+    staff(perPage:6){edges{role node{name{full}}}}
+    relations{edges{relationType node{id type format title{english romaji native}}}}
+  `;
 
-export async function fetchDiscoverAnime(genres: string[]): Promise<AniListMedia[]> {
-  const genreTag = genres.join(',');
-  const data = await anilistQuery<{ Page?: { media?: AniListMedia[] } }>(
+  const data = await anilistQuery<Record<string, { media?: AniListMedia[] }>>(
     `query($genres:[String]){
-      Page(page:1,perPage:50){
-        media(type:ANIME,sort:[SCORE_DESC,POPULARITY_DESC],genre_in:$genres,isAdult:false){
-          id type title{romaji english native} synonyms
-          coverImage{extraLarge large medium} bannerImage
-          description(asHtml:false)
-          format status countryOfOrigin seasonYear
-          episodes genres tags{name rank} averageScore popularity siteUrl
-          studios(isMain:true){nodes{name}}
-          relations{edges{relationType node{id type format title{english romaji native}}}}
-        }
+      recent: Page(page:1,perPage:30){
+        media(type:MANGA,format_in:[MANGA],startDate_greater:${recentStart},sort:[POPULARITY_DESC,SCORE_DESC],genre_in:$genres,isAdult:false){${fields}}
+      }
+      modern: Page(page:1,perPage:30){
+        media(type:MANGA,format_in:[MANGA],startDate_greater:${modernStart},sort:[SCORE_DESC,POPULARITY_DESC],genre_in:$genres,isAdult:false){${fields}}
+      }
+      trending: Page(page:1,perPage:25){
+        media(type:MANGA,format_in:[MANGA],sort:[TRENDING_DESC,POPULARITY_DESC],isAdult:false){${fields}}
+      }
+      top: Page(page:1,perPage:25){
+        media(type:MANGA,format_in:[MANGA,ONE_SHOT],sort:[SCORE_DESC,POPULARITY_DESC],genre_in:$genres,isAdult:false){${fields}}
       }
     }`,
     { genres: genres.length ? genres : null },
-    { persistKey: `discover:v2:ANIME:${genreTag}`, ttlMs: ANILIST_DAILY_TTL_MS },
+    { persistKey: `discover:v3:MANGA:${currentYear}:${genreTag}`, ttlMs: ANILIST_DAILY_TTL_MS },
   );
-  return data.Page?.media || [];
+
+  const byId = new Map<number, AniListMedia>();
+  for (const bucket of [data.recent, data.trending, data.modern, data.top]) {
+    for (const m of bucket?.media || []) {
+      if (m?.id && !byId.has(m.id)) byId.set(m.id, m);
+    }
+  }
+  return [...byId.values()];
+}
+
+export async function fetchDiscoverAnime(genres: string[]): Promise<AniListMedia[]> {
+  const currentYear = new Date().getFullYear();
+  const recentStart = (currentYear - 3) * 10000;
+  const modernStart = (currentYear - 8) * 10000;
+  const genreTag = genres.join(',');
+  const fields = `
+    id type title{romaji english native} synonyms
+    coverImage{extraLarge large medium} bannerImage
+    description(asHtml:false)
+    format status countryOfOrigin seasonYear startDate{year month day}
+    episodes genres tags{name rank} averageScore popularity siteUrl
+    studios(isMain:true){nodes{name}}
+    relations{edges{relationType node{id type format title{english romaji native}}}}
+  `;
+
+  const data = await anilistQuery<Record<string, { media?: AniListMedia[] }>>(
+    `query($genres:[String]){
+      recent: Page(page:1,perPage:30){
+        media(type:ANIME,format_in:[TV,ONA],startDate_greater:${recentStart},sort:[POPULARITY_DESC,SCORE_DESC],genre_in:$genres,isAdult:false){${fields}}
+      }
+      modern: Page(page:1,perPage:30){
+        media(type:ANIME,format_in:[TV,ONA],startDate_greater:${modernStart},sort:[SCORE_DESC,POPULARITY_DESC],genre_in:$genres,isAdult:false){${fields}}
+      }
+      trending: Page(page:1,perPage:25){
+        media(type:ANIME,format_in:[TV,ONA],sort:[TRENDING_DESC,POPULARITY_DESC],isAdult:false){${fields}}
+      }
+      top: Page(page:1,perPage:25){
+        media(type:ANIME,format_in:[TV,ONA,MOVIE],sort:[SCORE_DESC,POPULARITY_DESC],genre_in:$genres,isAdult:false){${fields}}
+      }
+    }`,
+    { genres: genres.length ? genres : null },
+    { persistKey: `discover:v3:ANIME:${currentYear}:${genreTag}`, ttlMs: ANILIST_DAILY_TTL_MS },
+  );
+
+  const byId = new Map<number, AniListMedia>();
+  for (const bucket of [data.recent, data.trending, data.modern, data.top]) {
+    for (const m of bucket?.media || []) {
+      if (m?.id && !byId.has(m.id)) byId.set(m.id, m);
+    }
+  }
+  return [...byId.values()];
 }
 
 export async function fetchTopAnime(): Promise<AniListMedia[]> {
