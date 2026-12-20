@@ -402,8 +402,7 @@ export function TrackingHubView({
       const model = computeAnimeWatchProgress(g.rows, effectiveMeta);
       const hasPartialEpisode = g.rows.some((r) => r.completed !== true);
       if (model.caughtUp && !hasPartialEpisode) continue;
-      // Only surface streaming-only series in Tracking Hub if actively incomplete or recently watched
-      if (model.total === null && !hasPartialEpisode && g.rows.length <= 1) continue;
+      if (isUnidentifiedWatchTitle(g.title)) continue;
 
       const pending =
         model.total !== null && model.amount !== null

@@ -6,6 +6,7 @@ import { AnimeWorkspace } from '@/src/components/AnimeWorkspace';
 import { AuthGate, PENDING_INVITE_STORAGE_KEY } from '@/src/components/AuthGate';
 import { DataAuditView } from '@/src/components/DataAuditView';
 import { DiscoverView } from '@/src/components/DiscoverView';
+import { GlobalSearchBar } from '@/src/components/GlobalSearchBar';
 import { ImportView } from '@/src/components/ImportView';
 import { MangaWorkspace } from '@/src/components/MangaWorkspace';
 import { MediaDossier } from '@/src/components/MediaDossier';
@@ -1521,6 +1522,23 @@ export default function App() {
         }}
         contextualTitle={activeMeta.title}
         contextualSubtitle={activeMeta.subtitle}
+        mobileSearchSlot={
+          <GlobalSearchBar
+            compact
+            mangaEntries={mangaEntries}
+            animeEntries={animeEntries}
+            animeGroups={watchGroupClassification.animeOnlyGroups}
+            seriesGroups={watchGroupClassification.seriesGroups}
+            movieGroups={watchGroupClassification.movieGroups}
+            animeMetadata={animeMetadata}
+            animeCoverCache={animeCoverCache}
+            tmdbCoverCache={tmdbCoverCache}
+            aliases={aliases}
+            onOpenManga={(id) => openMangaDossier(id)}
+            onOpenAnimeAniList={(id) => openAnimeAniListDossier(id)}
+            onOpenAnimeSeries={(id) => openAnimeSeriesDossier(id)}
+          />
+        }
       />
 
       <div className="flex min-w-0 flex-1 flex-col">
@@ -1533,6 +1551,22 @@ export default function App() {
             setProfileNameDraft(username);
             setProfileEditOpen(true);
           }}
+          searchSlot={
+            <GlobalSearchBar
+              mangaEntries={mangaEntries}
+              animeEntries={animeEntries}
+              animeGroups={watchGroupClassification.animeOnlyGroups}
+              seriesGroups={watchGroupClassification.seriesGroups}
+              movieGroups={watchGroupClassification.movieGroups}
+              animeMetadata={animeMetadata}
+              animeCoverCache={animeCoverCache}
+              tmdbCoverCache={tmdbCoverCache}
+              aliases={aliases}
+              onOpenManga={(id) => openMangaDossier(id)}
+              onOpenAnimeAniList={(id) => openAnimeAniListDossier(id)}
+              onOpenAnimeSeries={(id) => openAnimeSeriesDossier(id)}
+            />
+          }
         />
 
         <main className="mx-auto w-full max-w-[1440px] flex-1 px-4 py-7 sm:px-6 lg:px-8">

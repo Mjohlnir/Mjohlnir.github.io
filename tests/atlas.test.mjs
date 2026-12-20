@@ -3517,11 +3517,13 @@ test('Dossiê Completo: embute trailer seguro (YouTube/Dailymotion), posiciona h
   assert.doesNotMatch(dossierHtml, />Astronomy \(97%\)</);
   assert.doesNotMatch(dossierHtml, />Ensemble Cast \(91%\)</);
 
-  // Watch history & embedded trailer appear right after Synopsis and BEFORE episode links / lower sections
+  // Watch history & embedded trailer appear right after Synopsis and BEFORE episode links / lower sections; tags appear below cover (before synopsis)
+  const tagsIdx = dossierHtml.indexOf('Astronomia (97%)');
   const synopsisIdx = dossierHtml.indexOf('Polônia do século XV e a busca pelo heliocentrismo.');
   const historyIdx = dossierHtml.indexOf('Histórico de episódios');
-  const trailerIdx = dossierHtml.indexOf('Trailer e Tags');
+  const trailerIdx = dossierHtml.indexOf('Trailer oficial');
   const watchLinksIdx = dossierHtml.indexOf('Assistir episódios (Crunchyroll / Jellyfin)');
+  assert.ok(tagsIdx > 0 && synopsisIdx > tagsIdx, 'Tags devem aparecer abaixo da capa, antes da sinopse');
   assert.ok(synopsisIdx > 0 && historyIdx > synopsisIdx);
   assert.ok(trailerIdx > synopsisIdx);
   assert.ok(watchLinksIdx > historyIdx && watchLinksIdx > trailerIdx);
@@ -4384,3 +4386,152 @@ test('Importador genérico CSV/JSON reconhece Netflix, Prime Video, Disney+ e Ma
   );
   assert.equal(formatWatchProviderLabel('max'), 'Max');
 });
+
+test('Busca global no topo, Jellyfin sem AniList (Witch Hat Atelier), total de episódios no resumo e tags abaixo da capa', async () => {
+  const React = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { GlobalSearchBar } = loadTsModule('src/components/GlobalSearchBar.tsx');
+  const { AnimeWorkspace } = loadTsModule('src/components/AnimeWorkspace.tsx');
+  const { TrackingHubView } = loadTsModule('src/components/TrackingHubView.tsx');
+  const { MediaDossier } = loadTsModule('src/components/MediaDossier.tsx');
+
+  // 1) GlobalSearchBar renders clean top search combobox
+  const searchHtml = renderToStaticMarkup(
+    React.createElement(GlobalSearchBar, {
+      mangaEntries: [],
+      animeEntries: [],
+      animeGroups: [],
+      seriesGroups: [],
+      movieGroups: [],
+      animeMetadata: {},
+      animeCoverCache: {},
+      tmdbCoverCache: {},
+      aliases: {},
+      onOpenManga: () => {},
+      onOpenAnimeAniList: () => {},
+      onOpenAnimeSeries: () => {},
+    }),
+  );
+  assert.match(searchHtml, /role="combobox"/);
+  assert.match(searchHtml, /Buscar animes, mangás, séries ou filmes/);
+
+  // 2) Single-episode Jellyfin anime NOT on AniList appears immediately in Animes & Acompanhamento
+  const witchHatRows = [
+    {
+      id: 'jf:witch-1',
+      episode_id: 'jf:witch-1',
+      series_id: 'jf-series:witch-hat',
+      series: 'Witch Hat Atelier',
+      season: 1,
+      episode: 1,
+      title: 'The Magic of Drawing',
+      date: '2026-11-18T21:00:00Z',
+      completed: true,
+      metadata: true,
+      provider: 'jellyfin',
+      media_kind: 'anime',
+      jellyfin_library: 'Animes',
+    },
+  ];
+  const witchGroups = mediaHelpers.groupWatchEventsBySeries(witchHatRows);
+  const sampleAnime = {
+    media_type: 'ANIME',
+    anilist_id: 481,
+    status: 'COMPLETED',
+    progress: 224,
+    score: 7,
+    media: {
+      id: 481,
+      type: 'ANIME',
+      format: 'TV',
+      status: 'FINISHED',
+      episodes: 224,
+      title: { english: 'Yu-Gi-Oh!' },
+      genres: ['Adventure', 'Fantasy'],
+      tags: [{ name: 'Shounen', rank: 97 }],
+    },
+  };
+
+  const animeHtml = renderToStaticMarkup(
+    React.createElement(AnimeWorkspace, {
+      animeEntries: [sampleAnime],
+      animeLastSync: null,
+      watchEvents: witchHatRows,
+      animeGroups: witchGroups,
+      animeMetadata: {},
+      aliases: {},
+      bannerPref: { mode: 'automatic' },
+      onSaveBanner: async () => {},
+      onUploadBanner: async () => {},
+      onOpenAnimeSeries: () => {},
+      onOpenAnimeAniList: () => {},
+    }),
+  );
+  assert.match(animeHtml, /Witch Hat Atelier/);
+  assert.match(animeHtml, /Registrados via streaming \(fora do AniList\)/);
+
+  const trackingHtml = renderToStaticMarkup(
+    React.createElement(TrackingHubView, {
+      mangaEntries: [],
+      animeEntries: [sampleAnime],
+      animeGroups: witchGroups,
+      animeMetadata: {},
+      aliases: {},
+      chapterRefs: {},
+      chapterSources: {},
+      onRefreshChapterSources: async () => {},
+      onSaveChapterRef: async () => {},
+      onOpenManga: () => {},
+      onOpenAnimeAniList: () => {},
+      onOpenAnimeSeries: () => {},
+    }),
+  );
+  assert.match(trackingHtml, /Witch Hat Atelier/);
+
+  // 3) MediaDossier summary shows total episodes (TV · 224 ep.) and tags under cover; unmatched Jellyfin shows inline notice
+  const yugiohDossier = renderToStaticMarkup(
+    React.createElement(MediaDossier, {
+      target: { kind: 'anilist', mediaType: 'ANIME', entry: sampleAnime },
+      allMangaEntries: [],
+      allAnimeEntries: [sampleAnime],
+      animeGroups: [],
+      aliases: {},
+      chapterRefs: {},
+      chapterSources: {},
+      animeMetadata: {},
+      mangaRatings: {},
+      animeRatings: {},
+      onBack: () => {},
+      onEditModal: () => {},
+      onSaveCrunchyMetadata: async () => {},
+      onOpenManga: () => {},
+      onOpenAnimeAniList: () => {},
+    }),
+  );
+  assert.match(yugiohDossier, /TV · 224 ep\./);
+  assert.match(yugiohDossier, /aria-label="Tags da obra"/);
+  assert.doesNotMatch(yugiohDossier, /Nenhum trailer informado/);
+
+  const unmatchedDossier = renderToStaticMarkup(
+    React.createElement(MediaDossier, {
+      target: { kind: 'crunchyroll', group: witchGroups[0] },
+      watchGroupKind: 'anime',
+      allMangaEntries: [],
+      allAnimeEntries: [sampleAnime],
+      animeGroups: witchGroups,
+      aliases: {},
+      chapterRefs: {},
+      chapterSources: {},
+      animeMetadata: {},
+      mangaRatings: {},
+      animeRatings: {},
+      onBack: () => {},
+      onEditModal: () => {},
+      onSaveCrunchyMetadata: async () => {},
+      onOpenManga: () => {},
+      onOpenAnimeAniList: () => {},
+    }),
+  );
+  assert.match(unmatchedDossier, /ainda não encontrado na sua lista do AniList/);
+});
+

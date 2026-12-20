@@ -186,6 +186,7 @@ export function MediaDossier({
   const [loading, setLoading] = useState(false);
   const [loadingMoreStaff, setLoadingMoreStaff] = useState(false);
   const [error, setError] = useState('');
+  const [showAllTags, setShowAllTags] = useState(false);
 
   // Crunchyroll AniList matching
   const [candidates, setCandidates] = useState<AniListMedia[]>([]);
@@ -1169,13 +1170,42 @@ export function MediaDossier({
         )}
 
         <div className="relative z-10 grid grid-cols-1 gap-6 p-6 sm:p-8 lg:grid-cols-[220px_1fr]">
-          <div className="aspect-[2/3] w-44 overflow-hidden rounded-xl border border-white/15 bg-[#0b1019] shadow-xl lg:w-full">
-            <MediaImage
-              src={heroCoverUrl}
-              alt={pageTitle}
-              title={pageTitle}
-              kind={target.kind === 'anilist' && target.mediaType === 'MANGA' ? 'manga' : 'anime'}
-            />
+          <div className="flex flex-col gap-3">
+            <div className="aspect-[2/3] w-44 overflow-hidden rounded-xl border border-white/15 bg-[#0b1019] shadow-xl lg:w-full">
+              <MediaImage
+                src={heroCoverUrl}
+                alt={pageTitle}
+                title={pageTitle}
+                kind={target.kind === 'anilist' && target.mediaType === 'MANGA' ? 'manga' : 'anime'}
+              />
+            </div>
+
+            {primaryMedia?.tags?.length ? (
+              <div className="space-y-1.5" aria-label="Tags da obra">
+                <div className="flex flex-wrap gap-1.5">
+                  {(showAllTags ? primaryMedia.tags.slice(0, 18) : primaryMedia.tags.slice(0, 10)).map((t) => (
+                    <span
+                      key={t.name}
+                      className="rounded-md border border-white/[0.08] bg-[#0b1019]/90 px-2 py-0.5 text-[10px] leading-tight text-[#cbd5e1]"
+                    >
+                      {translateTag(t.name)}
+                      {t.rank != null ? ` (${t.rank}%)` : ''}
+                    </span>
+                  ))}
+                  {primaryMedia.tags.length > 10 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowAllTags((v) => !v)}
+                      className="rounded-md border border-[#eab56b]/30 bg-[#eab56b]/10 px-2 py-0.5 text-[10px] font-semibold leading-tight text-[#eab56b] transition hover:bg-[#eab56b]/20"
+                    >
+                      {showAllTags
+                        ? 'Menos'
+                        : `+${Math.min(primaryMedia.tags.length, 18) - 10}`}
+                    </button>
+                  )}
+                </div>
+              </div>
+            ) : null}
           </div>
 
           <div className="min-w-0 space-y-4">
@@ -1357,10 +1387,22 @@ export function MediaDossier({
                 </div>
                 <div>
                   <span className="block text-[10px] text-[#7c8da5]">Origem / Formato</span>
-                  <strong className="text-white">
+                  <strong className="tabular-nums text-white">
                     {target.kind === 'anilist' && target.mediaType === 'MANGA'
-                      ? classifyMangaOrigin(primaryMedia)
-                      : primaryMedia.format || 'Anime'}
+                      ? `${classifyMangaOrigin(primaryMedia)}${
+                          primaryMedia.chapters ? ` · ${primaryMedia.chapters} cap.` : ''
+                        }`
+                      : (() => {
+                          const fmt = primaryMedia.format || 'Anime';
+                          const totalEps =
+                            (target.kind === 'crunchyroll'
+                              ? animeMetadata[target.group.id]?.seriesEpisodes ??
+                                cachedCrunchyCover?.seriesEpisodes
+                              : null) ??
+                            primaryMedia.episodes ??
+                            publishedAnimeCount(primaryMedia);
+                          return totalEps && totalEps > 0 ? `${fmt} · ${totalEps} ep.` : fmt;
+                        })()}
                   </strong>
                 </div>
                 <div>
@@ -1430,6 +1472,24 @@ export function MediaDossier({
                           : formatWatchProviderLabel(p),
                       )
                       .join(' & ')}
+                    {(() => {
+                      if (effectiveWatchKind === 'movie') return '';
+                      const meta = isNonAnimeWatch
+                        ? resolveEffectiveSeriesMetadata(
+                            target.group.rows,
+                            animeMetadata[target.group.id],
+                            tmdbDossier,
+                            cachedTmdbCover,
+                          )
+                        : resolveEffectiveAnimeMetadata(
+                            target.group.rows,
+                            animeMetadata[target.group.id],
+                            primaryMedia,
+                            cachedCrunchyCover,
+                          );
+                      const total = meta?.seriesEpisodes ?? meta?.episodes ?? null;
+                      return total && total > 0 ? ` · ${total} ep.` : '';
+                    })()}
                   </strong>
                 </div>
                 <div>
@@ -1594,6 +1654,18 @@ export function MediaDossier({
                 />
               )}
             </div>
+
+            {target.kind === 'crunchyroll' && !isNonAnimeWatch && !primaryMedia?.id && (
+              <p className="inline-flex flex-wrap items-center gap-1.5 rounded-lg border border-violet-400/25 bg-violet-500/10 px-3 py-1.5 text-[11px] text-violet-200">
+                Registrado via{' '}
+                <strong>
+                  {[...new Set(target.group.rows.map((r) => formatWatchProviderLabel(r.provider)))].join(
+                    ' & ',
+                  )}
+                </strong>{' '}
+                — ainda não encontrado na sua lista do AniList.
+              </p>
+            )}
 
             <div className="flex flex-wrap items-center gap-3 pt-2">
               {heroWatchLinks.map((wLink) => (
@@ -2205,13 +2277,11 @@ export function MediaDossier({
         </section>
       )}
 
-      {/* Embedded Trailer & Translated Tags directly accessible near top */}
-      {(trailerEmbedUrl || trailerUrl || (primaryMedia?.tags && primaryMedia.tags.length > 0)) && (
+      {/* Embedded Trailer directly accessible near top */}
+      {(trailerEmbedUrl || trailerUrl) && (
         <section className="rounded-2xl border border-white/[0.07] bg-[#111824] p-6">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 className="font-display text-lg font-semibold text-white">
-              {primaryMedia?.tags?.length ? 'Trailer e Tags' : 'Trailer oficial'}
-            </h2>
+            <h2 className="font-display text-lg font-semibold text-white">Trailer oficial</h2>
             {trailerUrl && (
               <a
                 href={trailerUrl}
@@ -2247,22 +2317,6 @@ export function MediaDossier({
             >
               Assistir trailer oficial <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
             </a>
-          ) : (
-            <p className="mt-3 text-xs text-[#7c8da5]">Nenhum trailer informado.</p>
-          )}
-
-          {primaryMedia?.tags?.length ? (
-            <div className="mt-4 flex flex-wrap gap-2">
-              {primaryMedia.tags.slice(0, 14).map((t) => (
-                <span
-                  key={t.name}
-                  className="rounded border border-white/10 bg-[#0b1019] px-2.5 py-1 text-[11px] text-[#cbd5e1]"
-                >
-                  {translateTag(t.name)}
-                  {t.rank != null ? ` (${t.rank}%)` : ''}
-                </span>
-              ))}
-            </div>
           ) : null}
         </section>
       )}

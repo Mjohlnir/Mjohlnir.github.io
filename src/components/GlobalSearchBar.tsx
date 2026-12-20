@@ -1,0 +1,542 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { BookOpen, Clapperboard, Film, Search, Tv, X } from 'lucide-react';
+import { MediaImage } from '@/src/components/MediaImage';
+import {
+  findBestAnimeEntryForSeries,
+  formatWatchProviderLabel,
+  getGroupLatestThumbnail,
+  inferGroupSingleSeason,
+  isSafeHttpUrl,
+  isUnidentifiedWatchTitle,
+  resolveCoverUrl,
+  resolveMediaTitle,
+  resolveWatchGroupTitle,
+} from '@/src/lib/mediaHelpers';
+import { normalizeSearchText, publishedAnimeCount } from '@/src/lib/progress';
+import { resolvePreferredTmdbTitle } from '@/src/lib/tmdb';
+import type {
+  AnimeCoverCacheItem,
+  AnimeSeriesGroup,
+  AnimeSeriesMetadata,
+  LibraryEntry,
+  TmdbCoverCacheItem,
+} from '@/src/types/atlas';
+
+export type GlobalSearchCategory = 'anime' | 'manga' | 'series' | 'movie';
+
+export interface GlobalSearchItem {
+  id: string;
+  category: GlobalSearchCategory;
+  title: string;
+  subtitle: string;
+  coverUrl: string;
+  searchText: string;
+  onSelect: () => void;
+}
+
+interface GlobalSearchBarProps {
+  mangaEntries: LibraryEntry[];
+  animeEntries: LibraryEntry[];
+  animeGroups: AnimeSeriesGroup[];
+  seriesGroups: AnimeSeriesGroup[];
+  movieGroups: AnimeSeriesGroup[];
+  animeMetadata: Record<string, AnimeSeriesMetadata>;
+  animeCoverCache: Record<string, AnimeCoverCacheItem>;
+  tmdbCoverCache: Record<string, TmdbCoverCacheItem>;
+  aliases: Record<string, string>;
+  onOpenManga: (anilistId: number) => void;
+  onOpenAnimeAniList: (anilistId: number) => void;
+  onOpenAnimeSeries: (seriesId: string) => void;
+  compact?: boolean;
+}
+
+const CATEGORY_META: Record<
+  GlobalSearchCategory,
+  { label: string; plural: string; accent: string; Icon: typeof Tv }
+> = {
+  anime: { label: 'Anime', plural: 'Animes', accent: 'text-[#43c9bf]', Icon: Tv },
+  manga: { label: 'Mangá', plural: 'Mangás', accent: 'text-[#eab56b]', Icon: BookOpen },
+  series: { label: 'Série', plural: 'Séries', accent: 'text-violet-300', Icon: Clapperboard },
+  movie: { label: 'Filme', plural: 'Filmes', accent: 'text-sky-300', Icon: Film },
+};
+
+const CATEGORY_ORDER: GlobalSearchCategory[] = ['anime', 'manga', 'series', 'movie'];
+
+export function GlobalSearchBar({
+  mangaEntries,
+  animeEntries,
+  animeGroups,
+  seriesGroups,
+  movieGroups,
+  animeMetadata,
+  animeCoverCache,
+  tmdbCoverCache,
+  aliases,
+  onOpenManga,
+  onOpenAnimeAniList,
+  onOpenAnimeSeries,
+  compact = false,
+}: GlobalSearchBarProps) {
+  const [query, setQuery] = useState('');
+  const [open, setOpen] = useState(false);
+  const [activeIndex, setActiveIndex] = useState(0);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+
+  // Build normalized search index across Animes, Mangás, Séries and Filmes
+  const searchItems = useMemo<GlobalSearchItem[]>(() => {
+    const items: GlobalSearchItem[] = [];
+    const matchedAniListIds = new Set<number>();
+
+    // Track AniList anime entries paired with watch groups to avoid duplicate search entries
+    const unmatchedAnimeGroups: AnimeSeriesGroup[] = [];
+    const providersByAniListId = new Map<number, Set<string>>();
+
+    for (const g of animeGroups) {
+      const candidateTitle = animeMetadata[g.id]?.customTitle?.trim() || g.title;
+      const matched = isUnidentifiedWatchTitle(candidateTitle)
+        ? null
+        : findBestAnimeEntryForSeries(
+            candidateTitle,
+            animeEntries,
+            aliases,
+            inferGroupSingleSeason(g.rows),
+          );
+      if (matched) {
+        matchedAniListIds.add(matched.anilist_id);
+        const set = providersByAniListId.get(matched.anilist_id) ?? new Set<string>();
+        for (const r of g.rows) set.add(formatWatchProviderLabel(r.provider));
+        providersByAniListId.set(matched.anilist_id, set);
+      } else {
+        unmatchedAnimeGroups.push(g);
+      }
+    }
+
+    // 1) Mangás
+    for (const e of mangaEntries) {
+      const m = e.media;
+      const title = resolveMediaTitle(m, aliases);
+      const year = m.startDate?.year ? String(m.startDate.year) : '';
+      const total = m.chapters ? `${e.progress || 0}/${m.chapters} cap.` : `${e.progress || 0} cap.`;
+      const parts = [year, total].filter(Boolean);
+      const searchText = normalizeSearchText(
+        [
+          title,
+          m.title?.english,
+          m.title?.romaji,
+          m.title?.native,
+          ...(m.synonyms || []),
+          ...(m.genres || []),
+          year,
+          'manga',
+        ]
+          .filter(Boolean)
+          .join(' '),
+      );
+      items.push({
+        id: `manga:${e.anilist_id}`,
+        category: 'manga',
+        title,
+        subtitle: parts.join(' · '),
+        coverUrl: resolveCoverUrl(m),
+        searchText,
+        onSelect: () => onOpenManga(e.anilist_id),
+      });
+    }
+
+    // 2) Animes (AniList)
+    for (const e of animeEntries) {
+      const m = e.media;
+      const title = resolveMediaTitle(m, aliases);
+      const year = m.seasonYear || m.startDate?.year ? String(m.seasonYear || m.startDate?.year) : '';
+      const total = publishedAnimeCount(m);
+      const epText = total ? `${e.progress || 0}/${total} ep.` : `${e.progress || 0} ep.`;
+      const provs = providersByAniListId.get(e.anilist_id);
+      const parts = [year, epText, provs?.size ? [...provs].join(' & ') : ''].filter(Boolean);
+      const searchText = normalizeSearchText(
+        [
+          title,
+          m.title?.english,
+          m.title?.romaji,
+          m.title?.native,
+          ...(m.synonyms || []),
+          ...(m.genres || []),
+          year,
+          provs ? [...provs].join(' ') : '',
+          'anime',
+        ]
+          .filter(Boolean)
+          .join(' '),
+      );
+      items.push({
+        id: `anime-al:${e.anilist_id}`,
+        category: 'anime',
+        title,
+        subtitle: parts.join(' · '),
+        coverUrl: resolveCoverUrl(m),
+        searchText,
+        onSelect: () => onOpenAnimeAniList(e.anilist_id),
+      });
+    }
+
+    // 3) Unmatched streaming / Jellyfin Animes (even before adding to AniList)
+    for (const g of unmatchedAnimeGroups) {
+      const savedMeta = animeMetadata[g.id];
+      const cached = animeCoverCache[g.id];
+      const title = resolveWatchGroupTitle(g, savedMeta, undefined, cached, aliases);
+      const provLabels = [...new Set(g.rows.map((r) => formatWatchProviderLabel(r.provider)))];
+      const total = savedMeta?.seriesEpisodes ?? cached?.seriesEpisodes ?? cached?.episodes ?? null;
+      const epText = total ? `${g.uniqueEpisodeCount}/${total} ep.` : `${g.uniqueEpisodeCount} ep.`;
+      const coverUrl =
+        (cached?.url && isSafeHttpUrl(cached.url) ? cached.url : '') ||
+        getGroupLatestThumbnail(g.rows);
+      const year = cached?.seasonYear ? String(cached.seasonYear) : '';
+      const parts = [year, epText, provLabels.join(' & ')].filter(Boolean);
+      const searchText = normalizeSearchText(
+        [
+          title,
+          g.title,
+          savedMeta?.customTitle,
+          cached?.title,
+          ...(cached?.genres || []),
+          year,
+          provLabels.join(' '),
+          'anime',
+        ]
+          .filter(Boolean)
+          .join(' '),
+      );
+      items.push({
+        id: `anime-st:${g.id}`,
+        category: 'anime',
+        title,
+        subtitle: parts.join(' · '),
+        coverUrl,
+        searchText,
+        onSelect: () => onOpenAnimeSeries(g.id),
+      });
+    }
+
+    // 4) Séries (Jellyfin / Netflix / Prime Video / Disney+ / Max)
+    for (const g of seriesGroups) {
+      const savedMeta = animeMetadata[g.id];
+      const cached = tmdbCoverCache[g.id];
+      const title =
+        savedMeta?.customTitle?.trim() ||
+        (cached && !cached.unmatched ? resolvePreferredTmdbTitle(cached) : '') ||
+        g.title;
+      const provLabels = [...new Set(g.rows.map((r) => formatWatchProviderLabel(r.provider)))];
+      const year =
+        (cached && !cached.unmatched && cached.year ? String(cached.year) : '') ||
+        (g.rows.find((r) => r.production_year)?.production_year
+          ? String(g.rows.find((r) => r.production_year)!.production_year)
+          : '');
+      const coverUrl =
+        (cached && !cached.unmatched && cached.url && isSafeHttpUrl(cached.url) ? cached.url : '') ||
+        getGroupLatestThumbnail(g.rows);
+      const parts = [year, `${g.uniqueEpisodeCount} ep.`, provLabels.join(' & ')].filter(Boolean);
+      const searchText = normalizeSearchText(
+        [
+          title,
+          g.title,
+          savedMeta?.customTitle,
+          cached?.title,
+          cached?.originalTitle,
+          cached?.englishTitle,
+          ...(cached?.genres || []),
+          year,
+          provLabels.join(' '),
+          'serie series',
+        ]
+          .filter(Boolean)
+          .join(' '),
+      );
+      items.push({
+        id: `series:${g.id}`,
+        category: 'series',
+        title,
+        subtitle: parts.join(' · '),
+        coverUrl,
+        searchText,
+        onSelect: () => onOpenAnimeSeries(g.id),
+      });
+    }
+
+    // 5) Filmes (Jellyfin / Netflix / Prime Video / Disney+ / Max)
+    for (const g of movieGroups) {
+      const savedMeta = animeMetadata[g.id];
+      const cached = tmdbCoverCache[g.id];
+      const title =
+        savedMeta?.customTitle?.trim() ||
+        (cached && !cached.unmatched ? resolvePreferredTmdbTitle(cached) : '') ||
+        g.title;
+      const provLabels = [...new Set(g.rows.map((r) => formatWatchProviderLabel(r.provider)))];
+      const year =
+        (cached && !cached.unmatched && cached.year ? String(cached.year) : '') ||
+        (g.rows.find((r) => r.production_year)?.production_year
+          ? String(g.rows.find((r) => r.production_year)!.production_year)
+          : '');
+      const coverUrl =
+        (cached && !cached.unmatched && cached.url && isSafeHttpUrl(cached.url) ? cached.url : '') ||
+        getGroupLatestThumbnail(g.rows);
+      const parts = [year, provLabels.join(' & ')].filter(Boolean);
+      const searchText = normalizeSearchText(
+        [
+          title,
+          g.title,
+          savedMeta?.customTitle,
+          cached?.title,
+          cached?.originalTitle,
+          cached?.englishTitle,
+          ...(cached?.genres || []),
+          year,
+          provLabels.join(' '),
+          'filme movie',
+        ]
+          .filter(Boolean)
+          .join(' '),
+      );
+      items.push({
+        id: `movie:${g.id}`,
+        category: 'movie',
+        title,
+        subtitle: parts.join(' · '),
+        coverUrl,
+        searchText,
+        onSelect: () => onOpenAnimeSeries(g.id),
+      });
+    }
+
+    return items;
+  }, [
+    mangaEntries,
+    animeEntries,
+    animeGroups,
+    seriesGroups,
+    movieGroups,
+    animeMetadata,
+    animeCoverCache,
+    tmdbCoverCache,
+    aliases,
+    onOpenManga,
+    onOpenAnimeAniList,
+    onOpenAnimeSeries,
+  ]);
+
+  const { grouped, flatResults, totalMatches } = useMemo(() => {
+    const tokens = normalizeSearchText(query).split(' ').filter(Boolean);
+    const byCat: Record<GlobalSearchCategory, GlobalSearchItem[]> = {
+      anime: [],
+      manga: [],
+      series: [],
+      movie: [],
+    };
+    if (!tokens.length) {
+      return { grouped: byCat, flatResults: [] as GlobalSearchItem[], totalMatches: 0 };
+    }
+
+    const qNorm = tokens.join(' ');
+    const scored: Array<{ item: GlobalSearchItem; score: number }> = [];
+    for (const item of searchItems) {
+      let ok = true;
+      for (const tok of tokens) {
+        if (!item.searchText.includes(tok)) {
+          ok = false;
+          break;
+        }
+      }
+      if (!ok) continue;
+      const titleNorm = normalizeSearchText(item.title);
+      const score = titleNorm === qNorm ? 4 : titleNorm.startsWith(qNorm) ? 3 : titleNorm.includes(qNorm) ? 2 : 1;
+      scored.push({ item, score });
+    }
+
+    scored.sort((a, b) => b.score - a.score || a.item.title.localeCompare(b.item.title, 'pt-BR'));
+
+    for (const { item } of scored) {
+      if (byCat[item.category].length < 5) {
+        byCat[item.category].push(item);
+      }
+    }
+
+    const flat = CATEGORY_ORDER.flatMap((cat) => byCat[cat]);
+    return { grouped: byCat, flatResults: flat, totalMatches: scored.length };
+  }, [query, searchItems]);
+
+  useEffect(() => {
+    setActiveIndex(0);
+  }, [query]);
+
+  // Global shortcut Ctrl/Cmd + K (only on desktop instance to avoid fighting focus)
+  useEffect(() => {
+    if (compact) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        inputRef.current?.focus();
+        setOpen(true);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [compact]);
+
+  // Close popover on click outside
+  useEffect(() => {
+    if (!open) return;
+    const onMouseDown = (e: MouseEvent) => {
+      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
+        setOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onMouseDown);
+    return () => document.removeEventListener('mousedown', onMouseDown);
+  }, [open]);
+
+  function handlePick(item: GlobalSearchItem) {
+    item.onSelect();
+    setOpen(false);
+    setQuery('');
+  }
+
+  function handleKeyDown(e: React.KeyboardEvent<HTMLInputElement>) {
+    if (e.key === 'Escape') {
+      setOpen(false);
+      inputRef.current?.blur();
+      return;
+    }
+    if (!open || !flatResults.length) return;
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setActiveIndex((i) => (i + 1) % flatResults.length);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setActiveIndex((i) => (i - 1 + flatResults.length) % flatResults.length);
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      const target = flatResults[activeIndex];
+      if (target) handlePick(target);
+    }
+  }
+
+  const showDropdown = open && query.trim().length > 0;
+  let runningIdx = 0;
+
+  return (
+    <div ref={containerRef} className={`relative ${compact ? 'w-full' : 'w-full max-w-md flex-1'}`}>
+      <div className="relative flex items-center">
+        <Search
+          className="pointer-events-none absolute left-3 h-3.5 w-3.5 text-[#7c8da5]"
+          aria-hidden="true"
+        />
+        <input
+          ref={inputRef}
+          type="search"
+          role="combobox"
+          aria-expanded={showDropdown}
+          aria-label="Buscar animes, mangás, séries e filmes"
+          aria-autocomplete="list"
+          value={query}
+          onFocus={() => setOpen(true)}
+          onChange={(e) => {
+            setQuery(e.target.value);
+            setOpen(true);
+          }}
+          onKeyDown={handleKeyDown}
+          placeholder="Buscar animes, mangás, séries ou filmes…"
+          className="w-full rounded-lg border border-white/10 bg-[#111824] py-2 pl-9 pr-14 text-xs text-white placeholder-[#7c8da5] outline-none transition focus:border-[#eab56b]/70 focus:bg-[#0d1420]"
+        />
+        {query ? (
+          <button
+            type="button"
+            aria-label="Limpar busca"
+            onClick={() => {
+              setQuery('');
+              inputRef.current?.focus();
+            }}
+            className="absolute right-2.5 rounded p-0.5 text-[#7c8da5] hover:text-white"
+          >
+            <X className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
+        ) : (
+          !compact && (
+            <kbd className="pointer-events-none absolute right-2.5 hidden rounded border border-white/10 bg-[#090d14] px-1.5 py-0.5 font-sans text-[10px] font-medium text-[#7c8da5] xl:inline">
+              Ctrl K
+            </kbd>
+          )
+        )}
+      </div>
+
+      {showDropdown && (
+        <div
+          role="listbox"
+          aria-label="Resultados da busca global"
+          className="absolute left-0 right-0 top-[calc(100%+6px)] z-50 max-h-[70vh] overflow-y-auto rounded-xl border border-white/12 bg-[#0d1420] p-2 shadow-2xl"
+        >
+          {flatResults.length === 0 ? (
+            <p className="px-3 py-5 text-center text-xs text-[#8d9fb6]">
+              Nenhuma obra encontrada para <strong className="text-white">“{query.trim()}”</strong>.
+            </p>
+          ) : (
+            <div className="space-y-2">
+              <p className="px-2.5 pt-1 text-[10px] font-semibold uppercase tracking-wider text-[#7c8da5]">
+                {totalMatches} resultado{totalMatches > 1 ? 's' : ''} na sua biblioteca
+              </p>
+
+              {CATEGORY_ORDER.map((cat) => {
+                const list = grouped[cat];
+                if (!list.length) return null;
+                const meta = CATEGORY_META[cat];
+                const Icon = meta.Icon;
+
+                return (
+                  <div key={cat} className="space-y-0.5">
+                    <p className={`flex items-center gap-1.5 px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider ${meta.accent}`}>
+                      <Icon className="h-3 w-3" aria-hidden="true" />
+                      {meta.plural}
+                    </p>
+                    {list.map((item) => {
+                      const idx = runningIdx++;
+                      const isActive = idx === activeIndex;
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          role="option"
+                          aria-selected={isActive}
+                          onMouseEnter={() => setActiveIndex(idx)}
+                          onClick={() => handlePick(item)}
+                          className={`flex w-full items-center gap-3 rounded-lg px-2.5 py-2 text-left transition ${
+                            isActive ? 'bg-white/[0.08]' : 'hover:bg-white/[0.05]'
+                          }`}
+                        >
+                          <div className="h-11 w-8 shrink-0 overflow-hidden rounded border border-white/10 bg-[#090d14]">
+                            <MediaImage
+                              src={item.coverUrl}
+                              alt={item.title}
+                              title={item.title}
+                              kind={item.category === 'manga' ? 'manga' : 'anime'}
+                            />
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <p className="truncate text-xs font-semibold text-white">{item.title}</p>
+                            {item.subtitle && (
+                              <p className="truncate text-[11px] text-[#8d9fb6]">{item.subtitle}</p>
+                            )}
+                          </div>
+                          <span className={`shrink-0 text-[10px] font-semibold uppercase tracking-wide ${meta.accent}`}>
+                            {meta.label}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

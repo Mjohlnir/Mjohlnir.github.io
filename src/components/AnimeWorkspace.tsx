@@ -385,6 +385,30 @@ export function AnimeWorkspace({
       });
   }, [animeGroups, matchedEntryByGroupId, coverCache, animeMetadata, aliases, statusFilter, yearFilter, genreFilter, query, sort]);
 
+  const unmatchedStreamingGroups = useMemo(() => {
+    const titleOf = (g: AnimeSeriesGroup) =>
+      resolveWatchGroupTitle(
+        g,
+        animeMetadata[g.id],
+        undefined,
+        coverCache[g.id],
+        aliases,
+      );
+    return animeGroups
+      .filter((g) => {
+        if (matchedEntryByGroupId.get(g.id)) return false;
+        const cached = coverCache[g.id];
+        const genres = cached?.genres || [];
+        const displayTitle = titleOf(g);
+        const yearOk = yearFilter === 'all' || g.years.has(yearFilter);
+        const genreOk = !genreFilter || genres.includes(genreFilter);
+        const queryOk = matchesSearch(query, [displayTitle, g.title, ...genres]);
+        const statusOk = statusFilter === 'all' || statusFilter === 'CURRENT';
+        return yearOk && genreOk && queryOk && statusOk;
+      })
+      .sort((a, b) => b.latestDate.localeCompare(a.latestDate) || collator.compare(titleOf(a), titleOf(b)));
+  }, [animeGroups, matchedEntryByGroupId, coverCache, animeMetadata, aliases, yearFilter, genreFilter, query, statusFilter]);
+
   const filteredAniListAnimes = useMemo(() => {
     return animeEntries
       .filter((e) => {
@@ -537,11 +561,10 @@ export function AnimeWorkspace({
             }`}
           >
             {(() => {
-              const hasJf = watchEvents.some((w) => w.provider === 'jellyfin');
-              const hasCr = watchEvents.some((w) => w.provider !== 'jellyfin');
-              if (hasJf && hasCr) return `Crunchyroll & Jellyfin (${animeGroups.length})`;
-              if (hasJf) return `Histórico Jellyfin (${animeGroups.length})`;
-              return `Histórico Crunchyroll (${animeGroups.length})`;
+              const provs = [...new Set(watchEvents.map((w) => formatWatchProviderLabel(w.provider)))];
+              if (provs.length === 1) return `Histórico ${provs[0]} (${animeGroups.length})`;
+              if (provs.length > 1) return `Streaming (${animeGroups.length})`;
+              return `Histórico streaming (${animeGroups.length})`;
             })()}
           </button>
         </div>
@@ -848,30 +871,34 @@ export function AnimeWorkspace({
       </section>
 
       {sourceTab === 'anilist' ? (
-        filteredAniListAnimes.length === 0 ? (
+        filteredAniListAnimes.length === 0 && unmatchedStreamingGroups.length === 0 ? (
           <div className="rounded-2xl border border-white/[0.07] bg-[#111824] p-12 text-center">
             <h3 className="font-display text-lg font-semibold text-white">
-              {animeEntries.length ? 'Nenhum anime corresponde aos filtros' : 'Nenhum anime na coleção AniList'}
+              {animeEntries.length || animeGroups.length
+                ? 'Nenhum anime corresponde aos filtros'
+                : 'Nenhum anime registrado'}
             </h3>
             <p className="mt-2 text-sm text-[#9eb0c7]">
-              {animeEntries.length
+              {animeEntries.length || animeGroups.length
                 ? 'Limpe os filtros para visualizar todos os animes.'
-                : 'Use o botão Sincronizar ou vá em Importar para sincronizar sua lista de animes do AniList.'}
+                : 'Use o botão Sincronizar ou vá em Importar para sincronizar AniList, Crunchyroll ou Jellyfin.'}
             </p>
           </div>
         ) : (
-          <div
-            data-layout={layout}
-            className={
-              layout === 'list'
-                ? 'grid grid-cols-1 gap-3'
-                : layout === 'compact'
-                  ? 'grid grid-cols-2 gap-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6'
-                  : layout === 'medium'
-                    ? 'grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5'
-                    : 'grid grid-cols-1 gap-4 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4'
-            }
-          >
+          <div className="space-y-8">
+            {filteredAniListAnimes.length > 0 && (
+              <div
+                data-layout={layout}
+                className={
+                  layout === 'list'
+                    ? 'grid grid-cols-1 gap-3'
+                    : layout === 'compact'
+                      ? 'grid grid-cols-2 gap-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6'
+                      : layout === 'medium'
+                        ? 'grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5'
+                        : 'grid grid-cols-1 gap-4 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4'
+                }
+              >
             {filteredAniListAnimes.slice(0, visibleLimit).map((e) => {
               const m = e.media;
               const name = resolveMediaTitle(m, aliases);
@@ -1067,6 +1094,91 @@ export function AnimeWorkspace({
                 </article>
               );
             })}
+              </div>
+            )}
+
+            {unmatchedStreamingGroups.length > 0 && (
+              <section className="space-y-3">
+                <div className="flex flex-wrap items-baseline justify-between gap-2 border-t border-white/[0.07] pt-5">
+                  <div>
+                    <h2 className="font-display text-base font-semibold text-white">
+                      Registrados via streaming (fora do AniList)
+                    </h2>
+                    <p className="text-xs text-[#8d9fb6]">
+                      Obras assistidas no Jellyfin, Crunchyroll ou outros streamings que ainda não estão na sua lista do AniList.
+                    </p>
+                  </div>
+                  <span className="tabular-nums text-xs text-[#8d9fb6]">
+                    {unmatchedStreamingGroups.length} obra{unmatchedStreamingGroups.length > 1 ? 's' : ''}
+                  </span>
+                </div>
+
+                <div
+                  className={
+                    layout === 'list'
+                      ? 'grid grid-cols-1 gap-3'
+                      : layout === 'compact'
+                        ? 'grid grid-cols-2 gap-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6'
+                        : layout === 'medium'
+                          ? 'grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5'
+                          : 'grid grid-cols-1 gap-4 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4'
+                  }
+                >
+                  {unmatchedStreamingGroups.map((g) => {
+                    const cached = coverCache[g.id];
+                    const displayTitle = resolveWatchGroupTitle(
+                      g,
+                      animeMetadata[g.id],
+                      undefined,
+                      cached,
+                      aliases,
+                    );
+                    const coverUrl =
+                      (cached?.url && isSafeHttpUrl(cached.url) ? cached.url : '') ||
+                      getGroupLatestThumbnail(g.rows);
+                    const effectiveMeta = resolveEffectiveAnimeMetadata(
+                      g.rows,
+                      animeMetadata[g.id],
+                      undefined,
+                      cached,
+                    );
+                    const model = computeAnimeWatchProgress(g.rows, effectiveMeta);
+                    const provLabels = [...new Set(g.rows.map((r) => formatWatchProviderLabel(r.provider)))];
+                    return (
+                      <article
+                        key={g.id}
+                        className="group flex flex-col overflow-hidden rounded-xl border border-white/[0.07] bg-[#111824] transition hover:border-violet-400/50"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => onOpenAnimeSeries(g.id)}
+                          className="flex flex-1 flex-col text-left"
+                        >
+                          <div className="aspect-[2/3] w-full overflow-hidden bg-[#0c121c]">
+                            <MediaImage src={coverUrl} alt={displayTitle} title={displayTitle} kind="anime" />
+                          </div>
+                          <div className="flex flex-1 flex-col justify-between gap-2 p-3.5">
+                            <div>
+                              <p className="truncate text-[10px] font-semibold uppercase tracking-wide text-violet-300">
+                                {provLabels.join(' & ')} · Sem vínculo AniList
+                              </p>
+                              <h3 className="mt-0.5 line-clamp-2 font-display text-sm font-semibold text-white">
+                                {displayTitle}
+                              </h3>
+                            </div>
+                            <ProgressBar
+                              model={model}
+                              unit="episódios"
+                              compact={layout === 'compact' || layout === 'medium'}
+                            />
+                          </div>
+                        </button>
+                      </article>
+                    );
+                  })}
+                </div>
+              </section>
+            )}
           </div>
         )
       ) : filteredCrunchyGroups.length === 0 ? (

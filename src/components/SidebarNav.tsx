@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import {
   Activity,
   Award,
@@ -46,6 +46,7 @@ interface SidebarNavProps {
   };
   contextualTitle: string;
   contextualSubtitle?: string;
+  mobileSearchSlot?: ReactNode;
 }
 
 interface NavGroup {
@@ -74,6 +75,7 @@ export function SidebarNav({
   counts,
   contextualTitle,
   contextualSubtitle,
+  mobileSearchSlot,
 }: SidebarNavProps) {
   const [mobileOpen, setMobileOpen] = useState(false);
 
@@ -417,6 +419,9 @@ export function SidebarNav({
             </button>
           </div>
         </div>
+        {mobileSearchSlot && (
+          <div className="border-t border-white/[0.06] px-4 py-2.5">{mobileSearchSlot}</div>
+        )}
       </header>
     </>
   );
@@ -428,24 +433,29 @@ export function DesktopContextBar({
   syncing,
   onSyncAniList,
   onEditProfile,
+  searchSlot,
 }: {
   title: string;
   subtitle?: string;
   syncing: boolean;
   onSyncAniList: () => void;
   onEditProfile: () => void;
+  searchSlot?: ReactNode;
 }) {
   return (
     <header className="sticky top-0 z-30 hidden border-b border-white/[0.07] bg-[#090d14]/90 px-6 py-3.5 backdrop-blur-md lg:block">
-      <div className="mx-auto flex max-w-[1440px] items-center justify-between gap-6">
-        <div className="min-w-0">
+      <div className="mx-auto flex max-w-[1440px] items-center justify-between gap-5">
+        <div className="min-w-0 shrink-0 max-w-[320px]">
           <h1 className="truncate font-display text-lg font-bold tracking-tight text-white">
             {title}
           </h1>
           {subtitle && <p className="truncate text-xs text-[#8d9fb6]">{subtitle}</p>}
         </div>
 
-        {/* Strictly only Sincronizar and Editar perfil buttons in the top bar (Master Section 4) */}
+        {searchSlot && (
+          <div className="flex min-w-0 flex-1 justify-center px-2">{searchSlot}</div>
+        )}
+
         <div className="flex shrink-0 items-center gap-2.5">
           <button
             type="button"
