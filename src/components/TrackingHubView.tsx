@@ -232,23 +232,23 @@ export function TrackingHubView({
       };
     }
 
-    const missingTotalGroups = animeGroups
-      .filter((g) => {
-        if (animeMetadata[g.id]?.userStatus === 'COMPLETED') return false;
-        if (inferGroupSingleSeason(g.rows) != null) return false;
-        if ((animeMetadata[g.id]?.seriesEpisodes ?? 0) > 0) return false;
-        if ((animeCoverCache[g.id]?.seriesEpisodes ?? 0) > 0) return false;
-        if (attemptedSeriesTotalRef.current.has(g.id)) return false;
-        const matched = matchedEntryByGroupId.get(g.id);
-        const aniId =
-          animeMetadata[g.id]?.anilistId ??
-          matched?.anilist_id ??
-          (!animeCoverCache[g.id]?.unmatched ? animeCoverCache[g.id]?.id : undefined);
-        return Boolean(aniId);
-      })
-      .slice(0, 4);
+    const allMissingTotalGroups = animeGroups.filter((g) => {
+      if (animeMetadata[g.id]?.userStatus === 'COMPLETED') return false;
+      if (inferGroupSingleSeason(g.rows) != null) return false;
+      if ((animeMetadata[g.id]?.seriesEpisodes ?? 0) > 0) return false;
+      if ((animeCoverCache[g.id]?.seriesEpisodes ?? 0) > 0) return false;
+      if (attemptedSeriesTotalRef.current.has(g.id)) return false;
+      const matched = matchedEntryByGroupId.get(g.id);
+      const aniId =
+        animeMetadata[g.id]?.anilistId ??
+        matched?.anilist_id ??
+        (!animeCoverCache[g.id]?.unmatched ? animeCoverCache[g.id]?.id : undefined);
+      return Boolean(aniId);
+    });
+    const missingTotalGroups = allMissingTotalGroups.slice(0, 4);
 
     if (!missingTotalGroups.length) return;
+    const hasMoreTotals = allMissingTotalGroups.length > missingTotalGroups.length;
     for (const g of missingTotalGroups) attemptedSeriesTotalRef.current.add(g.id);
 
     Promise.all(
@@ -279,8 +279,8 @@ export function TrackingHubView({
       })
       .catch(() => {})
       .finally(() => {
-        if (!cancelled) {
-          timerId = window.setTimeout(() => setEnrichTick((t) => t + 1), 450);
+        if (!cancelled && hasMoreTotals) {
+          timerId = window.setTimeout(() => setEnrichTick((t) => t + 1), 600);
         }
       });
 

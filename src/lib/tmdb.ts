@@ -674,14 +674,37 @@ export function mergeTmdbCoverCaches(
   return merged;
 }
 
+let tmdbDossierCacheRaw: string | null = null;
+let tmdbDossierCacheParsed: Record<string, { fetchedAt: number; dossier: TmdbDossier }> | null =
+  null;
+
+function getParsedTmdbDossierStore(): Record<
+  string,
+  { fetchedAt: number; dossier: TmdbDossier }
+> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const rawStr = localStorage.getItem(TMDB_DOSSIER_CACHE_KEY) || '';
+    if (tmdbDossierCacheParsed && tmdbDossierCacheRaw === rawStr) {
+      return tmdbDossierCacheParsed;
+    }
+    const parsed = rawStr
+      ? (JSON.parse(rawStr) as Record<string, { fetchedAt: number; dossier: TmdbDossier }>)
+      : {};
+    const safe = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    tmdbDossierCacheRaw = rawStr;
+    tmdbDossierCacheParsed = safe;
+    return safe;
+  } catch {
+    return {};
+  }
+}
+
 export function readCachedTmdbDossier(mediaType: TmdbMediaType, tmdbId: number): TmdbDossier | null {
   if (typeof window === 'undefined') return null;
   try {
-    const raw = JSON.parse(localStorage.getItem(TMDB_DOSSIER_CACHE_KEY) || '{}') as Record<
-      string,
-      { fetchedAt: number; dossier: TmdbDossier }
-    >;
-    const entry = raw?.[`${mediaType}:${tmdbId}`];
+    const store = getParsedTmdbDossierStore();
+    const entry = store?.[`${mediaType}:${tmdbId}`];
     if (!entry?.dossier || !entry.fetchedAt) return null;
     if (Date.now() - entry.fetchedAt > TMDB_DOSSIER_TTL_MS) return null;
     return entry.dossier;
@@ -693,16 +716,16 @@ export function readCachedTmdbDossier(mediaType: TmdbMediaType, tmdbId: number):
 function writeCachedTmdbDossier(dossier: TmdbDossier): void {
   if (typeof window === 'undefined') return;
   try {
-    const raw = JSON.parse(localStorage.getItem(TMDB_DOSSIER_CACHE_KEY) || '{}') as Record<
-      string,
-      { fetchedAt: number; dossier: TmdbDossier }
-    >;
+    const raw = getParsedTmdbDossierStore();
     const entries = Object.entries(raw && typeof raw === 'object' ? raw : {})
       .filter(([, v]) => v?.fetchedAt && Date.now() - v.fetchedAt <= TMDB_DOSSIER_TTL_MS)
       .slice(-80);
     const next = Object.fromEntries(entries);
     next[`${dossier.mediaType}:${dossier.id}`] = { fetchedAt: Date.now(), dossier };
-    localStorage.setItem(TMDB_DOSSIER_CACHE_KEY, JSON.stringify(next));
+    const serialized = JSON.stringify(next);
+    tmdbDossierCacheRaw = serialized;
+    tmdbDossierCacheParsed = next;
+    localStorage.setItem(TMDB_DOSSIER_CACHE_KEY, serialized);
   } catch {
     // ignore storage errors
   }

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronDown,
   ChevronUp,
@@ -79,7 +79,7 @@ interface AnimeWorkspaceProps {
   onOpenAnimeAniList: (id: number) => void;
 }
 
-export function AnimeWorkspace({
+export const AnimeWorkspace = memo(function AnimeWorkspace({
   animeEntries,
   animeLastSync,
   watchEvents,
@@ -285,20 +285,20 @@ export function AnimeWorkspace({
   // Progressive whole-series episode total lookup for multi-season Crunchyroll/Jellyfin series
   useEffect(() => {
     if (!animeGroups.length) return;
-    const targets = animeGroups
-      .filter((g) => {
-        if (inferGroupSingleSeason(g.rows) != null) return false;
-        if ((animeMetadata[g.id]?.seriesEpisodes ?? 0) > 0) return false;
-        if ((coverCache[g.id]?.seriesEpisodes ?? 0) > 0) return false;
-        if (attemptedSeriesTotalRef.current.has(g.id)) return false;
-        const aniId =
-          animeMetadata[g.id]?.anilistId ??
-          matchedEntryByGroupId.get(g.id)?.anilist_id ??
-          (!coverCache[g.id]?.unmatched ? coverCache[g.id]?.id : undefined);
-        return Boolean(aniId);
-      })
-      .slice(0, 6);
+    const candidates = animeGroups.filter((g) => {
+      if (inferGroupSingleSeason(g.rows) != null) return false;
+      if ((animeMetadata[g.id]?.seriesEpisodes ?? 0) > 0) return false;
+      if ((coverCache[g.id]?.seriesEpisodes ?? 0) > 0) return false;
+      if (attemptedSeriesTotalRef.current.has(g.id)) return false;
+      const aniId =
+        animeMetadata[g.id]?.anilistId ??
+        matchedEntryByGroupId.get(g.id)?.anilist_id ??
+        (!coverCache[g.id]?.unmatched ? coverCache[g.id]?.id : undefined);
+      return Boolean(aniId);
+    });
+    const targets = candidates.slice(0, 6);
     if (!targets.length) return;
+    const hasMoreTargets = candidates.length > targets.length;
 
     for (const g of targets) attemptedSeriesTotalRef.current.add(g.id);
     let cancelled = false;
@@ -339,8 +339,8 @@ export function AnimeWorkspace({
       })
       .catch(() => {})
       .finally(() => {
-        if (!cancelled) {
-          timerId = window.setTimeout(() => setSeriesTotalTick((t) => t + 1), 450);
+        if (!cancelled && hasMoreTargets) {
+          timerId = window.setTimeout(() => setSeriesTotalTick((t) => t + 1), 600);
         }
       });
     return () => {
@@ -448,9 +448,45 @@ export function AnimeWorkspace({
   }, [animeGroups, matchedEntryByGroupId, coverCache, animeMetadata, aliases, yearFilter, genreFilter, platformFilter, query, statusFilter]);
 
   const filteredAniListAnimes = useMemo(() => {
+    const hasQuery = Boolean(query.trim());
     return animeEntries
       .filter((e) => {
         const m = e.media;
+        const watchedOverride = streamingByAniListId.get(e.anilist_id)?.watchedCount || 0;
+        const pubTotal = publishedAnimeCount(m);
+        const effectiveStatus =
+          e.status === 'COMPLETED' ||
+          (m.status === 'FINISHED' &&
+            pubTotal !== null &&
+            pubTotal > 0 &&
+            Math.max(e.progress || 0, watchedOverride) >= pubTotal)
+            ? 'COMPLETED'
+            : e.status || '';
+        if (statusFilter !== 'all' && effectiveStatus !== statusFilter) return false;
+        if (genreFilter && !(m.genres || []).includes(genreFilter)) return false;
+        if (formatFilter && (m.format || 'Não informado') !== formatFilter) return false;
+        if (publicationFilter && publicationLabel(m.status) !== publicationFilter) return false;
+        if (tagFilter && !(m.tags || []).some((t) => t.name === tagFilter)) return false;
+        if (yearFilter !== 'all') {
+          const yearStr = String(m.seasonYear || m.startDate?.year || '');
+          if (yearStr !== yearFilter) return false;
+        }
+        if (ratingFilter) {
+          const ratingOk =
+            ratingFilter === 'rated'
+              ? e.score > 0
+              : ratingFilter === 'unrated'
+                ? !(e.score > 0)
+                : e.score >= Number(ratingFilter);
+          if (!ratingOk) return false;
+        }
+        if (platformFilter !== 'all') {
+          const platformOk = (streamingByAniListId.get(e.anilist_id)?.groups || []).some((g) =>
+            g.rows.some((r) => (r.provider || 'crunchyroll').trim().toLowerCase() === platformFilter),
+          );
+          if (!platformOk) return false;
+        }
+        if (!hasQuery) return true;
         const title = resolveMediaTitle(m, aliases);
         const haystack = [
           title,
@@ -466,46 +502,7 @@ export function AnimeWorkspace({
           ...(m.studios?.nodes || []).map((s) => s.name),
           m.seasonYear || m.startDate?.year ? String(m.seasonYear || m.startDate?.year) : '',
         ];
-        const watchedOverride = streamingByAniListId.get(e.anilist_id)?.watchedCount || 0;
-        const pubTotal = publishedAnimeCount(m);
-        const effectiveStatus =
-          e.status === 'COMPLETED' ||
-          (m.status === 'FINISHED' &&
-            pubTotal !== null &&
-            pubTotal > 0 &&
-            Math.max(e.progress || 0, watchedOverride) >= pubTotal)
-            ? 'COMPLETED'
-            : e.status || '';
-        const statusOk = statusFilter === 'all' || effectiveStatus === statusFilter;
-        const genreOk = !genreFilter || (m.genres || []).includes(genreFilter);
-        const formatOk = !formatFilter || (m.format || 'Não informado') === formatFilter;
-        const pubOk = !publicationFilter || publicationLabel(m.status) === publicationFilter;
-        const tagOk = !tagFilter || (m.tags || []).some((t) => t.name === tagFilter);
-        const yearStr = String(m.seasonYear || m.startDate?.year || '');
-        const yearOk = yearFilter === 'all' || yearStr === yearFilter;
-        const ratingOk =
-          !ratingFilter ||
-          (ratingFilter === 'rated'
-            ? e.score > 0
-            : ratingFilter === 'unrated'
-              ? !(e.score > 0)
-              : e.score >= Number(ratingFilter));
-        const platformOk =
-          platformFilter === 'all' ||
-          (streamingByAniListId.get(e.anilist_id)?.groups || []).some((g) =>
-            g.rows.some((r) => (r.provider || 'crunchyroll').trim().toLowerCase() === platformFilter),
-          );
-        return (
-          matchesSearch(query, haystack) &&
-          statusOk &&
-          genreOk &&
-          formatOk &&
-          pubOk &&
-          tagOk &&
-          yearOk &&
-          ratingOk &&
-          platformOk
-        );
+        return matchesSearch(query, haystack);
       })
       .sort((a, b) => {
         if (sort === 'score') {
@@ -571,7 +568,46 @@ export function AnimeWorkspace({
     return [...fromAniList, ...fromCrunchy].sort((a, b) => b.score - a.score);
   }, [animeEntries, animeGroups, matchedEntryByGroupId, coverCache, animeMetadata, aliases]);
 
-  const totalWatchDone = useMemo(() => watchEvents.filter((r) => r.completed).length, [watchEvents]);
+  const totalWatchDone = useMemo(() => {
+    let count = 0;
+    for (const r of watchEvents) if (r.completed) count++;
+    return count;
+  }, [watchEvents]);
+
+  const streamingTabLabel = useMemo(() => {
+    if (availablePlatforms.length === 1) {
+      return `Histórico ${availablePlatforms[0].label} (${animeGroups.length})`;
+    }
+    if (availablePlatforms.length > 1) return `Streaming (${animeGroups.length})`;
+    return `Histórico streaming (${animeGroups.length})`;
+  }, [availablePlatforms, animeGroups.length]);
+
+  const anilistStatusTabs = useMemo(() => {
+    const byStatus: Record<string, number> = {};
+    for (const e of animeEntries) {
+      const watchedOverride = streamingByAniListId.get(e.anilist_id)?.watchedCount || 0;
+      const pubTotal = publishedAnimeCount(e.media);
+      const eff =
+        e.status === 'COMPLETED' ||
+        (e.media.status === 'FINISHED' &&
+          pubTotal !== null &&
+          pubTotal > 0 &&
+          Math.max(e.progress || 0, watchedOverride) >= pubTotal)
+          ? 'COMPLETED'
+          : e.status || '';
+      byStatus[eff] = (byStatus[eff] || 0) + 1;
+    }
+    return [
+      { value: 'all', label: `Todos (${animeEntries.length})` },
+      ...Object.entries(ANIME_STATUS_LABELS)
+        .map(([code, label]) => ({
+          value: code,
+          label: `${label} (${byStatus[code] || 0})`,
+          count: byStatus[code] || 0,
+        }))
+        .filter((x) => x.count > 0),
+    ];
+  }, [animeEntries, streamingByAniListId]);
 
   function resetFilters() {
     setQuery('');
@@ -619,12 +655,7 @@ export function AnimeWorkspace({
                 : 'text-[#9eb0c7] hover:text-white'
             }`}
           >
-            {(() => {
-              const provs = [...new Set(watchEvents.map((w) => formatWatchProviderLabel(w.provider)))];
-              if (provs.length === 1) return `Histórico ${provs[0]} (${animeGroups.length})`;
-              if (provs.length > 1) return `Streaming (${animeGroups.length})`;
-              return `Histórico streaming (${animeGroups.length})`;
-            })()}
+            {streamingTabLabel}
           </button>
         </div>
 
@@ -654,31 +685,7 @@ export function AnimeWorkspace({
         {/* 1-click Status Tabs */}
         <div className="flex flex-wrap gap-1.5">
           {sourceTab === 'anilist'
-            ? [
-                { value: 'all', label: `Todos (${animeEntries.length})` },
-                ...Object.entries(ANIME_STATUS_LABELS)
-                  .map(([code, label]) => {
-                    const count = animeEntries.filter((e) => {
-                      const watchedOverride = streamingByAniListId.get(e.anilist_id)?.watchedCount || 0;
-                      const pubTotal = publishedAnimeCount(e.media);
-                      const eff =
-                        e.status === 'COMPLETED' ||
-                        (e.media.status === 'FINISHED' &&
-                          pubTotal !== null &&
-                          pubTotal > 0 &&
-                          Math.max(e.progress || 0, watchedOverride) >= pubTotal)
-                          ? 'COMPLETED'
-                          : e.status || '';
-                      return eff === code;
-                    }).length;
-                    return {
-                      value: code,
-                      label: `${label} (${count})`,
-                      count,
-                    };
-                  })
-                  .filter((x) => x.count > 0),
-              ].map((tab) => (
+            ? anilistStatusTabs.map((tab) => (
                 <button
                   key={tab.value}
                   type="button"
@@ -1686,4 +1693,4 @@ export function AnimeWorkspace({
       />
     </div>
   );
-}
+});

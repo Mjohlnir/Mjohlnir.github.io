@@ -58,8 +58,45 @@ async function fetchAllRows<T = Record<string, unknown>>(
   orderColumn?: string,
 ): Promise<T[]> {
   const db = getSupabase();
-  const result: T[] = [];
-  for (let offset = 0; offset < 50000; offset += 1000) {
+  let firstQuery = db
+    .from(table)
+    .select('*', { count: 'exact' })
+    .eq('user_id', userId)
+    .range(0, 999);
+  if (orderColumn) {
+    firstQuery = firstQuery.order(orderColumn, { ascending: false });
+  }
+  const { data: firstData, error: firstError, count } = await firstQuery;
+  if (firstError) throw firstError;
+  const firstRows = (firstData || []) as T[];
+  if (firstRows.length < 1000) return firstRows;
+
+  const total =
+    typeof count === 'number' && Number.isFinite(count) && count > firstRows.length
+      ? Math.min(count, 50000)
+      : null;
+
+  if (total !== null) {
+    const offsets: number[] = [];
+    for (let offset = 1000; offset < total; offset += 1000) {
+      offsets.push(offset);
+    }
+    const pages = await Promise.all(
+      offsets.map(async (offset) => {
+        let q = db.from(table).select('*').eq('user_id', userId).range(offset, offset + 999);
+        if (orderColumn) {
+          q = q.order(orderColumn, { ascending: false });
+        }
+        const { data, error } = await q;
+        if (error) throw error;
+        return (data || []) as T[];
+      }),
+    );
+    return [...firstRows, ...pages.flat()];
+  }
+
+  const result: T[] = [...firstRows];
+  for (let offset = 1000; offset < 50000; offset += 1000) {
     let query = db.from(table).select('*').eq('user_id', userId).range(offset, offset + 999);
     if (orderColumn) {
       query = query.order(orderColumn, { ascending: false });
@@ -104,6 +141,25 @@ export async function getPreference<T = unknown>(
     .maybeSingle();
   if (error) throw error;
   return (data?.value as T) ?? fallback;
+}
+
+export async function getPreferencesBatch(
+  userId: string,
+  keys: string[],
+): Promise<Record<string, unknown>> {
+  if (!keys.length) return {};
+  const db = getSupabase();
+  const { data, error } = await db
+    .from('user_preferences')
+    .select('preference_key,value')
+    .eq('user_id', userId)
+    .in('preference_key', keys);
+  if (error) throw error;
+  const out: Record<string, unknown> = {};
+  for (const row of (data || []) as Array<{ preference_key: string; value: unknown }>) {
+    out[row.preference_key] = row.value;
+  }
+  return out;
 }
 
 export async function setPreference(
@@ -1613,21 +1669,27 @@ export async function updateLibraryEntryMediaStaffInCloud(
   );
 }
 
-export async function readBanner(
-  userId: string,
-  scope: BannerScope,
+export async function resolveBannerPreference(
+  value: BannerPreference | null | undefined,
 ): Promise<BannerPreference> {
-  const db = getSupabase();
-  const value = await getPreference<BannerPreference>(userId, `${scope}_banner`, {
-    mode: 'automatic',
-  });
   if (value?.mode === 'upload' && value.path) {
+    const db = getSupabase();
     const { data, error } = await db.storage
       .from('atlas-banners')
       .createSignedUrl(value.path, 3600);
     return { ...value, url: error ? '' : data?.signedUrl || '' };
   }
   return value || { mode: 'automatic' };
+}
+
+export async function readBanner(
+  userId: string,
+  scope: BannerScope,
+): Promise<BannerPreference> {
+  const value = await getPreference<BannerPreference>(userId, `${scope}_banner`, {
+    mode: 'automatic',
+  });
+  return resolveBannerPreference(value);
 }
 
 export async function saveBanner(

@@ -40,6 +40,7 @@ import {
   fetchAtlasAccessProfile,
   fetchChapterReferencesFromEdge,
   getPreference,
+  getPreferencesBatch,
   importAniListFileToCloud,
   importCrunchyrollFileToCloud,
   importCrunchyrollRowsToCloud,
@@ -48,15 +49,14 @@ import {
   loadAllAnimeSeriesMetadata,
   loadCriticalRatings,
   loadLibraryEntries,
-  loadSavedAniListUsername,
   loadSyncedAnimeCoverCache,
   loadSyncedTmdbCoverCache,
   loadWatchEvents,
-  readBanner,
   redeemAtlasInvite,
   refreshMissingMangaStaffDetailed,
   refreshMissingMangaStaffInCloud,
   removeSingleLibraryEntry,
+  resolveBannerPreference,
   restoreAccountBackup,
   saveAnimeSeriesMetadata,
   saveAniListUsername,
@@ -320,16 +320,50 @@ export default function App() {
   const tmdbCoverCacheRef = useRef(tmdbCoverCache);
   tmdbCoverCacheRef.current = tmdbCoverCache;
   const watchEventIdsRef = useRef<Set<string>>(new Set());
-  watchEventIdsRef.current = new Set(watchEvents.map((w) => w.id));
+  useEffect(() => {
+    watchEventIdsRef.current = new Set(watchEvents.map((w) => w.id));
+  }, [watchEvents]);
   const coverSaveTimerRef = useRef<number | null>(null);
   const tmdbCoverSaveTimerRef = useRef<number | null>(null);
+  const coverLocalWriteTimerRef = useRef<number | null>(null);
+  const tmdbLocalWriteTimerRef = useRef<number | null>(null);
+  const chapterLocalWriteTimerRef = useRef<number | null>(null);
+
+  const scheduleWriteAnimeCoverLocal = useCallback(() => {
+    if (coverLocalWriteTimerRef.current) return;
+    coverLocalWriteTimerRef.current = window.setTimeout(() => {
+      coverLocalWriteTimerRef.current = null;
+      writeAnimeCoverCache(animeCoverCacheRef.current);
+    }, 600);
+  }, []);
+
+  const scheduleWriteTmdbCoverLocal = useCallback(() => {
+    if (tmdbLocalWriteTimerRef.current) return;
+    tmdbLocalWriteTimerRef.current = window.setTimeout(() => {
+      tmdbLocalWriteTimerRef.current = null;
+      writeTmdbCoverCache(tmdbCoverCacheRef.current);
+    }, 600);
+  }, []);
+
+  const scheduleWriteChapterLocal = useCallback(() => {
+    if (chapterLocalWriteTimerRef.current) return;
+    chapterLocalWriteTimerRef.current = window.setTimeout(() => {
+      chapterLocalWriteTimerRef.current = null;
+      try {
+        localStorage.setItem(CHAPTER_CACHE_KEY, JSON.stringify(chapterSourcesRef.current));
+      } catch {
+        // ignore storage quota errors
+      }
+    }, 600);
+  }, []);
 
   const handleUpdateAnimeCoverCache = useCallback(
     (patch: Record<string, AnimeCoverCacheItem>) => {
       if (!patch || !Object.keys(patch).length) return;
-      const merged = mergeAnimeCoverCaches(animeCoverCacheRef.current, patch);
+      const prev = animeCoverCacheRef.current;
+      const merged = mergeAnimeCoverCaches(prev, patch);
       animeCoverCacheRef.current = merged;
-      writeAnimeCoverCache(merged);
+      scheduleWriteAnimeCoverLocal();
       setAnimeCoverCache(merged);
       if (user?.id) {
         if (coverSaveTimerRef.current) {
@@ -342,15 +376,16 @@ export default function App() {
         }, 2500);
       }
     },
-    [user?.id],
+    [user?.id, scheduleWriteAnimeCoverLocal],
   );
 
   const handleUpdateTmdbCoverCache = useCallback(
     (patch: Record<string, TmdbCoverCacheItem>) => {
       if (!patch || !Object.keys(patch).length) return;
-      const merged = mergeTmdbCoverCaches(tmdbCoverCacheRef.current, patch);
+      const prev = tmdbCoverCacheRef.current;
+      const merged = mergeTmdbCoverCaches(prev, patch);
       tmdbCoverCacheRef.current = merged;
-      writeTmdbCoverCache(merged);
+      scheduleWriteTmdbCoverLocal();
       setTmdbCoverCache(merged);
       if (user?.id) {
         if (tmdbCoverSaveTimerRef.current) {
@@ -363,7 +398,7 @@ export default function App() {
         }, 2500);
       }
     },
-    [user?.id],
+    [user?.id, scheduleWriteTmdbCoverLocal],
   );
 
   const handleHydrateStaff = useCallback(
@@ -488,23 +523,31 @@ export default function App() {
     return { kindById, animeOnlyGroups, seriesGroups, movieGroups, animeOnlyWatchEvents };
   }, [animeGroups, animeEntries, stableAnimeCoverCacheForClassify, aliases, categoryOverrides]);
 
-  const existingCrunchyrollCount = useMemo(
-    () => watchEvents.filter((w) => !w.provider || w.provider === 'crunchyroll').length,
-    [watchEvents],
-  );
-  const existingJellyfinCount = useMemo(
-    () => watchEvents.filter((w) => w.provider === 'jellyfin').length,
-    [watchEvents],
-  );
-  const existingStreamingCounts = useMemo(
-    () => ({
-      netflix: watchEvents.filter((w) => w.provider === 'netflix').length,
-      primevideo: watchEvents.filter((w) => w.provider === 'primevideo').length,
-      disneyplus: watchEvents.filter((w) => w.provider === 'disneyplus').length,
-      max: watchEvents.filter((w) => w.provider === 'max').length,
-    }),
-    [watchEvents],
-  );
+  const providerCounts = useMemo(() => {
+    let crunchyroll = 0;
+    let jellyfin = 0;
+    let netflix = 0;
+    let primevideo = 0;
+    let disneyplus = 0;
+    let max = 0;
+    for (const w of watchEvents) {
+      const p = w.provider || 'crunchyroll';
+      if (p === 'crunchyroll') crunchyroll++;
+      else if (p === 'jellyfin') jellyfin++;
+      else if (p === 'netflix') netflix++;
+      else if (p === 'primevideo') primevideo++;
+      else if (p === 'disneyplus') disneyplus++;
+      else if (p === 'max') max++;
+    }
+    return {
+      crunchyroll,
+      jellyfin,
+      streaming: { netflix, primevideo, disneyplus, max },
+    };
+  }, [watchEvents]);
+  const existingCrunchyrollCount = providerCounts.crunchyroll;
+  const existingJellyfinCount = providerCounts.jellyfin;
+  const existingStreamingCounts = providerCounts.streaming;
 
   const ongoingPendingCount = useMemo(() => {
     let count = 0;
@@ -521,9 +564,11 @@ export default function App() {
     [mangaEntries],
   );
 
-  const auditIssues = useMemo(
+  // Compute admin audit immediately only on the auditoria tab; otherwise run lazily when idle
+  const [deferredAuditIssues, setDeferredAuditIssues] = useState<ReturnType<typeof runAccountDataAudit>>([]);
+  const immediateAuditIssues = useMemo(
     () =>
-      userRole === 'admin'
+      userRole === 'admin' && section === 'auditoria'
         ? runAccountDataAudit({
             mangaEntries,
             animeEntries,
@@ -536,9 +581,10 @@ export default function App() {
             mangaRatings,
             animeRatings,
           })
-        : [],
+        : null,
     [
       userRole,
+      section,
       mangaEntries,
       animeEntries,
       watchGroupClassification.animeOnlyGroups,
@@ -552,171 +598,168 @@ export default function App() {
     ],
   );
 
+  useEffect(() => {
+    if (userRole !== 'admin') {
+      setDeferredAuditIssues([]);
+      return;
+    }
+    if (section === 'auditoria') {
+      if (immediateAuditIssues) setDeferredAuditIssues(immediateAuditIssues);
+      return;
+    }
+    const run = () => {
+      setDeferredAuditIssues(
+        runAccountDataAudit({
+          mangaEntries,
+          animeEntries,
+          animeGroups: watchGroupClassification.animeOnlyGroups,
+          animeMetadata,
+          animeCoverCache,
+          aliases,
+          chapterRefs,
+          chapterSources,
+          mangaRatings,
+          animeRatings,
+        }),
+      );
+    };
+    const w = window as unknown as {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    if (typeof w.requestIdleCallback === 'function') {
+      const id = w.requestIdleCallback(run, { timeout: 1500 });
+      return () => w.cancelIdleCallback?.(id);
+    }
+    const timer = window.setTimeout(run, 800);
+    return () => window.clearTimeout(timer);
+  }, [
+    userRole,
+    section,
+    immediateAuditIssues,
+    mangaEntries,
+    animeEntries,
+    watchGroupClassification.animeOnlyGroups,
+    animeMetadata,
+    animeCoverCache,
+    aliases,
+    chapterRefs,
+    chapterSources,
+    mangaRatings,
+    animeRatings,
+  ]);
+
+  const auditIssues = immediateAuditIssues ?? deferredAuditIssues;
+
   const loadAccountData = useCallback(
     async (uid: string) => {
       setLoadingAccount(true);
       try {
-        const [
-          savedName,
-          lib,
-          watch,
-          savedAliases,
-          savedChapterRefs,
-          savedChapterSources,
-          savedActivitiesCache,
-          savedCoverCache,
-          savedTmdbCoverCache,
-          savedCategoryOverrides,
-          ratings,
-          animeMeta,
-          profileBanner,
-          mangasBanner,
-          animesBanner,
-          seriesBanner,
-          filmesBanner,
-        ] = await Promise.all([
-          loadSavedAniListUsername(uid),
+        // Phase 1: Critical path — batch lightweight prefs into 1 single roundtrip
+        const [lightPrefs, lib, watch, ratings, animeMeta] = await Promise.all([
+          getPreferencesBatch(uid, [
+            'anilist_username',
+            'aliases',
+            'chapter_refs',
+            'media_category_overrides',
+            'profile_banner',
+            'mangas_banner',
+            'animes_banner',
+            'series_banner',
+            'filmes_banner',
+          ]).catch(() => ({} as Record<string, unknown>)),
           loadLibraryEntries(uid),
           loadWatchEvents(uid),
-          getPreference<Record<string, string>>(uid, 'aliases', {}),
-          getPreference<Record<string, number>>(uid, 'chapter_refs', {}),
-          getPreference<Record<string, ChapterReference>>(uid, 'chapter_sources_cache', {}),
-          getPreference<CloudActivitiesCache | null>(uid, 'anilist_activities_cache', null),
-          loadSyncedAnimeCoverCache(uid).catch(() => ({})),
-          loadSyncedTmdbCoverCache(uid).catch(() => ({})),
-          getPreference<Record<string, WatchMediaKind>>(uid, 'media_category_overrides', {}),
           loadCriticalRatings(uid),
           loadAllAnimeSeriesMetadata(uid),
-          readBanner(uid, 'profile'),
-          readBanner(uid, 'mangas'),
-          readBanner(uid, 'animes'),
-          readBanner(uid, 'series'),
-          readBanner(uid, 'filmes'),
         ]);
 
-        const mergedCovers = mergeAnimeCoverCaches(readAnimeCoverCache(), savedCoverCache);
-        animeCoverCacheRef.current = mergedCovers;
-        writeAnimeCoverCache(mergedCovers);
-        setAnimeCoverCache(mergedCovers);
-        if (Object.keys(mergedCovers).length > Object.keys(savedCoverCache).length) {
-          void saveSyncedAnimeCoverCache(uid, mergedCovers).catch(() => {});
-        }
+        const rawSavedName = lightPrefs.anilist_username as string | { name?: string } | undefined;
+        const savedName =
+          typeof rawSavedName === 'string'
+            ? rawSavedName.trim()
+            : typeof rawSavedName?.name === 'string'
+              ? rawSavedName.name.trim()
+              : '';
+        const savedAliases = (lightPrefs.aliases as Record<string, string>) || {};
+        const savedChapterRefs = (lightPrefs.chapter_refs as Record<string, number>) || {};
+        const savedCategoryOverrides =
+          (lightPrefs.media_category_overrides as Record<string, WatchMediaKind>) || {};
 
-        const mergedTmdbCovers = mergeTmdbCoverCaches(readTmdbCoverCache(), savedTmdbCoverCache);
-        tmdbCoverCacheRef.current = mergedTmdbCovers;
-        writeTmdbCoverCache(mergedTmdbCovers);
-        setTmdbCoverCache(mergedTmdbCovers);
-        if (Object.keys(mergedTmdbCovers).length > Object.keys(savedTmdbCoverCache).length) {
-          void saveSyncedTmdbCoverCache(uid, mergedTmdbCovers).catch(() => {});
-        }
+        const rawBanners: Record<BannerScope, BannerPreference> = {
+          profile: (lightPrefs.profile_banner as BannerPreference) || { mode: 'automatic' },
+          mangas: (lightPrefs.mangas_banner as BannerPreference) || { mode: 'automatic' },
+          animes: (lightPrefs.animes_banner as BannerPreference) || { mode: 'automatic' },
+          series: (lightPrefs.series_banner as BannerPreference) || { mode: 'automatic' },
+          filmes: (lightPrefs.filmes_banner as BannerPreference) || { mode: 'automatic' },
+        };
 
-        let resolvedActivities: ActivityItem[] = [];
+        // Hydrate activities immediately from localStorage cache so Profile/Stats render right away
+        const localActCache = savedName ? readCachedAniListActivities(savedName) : null;
+        const localActivities = localActCache?.activities || [];
         if (savedName) {
-          const localActCache = readCachedAniListActivities(savedName);
-          const cloudMatchesUser = Boolean(
-            savedActivitiesCache &&
-              Array.isArray(savedActivitiesCache.activities) &&
-              savedActivitiesCache.username?.trim().toLowerCase() === savedName.trim().toLowerCase(),
-          );
-          const mergedActivities = mergeAniListActivities(
-            localActCache?.activities || [],
-            cloudMatchesUser ? savedActivitiesCache!.activities : [],
-          );
-          resolvedActivities = mergedActivities;
-          const cachedFetchedAt = Math.max(
-            localActCache?.fetchedAt || 0,
-            cloudMatchesUser ? Number(savedActivitiesCache?.fetchedAt || 0) : 0,
-          );
-          const knownOldestAt = Math.max(
-            localActCache?.oldestUserActivityAt || 0,
-            cloudMatchesUser ? Number(savedActivitiesCache?.oldestUserActivityAt || 0) : 0,
-          );
-          if (knownOldestAt > 0) {
-            oldestExpectedActivityAtRef.current = knownOldestAt;
+          if (localActCache?.oldestUserActivityAt && localActCache.oldestUserActivityAt > 0) {
+            oldestExpectedActivityAtRef.current = localActCache.oldestUserActivityAt;
           }
-          const localComplete = Boolean(
-            localActCache && !localActCache.partial && localActCache.activities.length > 0,
+          setActivities(localActivities);
+          setActivityLastSyncedAt(localActCache?.fetchedAt || null);
+          setActivityPartial(
+            isActivityHistoryIncomplete(
+              localActivities,
+              localActCache?.oldestUserActivityAt || 0,
+              Boolean(localActCache?.partial),
+            ),
           );
-          const cloudComplete = Boolean(
-            cloudMatchesUser &&
-              !savedActivitiesCache?.partial &&
-              (savedActivitiesCache?.activities?.length || 0) > 0,
-          );
-          const isPartial = isActivityHistoryIncomplete(
-            mergedActivities,
-            knownOldestAt,
-            mergedActivities.length > 0 && !localComplete && !cloudComplete,
-          );
-          setActivities(mergedActivities);
-          setActivityLastSyncedAt(cachedFetchedAt || null);
-          setActivityPartial(isPartial);
-          if (
-            mergedActivities.length > 0 &&
-            (!localActCache ||
-              mergedActivities.length > localActCache.activities.length ||
-              isPartial !== localActCache.partial ||
-              (cloudMatchesUser &&
-                Number(savedActivitiesCache?.fetchedAt || 0) > (localActCache.fetchedAt || 0)))
-          ) {
-            writeCachedAniListActivities(savedName, {
-              activities: mergedActivities,
-              fetchedAt: cachedFetchedAt || Date.now(),
-              partial: isPartial,
-              oldestUserActivityAt: knownOldestAt || undefined,
-            });
-          }
-
-          // Verify mathematically in 1 cached call (7d TTL) if older pre-2022 AniList years exist
-          if (!knownOldestAt) {
-            void fetchOldestAniListActivityTimestamp(savedName)
-              .then((oldestTs) => {
-                if (!oldestTs) return;
-                oldestExpectedActivityAtRef.current = oldestTs;
-                const missingOlder = isActivityHistoryIncomplete(mergedActivities, oldestTs, false);
-                if (missingOlder) {
-                  setActivityPartial(true);
-                  writeCachedAniListActivities(savedName, {
-                    activities: mergedActivities,
-                    fetchedAt: cachedFetchedAt || Date.now(),
-                    partial: true,
-                    oldestUserActivityAt: oldestTs,
-                  });
-                }
-              })
-              .catch(() => {});
-          }
         } else {
           setActivities([]);
           setActivityLastSyncedAt(null);
           setActivityPartial(false);
         }
 
-        const hydratedMangas = hydrateEntriesWithLocalStaff(lib.mangas, resolvedActivities);
+        const hydratedMangas = hydrateEntriesWithLocalStaff(lib.mangas, localActivities);
         setUsername(savedName);
         setMangaEntries(hydratedMangas);
         setAnimeEntries(lib.animes);
         setAnimeLastSync(lib.animeLastSync);
         setWatchEvents(watch);
         watchEventIdsRef.current = new Set(watch.map((w) => w.id));
-        setAliases(savedAliases || {});
-        setChapterRefs(savedChapterRefs || {});
-        setCategoryOverrides(savedCategoryOverrides || {});
+        setAliases(savedAliases);
+        setChapterRefs(savedChapterRefs);
+        setCategoryOverrides(savedCategoryOverrides);
         setMangaRatings(ratings.manga);
         setAnimeRatings(ratings.anime);
         setAnimeMetadata(animeMeta);
-        setBanners({
-          profile: profileBanner,
-          mangas: mangasBanner,
-          animes: animesBanner,
-          series: seriesBanner,
-          filmes: filmesBanner,
-        });
+        setBanners(rawBanners);
 
         if (!lib.mangas.length && !lib.animes.length && !watch.length) {
           setSection('importar');
         }
 
-        // Backend-first chapter references (Supabase Edge Function -> browser fallback only if needed)
+        // Unlock the UI immediately after critical data arrives
+        setAccountHydratedForUid(uid);
+        setLoadingAccount(false);
+
+        // Phase 2: Non-blocking background sync of heavy caches, signed banner URLs & lookups
+        const hasUploadBanner = (Object.keys(rawBanners) as BannerScope[]).some(
+          (k) => rawBanners[k]?.mode === 'upload' && rawBanners[k]?.path,
+        );
+        if (hasUploadBanner) {
+          void Promise.all(
+            (Object.keys(rawBanners) as BannerScope[]).map(async (scope) => [
+              scope,
+              await resolveBannerPreference(rawBanners[scope]),
+            ] as const),
+          )
+            .then((resolved) => {
+              if (loadedUserId.current !== uid) return;
+              setBanners((prev) => ({
+                ...prev,
+                ...Object.fromEntries(resolved),
+              }));
+            })
+            .catch(() => {});
+        }
+
         let pendingCloudSaveTimer: number | null = null;
         const scheduleCloudChapterSave = () => {
           if (pendingCloudSaveTimer) return;
@@ -732,21 +775,133 @@ export default function App() {
           if (!Object.keys(patch).length) return;
           const nextLocal = mergeChapterReferences(chapterSourcesRef.current, patch);
           chapterSourcesRef.current = nextLocal;
-          setChapterSources((prev) => {
-            const merged = mergeChapterReferences(prev, patch);
-            try {
-              localStorage.setItem(CHAPTER_CACHE_KEY, JSON.stringify(merged));
-            } catch {
-              // ignore
-            }
-            return merged;
-          });
+          scheduleWriteChapterLocal();
+          setChapterSources(nextLocal);
           if (persistCloud) scheduleCloudChapterSave();
         };
 
-        if (savedChapterSources && Object.keys(savedChapterSources).length > 0) {
-          applyChapterPatch(savedChapterSources, false);
-        }
+        // Load heavy caches in parallel without blocking initial render
+        void Promise.all([
+          loadSyncedAnimeCoverCache(uid).catch(() => ({} as Record<string, AnimeCoverCacheItem>)),
+          loadSyncedTmdbCoverCache(uid).catch(() => ({} as Record<string, TmdbCoverCacheItem>)),
+          getPreference<Record<string, ChapterReference>>(uid, 'chapter_sources_cache', {}).catch(
+            () => ({} as Record<string, ChapterReference>),
+          ),
+          savedName
+            ? getPreference<CloudActivitiesCache | null>(
+                uid,
+                'anilist_activities_cache',
+                null,
+              ).catch(() => null)
+            : Promise.resolve(null),
+        ])
+          .then(([savedCoverCache, savedTmdbCoverCache, savedChapterSources, savedActivitiesCache]) => {
+            if (loadedUserId.current !== uid) return;
+
+            const mergedCovers = mergeAnimeCoverCaches(
+              animeCoverCacheRef.current,
+              savedCoverCache,
+            );
+            const prevCoverCount = Object.keys(animeCoverCacheRef.current).length;
+            const mergedCoverCount = Object.keys(mergedCovers).length;
+            if (mergedCoverCount !== prevCoverCount || Object.keys(savedCoverCache).length > 0) {
+              animeCoverCacheRef.current = mergedCovers;
+              scheduleWriteAnimeCoverLocal();
+              setAnimeCoverCache(mergedCovers);
+            }
+            if (mergedCoverCount > Object.keys(savedCoverCache).length) {
+              void saveSyncedAnimeCoverCache(uid, mergedCovers).catch(() => {});
+            }
+
+            const mergedTmdbCovers = mergeTmdbCoverCaches(
+              tmdbCoverCacheRef.current,
+              savedTmdbCoverCache,
+            );
+            const prevTmdbCount = Object.keys(tmdbCoverCacheRef.current).length;
+            const mergedTmdbCount = Object.keys(mergedTmdbCovers).length;
+            if (mergedTmdbCount !== prevTmdbCount || Object.keys(savedTmdbCoverCache).length > 0) {
+              tmdbCoverCacheRef.current = mergedTmdbCovers;
+              scheduleWriteTmdbCoverLocal();
+              setTmdbCoverCache(mergedTmdbCovers);
+            }
+            if (mergedTmdbCount > Object.keys(savedTmdbCoverCache).length) {
+              void saveSyncedTmdbCoverCache(uid, mergedTmdbCovers).catch(() => {});
+            }
+
+            if (savedChapterSources && Object.keys(savedChapterSources).length > 0) {
+              applyChapterPatch(savedChapterSources, false);
+            }
+
+            if (savedName) {
+              const cloudMatchesUser = Boolean(
+                savedActivitiesCache &&
+                  Array.isArray(savedActivitiesCache.activities) &&
+                  savedActivitiesCache.username?.trim().toLowerCase() ===
+                    savedName.trim().toLowerCase(),
+              );
+              if (cloudMatchesUser) {
+                const cloudActs = savedActivitiesCache!.activities;
+                const cloudNewer =
+                  cloudActs.length > localActivities.length ||
+                  Number(savedActivitiesCache?.fetchedAt || 0) > (localActCache?.fetchedAt || 0);
+                if (cloudNewer) {
+                  const mergedActivities = mergeAniListActivities(localActivities, cloudActs);
+                  const cachedFetchedAt = Math.max(
+                    localActCache?.fetchedAt || 0,
+                    Number(savedActivitiesCache?.fetchedAt || 0),
+                  );
+                  const knownOldestAt = Math.max(
+                    localActCache?.oldestUserActivityAt || 0,
+                    Number(savedActivitiesCache?.oldestUserActivityAt || 0),
+                  );
+                  if (knownOldestAt > 0) {
+                    oldestExpectedActivityAtRef.current = knownOldestAt;
+                  }
+                  const localComplete = Boolean(
+                    localActCache && !localActCache.partial && localActCache.activities.length > 0,
+                  );
+                  const cloudComplete = Boolean(
+                    !savedActivitiesCache?.partial && cloudActs.length > 0,
+                  );
+                  const isPartial = isActivityHistoryIncomplete(
+                    mergedActivities,
+                    knownOldestAt,
+                    mergedActivities.length > 0 && !localComplete && !cloudComplete,
+                  );
+                  setActivities(mergedActivities);
+                  setActivityLastSyncedAt(cachedFetchedAt || null);
+                  setActivityPartial(isPartial);
+                  setMangaEntries((prev) => hydrateEntriesWithLocalStaff(prev, mergedActivities));
+                  writeCachedAniListActivities(savedName, {
+                    activities: mergedActivities,
+                    fetchedAt: cachedFetchedAt || Date.now(),
+                    partial: isPartial,
+                    oldestUserActivityAt: knownOldestAt || undefined,
+                  });
+                }
+              }
+
+              if (!oldestExpectedActivityAtRef.current) {
+                void fetchOldestAniListActivityTimestamp(savedName)
+                  .then((oldestTs) => {
+                    if (!oldestTs || loadedUserId.current !== uid) return;
+                    oldestExpectedActivityAtRef.current = oldestTs;
+                    const currentActs = activitiesRef.current;
+                    if (isActivityHistoryIncomplete(currentActs, oldestTs, false)) {
+                      setActivityPartial(true);
+                      writeCachedAniListActivities(savedName, {
+                        activities: currentActs,
+                        fetchedAt: Date.now(),
+                        partial: true,
+                        oldestUserActivityAt: oldestTs,
+                      });
+                    }
+                  })
+                  .catch(() => {});
+              }
+            }
+          })
+          .catch(() => {});
 
         chapterLookupAbort.current?.abort();
         const controller = new AbortController();
@@ -763,8 +918,8 @@ export default function App() {
             return enrichMissingMangaChapters(
               lib.mangas,
               chapterSourcesRef.current,
-              savedChapterRefs || {},
-              savedAliases || {},
+              savedChapterRefs,
+              savedAliases,
               (patch) => applyChapterPatch(patch, true),
               { maxItems: 120, signal: controller.signal },
             ).then((res) => {
@@ -788,15 +943,17 @@ export default function App() {
           void batchRefreshAnimeAirings([...new Set(linkedIds)])
             .then((mediaMap) => {
               setAnimeMetadata((prev) => {
+                let changed = false;
                 const next = { ...prev };
                 for (const [seriesId, meta] of Object.entries(prev)) {
                   if (!meta.confirmed || !meta.anilistId) continue;
                   const published = publishedAnimeCount(mediaMap.get(meta.anilistId));
                   if (published !== null && published !== meta.episodes) {
                     next[seriesId] = { ...meta, episodes: published };
+                    changed = true;
                   }
                 }
-                return next;
+                return changed ? next : prev;
               });
             })
             .catch(() => {});
@@ -806,12 +963,11 @@ export default function App() {
           `Falha ao carregar a conta: ${err instanceof Error ? err.message : 'erro inesperado'}`,
           'error',
         );
-      } finally {
         setAccountHydratedForUid(uid);
         setLoadingAccount(false);
       }
     },
-    [pushToast],
+    [pushToast, scheduleWriteAnimeCoverLocal, scheduleWriteTmdbCoverLocal, scheduleWriteChapterLocal],
   );
 
   // Auth lifecycle + role & invite redemption

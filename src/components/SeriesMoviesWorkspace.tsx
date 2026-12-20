@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronDown,
   ChevronUp,
@@ -71,7 +71,7 @@ function formatDurationMinutes(totalMs: number): string {
   return mins > 0 ? `${hours}h ${String(mins).padStart(2, '0')}min` : `${hours}h`;
 }
 
-export function SeriesMoviesWorkspace({
+export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
   mode,
   groups,
   animeMetadata,
@@ -1133,4 +1133,4 @@ export function SeriesMoviesWorkspace({
       />
     </div>
   );
-}
+});

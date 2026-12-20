@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { memo, useEffect, useMemo, useState } from 'react';
 import {
   Clock,
   Columns3,
@@ -46,7 +46,7 @@ interface MangaWorkspaceProps {
   onOpenManga: (id: number) => void;
 }
 
-export function MangaWorkspace({
+export const MangaWorkspace = memo(function MangaWorkspace({
   entries,
   aliases,
   chapterRefs,
@@ -97,12 +97,60 @@ export function MangaWorkspace({
     }
   }, [layout]);
 
+  const mangaMetaById = useMemo(() => {
+    const map = new Map<
+      number,
+      {
+        name: string;
+        creators: ReturnType<typeof resolveCreators>;
+        origin: string;
+        effectivePub: string | null;
+        pubText: string;
+        statusLabel: string;
+        yearStr: string;
+      }
+    >();
+    for (const e of entries) {
+      const m = e.media;
+      const effectivePub = resolveEffectivePublicationStatus(m, chapterSources[String(m.id)]);
+      map.set(m.id, {
+        name: resolveMediaTitle(m, aliases),
+        creators: resolveCreators(m),
+        origin: classifyMangaOrigin(m),
+        effectivePub,
+        pubText: publicationLabel(effectivePub),
+        statusLabel: MANGA_STATUS_LABELS[e.status || ''] || e.status || '',
+        yearStr: String(m.startDate?.year || ''),
+      });
+    }
+    return map;
+  }, [entries, aliases, chapterSources]);
+
   const filterOptions = useMemo(() => {
     const sortAlpha = (arr: string[]) =>
       [...new Set(arr.filter(Boolean))].sort((a, b) => collator.compare(a, b));
-    const observedPubs = entries.map((e) =>
-      publicationLabel(resolveEffectivePublicationStatus(e.media, chapterSources[String(e.media.id)])),
-    );
+    const observedPubs: string[] = [];
+    const statusesRaw: string[] = [];
+    const genresRaw: string[] = [];
+    const formatsRaw: string[] = [];
+    const countriesRaw: string[] = [];
+    const tagsRaw: string[] = [];
+    const creatorsRaw: string[] = [];
+    const yearsSet = new Set<string>();
+
+    for (const e of entries) {
+      const m = e.media;
+      const meta = mangaMetaById.get(m.id)!;
+      observedPubs.push(meta.pubText);
+      statusesRaw.push(meta.statusLabel);
+      if (m.genres?.length) for (const g of m.genres) genresRaw.push(g);
+      formatsRaw.push(m.format || 'Não informado');
+      countriesRaw.push(meta.origin);
+      if (m.tags?.length) for (const t of m.tags) tagsRaw.push(t.name);
+      if (meta.creators.names.length) for (const c of meta.creators.names) creatorsRaw.push(c);
+      if (meta.yearStr) yearsSet.add(meta.yearStr);
+    }
+
     const publications = [
       ...PUBLICATION_FILTER_OPTIONS,
       ...sortAlpha(observedPubs).filter(
@@ -110,27 +158,44 @@ export function MangaWorkspace({
       ),
     ];
     return {
-      statuses: sortAlpha(entries.map((e) => MANGA_STATUS_LABELS[e.status || ''] || e.status || '')),
-      genres: sortAlpha(entries.flatMap((e) => e.media.genres || [])),
-      formats: sortAlpha(entries.map((e) => e.media.format || 'Não informado')),
-      countries: sortAlpha(entries.map((e) => classifyMangaOrigin(e.media))),
+      statuses: sortAlpha(statusesRaw),
+      genres: sortAlpha(genresRaw),
+      formats: sortAlpha(formatsRaw),
+      countries: sortAlpha(countriesRaw),
       publications,
-      tags: sortAlpha(entries.flatMap((e) => (e.media.tags || []).map((t) => t.name))),
-      creators: sortAlpha(entries.flatMap((e) => resolveCreators(e.media).names)),
-      years: [...new Set(entries.map((e) => String(e.media.startDate?.year || '')).filter(Boolean))].sort(
-        (a, b) => b.localeCompare(a),
-      ),
+      tags: sortAlpha(tagsRaw),
+      creators: sortAlpha(creatorsRaw),
+      years: [...yearsSet].sort((a, b) => b.localeCompare(a)),
     };
-  }, [entries, chapterSources]);
+  }, [entries, mangaMetaById]);
 
   const filtered = useMemo(() => {
+    const hasQuery = Boolean(query.trim());
     const out = entries.filter((e) => {
       const m = e.media;
-      const name = resolveMediaTitle(m, aliases);
-      const creators = resolveCreators(m);
-      const allCreators = creators.names;
+      const meta = mangaMetaById.get(m.id)!;
+
+      if (status && meta.statusLabel !== status) return false;
+      if (genre && !(m.genres || []).includes(genre)) return false;
+      if (format && (m.format || 'Não informado') !== format) return false;
+      if (country && meta.origin !== country) return false;
+      if (publication && meta.pubText !== publication) return false;
+      if (tag && !(m.tags || []).some((t) => t.name === tag)) return false;
+      if (creator && !meta.creators.names.includes(creator)) return false;
+      if (year && meta.yearStr !== year) return false;
+      if (ratingFilter) {
+        const ratingOk =
+          ratingFilter === 'rated'
+            ? e.score > 0
+            : ratingFilter === 'unrated'
+              ? !(e.score > 0)
+              : e.score >= Number(ratingFilter);
+        if (!ratingOk) return false;
+      }
+
+      if (!hasQuery) return true;
       const haystack = [
-        name,
+        meta.name,
         m.title?.english,
         m.title?.romaji,
         m.title?.native,
@@ -140,38 +205,20 @@ export function MangaWorkspace({
         ...(m.genres || []).map(translateGenre),
         ...(m.tags || []).map((t) => t.name),
         ...(m.tags || []).map((t) => translateTag(t.name)),
-        ...allCreators,
-        m.startDate?.year ? String(m.startDate.year) : '',
+        ...meta.creators.names,
+        meta.yearStr,
       ];
-      const statusLabel = MANGA_STATUS_LABELS[e.status || ''] || e.status || '';
-      const ratingOk =
-        !ratingFilter ||
-        (ratingFilter === 'rated'
-          ? e.score > 0
-          : ratingFilter === 'unrated'
-            ? !(e.score > 0)
-            : e.score >= Number(ratingFilter));
-
-      const effectivePub = resolveEffectivePublicationStatus(m, chapterSources[String(m.id)]);
-      return (
-        matchesSearch(query, haystack) &&
-        (!status || statusLabel === status) &&
-        (!genre || (m.genres || []).includes(genre)) &&
-        (!format || (m.format || 'Não informado') === format) &&
-        (!country || classifyMangaOrigin(m) === country) &&
-        (!publication || publicationLabel(effectivePub) === publication) &&
-        (!tag || (m.tags || []).some((t) => t.name === tag)) &&
-        (!creator || allCreators.includes(creator)) &&
-        (!year || String(m.startDate?.year || '') === year) &&
-        ratingOk
-      );
+      return matchesSearch(query, haystack);
     });
 
     out.sort((a, b) => {
       if (sort === 'personal') {
         return (
           (b.score || 0) - (a.score || 0) ||
-          collator.compare(resolveMediaTitle(a.media, aliases), resolveMediaTitle(b.media, aliases))
+          collator.compare(
+            mangaMetaById.get(a.media.id)?.name || '',
+            mangaMetaById.get(b.media.id)?.name || '',
+          )
         );
       }
       if (sort === 'public') return (b.media.averageScore || 0) - (a.media.averageScore || 0);
@@ -182,14 +229,14 @@ export function MangaWorkspace({
         return resolveEntryEffectiveDateTs(b) - resolveEntryEffectiveDateTs(a);
       }
       return collator.compare(
-        resolveMediaTitle(a.media, aliases),
-        resolveMediaTitle(b.media, aliases),
+        mangaMetaById.get(a.media.id)?.name || '',
+        mangaMetaById.get(b.media.id)?.name || '',
       );
     });
     return out;
   }, [
     entries,
-    aliases,
+    mangaMetaById,
     query,
     status,
     genre,
@@ -201,7 +248,6 @@ export function MangaWorkspace({
     year,
     ratingFilter,
     sort,
-    chapterSources,
   ]);
 
   const bannerOptions: BannerOption[] = useMemo(
@@ -212,23 +258,47 @@ export function MangaWorkspace({
         .slice(0, 40)
         .map((e) => ({
           id: String(e.media.id),
-          title: resolveMediaTitle(e.media, aliases),
+          title: mangaMetaById.get(e.media.id)?.name || resolveMediaTitle(e.media, aliases),
           image: e.media.bannerImage || resolveCoverUrl(e.media),
           score: e.score || 0,
         })),
-    [entries, aliases],
+    [entries, mangaMetaById, aliases],
   );
 
-  const kpis = useMemo(
-    () => [
-      { label: 'Na biblioteca', value: entries.length },
-      { label: 'Lendo', value: entries.filter((x) => x.status === 'CURRENT').length },
-      { label: 'Concluídos', value: entries.filter((x) => x.status === 'COMPLETED').length },
-      { label: 'Planejados', value: entries.filter((x) => x.status === 'PLANNING').length },
-      { label: 'Avaliados', value: entries.filter((x) => x.score > 0).length },
-    ],
-    [entries],
-  );
+  const { kpis, statusTabs } = useMemo(() => {
+    let current = 0;
+    let completed = 0;
+    let planning = 0;
+    let rated = 0;
+    const byStatus: Record<string, number> = {};
+    for (const e of entries) {
+      const st = e.status || '';
+      byStatus[st] = (byStatus[st] || 0) + 1;
+      if (st === 'CURRENT') current++;
+      else if (st === 'COMPLETED') completed++;
+      else if (st === 'PLANNING') planning++;
+      if (e.score > 0) rated++;
+    }
+    return {
+      kpis: [
+        { label: 'Na biblioteca', value: entries.length },
+        { label: 'Lendo', value: current },
+        { label: 'Concluídos', value: completed },
+        { label: 'Planejados', value: planning },
+        { label: 'Avaliados', value: rated },
+      ],
+      statusTabs: [
+        { value: '', label: `Todos (${entries.length})` },
+        ...Object.entries(MANGA_STATUS_LABELS)
+          .map(([code, label]) => ({
+            value: label,
+            label: `${label} (${byStatus[code] || 0})`,
+            count: byStatus[code] || 0,
+          }))
+          .filter((x) => x.count > 0),
+      ],
+    };
+  }, [entries]);
 
   function resetFilters() {
     setQuery('');
@@ -314,16 +384,7 @@ export function MangaWorkspace({
       <section className="space-y-3 rounded-2xl border border-white/[0.07] bg-[#111824] p-4 sm:p-5">
         {/* 1-click Status Tabs */}
         <div className="flex flex-wrap gap-1.5">
-          {[
-            { value: '', label: `Todos (${entries.length})` },
-            ...Object.entries(MANGA_STATUS_LABELS)
-              .map(([code, label]) => ({
-                value: label,
-                label: `${label} (${entries.filter((e) => e.status === code).length})`,
-                count: entries.filter((e) => e.status === code).length,
-              }))
-              .filter((x) => x.count > 0),
-          ].map((tab) => (
+          {statusTabs.map((tab) => (
             <button
               key={tab.value || 'all'}
               type="button"
@@ -627,8 +688,9 @@ export function MangaWorkspace({
         >
           {filtered.slice(0, visibleLimit).map((e) => {
             const m = e.media;
-            const name = resolveMediaTitle(m, aliases);
-            const creators = resolveCreators(m);
+            const meta = mangaMetaById.get(m.id)!;
+            const name = meta.name;
+            const creators = meta.creators;
             const model = computeMangaProgress(
               e,
               chapterRefs[String(m.id)],
@@ -636,8 +698,8 @@ export function MangaWorkspace({
             );
             const primaryScore = e.score > 0 ? e.score.toFixed(1) : '—';
 
-            const effectivePub = resolveEffectivePublicationStatus(m, chapterSources[String(m.id)]);
-            const pubText = publicationLabel(effectivePub);
+            const effectivePub = meta.effectivePub;
+            const pubText = meta.pubText;
             const isHiatus = effectivePub === 'HIATUS';
             const pubToneClass =
               isHiatus
@@ -789,4 +851,4 @@ export function MangaWorkspace({
       />
     </div>
   );
-}
+});

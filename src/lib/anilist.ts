@@ -65,11 +65,21 @@ function recordAniListCooldown(seconds: number, nowMs = Date.now()): void {
   }
 }
 
+let persistedQueryCacheRaw: string | null = null;
+let persistedQueryCacheParsed: Record<string, { expiresAt: number; data: unknown }> | null = null;
+
 function readPersistedQueryCache(): Record<string, { expiresAt: number; data: unknown }> {
   if (!hasLocalStorage()) return {};
   try {
-    const raw = JSON.parse(localStorage.getItem(ANILIST_QUERY_CACHE_KEY) || '{}');
-    return raw && typeof raw === 'object' ? raw : {};
+    const rawStr = localStorage.getItem(ANILIST_QUERY_CACHE_KEY) || '';
+    if (persistedQueryCacheParsed && persistedQueryCacheRaw === rawStr) {
+      return persistedQueryCacheParsed;
+    }
+    const raw = rawStr ? JSON.parse(rawStr) : {};
+    const safe = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+    persistedQueryCacheRaw = rawStr;
+    persistedQueryCacheParsed = safe;
+    return safe;
   } catch {
     return {};
   }
@@ -91,7 +101,7 @@ function writePersistedQueryEntry(
 ): void {
   if (!hasLocalStorage()) return;
   try {
-    const store = readPersistedQueryCache();
+    const store = { ...readPersistedQueryCache() };
     store[persistKey] = { expiresAt, data };
 
     const entries = Object.entries(store).filter(
@@ -101,7 +111,10 @@ function writePersistedQueryEntry(
       entries.sort((a, b) => Number(b[1].expiresAt) - Number(a[1].expiresAt));
     }
     const trimmed = Object.fromEntries(entries.slice(0, MAX_PERSISTED_QUERY_ENTRIES));
-    localStorage.setItem(ANILIST_QUERY_CACHE_KEY, JSON.stringify(trimmed));
+    const serialized = JSON.stringify(trimmed);
+    persistedQueryCacheRaw = serialized;
+    persistedQueryCacheParsed = trimmed;
+    localStorage.setItem(ANILIST_QUERY_CACHE_KEY, serialized);
   } catch {
     // ignore storage quota errors
   }
