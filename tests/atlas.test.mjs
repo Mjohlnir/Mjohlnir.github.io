@@ -4733,4 +4733,119 @@ test('Correções UX: ProgressBar 13/13 finalizado, Witch Hat em Concluídos, ta
   assert.doesNotMatch(trackingHtml, /Ativo em/);
 });
 
+test('Mais recentes usa data de finalização (completedAt) em vez da data de registro (updatedAt)', async () => {
+  const React = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { resolveEntryEffectiveDateTs } = loadTsModule('src/lib/mediaHelpers.ts');
+  const { AnimeWorkspace } = loadTsModule('src/components/AnimeWorkspace.tsx');
+  const { ProfileView } = loadTsModule('src/components/ProfileView.tsx');
+
+  const beyblade = {
+    media_type: 'ANIME',
+    anilist_id: 288,
+    status: 'COMPLETED',
+    progress: 51,
+    score: 0,
+    updatedAt: 1766102400, // 2025/2026 log date
+    completedAt: { year: 2001, month: 12, day: 24 },
+    media: {
+      id: 288,
+      type: 'ANIME',
+      status: 'FINISHED',
+      format: 'TV',
+      episodes: 51,
+      averageScore: 66,
+      title: { english: 'Beyblade', romaji: 'Bakuten Shoot Beyblade' },
+      genres: ['Action'],
+    },
+  };
+  const witchHat = {
+    media_type: 'ANIME',
+    anilist_id: 99123,
+    status: 'COMPLETED',
+    progress: 13,
+    score: 9,
+    updatedAt: 1765500000,
+    completedAt: { year: 2026, month: 12, day: 10 },
+    media: {
+      id: 99123,
+      type: 'ANIME',
+      status: 'FINISHED',
+      format: 'TV',
+      episodes: 13,
+      averageScore: 85,
+      title: { english: 'Witch Hat Atelier', romaji: 'Tongari Boushi no Atelier' },
+      genres: ['Fantasy'],
+    },
+  };
+
+  assert.ok(
+    resolveEntryEffectiveDateTs(beyblade) < resolveEntryEffectiveDateTs(witchHat),
+    'Beyblade concluído em 2001 deve ficar atrás de Witch Hat Atelier (2026)',
+  );
+
+  const animeHtml = renderToStaticMarkup(
+    React.createElement(AnimeWorkspace, {
+      animeEntries: [beyblade, witchHat],
+      watchEvents: [],
+      animeGroups: [],
+      animeMetadata: {},
+      aliases: {},
+      animeLastSync: null,
+      bannerPref: { mode: 'auto' },
+      onSaveBanner: async () => {},
+      onUploadBanner: async () => {},
+      onOpenAnimeSeries: () => {},
+      onOpenAnimeAniList: () => {},
+    }),
+  );
+  // Default sort in AnimeWorkspace is "Mais recentes"
+  const witchIdx = animeHtml.indexOf('Witch Hat Atelier');
+  const beyIdx = animeHtml.indexOf('Beyblade');
+  assert.ok(witchIdx > 0 && beyIdx > witchIdx, 'Witch Hat Atelier deve aparecer antes de Beyblade');
+
+  const profileHtml = renderToStaticMarkup(
+    React.createElement(ProfileView, {
+      username: 'user',
+      mangaEntries: [],
+      animeEntries: [beyblade, witchHat],
+      watchEvents: [],
+      animeGroups: [],
+      animeMetadata: {},
+      aliases: {},
+      activities: [
+        {
+          id: 1,
+          status: 'completed',
+          createdAt: 1766102400,
+          media: beyblade.media,
+        },
+        {
+          id: 2,
+          status: 'completed',
+          createdAt: 1765500000,
+          media: witchHat.media,
+        },
+      ],
+      activityError: '',
+      activityLoading: false,
+      animeLastSync: null,
+      onRefreshActivity: () => {},
+      bannerPref: { mode: 'auto' },
+      onSaveBanner: async () => {},
+      onUploadBanner: async () => {},
+      onOpenManga: () => {},
+      onOpenAnimeSeries: () => {},
+      onOpenAnimeAniList: () => {},
+    }),
+  );
+  assert.match(profileHtml, /Concl\. 2001/);
+  const histStart = profileHtml.indexOf('Histórico recente do AniList');
+  const histHtml = profileHtml.slice(histStart);
+  assert.ok(
+    histHtml.indexOf('Witch Hat Atelier') < histHtml.indexOf('Beyblade'),
+    'No histórico recente do perfil, Witch Hat Atelier deve aparecer antes de Beyblade (2001)',
+  );
+});
+
 

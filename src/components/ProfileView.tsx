@@ -129,9 +129,28 @@ export function ProfileView({
     ? computeMean(personalScoresList)
     : null;
 
+  const getEffectiveActivityTs = useMemo(() => {
+    const entryMap = new Map<string, LibraryEntry>();
+    for (const e of mangaEntries) entryMap.set(`MANGA:${e.media.id}`, e);
+    for (const e of animeEntries) entryMap.set(`ANIME:${e.media.id}`, e);
+    return (a: ActivityItem): number => {
+      const matched = entryMap.get(`${a.media.type}:${a.media.id}`);
+      const completed = fuzzyToDate(matched?.completedAt);
+      if (completed && Number.isFinite(completed.getTime()) && /conclu/i.test(activityActionText(a))) {
+        return Math.floor(completed.getTime() / 1000);
+      }
+      return a.createdAt || 0;
+    };
+  }, [mangaEntries, animeEntries]);
+
+  const sortedActivities = useMemo(
+    () => [...activities].sort((a, b) => getEffectiveActivityTs(b) - getEffectiveActivityTs(a)),
+    [activities, getEffectiveActivityTs],
+  );
+
   const collapsedFeedActivities = useMemo(
-    () => collapseConsecutiveActivities(activities).slice(0, 10),
-    [activities],
+    () => collapseConsecutiveActivities(sortedActivities).slice(0, 10),
+    [sortedActivities],
   );
 
   const entryMediaById = useMemo(() => {
@@ -647,7 +666,7 @@ export function ProfileView({
                     Histórico recente do AniList
                   </h3>
                   <div className="mt-2.5 max-h-64 divide-y divide-white/[0.05] overflow-y-auto">
-                    {activities.slice(0, 15).map((a) => {
+                    {sortedActivities.slice(0, 15).map((a) => {
                       const richMedia = enrichActivityMedia(a.media);
                       const actTitle = resolveMediaTitle(richMedia, aliases);
                       const matchedEntry =

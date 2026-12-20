@@ -21,6 +21,7 @@ import {
   resolveCreators,
   resolveEffectiveAnimeMetadata,
   resolveEffectivePublicationStatus,
+  resolveEntryEffectiveDateTs,
   resolveMediaTitle,
   resolveWatchGroupTitle,
 } from '@/src/lib/mediaHelpers';
@@ -315,7 +316,7 @@ export function TrackingHubView({
           model,
           pendingCount,
           source,
-          lastUpdatedTs: entry.updatedAt || 0,
+          lastUpdatedTs: resolveEntryEffectiveDateTs(entry),
         };
       });
   }, [mangaEntries, aliases, chapterRefs, chapterSources]);
@@ -381,7 +382,7 @@ export function TrackingHubView({
         coverUrl: resolveCoverUrl(entry.media),
         model,
         pending,
-        lastActivityTs: Math.max(entry.updatedAt || 0, latestStreamingTs),
+        lastActivityTs: Math.max(resolveEntryEffectiveDateTs(entry), latestStreamingTs),
         sourceTags: [...providers],
         subtitle: `${ANIME_STATUS_LABELS[entry.status || ''] || entry.status} · ${publicationLabel(entry.media.status)}${nextEp}`,
         score: entry.score || 0,

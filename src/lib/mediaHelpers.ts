@@ -682,6 +682,20 @@ export function fuzzyToDate(d?: FuzzyDate | null): Date | null {
   return new Date(d.year, (d.month || 1) - 1, d.day || 1);
 }
 
+/**
+ * Timestamp efetivo (segundos Unix) para ordenação por "Mais recentes".
+ * Prioriza a data de conclusão informada pelo usuário (completedAt) em vez de
+ * updatedAt (que muda sempre que a entrada é editada ou marcada retroativamente).
+ */
+export function resolveEntryEffectiveDateTs(entry?: Partial<LibraryEntry> | null): number {
+  if (!entry) return 0;
+  const completed = fuzzyToDate(entry.completedAt);
+  if (completed && Number.isFinite(completed.getTime())) {
+    return Math.floor(completed.getTime() / 1000);
+  }
+  return Number(entry.updatedAt) || 0;
+}
+
 export function formatFuzzyDate(d?: FuzzyDate | null): string {
   if (!d?.year) return '—';
   return `${String(d.day || 1).padStart(2, '0')}/${String(d.month || 1).padStart(2, '0')}/${d.year}`;

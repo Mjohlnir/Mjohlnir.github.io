@@ -19,6 +19,7 @@ import {
   resolveCoverUrl,
   resolveCreators,
   resolveEffectivePublicationStatus,
+  resolveEntryEffectiveDateTs,
   resolveMediaTitle,
   translateGenre,
   translateTag,
@@ -177,7 +178,9 @@ export function MangaWorkspace({
       if (sort === 'popular') return (b.media.popularity || 0) - (a.media.popularity || 0);
       if (sort === 'year') return (b.media.startDate?.year || 0) - (a.media.startDate?.year || 0);
       if (sort === 'progress') return (b.progress || 0) - (a.progress || 0);
-      if (sort === 'recent') return (b.updatedAt || 0) - (a.updatedAt || 0);
+      if (sort === 'recent') {
+        return resolveEntryEffectiveDateTs(b) - resolveEntryEffectiveDateTs(a);
+      }
       return collator.compare(
         resolveMediaTitle(a.media, aliases),
         resolveMediaTitle(b.media, aliases),

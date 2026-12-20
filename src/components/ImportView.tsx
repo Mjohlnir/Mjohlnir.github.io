@@ -133,14 +133,18 @@ const STREAMING_EXPORT_GUIDES: Record<
     title: 'Como exportar seu histórico da Max / HBO',
     format: 'CSV ou JSON (solicitação de dados)',
     steps: [
-      'Entre no Portal de Privacidade da Warner Bros. Discovery / Max e selecione "Solicitar meus dados".',
-      'Informe o e-mail da sua conta Max e conclua a verificação enviada por e-mail.',
-      'Quando receber o arquivo de exportação, extraia o .zip e selecione o arquivo .csv ou .json de histórico no campo abaixo.',
+      'Tente abrir o Portal de Privacidade da Warner Bros. Discovery / Max e selecionar "Solicitar meus dados".',
+      'Se aparecer "Not Available in Your Region" no Brasil, envie um e-mail para wbdprivacy@wbd.com solicitando cópia dos seus dados com base na LGPD (Lei nº 13.709/2018), informando nome completo, e-mail da conta, país (Brasil) e serviço (HBO Max / Max).',
+      'Quando receber o arquivo de exportação, extraia o .zip (se houver) e selecione o arquivo .csv ou .json de histórico no campo abaixo.',
     ],
     links: [
       {
         label: 'Portal de Privacidade Max',
         url: 'https://www.max.com/privacy',
+      },
+      {
+        label: 'Política de Privacidade WBD',
+        url: 'https://www.wbdprivacy.com/policycenter/',
       },
     ],
   },

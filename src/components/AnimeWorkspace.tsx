@@ -37,6 +37,7 @@ import {
   readAnimeCoverCache,
   resolveCoverUrl,
   resolveEffectiveAnimeMetadata,
+  resolveEntryEffectiveDateTs,
   resolveMediaTitle,
   resolveWatchGroupTitle,
   translateGenre,
@@ -472,7 +473,9 @@ export function AnimeWorkspace({
         }
         if (sort === 'public') return (b.media.averageScore || 0) - (a.media.averageScore || 0);
         if (sort === 'popular') return (b.media.popularity || 0) - (a.media.popularity || 0);
-        if (sort === 'recent') return (b.updatedAt || 0) - (a.updatedAt || 0);
+        if (sort === 'recent') {
+          return resolveEntryEffectiveDateTs(b) - resolveEntryEffectiveDateTs(a);
+        }
         if (sort === 'count') return (b.progress || 0) - (a.progress || 0);
         if (sort === 'year') {
           return (
