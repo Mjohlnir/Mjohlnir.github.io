@@ -1,14 +1,15 @@
-import { useMemo } from 'react';
-import { ArrowLeft, BookOpen, Clapperboard, Film, Tag, Tv } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { ArrowLeft, BookOpen, Clapperboard, ExternalLink, Film, Tag, Tv } from 'lucide-react';
 import { MediaImage } from '@/src/components/MediaImage';
 import {
-  findBestAnimeEntryForSeries,
+  formatMediaFormatLabel,
   formatWatchProviderLabel,
   getGroupLatestThumbnail,
-  inferGroupSingleSeason,
+  getTagDescription,
+  getTagWikipediaUrl,
   isSafeHttpUrl,
-  isUnidentifiedWatchTitle,
   resolveCoverUrl,
+  resolveMatchedAnimeEntryForGroup,
   resolveMediaTitle,
   resolveWatchGroupTitle,
   translateGenre,
@@ -42,12 +43,15 @@ interface GlobalTagResultsViewProps {
   onOpenAnimeSeries: (seriesId: string) => void;
 }
 
+type TagCategoryFilter = 'all' | 'animes' | 'mangas' | 'series' | 'movies';
+
 interface TagCardItem {
   id: string;
   title: string;
   subtitle: string;
   coverUrl: string;
   imageKind: 'manga' | 'anime';
+  sourceBadge?: string;
   scoreLabel?: string;
   onClick: () => void;
 }
@@ -91,9 +95,18 @@ export function GlobalTagResultsView({
   onOpenAnimeAniList,
   onOpenAnimeSeries,
 }: GlobalTagResultsViewProps) {
+  const [activeCategory, setActiveCategory] = useState<TagCategoryFilter>('all');
+
+  useEffect(() => {
+    setActiveCategory('all');
+  }, [tagName]);
+
   const translatedLabel = translateTag(tagName);
   const displayTag =
     translatedLabel && translatedLabel !== tagName ? translatedLabel : translateGenre(tagName);
+
+  const tagInfo = useMemo(() => getTagDescription(tagName), [tagName]);
+  const wikiUrl = useMemo(() => getTagWikipediaUrl(tagName), [tagName]);
 
   const grouped = useMemo(() => {
     const needleRaw = normalizeSearchText(tagName);
@@ -110,9 +123,10 @@ export function GlobalTagResultsView({
         animes.push({
           id: `anime-${e.anilist_id}`,
           title,
-          subtitle: [e.media.format || 'Anime', year].filter(Boolean).join(' · '),
+          subtitle: [formatMediaFormatLabel(e.media.format || 'TV'), year].filter(Boolean).join(' · '),
           coverUrl: resolveCoverUrl(e.media),
           imageKind: 'anime',
+          sourceBadge: 'Na biblioteca',
           scoreLabel: e.score > 0 ? `★ ${e.score.toFixed(1)}` : undefined,
           onClick: () => onOpenAnimeAniList(e.anilist_id),
         });
@@ -122,12 +136,26 @@ export function GlobalTagResultsView({
     for (const g of animeGroups) {
       const meta = animeMetadata[g.id];
       const cached = animeCoverCache[g.id];
-      const title = resolveWatchGroupTitle(g, meta, null, cached, aliases);
-      const matched =
-        !isUnidentifiedWatchTitle(title) &&
-        findBestAnimeEntryForSeries(title, animeEntries, aliases, inferGroupSingleSeason(g.rows));
+      const matched = resolveMatchedAnimeEntryForGroup(g, animeEntries, aliases, meta, cached);
       if (matched && seenAniListIds.has(matched.anilist_id)) continue;
+      if (matched && matchesTagToken(needleRaw, needlePt, matched.media.tags, matched.media.genres)) {
+        seenAniListIds.add(matched.anilist_id);
+        const title = resolveMediaTitle(matched.media, aliases);
+        const year = matched.media.seasonYear || matched.media.startDate?.year;
+        animes.push({
+          id: `anime-${matched.anilist_id}`,
+          title,
+          subtitle: [formatMediaFormatLabel(matched.media.format || 'TV'), year].filter(Boolean).join(' · '),
+          coverUrl: resolveCoverUrl(matched.media),
+          imageKind: 'anime',
+          sourceBadge: 'Na biblioteca',
+          scoreLabel: matched.score > 0 ? `★ ${matched.score.toFixed(1)}` : undefined,
+          onClick: () => onOpenAnimeAniList(matched.anilist_id),
+        });
+        continue;
+      }
       if (matchesTagToken(needleRaw, needlePt, null, cached?.genres)) {
+        const title = resolveWatchGroupTitle(g, meta, matched?.media || null, cached, aliases);
         const providers = [...new Set(g.rows.map((r) => formatWatchProviderLabel(r.provider)))].join(
           ' · ',
         );
@@ -139,6 +167,7 @@ export function GlobalTagResultsView({
             (cached?.url && isSafeHttpUrl(cached.url) ? cached.url : '') ||
             getGroupLatestThumbnail(g.rows),
           imageKind: 'anime',
+          sourceBadge: 'No streaming',
           onClick: () => onOpenAnimeSeries(g.id),
         });
       }
@@ -152,9 +181,10 @@ export function GlobalTagResultsView({
         mangas.push({
           id: `manga-${e.anilist_id}`,
           title,
-          subtitle: [e.media.format || 'Mangá', year].filter(Boolean).join(' · '),
+          subtitle: [formatMediaFormatLabel(e.media.format || 'MANGA'), year].filter(Boolean).join(' · '),
           coverUrl: resolveCoverUrl(e.media),
           imageKind: 'manga',
+          sourceBadge: 'Na biblioteca',
           scoreLabel: e.score > 0 ? `★ ${e.score.toFixed(1)}` : undefined,
           onClick: () => onOpenManga(e.anilist_id),
         });
@@ -172,14 +202,18 @@ export function GlobalTagResultsView({
           resolvePreferredTmdbTitle(cached) ||
           g.title;
         const year = cached?.year || undefined;
+        const providers = [...new Set(g.rows.map((r) => formatWatchProviderLabel(r.provider)))].join(
+          ' · ',
+        );
         items.push({
           id: `tmdb-${g.id}`,
           title,
-          subtitle: [kindLabel, year].filter(Boolean).join(' · '),
+          subtitle: [kindLabel, year, providers].filter(Boolean).join(' · '),
           coverUrl:
             (cached?.url && isSafeHttpUrl(cached.url) ? cached.url : '') ||
             getGroupLatestThumbnail(g.rows),
           imageKind: 'anime',
+          sourceBadge: providers || 'No streaming',
           scoreLabel:
             cached?.voteAverage && cached.voteAverage > 0
               ? `★ ${cached.voteAverage.toFixed(1)}`
@@ -220,42 +254,124 @@ export function GlobalTagResultsView({
     onOpenAnimeSeries,
   ]);
 
-  const sections = [
+  const allSections: Array<{
+    key: Exclude<TagCategoryFilter, 'all'>;
+    label: string;
+    icon: typeof Tv;
+    accent: string;
+    items: TagCardItem[];
+  }> = [
     { key: 'animes', label: 'Animes', icon: Tv, accent: 'text-[#43c9bf]', items: grouped.animes },
     { key: 'mangas', label: 'Mangás', icon: BookOpen, accent: 'text-[#eab56b]', items: grouped.mangas },
     { key: 'series', label: 'Séries', icon: Clapperboard, accent: 'text-violet-300', items: grouped.series },
     { key: 'movies', label: 'Filmes', icon: Film, accent: 'text-sky-300', items: grouped.movies },
-  ].filter((s) => s.items.length > 0);
+  ];
+
+  const availableSections = allSections.filter((s) => s.items.length > 0);
+  const visibleSections =
+    activeCategory === 'all'
+      ? availableSections
+      : availableSections.filter((s) => s.key === activeCategory);
 
   return (
     <div className="space-y-6">
-      <section className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-white/[0.07] bg-[#111824] p-5">
-        <div className="flex items-center gap-3">
-          <div className="flex h-10 w-10 items-center justify-center rounded-xl border border-[#eab56b]/30 bg-[#eab56b]/10 text-[#eab56b]">
-            <Tag className="h-5 w-5" aria-hidden="true" />
+      <section className="space-y-4 rounded-2xl border border-white/[0.07] bg-[#111824] p-5">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-[#eab56b]/30 bg-[#eab56b]/10 text-[#eab56b]">
+              <Tag className="h-5 w-5" aria-hidden="true" />
+            </div>
+            <div className="space-y-1">
+              <h1 className="font-display text-xl font-bold text-white">
+                Tag: {displayTag}
+                {displayTag !== tagName ? (
+                  <span className="ml-2 text-xs font-normal text-[#8d9fb6]">({tagName})</span>
+                ) : null}
+              </h1>
+              <p className="tabular-nums text-xs text-[#9eb0c7]">
+                {grouped.total} {grouped.total === 1 ? 'obra encontrada' : 'obras encontradas'} no
+                Atlas (animes, mangás, séries e filmes).
+              </p>
+            </div>
           </div>
-          <div>
-            <h1 className="font-display text-xl font-bold text-white">
-              Tag: {displayTag}
-              {displayTag !== tagName ? (
-                <span className="ml-2 text-xs font-normal text-[#8d9fb6]">({tagName})</span>
-              ) : null}
-            </h1>
-            <p className="tabular-nums text-xs text-[#9eb0c7]">
-              {grouped.total} {grouped.total === 1 ? 'obra encontrada' : 'obras encontradas'} no
-              Atlas (animes, mangás, séries e filmes).
-            </p>
-          </div>
+
+          <button
+            type="button"
+            onClick={onClear}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-white/15 bg-[#0b1019] px-3.5 py-2 text-xs font-semibold text-[#d7e0ec] transition hover:border-[#eab56b]/50 hover:text-white"
+          >
+            <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+            Limpar filtro
+          </button>
         </div>
 
-        <button
-          type="button"
-          onClick={onClear}
-          className="inline-flex items-center gap-1.5 rounded-xl border border-white/15 bg-[#0b1019] px-3.5 py-2 text-xs font-semibold text-[#d7e0ec] transition hover:border-[#eab56b]/50 hover:text-white"
-        >
-          <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
-          Limpar filtro
-        </button>
+        {(tagInfo?.description || isSafeHttpUrl(wikiUrl)) && (
+          <div className="rounded-xl border border-white/[0.06] bg-[#0b1019]/80 px-4 py-3 text-xs leading-relaxed text-[#cbd5e1]">
+            <p>
+              {tagInfo?.description ||
+                `Obras classificadas com "${displayTag}" na sua biblioteca do Atlas.`}
+            </p>
+            {isSafeHttpUrl(wikiUrl) && (
+              <a
+                href={wikiUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="mt-1.5 inline-flex items-center gap-1 text-[11px] font-semibold text-[#43c9bf] hover:underline"
+              >
+                Saiba mais na Wikipédia
+                <ExternalLink className="h-3 w-3" aria-hidden="true" />
+              </a>
+            )}
+          </div>
+        )}
+
+        {grouped.total > 0 && (
+          <div
+            role="tablist"
+            aria-label="Filtrar resultados da tag por categoria"
+            className="flex flex-wrap items-center gap-1.5 border-t border-white/[0.06] pt-3"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeCategory === 'all'}
+              onClick={() => setActiveCategory('all')}
+              className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                activeCategory === 'all'
+                  ? 'bg-[#eab56b] text-[#140e06]'
+                  : 'border border-white/10 bg-[#0b1019] text-[#9eb0c7] hover:text-white'
+              }`}
+            >
+              Todos ({grouped.total})
+            </button>
+            {availableSections.map((sec) => {
+              const Icon = sec.icon;
+              const isSelected = activeCategory === sec.key;
+              return (
+                <button
+                  key={sec.key}
+                  type="button"
+                  role="tab"
+                  aria-selected={isSelected}
+                  onClick={() => setActiveCategory(sec.key)}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                    isSelected
+                      ? 'bg-[#eab56b] text-[#140e06]'
+                      : 'border border-white/10 bg-[#0b1019] text-[#9eb0c7] hover:text-white'
+                  }`}
+                >
+                  <Icon
+                    className={`h-3.5 w-3.5 ${isSelected ? 'text-[#140e06]' : sec.accent}`}
+                    aria-hidden="true"
+                  />
+                  <span>
+                    {sec.label} ({sec.items.length})
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        )}
       </section>
 
       {grouped.total === 0 ? (
@@ -269,11 +385,11 @@ export function GlobalTagResultsView({
         </div>
       ) : (
         <div className="space-y-8">
-          {sections.map((sec) => {
+          {visibleSections.map((sec) => {
             const Icon = sec.icon;
             return (
               <section key={sec.key} className="space-y-3">
-                <div className="flex items-center gap-2 border-b border-white/[0.07] pb-2">
+                <div className="flex flex-wrap items-center gap-2 border-b border-white/[0.07] pb-2">
                   <Icon className={`h-4 w-4 ${sec.accent}`} aria-hidden="true" />
                   <h2 className="font-display text-base font-semibold text-white">{sec.label}</h2>
                   <span className="tabular-nums text-xs text-[#8d9fb6]">({sec.items.length})</span>
@@ -286,7 +402,7 @@ export function GlobalTagResultsView({
                       onClick={item.onClick}
                       className="group flex flex-col overflow-hidden rounded-xl border border-white/[0.07] bg-[#111824] text-left transition hover:border-[#eab56b]/50"
                     >
-                      <div className="aspect-[2/3] w-full overflow-hidden bg-[#0c121c]">
+                      <div className="relative aspect-[2/3] w-full overflow-hidden bg-[#0c121c]">
                         <MediaImage
                           src={item.coverUrl}
                           alt={item.title}
@@ -294,6 +410,17 @@ export function GlobalTagResultsView({
                           kind={item.imageKind}
                           className="transition-transform duration-300 group-hover:scale-[1.03]"
                         />
+                        {item.sourceBadge && (
+                          <span
+                            className={`absolute left-2 top-2 rounded-md px-2 py-0.5 text-[10px] font-semibold backdrop-blur-sm ${
+                              item.sourceBadge === 'Na biblioteca'
+                                ? 'bg-emerald-500/85 text-[#041b12]'
+                                : 'bg-[#090d14]/85 text-[#cbd5e1] border border-white/15'
+                            }`}
+                          >
+                            {item.sourceBadge}
+                          </span>
+                        )}
                       </div>
                       <div className="flex flex-1 flex-col justify-between gap-1 p-3">
                         <div>

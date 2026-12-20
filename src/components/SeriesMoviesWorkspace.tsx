@@ -4,6 +4,7 @@ import {
   ChevronUp,
   Clapperboard,
   Columns3,
+  ExternalLink,
   LayoutGrid,
   List,
   Rows3,
@@ -13,11 +14,14 @@ import {
 import { BannerHeader, type BannerOption } from '@/src/components/BannerHeader';
 import { MediaImage } from '@/src/components/MediaImage';
 import { ProgressBar } from '@/src/components/ProgressBar';
+import { loadSavedJellyfinSession } from '@/src/lib/jellyfin';
 import {
   aggregateWatchGroupMeta,
+  buildWatchGroupExternalLinks,
   compareWatchEventsByDayAndEpisode,
   computeWatchStatus,
   formatIsoDate,
+  formatWatchProviderLabel,
   getGroupLatestThumbnail,
   isSafeHttpUrl,
   isUnidentifiedWatchTitle,
@@ -102,10 +106,12 @@ export function SeriesMoviesWorkspace({
   const [genreFilter, setGenreFilter] = useState('');
   const [yearFilter, setYearFilter] = useState('all');
   const [libraryFilter, setLibraryFilter] = useState('');
+  const [platformFilter, setPlatformFilter] = useState('all');
   const [sort, setSort] = useState<'recent' | 'rating' | 'alpha' | 'count' | 'year'>('recent');
   const [showMoreFilters, setShowMoreFilters] = useState(false);
   const [visibleLimit, setVisibleLimit] = useState(48);
   const [expandedSeries, setExpandedSeries] = useState<string | null>(null);
+  const jellyfinServerUrl = useMemo(() => loadSavedJellyfinSession()?.serverUrl || null, []);
 
   useEffect(() => {
     try {
@@ -121,6 +127,7 @@ export function SeriesMoviesWorkspace({
     setGenreFilter('');
     setYearFilter('all');
     setLibraryFilter('');
+    setPlatformFilter('all');
     setVisibleLimit(48);
     setExpandedSeries(null);
   }, [mode]);
@@ -315,6 +322,32 @@ export function SeriesMoviesWorkspace({
     };
   }, [isSeries, groups, animeMetadata, tmdbCoverCache]);
 
+  const availablePlatforms = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const g of groups) {
+      const seen = new Set<string>();
+      for (const r of g.rows) {
+        const key = (r.provider || 'jellyfin').trim().toLowerCase();
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        counts.set(key, (counts.get(key) || 0) + 1);
+      }
+    }
+    const order = ['netflix', 'primevideo', 'disneyplus', 'max', 'jellyfin', 'crunchyroll'];
+    return [...counts.entries()]
+      .sort((a, b) => {
+        const ia = order.indexOf(a[0]);
+        const ib = order.indexOf(b[0]);
+        if (ia !== -1 || ib !== -1) return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+        return b[1] - a[1] || collator.compare(a[0], b[0]);
+      })
+      .map(([key, count]) => ({
+        key,
+        label: formatWatchProviderLabel(key),
+        count,
+      }));
+  }, [groups]);
+
   const filterOptions = useMemo(() => {
     const genres = [...new Set(enriched.flatMap((x) => x.meta.genres))].sort((a, b) =>
       collator.compare(translateGenre(a), translateGenre(b)),
@@ -374,6 +407,9 @@ export function SeriesMoviesWorkspace({
 
         const genreOk = !genreFilter || meta.genres.includes(genreFilter);
         const libraryOk = !libraryFilter || meta.libraryName === libraryFilter;
+        const platformOk =
+          platformFilter === 'all' ||
+          g.rows.some((r) => (r.provider || 'jellyfin').trim().toLowerCase() === platformFilter);
         const yearOk =
           yearFilter === 'all' || String(meta.year || '') === yearFilter || g.years.has(yearFilter);
 
@@ -388,7 +424,7 @@ export function SeriesMoviesWorkspace({
           ...g.rows.slice(0, 12).map((r) => r.title),
         ];
 
-        return statusOk && genreOk && libraryOk && yearOk && matchesSearch(query, haystack);
+        return statusOk && genreOk && libraryOk && platformOk && yearOk && matchesSearch(query, haystack);
       })
       .sort((a, b) => {
         if (sort === 'rating') {
@@ -418,7 +454,7 @@ export function SeriesMoviesWorkspace({
           collator.compare(a.displayTitle, b.displayTitle)
         );
       });
-  }, [enriched, statusFilter, isSeries, genreFilter, libraryFilter, yearFilter, query, sort]);
+  }, [enriched, statusFilter, isSeries, genreFilter, libraryFilter, platformFilter, yearFilter, query, sort]);
 
   const kpiSummary = useMemo(() => {
     const totalPlays = enriched.reduce((acc, x) => acc + x.group.rows.length, 0);
@@ -457,6 +493,7 @@ export function SeriesMoviesWorkspace({
     setGenreFilter('');
     setYearFilter('all');
     setLibraryFilter('');
+    setPlatformFilter('all');
     setVisibleLimit(48);
   }
 
@@ -471,7 +508,7 @@ export function SeriesMoviesWorkspace({
             <Clapperboard className="h-4 w-4 text-violet-300" aria-hidden="true" />
           )}
           <span>
-            {isSeries ? 'Séries · Catálogo Jellyfin' : 'Filmes · Catálogo Jellyfin'}
+            {isSeries ? 'Séries · Streaming no Atlas' : 'Filmes · Streaming no Atlas'}
           </span>
         </div>
 
@@ -526,6 +563,44 @@ export function SeriesMoviesWorkspace({
             </button>
           ))}
         </div>
+
+        {/* Dynamic Platform Filter Chips (only platforms with imported content) */}
+        {availablePlatforms.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1.5 border-t border-white/[0.06] pt-2.5">
+            <span className="mr-1 text-[11px] font-medium text-[#8d9fb6]">Plataforma:</span>
+            <button
+              type="button"
+              onClick={() => {
+                setPlatformFilter('all');
+                setVisibleLimit(48);
+              }}
+              className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold transition ${
+                platformFilter === 'all'
+                  ? 'bg-white/15 text-white'
+                  : 'border border-white/10 bg-[#0b1019] text-[#9eb0c7] hover:text-white'
+              }`}
+            >
+              Todas
+            </button>
+            {availablePlatforms.map((plat) => (
+              <button
+                key={plat.key}
+                type="button"
+                onClick={() => {
+                  setPlatformFilter(plat.key);
+                  setVisibleLimit(48);
+                }}
+                className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold transition ${
+                  platformFilter === plat.key
+                    ? 'bg-violet-400 text-[#120b24]'
+                    : 'border border-white/10 bg-[#0b1019] text-[#9eb0c7] hover:text-white'
+                }`}
+              >
+                {plat.label} ({plat.count})
+              </button>
+            ))}
+          </div>
+        )}
 
         {/* Search + Sort + Mais filtros */}
         <div className="flex flex-col gap-2.5 lg:flex-row lg:items-center">
@@ -613,7 +688,7 @@ export function SeriesMoviesWorkspace({
             </select>
 
             <select
-              aria-label="Filtrar por biblioteca Jellyfin"
+              aria-label="Filtrar por biblioteca"
               value={libraryFilter}
               onChange={(e) => setLibraryFilter(e.target.value)}
               className="rounded-lg border border-white/10 bg-[#090d14] px-2.5 py-2 text-xs text-white"
@@ -638,7 +713,8 @@ export function SeriesMoviesWorkspace({
               statusFilter !== 'all' ||
               genreFilter ||
               yearFilter !== 'all' ||
-              libraryFilter) && (
+              libraryFilter ||
+              platformFilter !== 'all') && (
               <button
                 type="button"
                 onClick={resetFilters}
@@ -698,7 +774,7 @@ export function SeriesMoviesWorkspace({
           <p className="mt-2 text-sm text-[#9eb0c7]">
             {groups.length
               ? 'Limpe os filtros para visualizar todo o catálogo.'
-              : 'Sincronize suas bibliotecas do Jellyfin em Importar e Backup; séries e filmes que não sejam animes aparecerão aqui automaticamente.'}
+              : 'Sincronize suas bibliotecas do Jellyfin ou importe CSV/JSON (Netflix, Prime Video, Disney+ ou Max) em Importar e Backup; séries e filmes que não sejam animes aparecerão aqui automaticamente.'}
           </p>
         </div>
       ) : (
@@ -722,16 +798,37 @@ export function SeriesMoviesWorkspace({
             const durationText = formatDurationMinutes(meta.totalDurationMs);
             const genresText = meta.genres.slice(0, 2).map(translateGenre).join(' · ');
 
+            const providerLabel = [
+              ...new Set(g.rows.map((r) => formatWatchProviderLabel(r.provider))),
+            ].join(' & ');
+            const externalLinks = buildWatchGroupExternalLinks({
+              group: g,
+              resolvedTitle: displayTitle,
+              jellyfinServerUrl,
+            });
+            const providerPillClass = (provider: string) =>
+              provider === 'crunchyroll'
+                ? 'text-[#ffb074]'
+                : provider === 'netflix'
+                  ? 'text-rose-300'
+                  : provider === 'primevideo'
+                    ? 'text-sky-300'
+                    : provider === 'disneyplus'
+                      ? 'text-indigo-300'
+                      : provider === 'max'
+                        ? 'text-purple-300'
+                        : 'text-violet-300';
+
             if (layout === 'list') {
               return (
                 <article
                   key={g.id}
-                  className="overflow-hidden rounded-xl border border-white/[0.07] bg-[#111824]"
+                  className="flex flex-wrap items-center gap-3 overflow-hidden rounded-xl border border-white/[0.07] bg-[#111824] p-3.5 transition hover:border-violet-400/40"
                 >
                   <button
                     type="button"
                     onClick={() => onOpenGroup(g.id)}
-                    className="flex w-full items-center gap-4 p-3.5 text-left transition hover:bg-white/[0.02]"
+                    className="flex min-w-0 flex-1 items-center gap-4 text-left"
                   >
                     <div className="aspect-[2/3] w-16 shrink-0 overflow-hidden rounded-lg border border-white/10 bg-[#0c121c]">
                       <MediaImage src={coverUrl} alt={displayTitle} title={displayTitle} kind="anime" />
@@ -741,7 +838,7 @@ export function SeriesMoviesWorkspace({
                         <div className="min-w-0">
                           <p className="text-[10px] font-semibold tracking-wider text-violet-300">
                             {isSeries ? 'SÉRIE' : 'FILME'} ·{' '}
-                            {(meta.libraryName || 'Jellyfin').toUpperCase()}
+                            {(meta.libraryName || providerLabel).toUpperCase()}
                           </p>
                           <h3 className="truncate font-display text-sm font-semibold text-white">
                             {displayTitle}
@@ -763,7 +860,7 @@ export function SeriesMoviesWorkspace({
                           genresText,
                         ]
                           .filter(Boolean)
-                          .join(' · ') || 'Jellyfin'}
+                          .join(' · ') || providerLabel}
                       </p>
 
                       {isSeries && model ? (
@@ -773,6 +870,22 @@ export function SeriesMoviesWorkspace({
                       ) : null}
                     </div>
                   </button>
+                  {externalLinks.length > 0 && (
+                    <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                      {externalLinks.map((wl) => (
+                        <a
+                          key={`${g.id}-${wl.provider}`}
+                          href={wl.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className={`inline-flex items-center gap-1 rounded-md border border-white/10 bg-[#0b1019] px-2.5 py-1 text-[11px] font-semibold transition hover:border-white/25 ${providerPillClass(wl.provider)}`}
+                        >
+                          {formatWatchProviderLabel(wl.provider)}
+                          <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                        </a>
+                      ))}
+                    </div>
+                  )}
                 </article>
               );
             }
@@ -800,7 +913,7 @@ export function SeriesMoviesWorkspace({
                     <div className="min-w-0 flex-1 space-y-2">
                       <div>
                         <p className="truncate text-[10px] font-semibold tracking-wider text-violet-300">
-                          SÉRIE · {(meta.libraryName || 'JELLYFIN').toUpperCase()}
+                          SÉRIE · {(meta.libraryName || providerLabel).toUpperCase()}
                         </p>
                         <h3
                           className={`mt-0.5 line-clamp-2 font-display font-semibold text-white ${
@@ -841,11 +954,11 @@ export function SeriesMoviesWorkspace({
                     </div>
                   </button>
 
-                  <div className="border-t border-white/[0.06] px-3.5 py-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.06] px-3.5 py-2">
                     <button
                       type="button"
                       onClick={() => setExpandedSeries(isExpanded ? null : g.id)}
-                      className="flex w-full items-center justify-between text-xs font-medium text-violet-300 hover:underline"
+                      className="inline-flex items-center gap-1.5 text-xs font-medium text-violet-300 hover:underline"
                     >
                       <span>{isExpanded ? 'Ocultar episódios' : `Ver episódios (${g.rows.length})`}</span>
                       {isExpanded ? (
@@ -854,6 +967,22 @@ export function SeriesMoviesWorkspace({
                         <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
                       )}
                     </button>
+                    {externalLinks.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-2">
+                        {externalLinks.map((wl) => (
+                          <a
+                            key={`${g.id}-${wl.provider}`}
+                            href={wl.url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className={`inline-flex items-center gap-1 text-[11px] font-semibold hover:underline ${providerPillClass(wl.provider)}`}
+                          >
+                            {formatWatchProviderLabel(wl.provider)}
+                            <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                          </a>
+                        ))}
+                      </div>
+                    )}
                   </div>
 
                   {isExpanded && (
@@ -886,68 +1015,88 @@ export function SeriesMoviesWorkspace({
               );
             }
 
-            // Movie card layout (portrait poster card)
+            // Movie card layout (portrait poster card wrapped in article to allow safe external links)
             return (
-              <button
+              <article
                 key={g.id}
-                type="button"
-                onClick={() => onOpenGroup(g.id)}
-                className="group flex flex-col overflow-hidden rounded-xl border border-white/[0.07] bg-[#111824] text-left transition hover:border-violet-400/50"
+                className="group flex flex-col overflow-hidden rounded-xl border border-white/[0.07] bg-[#111824] transition hover:border-violet-400/50"
               >
-                <div className="aspect-[2/3] w-full overflow-hidden bg-[#0c121c]">
-                  <MediaImage
-                    src={coverUrl}
-                    alt={displayTitle}
-                    title={displayTitle}
-                    kind="anime"
-                    className="transition-transform duration-300 group-hover:scale-[1.03]"
-                  />
-                </div>
-                <div
-                  className={`flex flex-1 flex-col justify-between ${
-                    layout === 'compact' ? 'gap-1.5 p-2.5' : layout === 'medium' ? 'gap-2 p-3' : 'gap-2.5 p-3.5'
-                  }`}
+                <button
+                  type="button"
+                  onClick={() => onOpenGroup(g.id)}
+                  className="flex flex-1 flex-col text-left"
                 >
-                  <div>
-                    <div className="flex items-center justify-between gap-2 text-[10px]">
-                      <span className="truncate font-semibold tracking-wider text-violet-300">
-                        {(meta.libraryName || 'FILME').toUpperCase()}
-                      </span>
-                      {meta.officialRating && (
-                        <span className="shrink-0 font-medium text-[#8d9fb6]">
-                          {meta.officialRating}
+                  <div className="aspect-[2/3] w-full overflow-hidden bg-[#0c121c]">
+                    <MediaImage
+                      src={coverUrl}
+                      alt={displayTitle}
+                      title={displayTitle}
+                      kind="anime"
+                      className="transition-transform duration-300 group-hover:scale-[1.03]"
+                    />
+                  </div>
+                  <div
+                    className={`flex flex-1 flex-col justify-between ${
+                      layout === 'compact' ? 'gap-1.5 p-2.5' : layout === 'medium' ? 'gap-2 p-3' : 'gap-2.5 p-3.5'
+                    }`}
+                  >
+                    <div>
+                      <div className="flex items-center justify-between gap-2 text-[10px]">
+                        <span className="truncate font-semibold tracking-wider text-violet-300">
+                          {(meta.libraryName || providerLabel).toUpperCase()}
                         </span>
+                        {meta.officialRating && (
+                          <span className="shrink-0 font-medium text-[#8d9fb6]">
+                            {meta.officialRating}
+                          </span>
+                        )}
+                      </div>
+                      <h3
+                        className={`mt-0.5 line-clamp-2 font-display font-semibold text-white ${
+                          layout === 'medium' || layout === 'compact' ? 'text-[13px]' : 'text-sm'
+                        }`}
+                      >
+                        {displayTitle}
+                      </h3>
+                      {(layout === 'large' || layout === 'medium') && (
+                        <p className="mt-1 truncate text-[11px] text-[#8d9fb6]">
+                          {[genresText, durationText].filter(Boolean).join(' · ') || providerLabel}
+                        </p>
+                      )}
+                      {layout === 'large' && meta.overview && (
+                        <p className="mt-1.5 line-clamp-2 text-[11px] leading-relaxed text-[#7c8da5]">
+                          {meta.overview}
+                        </p>
                       )}
                     </div>
-                    <h3
-                      className={`mt-0.5 line-clamp-2 font-display font-semibold text-white ${
-                        layout === 'medium' || layout === 'compact' ? 'text-[13px]' : 'text-sm'
-                      }`}
-                    >
-                      {displayTitle}
-                    </h3>
-                    {(layout === 'large' || layout === 'medium') && (
-                      <p className="mt-1 truncate text-[11px] text-[#8d9fb6]">
-                        {[genresText, durationText].filter(Boolean).join(' · ') || 'Jellyfin'}
-                      </p>
-                    )}
-                    {layout === 'large' && meta.overview && (
-                      <p className="mt-1.5 line-clamp-2 text-[11px] leading-relaxed text-[#7c8da5]">
-                        {meta.overview}
-                      </p>
-                    )}
-                  </div>
 
-                  <div className="tabular-nums flex items-center justify-between border-t border-white/[0.06] pt-2 text-xs">
-                    <span className="font-semibold text-[#eab56b]">
-                      {meta.communityRating != null ? `★ ${meta.communityRating.toFixed(1)}` : 'Assistido'}
-                    </span>
-                    <span className="text-[#9eb0c7]">
-                      {g.latestDate ? formatIsoDate(g.latestDate) : meta.year || '—'}
-                    </span>
+                    <div className="tabular-nums flex items-center justify-between border-t border-white/[0.06] pt-2 text-xs">
+                      <span className="font-semibold text-[#eab56b]">
+                        {meta.communityRating != null ? `★ ${meta.communityRating.toFixed(1)}` : 'Assistido'}
+                      </span>
+                      <span className="text-[#9eb0c7]">
+                        {g.latestDate ? formatIsoDate(g.latestDate) : meta.year || '—'}
+                      </span>
+                    </div>
                   </div>
-                </div>
-              </button>
+                </button>
+                {externalLinks.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-2 border-t border-white/[0.06] bg-[#0b1019]/70 px-3 py-1.5">
+                    {externalLinks.map((wl) => (
+                      <a
+                        key={`${g.id}-${wl.provider}`}
+                        href={wl.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className={`inline-flex items-center gap-1 text-[11px] font-semibold hover:underline ${providerPillClass(wl.provider)}`}
+                      >
+                        {formatWatchProviderLabel(wl.provider)}
+                        <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                      </a>
+                    ))}
+                  </div>
+                )}
+              </article>
             );
           })}
         </div>
@@ -975,7 +1124,7 @@ export function SeriesMoviesWorkspace({
       {/* Customizable Footer Banner */}
       <BannerHeader
         scope={isSeries ? 'series' : 'filmes'}
-        eyebrow="JELLYFIN NO ATLAS"
+        eyebrow="STREAMING NO ATLAS"
         title={isSeries ? 'Séries' : 'Filmes'}
         preference={bannerPref}
         options={bannerOptions}

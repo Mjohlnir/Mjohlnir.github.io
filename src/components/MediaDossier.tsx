@@ -1674,21 +1674,31 @@ export function MediaDossier({
             )}
 
             <div className="flex flex-wrap items-center gap-3 pt-2">
-              {heroWatchLinks.map((wLink) => (
-                <a
-                  key={`${wLink.provider}:${wLink.url}`}
-                  href={wLink.url}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className={`inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-xs font-bold transition hover:brightness-105 ${
-                    wLink.provider === 'crunchyroll'
-                      ? 'bg-[#f47521] text-[#1a0b02]'
-                      : 'bg-violet-400 text-[#120b24]'
-                  }`}
-                >
-                  {wLink.label} <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
-                </a>
-              ))}
+              {heroWatchLinks.map((wLink) => {
+                const btnClass =
+                  wLink.provider === 'crunchyroll'
+                    ? 'bg-[#f47521] text-[#1a0b02]'
+                    : wLink.provider === 'netflix'
+                      ? 'bg-[#e50914] text-white'
+                      : wLink.provider === 'primevideo'
+                        ? 'bg-sky-400 text-[#041626]'
+                        : wLink.provider === 'disneyplus'
+                          ? 'bg-indigo-400 text-[#0d0c28]'
+                          : wLink.provider === 'max'
+                            ? 'bg-purple-400 text-[#190a2b]'
+                            : 'bg-violet-400 text-[#120b24]';
+                return (
+                  <a
+                    key={`${wLink.provider}:${wLink.url}`}
+                    href={wLink.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className={`inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-xs font-bold transition hover:brightness-105 ${btnClass}`}
+                  >
+                    {wLink.label} <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                  </a>
+                );
+              })}
 
               {target.kind === 'anilist' && (
                 <button

@@ -4848,4 +4848,281 @@ test('Mais recentes usa data de finalização (completedAt) em vez da data de re
   );
 });
 
+test('matchesSearch exige palavra inteira para tokens curtos (YU gi oh)', () => {
+  assert.equal(progress.matchesSearch('YU gi oh', ['Yu-Gi-Oh!']), true);
+  assert.equal(progress.matchesSearch('YU gi oh', ['Yu-Gi-Oh! Duel Monsters']), true);
+  assert.equal(
+    progress.matchesSearch('YU gi oh', [
+      'JUJUTSU KAISEN',
+      'A boy swallows a cursed talisman in Tokyo and enters a magical school.',
+    ]),
+    false,
+  );
+  assert.equal(
+    progress.matchesSearch('YU gi oh', [
+      'DARLING in the FRANXX',
+      'Young pilots fight giant monsters called klaxosaurs in a futuristic city.',
+    ]),
+    false,
+  );
+  assert.equal(
+    progress.matchesSearch('YU gi oh', [
+      'Elfen Lied',
+      'Lucy escapes a laboratory with psychic powers and a young boy helps her.',
+    ]),
+    false,
+  );
+});
 
+test('formatMediaFormatLabel localiza ONE_SHOT/MANGA/NOVEL e ProfileView não exibe enum cru', async () => {
+  const React = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { ProfileView } = loadTsModule('src/components/ProfileView.tsx');
+
+  assert.equal(mediaHelpers.formatMediaFormatLabel('ONE_SHOT'), 'One-shot');
+  assert.equal(mediaHelpers.formatMediaFormatLabel('MANGA'), 'Mangá');
+  assert.equal(mediaHelpers.formatMediaFormatLabel('NOVEL'), 'Light Novel');
+
+  const html = renderToStaticMarkup(
+    React.createElement(ProfileView, {
+      username: 'user',
+      mangaEntries: [
+        {
+          media_type: 'MANGA',
+          anilist_id: 1,
+          status: 'COMPLETED',
+          progress: 1,
+          score: 8,
+          media: { id: 1, type: 'MANGA', format: 'ONE_SHOT', title: { english: 'Look Back' } },
+        },
+        {
+          media_type: 'MANGA',
+          anilist_id: 2,
+          status: 'CURRENT',
+          progress: 50,
+          score: 9,
+          media: { id: 2, type: 'MANGA', format: 'MANGA', title: { english: 'Vagabond' } },
+        },
+        {
+          media_type: 'MANGA',
+          anilist_id: 3,
+          status: 'PLANNING',
+          progress: 0,
+          score: 0,
+          media: { id: 3, type: 'MANGA', format: 'NOVEL', title: { english: '86' } },
+        },
+      ],
+      animeEntries: [],
+      watchEvents: [],
+      animeGroups: [],
+      animeMetadata: {},
+      aliases: {},
+      activities: [],
+      activityError: '',
+      activityLoading: false,
+      animeLastSync: null,
+      onRefreshActivity: () => {},
+      bannerPref: { mode: 'auto' },
+      onSaveBanner: async () => {},
+      onUploadBanner: async () => {},
+      onOpenManga: () => {},
+      onOpenAnimeSeries: () => {},
+      onOpenAnimeAniList: () => {},
+    }),
+  );
+  assert.match(html, /One-shot/);
+  assert.match(html, /Light Novel/);
+  assert.doesNotMatch(html, />ONE_SHOT</);
+});
+
+test('resolveMatchedAnimeEntryForGroup mescla Yu-Gi-Oh! Duel Monsters com Yu-Gi-Oh! (224 eps)', () => {
+  const yugiohEntry = {
+    media_type: 'ANIME',
+    anilist_id: 481,
+    status: 'COMPLETED',
+    progress: 224,
+    score: 7,
+    media: {
+      id: 481,
+      type: 'ANIME',
+      format: 'TV',
+      status: 'FINISHED',
+      episodes: 224,
+      title: { english: 'Yu-Gi-Oh!', romaji: 'Yu☆Gi☆Oh! Duel Monsters' },
+      synonyms: ['Yugioh', 'Yu-Gi-Oh!: Duel Monsters'],
+    },
+  };
+  const nfGroup = {
+    id: 'nf-series:yugioh',
+    title: 'Yu-Gi-Oh! Duel Monsters',
+    rows: [
+      {
+        id: 'nf-1',
+        series_id: 'nf-series:yugioh',
+        series: 'Yu-Gi-Oh! Duel Monsters',
+        season: 1,
+        episode: 1,
+        completed: true,
+        metadata: true,
+        date: '2026-12-01',
+        provider: 'netflix',
+      },
+    ],
+    latestDate: '2026-12-01',
+    completeCount: 1,
+    uniqueEpisodeCount: 1,
+    years: new Set(['2026']),
+  };
+
+  const matched = mediaHelpers.resolveMatchedAnimeEntryForGroup(nfGroup, [yugiohEntry], {}, null, null);
+  assert.equal(matched?.anilist_id, 481);
+
+  const links = mediaHelpers.buildWatchGroupExternalLinks({
+    group: nfGroup,
+    resolvedTitle: 'Yu-Gi-Oh! Duel Monsters',
+  });
+  assert.ok(links.some((l) => l.provider === 'netflix'), 'Deve gerar link para Netflix');
+  assert.ok(!links.some((l) => l.provider === 'crunchyroll'), 'Não deve gerar link falso para Crunchyroll');
+});
+
+test('buildWatchGroupExternalLinks gera links seguros para Prime Video, Disney+ e Max', () => {
+  for (const [provider, expectedHost] of [
+    ['primevideo', 'primevideo.com'],
+    ['disneyplus', 'disneyplus.com'],
+    ['max', 'max.com'],
+  ]) {
+    const group = {
+      id: `${provider}:sample`,
+      title: 'The Last of Us',
+      rows: [
+        {
+          id: `${provider}-1`,
+          series_id: `${provider}:sample`,
+          series: 'The Last of Us',
+          completed: true,
+          metadata: true,
+          date: '2026-12-01',
+          provider,
+        },
+      ],
+      latestDate: '2026-12-01',
+      completeCount: 1,
+      uniqueEpisodeCount: 1,
+      years: new Set(['2026']),
+    };
+    const links = mediaHelpers.buildWatchGroupExternalLinks({ group, resolvedTitle: 'The Last of Us' });
+    const found = links.find((l) => l.provider === provider);
+    assert.ok(found, `Link ausente para ${provider}`);
+    assert.ok(found.url.includes(expectedHost), `Host inválido para ${provider}: ${found.url}`);
+    assert.ok(!links.some((l) => l.provider === 'crunchyroll'), `Não deve gerar link CR para ${provider}`);
+  }
+});
+
+test('GlobalTagResultsView mostra explicação de Iyashikei, link Wikipédia, abas por categoria e selo Na biblioteca', async () => {
+  const React = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { GlobalTagResultsView } = loadTsModule('src/components/GlobalTagResultsView.tsx');
+
+  const html = renderToStaticMarkup(
+    React.createElement(GlobalTagResultsView, {
+      tagName: 'Iyashikei',
+      animeEntries: [
+        {
+          media_type: 'ANIME',
+          anilist_id: 98444,
+          status: 'COMPLETED',
+          progress: 12,
+          score: 9,
+          media: {
+            id: 98444,
+            type: 'ANIME',
+            format: 'TV',
+            title: { english: 'Laid-Back Camp' },
+            tags: [{ name: 'Iyashikei' }],
+            genres: ['Slice of Life'],
+          },
+        },
+      ],
+      mangaEntries: [
+        {
+          media_type: 'MANGA',
+          anilist_id: 30001,
+          status: 'CURRENT',
+          progress: 10,
+          score: 8.5,
+          media: {
+            id: 30001,
+            type: 'MANGA',
+            format: 'MANGA',
+            title: { english: 'Aria' },
+            tags: [{ name: 'Iyashikei' }],
+            genres: ['Slice of Life'],
+          },
+        },
+      ],
+      animeGroups: [],
+      seriesGroups: [],
+      movieGroups: [],
+      animeMetadata: {},
+      aliases: {},
+      onClear: () => {},
+      onOpenManga: () => {},
+      onOpenAnimeAniList: () => {},
+      onOpenAnimeSeries: () => {},
+    }),
+  );
+
+  assert.match(html, /Subgênero de slice of life japonês/);
+  assert.match(html, /pt\.wikipedia\.org\/wiki\/Iyashikei/);
+  assert.match(html, /Todos \(2\)/);
+  assert.match(html, /Animes \(1\)/);
+  assert.match(html, /Mangás \(1\)/);
+  assert.match(html, /Na biblioteca/);
+});
+
+test('SeriesMoviesWorkspace exibe filtro de plataforma dinâmico apenas para streamings com conteúdo', async () => {
+  const React = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { SeriesMoviesWorkspace } = loadTsModule('src/components/SeriesMoviesWorkspace.tsx');
+
+  const html = renderToStaticMarkup(
+    React.createElement(SeriesMoviesWorkspace, {
+      mode: 'series',
+      groups: [
+        {
+          id: 'nf-series:dark',
+          title: 'Dark',
+          rows: [
+            {
+              id: 'nf-dark-1',
+              series_id: 'nf-series:dark',
+              series: 'Dark',
+              season: 1,
+              episode: 1,
+              title: 'Secrets',
+              completed: true,
+              metadata: true,
+              date: '2026-12-01',
+              provider: 'netflix',
+            },
+          ],
+          latestDate: '2026-12-01',
+          completeCount: 1,
+          uniqueEpisodeCount: 1,
+          years: new Set(['2026']),
+        },
+      ],
+      animeMetadata: {},
+      bannerPref: { mode: 'auto' },
+      onSaveBanner: async () => {},
+      onUploadBanner: async () => {},
+      onOpenGroup: () => {},
+    }),
+  );
+
+  assert.match(html, /Netflix \(1\)/);
+  assert.doesNotMatch(html, /Prime Video \(/);
+  assert.doesNotMatch(html, /Disney\+ \(/);
+  assert.doesNotMatch(html, /Max \(/);
+  assert.match(html, /netflix\.com\/search\?q=Dark/);
+});

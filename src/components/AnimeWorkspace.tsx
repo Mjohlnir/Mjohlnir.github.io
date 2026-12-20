@@ -25,8 +25,8 @@ import {
   compareWatchEventsByDayAndEpisode,
   computeWatchStatus,
   findBestAniListCandidate,
-  findBestAnimeEntryForSeries,
   formatIsoDate,
+  formatMediaFormatLabel,
   formatWatchProviderLabel,
   getGroupLatestThumbnail,
   inferGroupSingleSeason,
@@ -38,6 +38,7 @@ import {
   resolveCoverUrl,
   resolveEffectiveAnimeMetadata,
   resolveEntryEffectiveDateTs,
+  resolveMatchedAnimeEntryForGroup,
   resolveMediaTitle,
   resolveWatchGroupTitle,
   translateGenre,
@@ -116,6 +117,7 @@ export function AnimeWorkspace({
   const [publicationFilter, setPublicationFilter] = useState('');
   const [tagFilter, setTagFilter] = useState('');
   const [ratingFilter, setRatingFilter] = useState('');
+  const [platformFilter, setPlatformFilter] = useState('all');
   const [sort, setSort] = useState('score');
   const [visibleLimit, setVisibleLimit] = useState(48);
   const [expandedSeries, setExpandedSeries] = useState<string | null>(null);
@@ -131,16 +133,45 @@ export function AnimeWorkspace({
   const matchedEntryByGroupId = useMemo(() => {
     const map = new Map<string, LibraryEntry | null>();
     for (const g of animeGroups) {
-      const candidateTitle = animeMetadata[g.id]?.customTitle?.trim() || g.title;
       map.set(
         g.id,
-        isUnidentifiedWatchTitle(candidateTitle)
-          ? null
-          : findBestAnimeEntryForSeries(candidateTitle, animeEntries, aliases, inferGroupSingleSeason(g.rows)),
+        resolveMatchedAnimeEntryForGroup(
+          g,
+          animeEntries,
+          aliases,
+          animeMetadata[g.id],
+          coverCache[g.id],
+        ),
       );
     }
     return map;
-  }, [animeGroups, animeEntries, animeMetadata, aliases]);
+  }, [animeGroups, animeEntries, animeMetadata, aliases, coverCache]);
+
+  const availablePlatforms = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const g of animeGroups) {
+      const seenInGroup = new Set<string>();
+      for (const r of g.rows) {
+        const key = (r.provider || 'crunchyroll').trim().toLowerCase();
+        if (!key || seenInGroup.has(key)) continue;
+        seenInGroup.add(key);
+        counts.set(key, (counts.get(key) || 0) + 1);
+      }
+    }
+    const order = ['crunchyroll', 'jellyfin', 'netflix', 'primevideo', 'disneyplus', 'max'];
+    return [...counts.entries()]
+      .sort((a, b) => {
+        const ia = order.indexOf(a[0]);
+        const ib = order.indexOf(b[0]);
+        if (ia !== -1 || ib !== -1) return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+        return b[1] - a[1] || collator.compare(a[0], b[0]);
+      })
+      .map(([key, count]) => ({
+        key,
+        label: formatWatchProviderLabel(key),
+        count,
+      }));
+  }, [animeGroups]);
 
   const streamingByAniListId = useMemo(() => {
     const map = new Map<number, { watchedCount: number; providers: string[]; groups: AnimeSeriesGroup[] }>();
@@ -375,8 +406,11 @@ export function AnimeWorkspace({
           (statusFilter === 'unknown' && g.rows.some((r) => !r.metadata));
         const yearOk = yearFilter === 'all' || g.years.has(yearFilter);
         const genreOk = !genreFilter || genres.includes(genreFilter);
+        const platformOk =
+          platformFilter === 'all' ||
+          g.rows.some((r) => (r.provider || 'crunchyroll').trim().toLowerCase() === platformFilter);
         const queryOk = matchesSearch(query, [displayTitle, g.title, ...genres]);
-        return stateOk && yearOk && genreOk && queryOk;
+        return stateOk && yearOk && genreOk && platformOk && queryOk;
       })
       .sort((a, b) => {
         if (sort === 'score') return scoreOf(b) - scoreOf(a) || collator.compare(titleOf(a), titleOf(b));
@@ -384,7 +418,7 @@ export function AnimeWorkspace({
         if (sort === 'count') return b.rows.length - a.rows.length || collator.compare(titleOf(a), titleOf(b));
         return collator.compare(titleOf(a), titleOf(b));
       });
-  }, [animeGroups, matchedEntryByGroupId, coverCache, animeMetadata, aliases, statusFilter, yearFilter, genreFilter, query, sort]);
+  }, [animeGroups, matchedEntryByGroupId, coverCache, animeMetadata, aliases, statusFilter, yearFilter, genreFilter, platformFilter, query, sort]);
 
   const unmatchedStreamingGroups = useMemo(() => {
     const titleOf = (g: AnimeSeriesGroup) =>
@@ -403,12 +437,15 @@ export function AnimeWorkspace({
         const displayTitle = titleOf(g);
         const yearOk = yearFilter === 'all' || g.years.has(yearFilter);
         const genreOk = !genreFilter || genres.includes(genreFilter);
+        const platformOk =
+          platformFilter === 'all' ||
+          g.rows.some((r) => (r.provider || 'crunchyroll').trim().toLowerCase() === platformFilter);
         const queryOk = matchesSearch(query, [displayTitle, g.title, ...genres]);
         const statusOk = statusFilter === 'all' || statusFilter === 'CURRENT';
-        return yearOk && genreOk && queryOk && statusOk;
+        return yearOk && genreOk && platformOk && queryOk && statusOk;
       })
       .sort((a, b) => b.latestDate.localeCompare(a.latestDate) || collator.compare(titleOf(a), titleOf(b)));
-  }, [animeGroups, matchedEntryByGroupId, coverCache, animeMetadata, aliases, yearFilter, genreFilter, query, statusFilter]);
+  }, [animeGroups, matchedEntryByGroupId, coverCache, animeMetadata, aliases, yearFilter, genreFilter, platformFilter, query, statusFilter]);
 
   const filteredAniListAnimes = useMemo(() => {
     return animeEntries
@@ -453,6 +490,11 @@ export function AnimeWorkspace({
             : ratingFilter === 'unrated'
               ? !(e.score > 0)
               : e.score >= Number(ratingFilter));
+        const platformOk =
+          platformFilter === 'all' ||
+          (streamingByAniListId.get(e.anilist_id)?.groups || []).some((g) =>
+            g.rows.some((r) => (r.provider || 'crunchyroll').trim().toLowerCase() === platformFilter),
+          );
         return (
           matchesSearch(query, haystack) &&
           statusOk &&
@@ -461,7 +503,8 @@ export function AnimeWorkspace({
           pubOk &&
           tagOk &&
           yearOk &&
-          ratingOk
+          ratingOk &&
+          platformOk
         );
       })
       .sort((a, b) => {
@@ -500,6 +543,7 @@ export function AnimeWorkspace({
     tagFilter,
     yearFilter,
     ratingFilter,
+    platformFilter,
     sort,
   ]);
 
@@ -538,6 +582,7 @@ export function AnimeWorkspace({
     setPublicationFilter('');
     setTagFilter('');
     setRatingFilter('');
+    setPlatformFilter('all');
     setVisibleLimit(48);
   }
 
@@ -674,6 +719,44 @@ export function AnimeWorkspace({
               ))}
         </div>
 
+        {/* Dynamic Platform Filter Chips (only platforms with imported content) */}
+        {availablePlatforms.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1.5 border-t border-white/[0.06] pt-2.5">
+            <span className="mr-1 text-[11px] font-medium text-[#8d9fb6]">Plataforma:</span>
+            <button
+              type="button"
+              onClick={() => {
+                setPlatformFilter('all');
+                setVisibleLimit(48);
+              }}
+              className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold transition ${
+                platformFilter === 'all'
+                  ? 'bg-white/15 text-white'
+                  : 'border border-white/10 bg-[#0b1019] text-[#9eb0c7] hover:text-white'
+              }`}
+            >
+              Todas
+            </button>
+            {availablePlatforms.map((plat) => (
+              <button
+                key={plat.key}
+                type="button"
+                onClick={() => {
+                  setPlatformFilter(plat.key);
+                  setVisibleLimit(48);
+                }}
+                className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold transition ${
+                  platformFilter === plat.key
+                    ? 'bg-[#43c9bf] text-[#081314]'
+                    : 'border border-white/10 bg-[#0b1019] text-[#9eb0c7] hover:text-white'
+                }`}
+              >
+                {plat.label} ({plat.count})
+              </button>
+            ))}
+          </div>
+        )}
+
         {/* Primary Search + Sort + Mais filtros */}
         <div className="flex flex-col gap-2.5 lg:flex-row lg:items-center">
           <input
@@ -789,7 +872,7 @@ export function AnimeWorkspace({
                   <option value="">Todos os formatos</option>
                   {aniListFilterOptions.formats.map((v) => (
                     <option key={v} value={v}>
-                      {v}
+                      {formatMediaFormatLabel(v)}
                     </option>
                   ))}
                 </select>
@@ -854,7 +937,8 @@ export function AnimeWorkspace({
               formatFilter ||
               publicationFilter ||
               tagFilter ||
-              ratingFilter) && (
+              ratingFilter ||
+              platformFilter !== 'all') && (
               <button
                 type="button"
                 onClick={resetFilters}
@@ -998,7 +1082,7 @@ export function AnimeWorkspace({
                         <p className="flex flex-wrap items-center gap-x-1.5 truncate text-xs text-[#9eb0c7]">
                           <span>
                             {studioLabel ? `${studioLabel} · ` : ''}
-                            {m.format || 'Anime'} · {m.seasonYear || m.startDate?.year || '—'} ·
+                            {formatMediaFormatLabel(m.format || 'TV')} · {m.seasonYear || m.startDate?.year || '—'} ·
                           </span>
                           <span className={`inline-flex items-center gap-1 font-medium ${pubToneClass}`}>
                             {isHiatus && <Clock className="h-3 w-3 shrink-0" aria-hidden="true" />}
@@ -1016,22 +1100,34 @@ export function AnimeWorkspace({
                     </button>
                     {watchLinks.length > 0 && (
                       <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-                        {watchLinks.map((wl) => (
-                          <a
-                            key={`${e.anilist_id}-${wl.provider}`}
-                            href={wl.url}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-[11px] font-semibold transition ${
-                              wl.provider === 'crunchyroll'
-                                ? 'border-[#f47521]/40 bg-[#f47521]/10 text-[#ffb074] hover:bg-[#f47521]/20'
-                                : 'border-violet-400/40 bg-violet-400/10 text-violet-200 hover:bg-violet-400/20'
-                            }`}
-                          >
-                            {wl.provider === 'crunchyroll' ? 'CR' : 'Jellyfin'}
-                            <ExternalLink className="h-3 w-3" aria-hidden="true" />
-                          </a>
-                        ))}
+                        {watchLinks.map((wl) => {
+                          const pillClass =
+                            wl.provider === 'crunchyroll'
+                              ? 'border-[#f47521]/40 bg-[#f47521]/10 text-[#ffb074] hover:bg-[#f47521]/20'
+                              : wl.provider === 'netflix'
+                                ? 'border-rose-500/40 bg-rose-500/10 text-rose-200 hover:bg-rose-500/20'
+                                : wl.provider === 'primevideo'
+                                  ? 'border-sky-400/40 bg-sky-400/10 text-sky-200 hover:bg-sky-400/20'
+                                  : wl.provider === 'disneyplus'
+                                    ? 'border-indigo-400/40 bg-indigo-400/10 text-indigo-200 hover:bg-indigo-400/20'
+                                    : wl.provider === 'max'
+                                      ? 'border-purple-400/40 bg-purple-400/10 text-purple-200 hover:bg-purple-400/20'
+                                      : 'border-violet-400/40 bg-violet-400/10 text-violet-200 hover:bg-violet-400/20';
+                          const shortLabel =
+                            wl.provider === 'crunchyroll' ? 'CR' : formatWatchProviderLabel(wl.provider);
+                          return (
+                            <a
+                              key={`${e.anilist_id}-${wl.provider}`}
+                              href={wl.url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-[11px] font-semibold transition ${pillClass}`}
+                            >
+                              {shortLabel}
+                              <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                            </a>
+                          );
+                        })}
                       </div>
                     )}
                   </article>
@@ -1085,7 +1181,7 @@ export function AnimeWorkspace({
                         </h3>
                         {(layout === 'large' || layout === 'medium') && (
                           <p className="mt-1 truncate text-[11px] text-[#8d9fb6]">
-                            {studioLabel || (m.genres || []).slice(0, 3).map(translateGenre).join(' · ') || m.format || 'Anime'}
+                            {studioLabel || (m.genres || []).slice(0, 3).map(translateGenre).join(' · ') || formatMediaFormatLabel(m.format || 'TV')}
                           </p>
                         )}
                       </div>
@@ -1109,20 +1205,32 @@ export function AnimeWorkspace({
                   {watchLinks.length > 0 && (
                     <div className="flex flex-wrap items-center justify-between gap-1.5 border-t border-white/[0.06] bg-[#0b1019]/70 px-3 py-1.5">
                       <div className="flex flex-wrap items-center gap-2">
-                        {watchLinks.map((wl) => (
-                          <a
-                            key={`${e.anilist_id}-${wl.provider}`}
-                            href={wl.url}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className={`inline-flex items-center gap-1 text-[11px] font-semibold hover:underline ${
-                              wl.provider === 'crunchyroll' ? 'text-[#ffb074]' : 'text-violet-300'
-                            }`}
-                          >
-                            {wl.provider === 'crunchyroll' ? 'Crunchyroll' : 'Jellyfin'}
-                            <ExternalLink className="h-3 w-3" aria-hidden="true" />
-                          </a>
-                        ))}
+                        {watchLinks.map((wl) => {
+                          const textClass =
+                            wl.provider === 'crunchyroll'
+                              ? 'text-[#ffb074]'
+                              : wl.provider === 'netflix'
+                                ? 'text-rose-300'
+                                : wl.provider === 'primevideo'
+                                  ? 'text-sky-300'
+                                  : wl.provider === 'disneyplus'
+                                    ? 'text-indigo-300'
+                                    : wl.provider === 'max'
+                                      ? 'text-purple-300'
+                                      : 'text-violet-300';
+                          return (
+                            <a
+                              key={`${e.anilist_id}-${wl.provider}`}
+                              href={wl.url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className={`inline-flex items-center gap-1 text-[11px] font-semibold hover:underline ${textClass}`}
+                            >
+                              {formatWatchProviderLabel(wl.provider)}
+                              <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                            </a>
+                          );
+                        })}
                       </div>
                       <button
                         type="button"
@@ -1186,6 +1294,11 @@ export function AnimeWorkspace({
                     );
                     const model = computeAnimeWatchProgress(g.rows, effectiveMeta);
                     const provLabels = [...new Set(g.rows.map((r) => formatWatchProviderLabel(r.provider)))];
+                    const unmatchedLinks = buildWatchGroupExternalLinks({
+                      group: g,
+                      resolvedTitle: displayTitle,
+                      jellyfinServerUrl,
+                    });
                     return (
                       <article
                         key={g.id}
@@ -1215,6 +1328,36 @@ export function AnimeWorkspace({
                             />
                           </div>
                         </button>
+                        {unmatchedLinks.length > 0 && (
+                          <div className="flex flex-wrap items-center gap-2 border-t border-white/[0.06] bg-[#0b1019]/70 px-3 py-1.5">
+                            {unmatchedLinks.map((wl) => {
+                              const textClass =
+                                wl.provider === 'crunchyroll'
+                                  ? 'text-[#ffb074]'
+                                  : wl.provider === 'netflix'
+                                    ? 'text-rose-300'
+                                    : wl.provider === 'primevideo'
+                                      ? 'text-sky-300'
+                                      : wl.provider === 'disneyplus'
+                                        ? 'text-indigo-300'
+                                        : wl.provider === 'max'
+                                          ? 'text-purple-300'
+                                          : 'text-violet-300';
+                              return (
+                                <a
+                                  key={`${g.id}-${wl.provider}`}
+                                  href={wl.url}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className={`inline-flex items-center gap-1 text-[11px] font-semibold hover:underline ${textClass}`}
+                                >
+                                  {formatWatchProviderLabel(wl.provider)}
+                                  <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                                </a>
+                              );
+                            })}
+                          </div>
+                        )}
                       </article>
                     );
                   })}
@@ -1310,21 +1453,18 @@ export function AnimeWorkspace({
                   <div className="min-w-0 flex-1 space-y-2">
                     <div>
                       {(() => {
-                        const hasJf = g.rows.some((r) => r.provider === 'jellyfin');
-                        const hasCr = g.rows.some((r) => r.provider !== 'jellyfin');
-                        const label =
-                          hasJf && hasCr
-                            ? 'ANIME · CRUNCHYROLL & JELLYFIN'
-                            : hasJf
-                              ? 'ANIME · JELLYFIN'
-                              : 'ANIME · CRUNCHYROLL';
+                        const provLabels = [
+                          ...new Set(g.rows.map((r) => formatWatchProviderLabel(r.provider).toUpperCase())),
+                        ];
+                        const hasOnlyJf =
+                          provLabels.length === 1 && provLabels[0] === 'JELLYFIN';
                         return (
                           <p
-                            className={`text-[10px] font-semibold tracking-wider ${
-                              hasJf && !hasCr ? 'text-violet-300' : 'text-[#43c9bf]'
+                            className={`truncate text-[10px] font-semibold tracking-wider ${
+                              hasOnlyJf ? 'text-violet-300' : 'text-[#43c9bf]'
                             }`}
                           >
-                            {label}
+                            ANIME · {provLabels.join(' & ')}
                           </p>
                         );
                       })()}
@@ -1387,37 +1527,57 @@ export function AnimeWorkspace({
                   <div className="max-h-64 divide-y divide-white/[0.06] overflow-y-auto border-t border-white/[0.06] bg-[#0b1019] px-3.5 py-2">
                     {(seriesWatchLinks.length > 0 || seasonWatchLinks.length > 0) && (
                       <div className="flex flex-wrap items-center gap-1.5 pb-2">
-                        {seriesWatchLinks.map((wl) => (
-                          <a
-                            key={`srv-${wl.provider}-${wl.url}`}
-                            href={wl.url}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[10px] font-semibold ${
-                              wl.provider === 'crunchyroll'
-                                ? 'border-[#f47521]/40 bg-[#f47521]/10 text-[#ffb074] hover:bg-[#f47521]/20'
-                                : 'border-violet-400/40 bg-violet-400/10 text-violet-200 hover:bg-violet-400/20'
-                            }`}
-                          >
-                            {wl.label} <ExternalLink className="h-2.5 w-2.5" aria-hidden="true" />
-                          </a>
-                        ))}
-                        {seasonWatchLinks.map((sw) =>
-                          sw.links.map((l) => (
+                        {seriesWatchLinks.map((wl) => {
+                          const pillClass =
+                            wl.provider === 'crunchyroll'
+                              ? 'border-[#f47521]/40 bg-[#f47521]/10 text-[#ffb074] hover:bg-[#f47521]/20'
+                              : wl.provider === 'netflix'
+                                ? 'border-rose-500/40 bg-rose-500/10 text-rose-200 hover:bg-rose-500/20'
+                                : wl.provider === 'primevideo'
+                                  ? 'border-sky-400/40 bg-sky-400/10 text-sky-200 hover:bg-sky-400/20'
+                                  : wl.provider === 'disneyplus'
+                                    ? 'border-indigo-400/40 bg-indigo-400/10 text-indigo-200 hover:bg-indigo-400/20'
+                                    : wl.provider === 'max'
+                                      ? 'border-purple-400/40 bg-purple-400/10 text-purple-200 hover:bg-purple-400/20'
+                                      : 'border-violet-400/40 bg-violet-400/10 text-violet-200 hover:bg-violet-400/20';
+                          return (
                             <a
-                              key={`sw-${sw.season}-${l.provider}`}
-                              href={l.url}
+                              key={`srv-${wl.provider}-${wl.url}`}
+                              href={wl.url}
                               target="_blank"
                               rel="noopener noreferrer"
-                              className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[10px] font-semibold ${
-                                l.provider === 'crunchyroll'
-                                  ? 'border-[#f47521]/30 text-[#ffb074] hover:bg-[#f47521]/10'
-                                  : 'border-violet-400/30 text-violet-200 hover:bg-violet-400/10'
-                              }`}
+                              className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[10px] font-semibold ${pillClass}`}
                             >
-                              {l.label} <ExternalLink className="h-2.5 w-2.5" aria-hidden="true" />
+                              {wl.label} <ExternalLink className="h-2.5 w-2.5" aria-hidden="true" />
                             </a>
-                          )),
+                          );
+                        })}
+                        {seasonWatchLinks.map((sw) =>
+                          sw.links.map((l) => {
+                            const pillClass =
+                              l.provider === 'crunchyroll'
+                                ? 'border-[#f47521]/30 text-[#ffb074] hover:bg-[#f47521]/10'
+                                : l.provider === 'netflix'
+                                  ? 'border-rose-500/30 text-rose-200 hover:bg-rose-500/10'
+                                  : l.provider === 'primevideo'
+                                    ? 'border-sky-400/30 text-sky-200 hover:bg-sky-400/10'
+                                    : l.provider === 'disneyplus'
+                                      ? 'border-indigo-400/30 text-indigo-200 hover:bg-indigo-400/10'
+                                      : l.provider === 'max'
+                                        ? 'border-purple-400/30 text-purple-200 hover:bg-purple-400/10'
+                                        : 'border-violet-400/30 text-violet-200 hover:bg-violet-400/10';
+                            return (
+                              <a
+                                key={`sw-${sw.season}-${l.provider}`}
+                                href={l.url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[10px] font-semibold ${pillClass}`}
+                              >
+                                {l.label} <ExternalLink className="h-2.5 w-2.5" aria-hidden="true" />
+                              </a>
+                            );
+                          }),
                         )}
                       </div>
                     )}
@@ -1447,21 +1607,31 @@ export function AnimeWorkspace({
                               </p>
                             </div>
                             <div className="flex shrink-0 flex-col items-end gap-1">
-                              {epLinks.map((lnk) => (
-                                <a
-                                  key={`${r.id}-${lnk.provider}`}
-                                  href={lnk.url}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[10px] font-semibold ${
-                                    lnk.provider === 'crunchyroll'
-                                      ? 'border-[#f47521]/40 bg-[#f47521]/10 text-[#ffb074] hover:bg-[#f47521]/20'
-                                      : 'border-violet-400/40 bg-violet-400/10 text-violet-200 hover:bg-violet-400/20'
-                                  }`}
-                                >
-                                  {lnk.label} <ExternalLink className="h-2.5 w-2.5" aria-hidden="true" />
-                                </a>
-                              ))}
+                              {epLinks.map((lnk) => {
+                                const pillClass =
+                                  lnk.provider === 'crunchyroll'
+                                    ? 'border-[#f47521]/40 bg-[#f47521]/10 text-[#ffb074] hover:bg-[#f47521]/20'
+                                    : lnk.provider === 'netflix'
+                                      ? 'border-rose-500/40 bg-rose-500/10 text-rose-200 hover:bg-rose-500/20'
+                                      : lnk.provider === 'primevideo'
+                                        ? 'border-sky-400/40 bg-sky-400/10 text-sky-200 hover:bg-sky-400/20'
+                                        : lnk.provider === 'disneyplus'
+                                          ? 'border-indigo-400/40 bg-indigo-400/10 text-indigo-200 hover:bg-indigo-400/20'
+                                          : lnk.provider === 'max'
+                                            ? 'border-purple-400/40 bg-purple-400/10 text-purple-200 hover:bg-purple-400/20'
+                                            : 'border-violet-400/40 bg-violet-400/10 text-violet-200 hover:bg-violet-400/20';
+                                return (
+                                  <a
+                                    key={`${r.id}-${lnk.provider}`}
+                                    href={lnk.url}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[10px] font-semibold ${pillClass}`}
+                                  >
+                                    {lnk.label} <ExternalLink className="h-2.5 w-2.5" aria-hidden="true" />
+                                  </a>
+                                );
+                              })}
                             </div>
                           </div>
                         );

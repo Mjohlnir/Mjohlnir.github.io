@@ -11,9 +11,9 @@ import {
   ANIME_STATUS_LABELS,
   computeMean,
   findBestAniListCandidate,
-  findBestAnimeEntryForSeries,
   formatFuzzyDate,
   formatIsoDate,
+  formatMediaFormatLabel,
   fuzzyToDate,
   getCriticalMean,
   getGroupLatestThumbnail,
@@ -24,6 +24,7 @@ import {
   readAnimeCoverCache,
   resolveCoverUrl,
   resolveEffectiveAnimeMetadata,
+  resolveMatchedAnimeEntryForGroup,
   resolveMediaTitle,
   resolveWatchGroupTitle,
   translateGenre,
@@ -287,16 +288,28 @@ export function ProfileView({
       if (out.has(seriesId)) continue;
       const rows = group?.rows || [row];
       const savedMeta = animeMetadata[seriesId];
-      const rawTitle = savedMeta?.customTitle?.trim() || row.series || group?.title || '';
-      const title = isUnidentifiedWatchTitle(rawTitle) ? '' : rawTitle;
-      const season = inferGroupSingleSeason(rows);
+      const candidateGroup: AnimeSeriesGroup = group || {
+        id: seriesId,
+        title: row.series || '',
+        rows,
+        latestDate: row.date || '',
+        completeCount: row.completed ? 1 : 0,
+        uniqueEpisodeCount: row.episode != null ? 1 : 0,
+        years: new Set(row.date ? [row.date.slice(0, 4)] : []),
+      };
       out.set(
         seriesId,
-        title ? findBestAnimeEntryForSeries(title, animeEntries, aliases, season) : null,
+        resolveMatchedAnimeEntryForGroup(
+          candidateGroup,
+          animeEntries,
+          aliases,
+          savedMeta,
+          coverCache[seriesId],
+        ),
       );
     }
     return out;
-  }, [recentAnimes, animeEntries, animeMetadata, aliases]);
+  }, [recentAnimes, animeEntries, animeMetadata, aliases, coverCache]);
 
   useEffect(() => {
     if (!recentAnimes.length) return;
@@ -576,7 +589,7 @@ export function ProfileView({
               {formatCounts.length ? (
                 formatCounts.map(([fmt, count]) => (
                   <div key={fmt} className="flex items-center justify-between text-xs">
-                    <span className="text-[#cbd5e1]">{fmt}</span>
+                    <span className="text-[#cbd5e1]">{formatMediaFormatLabel(fmt)}</span>
                     <span className="tabular-nums font-semibold text-[#eab56b]">{count}</span>
                   </div>
                 ))

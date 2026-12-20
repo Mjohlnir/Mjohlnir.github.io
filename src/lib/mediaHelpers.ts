@@ -465,6 +465,304 @@ export function translateTag(tag?: string | null): string {
   return TAG_LABELS[trimmed] || TAG_LABELS_LOWER[trimmed.toLowerCase()] || trimmed;
 }
 
+export const MEDIA_FORMAT_LABELS: Record<string, string> = {
+  MANGA: 'Mangá',
+  ONE_SHOT: 'One-shot',
+  NOVEL: 'Light Novel',
+  TV: 'TV',
+  TV_SHORT: 'TV (curta)',
+  MOVIE: 'Filme',
+  SPECIAL: 'Especial',
+  OVA: 'OVA',
+  ONA: 'ONA',
+  MUSIC: 'Clipe musical',
+};
+
+export function formatMediaFormatLabel(format?: string | null): string {
+  if (!format) return 'Não informado';
+  const key = format.trim().toUpperCase();
+  return MEDIA_FORMAT_LABELS[key] || format;
+}
+
+export const TAG_DESCRIPTIONS: Record<string, { description: string; wikiUrl?: string }> = {
+  Iyashikei: {
+    description:
+      'Subgênero de slice of life japonês (em tradução livre, "cura" ou "tipo de cura"). Retrata personagens vivendo rotinas pacíficas em ambientes calmos e acolhedores, priorizando atmosfera e contemplação com efeito relaxante.',
+    wikiUrl: 'https://pt.wikipedia.org/wiki/Iyashikei',
+  },
+  'Slice of Life': {
+    description:
+      'Obras focadas no cotidiano, nas relações do dia a dia e em pequenas situações realistas, sem depender de grandes conflitos épicos.',
+    wikiUrl: 'https://pt.wikipedia.org/wiki/Slice_of_life',
+  },
+  Isekai: {
+    description:
+      'Histórias em que o protagonista é transportado, invocado ou reencarna em um mundo paralelo ou de fantasia com regras próprias.',
+    wikiUrl: 'https://pt.wikipedia.org/wiki/Isekai',
+  },
+  Cyberpunk: {
+    description:
+      'Ficção científica ambientada em futuros de alta tecnologia e forte desigualdade social ("high tech, low life"), frequentemente envolvendo megacorporações e cibernética.',
+    wikiUrl: 'https://pt.wikipedia.org/wiki/Cyberpunk',
+  },
+  Mecha: {
+    description:
+      'Obras centradas em robôs gigantes pilotados ou máquinas de combate avançadas, muitas vezes misturando ação com política e drama militar.',
+    wikiUrl: 'https://pt.wikipedia.org/wiki/Mecha',
+  },
+  Seinen: {
+    description:
+      'Demografia editorial japonesa voltada ao público jovem adulto e adulto, permitindo temas mais maduros, complexos ou realistas.',
+    wikiUrl: 'https://pt.wikipedia.org/wiki/Seinen',
+  },
+  Shounen: {
+    description:
+      'Demografia editorial voltada originalmente ao público juvenil masculino, famosa por ação, amizade, superação e grandes jornadas.',
+    wikiUrl: 'https://pt.wikipedia.org/wiki/Shonen',
+  },
+  Shoujo: {
+    description:
+      'Demografia editorial voltada ao público juvenil feminino, com grande foco em relações interpessoais, emoções e amadurecimento.',
+    wikiUrl: 'https://pt.wikipedia.org/wiki/Shojo',
+  },
+  Josei: {
+    description:
+      'Demografia editorial voltada ao público feminino adulto, com romances, dramas e rotinas tratados de forma mais realista e madura.',
+    wikiUrl: 'https://pt.wikipedia.org/wiki/Josei',
+  },
+  CGDCT: {
+    description:
+      'Sigla para "Cute Girls Doing Cute Things": obras leves e descontraídas centradas em um grupo de amigas em clubes escolares, hobbies ou viagens.',
+  },
+  'Found Family': {
+    description:
+      'Narrativas em que personagens sem laços de sangue formam uma família escolhida, criando vínculos profundos de apoio e pertencimento.',
+  },
+  'Coming of Age': {
+    description:
+      'Histórias de amadurecimento que acompanham o crescimento emocional, as escolhas e as descobertas dos personagens na transição de fase da vida.',
+  },
+  'Time Loop': {
+    description:
+      'Tramas em que um personagem revive repetidamente o mesmo período de tempo até resolver um mistério, conflito ou destino específico.',
+  },
+  'Time Skip': {
+    description:
+      'Salto temporal significativo dentro da narrativa, mostrando os personagens e o mundo transformados após meses ou anos.',
+  },
+  'Time Manipulation': {
+    description:
+      'Obras em que controlar, pausar, acelerar ou viajar no tempo é peça central da trama ou dos poderes dos personagens.',
+  },
+  Conspiracy: {
+    description:
+      'Enredos movidos por tramas secretas, organizações ocultas, manipulação de informações e revelações progressivas.',
+  },
+  'Memory Manipulation': {
+    description:
+      'Histórias em que memórias são apagadas, alteradas, implantadas ou roubadas como eixo do conflito.',
+  },
+  'Ensemble Cast': {
+    description:
+      'Obra com vários personagens de destaque equilibrados, em vez de concentrar quase toda a narrativa em um único protagonista.',
+  },
+  'Female Protagonist': {
+    description:
+      'Narrativa conduzida principalmente pelo ponto de vista e jornada de uma protagonista feminina.',
+  },
+  'Male Protagonist': {
+    description:
+      'Narrativa conduzida principalmente pelo ponto de vista e jornada de um protagonista masculino.',
+  },
+  Magic: {
+    description:
+      'Universos em que feitiçaria, sistemas mágicos ou artes arcanas estruturam o mundo, os conflitos ou a profissão dos personagens.',
+  },
+  Witch: {
+    description:
+      'Histórias que têm bruxas, feiticeiras ou aprendizes de magia como figura central da narrativa.',
+  },
+  'Post-Apocalyptic': {
+    description:
+      'Ambientação após o colapso da civilização (por guerra, desastre natural ou epidemia), explorando sobrevivência e reconstrução.',
+  },
+  Dystopian: {
+    description:
+      'Retrata sociedades opressivas, vigilância extrema ou futuros deteriorados que servem de crítica social ou política.',
+  },
+  Urban: {
+    description:
+      'Histórias fortemente enraizadas no ambiente das cidades, seus bairros, cotidiano noturno ou dinâmicas urbanas.',
+  },
+  Tragedy: {
+    description:
+      'Narrativas marcadas por perdas profundas, escolhas irreversíveis e grande impacto emocional.',
+  },
+  Superpower: {
+    description:
+      'Obras com personagens dotados de habilidades sobre-humanas ou poderes especiais em confronto ou convivência.',
+  },
+  Philosophy: {
+    description:
+      'Histórias que convidam à reflexão sobre sentido da vida, ética, existência, crenças e natureza humana.',
+  },
+  Psychology: {
+    description:
+      'Explora a mente humana, traumas, motivações internas e tensões emocionais ou comportamentais.',
+  },
+  Psychological: {
+    description:
+      'Explora a mente humana, traumas, motivações internas e jogos mentais entre personagens.',
+  },
+  Astronomy: {
+    description:
+      'Obras em que o céu, os astros, observatórios ou a história da ciência astronômica desempenham papel central.',
+  },
+  Religion: {
+    description:
+      'Narrativas que abordam fé, instituições religiosas, mitologias ou conflitos entre dogma e descoberta.',
+  },
+  Food: {
+    description:
+      'Culinária, preparo de pratos e a experiência de compartilhar refeições são parte central do encanto da obra.',
+  },
+  Cooking: {
+    description:
+      'Obras centradas em chefs, receitas, competições gastronômicas ou a rotina de cozinhar.',
+  },
+  Iyashi: {
+    description:
+      'Obra de ritmo tranquilo e atmosfera reconfortante, feita para acalmar e acolher o público.',
+  },
+  Idol: {
+    description:
+      'Gênero focado em artistas pop (idols), ensaios, bastidores da indústria do entretenimento e superação nos palcos.',
+  },
+  'Card Battle': {
+    description:
+      'Narrativas estruturadas em torno de jogos de cartas estratégicos, duelos e torneios.',
+  },
+  Survival: {
+    description:
+      'Personagens precisam sobreviver em ambientes hostis, ilhas desertas ou situações extremas com recursos limitados.',
+  },
+  Revenge: {
+    description:
+      'O enredo é impulsionado pela busca por vingança ou justiça pessoal após uma perda ou traição.',
+  },
+  Politics: {
+    description:
+      'Envolve disputas de poder, diplomacia, intrigas de corte ou decisões governamentais.',
+  },
+  Military: {
+    description:
+      'Obras ambientadas em exércitos, academias militares, operações táticas ou cenários de guerra.',
+  },
+  Historical: {
+    description:
+      'Histórias situadas em períodos reais do passado ou fortemente inspiradas em contextos históricos.',
+  },
+  Mystery: {
+    description:
+      'Enredos centrados em enigmas, desaparecimentos, investigações e pistas reveladas aos poucos.',
+  },
+  Detective: {
+    description:
+      'Obras conduzidas por detetives ou investigadores desvendando crimes e casos complexos.',
+  },
+  Crime: {
+    description:
+      'Tramas ligadas a investigações criminais, submundo, máfia, golpes ou conflitos fora da lei.',
+  },
+  Fantasy: {
+    description:
+      'Universos imaginários com magia, criaturas míticas, reinos próprios ou regras sobrenaturais.',
+  },
+  'Sci-Fi': {
+    description:
+      'Ficção científica explorando tecnologia avançada, espaço, inteligência artificial e impactos sociais da ciência.',
+  },
+  Action: {
+    description:
+      'Ritmo dinâmico com lutas, perseguições, confrontos e cenas de grande energia física.',
+  },
+  Adventure: {
+    description:
+      'Jornadas por lugares desconhecidos, exploração, descobertas e desafios ao longo do caminho.',
+  },
+  Comedy: {
+    description:
+      'Obras voltadas ao humor, situações inusitadas, paródia ou interações engraçadas entre personagens.',
+  },
+  Drama: {
+    description:
+      'Foco em conflitos emocionais, dilemas morais e desenvolvimento intenso de personagens.',
+  },
+  Romance: {
+    description:
+      'Histórias em que o relacionamento afetivo e a evolução romântica são o eixo principal.',
+  },
+  Horror: {
+    description:
+      'Busca provocar medo, tensão psicológica, desconforto ou atmosfera sobrenatural inquietante.',
+  },
+  Supernatural: {
+    description:
+      'Elementos além das leis naturais, como espíritos, maldições, demônios ou fenômenos paranormais.',
+  },
+  Thriller: {
+    description:
+      'Suspense constante, tensão crescente e reviravoltas que mantêm o público em alerta.',
+  },
+  Music: {
+    description:
+      'Histórias ligadas a bandas, instrumentos, composição musical e a paixão pela música.',
+  },
+  Sports: {
+    description:
+      'Obras centradas em competições esportivas, treinos, trabalho em equipe e superação.',
+  },
+  'Rural': {
+    description:
+      'Ambientação no campo, pequenas vilas ou áreas rurais, destacando a vida longe dos grandes centros urbanos.',
+  },
+  'Outdoor': {
+    description:
+      'Atividades ao ar livre como acampamento, trilhas, pesca e contato direto com a natureza.',
+  },
+  Camping: {
+    description:
+      'Obras que celebram acampamentos, fogueiras, viagens e o prazer de estar em meio à natureza.',
+  },
+  Travel: {
+    description:
+      'Narrativas focadas em deslocamento, descoberta de novas culturas, cidades e paisagens.',
+  },
+};
+
+const TAG_DESCRIPTIONS_LOWER: Record<string, { description: string; wikiUrl?: string }> =
+  Object.fromEntries(
+    Object.entries(TAG_DESCRIPTIONS).map(([k, v]) => [k.toLowerCase(), v]),
+  );
+
+export function getTagDescription(tag?: string | null): {
+  description: string;
+  wikiUrl?: string;
+} | null {
+  if (!tag) return null;
+  const trimmed = tag.trim();
+  const exact = TAG_DESCRIPTIONS[trimmed] || TAG_DESCRIPTIONS_LOWER[trimmed.toLowerCase()];
+  if (exact) return exact;
+  return null;
+}
+
+export function getTagWikipediaUrl(tag?: string | null): string {
+  const info = getTagDescription(tag);
+  if (info?.wikiUrl && isSafeHttpUrl(info.wikiUrl)) return info.wikiUrl;
+  const label = translateTag(tag) || String(tag || '').trim();
+  return `https://pt.wikipedia.org/wiki/Special:Search?search=${encodeURIComponent(label)}`;
+}
+
 export function resolveMediaTitle(
   media?: Partial<AniListMedia> | null,
   aliases: Record<string, string> = {},
@@ -1252,6 +1550,12 @@ function scoreIndexedAnimeMatch(
   return best;
 }
 
+function collapseTitleKey(text: string): string {
+  return normalizeSearchText(stripAnimeEditionSuffix(text))
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .trim();
+}
+
 export function findBestAnimeEntryForSeries(
   seriesTitle: string,
   animeEntries: LibraryEntry[],
@@ -1294,7 +1598,85 @@ export function findBestAnimeEntryForSeries(
       bestEntry = item.entry;
     }
   }
-  return bestScore >= 75 ? bestEntry : null;
+  if (bestScore >= 75 && bestEntry) return bestEntry;
+
+  // Fallback: punctuation-stripped franchise/subtitle match (e.g. "Yu-Gi-Oh! Duel Monsters" -> "Yu-Gi-Oh!")
+  const collapsedFull = collapseTitleKey(seriesTitle);
+  if (collapsedFull.length >= 6) {
+    let fallbackBest: LibraryEntry | null = null;
+    let fallbackScore = 0;
+    for (const entry of animeEntries) {
+      const m = entry.media;
+      const rawTitles = [
+        !isEmptyAliasesRecord(aliases) && m.id != null ? aliases[String(m.id)] : undefined,
+        m.title?.english,
+        m.title?.romaji,
+        m.title?.native,
+        ...(m.synonyms || []),
+      ].filter((t): t is string => Boolean(t));
+
+      let localBest = 0;
+      for (const rt of rawTitles) {
+        const cKey = collapseTitleKey(rt);
+        if (!cKey) continue;
+        if (cKey === collapsedFull) {
+          localBest = Math.max(localBest, 96);
+        } else if (
+          cKey.length >= 6 &&
+          (collapsedFull.startsWith(`${cKey} `) || cKey.startsWith(`${collapsedFull} `))
+        ) {
+          // Ensure it's not confusing a sequel ("Season 2") with season 1
+          const candIsSequel = isSequelNormalizedTitle(cKey);
+          const queryIsSequel = isSequelNormalizedTitle(collapsedFull);
+          if (candIsSequel === queryIsSequel) {
+            localBest = Math.max(localBest, 82);
+          }
+        }
+      }
+      if (localBest > 0) {
+        if (expectedSeason != null && expectedSeason <= 1 && (m.format === 'MOVIE' || m.format === 'SPECIAL' || m.format === 'OVA')) {
+          localBest -= 10;
+        }
+        if (localBest > fallbackScore) {
+          fallbackScore = localBest;
+          fallbackBest = entry;
+        }
+      }
+    }
+    if (fallbackScore >= 78 && fallbackBest) return fallbackBest;
+  }
+
+  return null;
+}
+
+export function resolveMatchedAnimeEntryForGroup(
+  group: AnimeSeriesGroup,
+  animeEntries: LibraryEntry[],
+  aliases: Record<string, string> = {},
+  meta?: AnimeSeriesMetadata | null,
+  cachedCover?: AnimeCoverCacheItem | null,
+): LibraryEntry | null {
+  if (!animeEntries.length) return null;
+  if (meta?.anilistId) {
+    const direct = animeEntries.find(
+      (e) => e.anilist_id === meta.anilistId || e.media.id === meta.anilistId,
+    );
+    if (direct) return direct;
+  }
+  if (cachedCover && !cachedCover.unmatched && cachedCover.id) {
+    const byCache = animeEntries.find(
+      (e) => e.anilist_id === cachedCover.id || e.media.id === cachedCover.id,
+    );
+    if (byCache) return byCache;
+  }
+  const candidateTitle = meta?.customTitle?.trim() || group.title;
+  if (isUnidentifiedWatchTitle(candidateTitle)) return null;
+  return findBestAnimeEntryForSeries(
+    candidateTitle,
+    animeEntries,
+    aliases,
+    inferGroupSingleSeason(group.rows),
+  );
 }
 
 export function compareWatchEventsByDayAndEpisode(a: WatchEvent, b: WatchEvent): number {
@@ -1631,11 +2013,59 @@ export function buildJellyfinSearchUrl(baseUrl: string, query?: string | null): 
   return isSafeHttpUrl(url) ? url : null;
 }
 
+export type WatchLinkProvider =
+  | 'crunchyroll'
+  | 'jellyfin'
+  | 'netflix'
+  | 'primevideo'
+  | 'disneyplus'
+  | 'max';
+
 export interface WatchLinkItem {
-  provider: 'crunchyroll' | 'jellyfin';
+  provider: WatchLinkProvider;
   label: string;
   url: string;
   direct: boolean;
+}
+
+export function buildStreamingProviderSearchUrl(
+  provider: WatchLinkProvider,
+  query?: string | null,
+): string | null {
+  const clean = stripAnimeEditionSuffix(String(query || '')).trim();
+  if (!clean || isUnidentifiedWatchTitle(clean)) {
+    if (provider === 'netflix') return 'https://www.netflix.com/browse';
+    if (provider === 'primevideo') return 'https://www.primevideo.com/';
+    if (provider === 'disneyplus') return 'https://www.disneyplus.com/home';
+    if (provider === 'max') return 'https://play.max.com/';
+    return buildCrunchyrollSearchUrl(query);
+  }
+  const q = encodeURIComponent(clean);
+  if (provider === 'netflix') return `https://www.netflix.com/search?q=${q}`;
+  if (provider === 'primevideo') return `https://www.primevideo.com/search?phrase=${q}`;
+  if (provider === 'disneyplus') return `https://www.disneyplus.com/search/${q}`;
+  if (provider === 'max') return `https://play.max.com/search?q=${q}`;
+  return buildCrunchyrollSearchUrl(clean);
+}
+
+const STREAMING_ACTION_LABEL: Record<WatchLinkProvider, string> = {
+  crunchyroll: 'Assistir na Crunchyroll',
+  jellyfin: 'Assistir no Jellyfin',
+  netflix: 'Assistir na Netflix',
+  primevideo: 'Assistir no Prime Video',
+  disneyplus: 'Assistir no Disney+',
+  max: 'Assistir na Max',
+};
+
+const EXTERNAL_STREAMING_PROVIDERS: WatchLinkProvider[] = [
+  'netflix',
+  'primevideo',
+  'disneyplus',
+  'max',
+];
+
+function isCrunchyrollRow(row: WatchEvent): boolean {
+  return !row.provider || row.provider === 'crunchyroll';
 }
 
 export function buildWatchEpisodeLinks(
@@ -1644,7 +2074,29 @@ export function buildWatchEpisodeLinks(
   jellyfinServerUrl?: string | null,
 ): WatchLinkItem[] {
   const links: WatchLinkItem[] = [];
-  const isJf = row.provider === 'jellyfin';
+  const rawProvider = String(row.provider || 'crunchyroll');
+  const isJf = rawProvider === 'jellyfin';
+
+  if (
+    rawProvider === 'netflix' ||
+    rawProvider === 'primevideo' ||
+    rawProvider === 'disneyplus' ||
+    rawProvider === 'max'
+  ) {
+    const explicit = isSafeHttpUrl(row.episode_url) ? row.episode_url! : null;
+    const baseTitle = !isUnidentifiedWatchTitle(seriesTitle) ? seriesTitle : row.series;
+    const searchUrl = buildStreamingProviderSearchUrl(rawProvider, baseTitle || row.title);
+    const finalUrl = explicit || searchUrl;
+    if (finalUrl && isSafeHttpUrl(finalUrl)) {
+      links.push({
+        provider: rawProvider,
+        label: STREAMING_ACTION_LABEL[rawProvider],
+        url: finalUrl,
+        direct: Boolean(explicit),
+      });
+    }
+    return links;
+  }
 
   const rawEpId = row.episode_id != null ? String(row.episode_id) : null;
 
@@ -1724,14 +2176,14 @@ export function buildWatchGroupExternalLinks(params: {
     : !isUnidentifiedWatchTitle(group.title)
       ? group.title
       : '';
-  const hasCr = group.rows.some((r) => r.provider !== 'jellyfin');
+  const hasCr = group.rows.some(isCrunchyrollRow);
   const hasJf = group.rows.some((r) => r.provider === 'jellyfin');
   const links: WatchLinkItem[] = [];
 
   if (hasCr) {
-    const explicit = group.rows.find((r) => r.provider !== 'jellyfin' && isSafeHttpUrl(r.series_url))
+    const explicit = group.rows.find((r) => isCrunchyrollRow(r) && isSafeHttpUrl(r.series_url))
       ?.series_url;
-    const rawCrSeriesId = group.rows.find((r) => r.provider !== 'jellyfin' && isRealCrunchyrollId(r.series_id))
+    const rawCrSeriesId = group.rows.find((r) => isCrunchyrollRow(r) && isRealCrunchyrollId(r.series_id))
       ?.series_id || (isRealCrunchyrollId(group.id) ? group.id : null);
     const directUrl =
       explicit ||
@@ -1777,6 +2229,21 @@ export function buildWatchGroupExternalLinks(params: {
     }
   }
 
+  for (const sp of EXTERNAL_STREAMING_PROVIDERS) {
+    const spRows = group.rows.filter((r) => r.provider === sp);
+    if (!spRows.length) continue;
+    const explicit = spRows.find((r) => isSafeHttpUrl(r.series_url))?.series_url;
+    const url = explicit || buildStreamingProviderSearchUrl(sp, title);
+    if (url && isSafeHttpUrl(url)) {
+      links.push({
+        provider: sp,
+        label: STREAMING_ACTION_LABEL[sp],
+        url,
+        direct: Boolean(explicit),
+      });
+    }
+  }
+
   return links;
 }
 
@@ -1806,13 +2273,13 @@ export function buildAnimeSeasonWatchLinks(params: {
   return seasons.map((seasonNum) => {
     const sRows = bySeason.get(seasonNum) || [];
     const links: WatchLinkItem[] = [];
-    const hasCr = sRows.some((r) => r.provider !== 'jellyfin');
+    const hasCr = sRows.some(isCrunchyrollRow);
     const hasJf = sRows.some((r) => r.provider === 'jellyfin');
 
     if (hasCr) {
-      const explicit = sRows.find((r) => r.provider !== 'jellyfin' && isSafeHttpUrl(r.series_url))?.series_url;
+      const explicit = sRows.find((r) => isCrunchyrollRow(r) && isSafeHttpUrl(r.series_url))?.series_url;
       const realSeriesId =
-        sRows.find((r) => r.provider !== 'jellyfin' && isRealCrunchyrollId(r.series_id))?.series_id ||
+        sRows.find((r) => isCrunchyrollRow(r) && isRealCrunchyrollId(r.series_id))?.series_id ||
         (isRealCrunchyrollId(group.id) ? group.id : null);
       const directUrl =
         explicit ||
@@ -1844,6 +2311,19 @@ export function buildAnimeSeasonWatchLinks(params: {
           label: directUrl ? `Assistir T${seasonNum} (Jellyfin)` : `Buscar T${seasonNum} (Jellyfin)`,
           url,
           direct: Boolean(directUrl),
+        });
+      }
+    }
+
+    for (const sp of EXTERNAL_STREAMING_PROVIDERS) {
+      if (!sRows.some((r) => r.provider === sp)) continue;
+      const url = buildStreamingProviderSearchUrl(sp, title);
+      if (url && isSafeHttpUrl(url)) {
+        links.push({
+          provider: sp,
+          label: `T${seasonNum} (${formatWatchProviderLabel(sp)})`,
+          url,
+          direct: false,
         });
       }
     }

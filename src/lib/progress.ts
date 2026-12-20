@@ -24,12 +24,43 @@ export function normalizeSearchText(value: unknown): string {
     .trim();
 }
 
+function tokenizeSearchWords(text: string): string[] {
+  return text
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+}
+
 export function matchesSearch(query: unknown, candidates: unknown[]): boolean {
   const needle = normalizeSearchText(query);
   if (!needle) return true;
-  const tokens = needle.split(' ').filter(Boolean);
-  const haystack = candidates.map(normalizeSearchText).join(' ');
-  return tokens.every((token) => haystack.includes(token));
+  const tokens = tokenizeSearchWords(needle);
+  if (!tokens.length) return true;
+
+  const normalizedCandidates = candidates.map(normalizeSearchText).filter(Boolean);
+  if (!normalizedCandidates.length) return false;
+
+  const wordSet = new Set<string>();
+  const joinedHaystackParts: string[] = [];
+  for (const c of normalizedCandidates) {
+    const words = tokenizeSearchWords(c);
+    if (!words.length) continue;
+    for (const w of words) wordSet.add(w);
+    joinedHaystackParts.push(words.join(' '));
+  }
+  const normalizedHaystack = joinedHaystackParts.join(' | ');
+  const phraseQuery = tokens.join(' ');
+  if (phraseQuery.length >= 2 && normalizedHaystack.includes(phraseQuery)) {
+    return true;
+  }
+
+  return tokens.every((token) => {
+    if (token.length <= 3) {
+      return wordSet.has(token);
+    }
+    return normalizedHaystack.includes(token);
+  });
 }
 
 function toFiniteNumber(value: unknown): number | null {
