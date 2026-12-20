@@ -138,6 +138,7 @@ interface MediaDossierProps {
   onOpenManga: (id: number, discoverMedia?: AniListMedia) => void;
   onOpenAnimeAniList: (id: number, discoverMedia?: AniListMedia) => void;
   onOpenTmdb?: (tmdbId: number, mediaType: TmdbMediaType, preview?: TmdbSummaryItem) => void;
+  onSelectTag?: (tagName: string) => void;
   onHydrateStaff?: (
     mediaType: 'MANGA' | 'ANIME',
     anilistId: number,
@@ -171,6 +172,7 @@ export function MediaDossier({
   onOpenManga,
   onOpenAnimeAniList,
   onOpenTmdb,
+  onSelectTag,
   onHydrateStaff,
 }: MediaDossierProps) {
   const [details, setDetails] = useState<AniListMedia | null>(null);
@@ -1181,22 +1183,25 @@ export function MediaDossier({
             </div>
 
             {primaryMedia?.tags?.length ? (
-              <div className="space-y-1.5" aria-label="Tags da obra">
-                <div className="flex flex-wrap gap-1.5">
+              <div className="space-y-2" aria-label="Tags da obra">
+                <div className="flex flex-wrap gap-2">
                   {(showAllTags ? primaryMedia.tags.slice(0, 18) : primaryMedia.tags.slice(0, 10)).map((t) => (
-                    <span
+                    <button
                       key={t.name}
-                      className="rounded-md border border-white/[0.08] bg-[#0b1019]/90 px-2 py-0.5 text-[10px] leading-tight text-[#cbd5e1]"
+                      type="button"
+                      onClick={() => onSelectTag?.(t.name)}
+                      title={`Ver todas as obras com a tag ${translateTag(t.name)}`}
+                      className="rounded-md border border-white/10 bg-[#0b1019]/90 px-2.5 py-1 text-xs font-medium leading-tight text-[#d7e0ec] transition hover:border-[#eab56b]/60 hover:bg-[#eab56b]/10 hover:text-[#eab56b] focus-visible:outline-2 focus-visible:outline-[#eab56b]"
                     >
                       {translateTag(t.name)}
                       {t.rank != null ? ` (${t.rank}%)` : ''}
-                    </span>
+                    </button>
                   ))}
                   {primaryMedia.tags.length > 10 && (
                     <button
                       type="button"
                       onClick={() => setShowAllTags((v) => !v)}
-                      className="rounded-md border border-[#eab56b]/30 bg-[#eab56b]/10 px-2 py-0.5 text-[10px] font-semibold leading-tight text-[#eab56b] transition hover:bg-[#eab56b]/20"
+                      className="rounded-md border border-[#eab56b]/35 bg-[#eab56b]/10 px-2.5 py-1 text-xs font-semibold leading-tight text-[#eab56b] transition hover:bg-[#eab56b]/20"
                     >
                       {showAllTags
                         ? 'Menos'
@@ -1651,6 +1656,7 @@ export function MediaDossier({
                   )}
                   unit="episódios assistidos"
                   entryStatus={target.entry.status}
+                  publicationStatus={primaryMedia?.status}
                 />
               )}
             </div>

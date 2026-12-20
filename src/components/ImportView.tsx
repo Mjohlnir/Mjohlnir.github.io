@@ -77,6 +77,75 @@ interface ImportViewProps {
 const CRUNCHY_ORIGINS = new Set(['https://www.crunchyroll.com', 'https://crunchyroll.com']);
 const PROTOCOL = 'atlas-crunchy-v1';
 
+const STREAMING_EXPORT_GUIDES: Record<
+  StreamingPlatformId,
+  {
+    title: string;
+    format: string;
+    steps: string[];
+    links: Array<{ label: string; url: string }>;
+  }
+> = {
+  netflix: {
+    title: 'Como exportar seu histórico da Netflix',
+    format: 'CSV (imediato)',
+    steps: [
+      'Acesse a página Atividade de visualização no navegador logado na sua conta.',
+      'Role até o final da lista e clique em "Baixar tudo" para gerar o arquivo NetflixViewingHistory.csv.',
+      'Selecione esse arquivo .csv no campo abaixo (se quiser todos os perfis/datas completas, peça também o ZIP de dados da conta e envie o ViewingActivity.csv).',
+    ],
+    links: [
+      { label: 'Atividade de visualização', url: 'https://www.netflix.com/viewingactivity' },
+      { label: 'Baixar dados completos', url: 'https://www.netflix.com/account/getmyinfo' },
+    ],
+  },
+  primevideo: {
+    title: 'Como exportar seu histórico do Prime Video',
+    format: 'CSV ou JSON (solicitação de dados)',
+    steps: [
+      'Abra a Central de Privacidade da Amazon logado na sua conta.',
+      'Em "Solicitar meus dados", selecione a opção "Prime Video" e confirme o pedido pelo link enviado ao seu e-mail.',
+      'Quando o arquivo .zip chegar, extraia-o e envie o CSV ou JSON de histórico de visualização (ex.: PrimeVideo.ViewingHistory) no campo abaixo.',
+    ],
+    links: [
+      {
+        label: 'Central de Privacidade Amazon',
+        url: 'https://www.amazon.com.br/gp/privacycentral/dsar/preview.html',
+      },
+    ],
+  },
+  disneyplus: {
+    title: 'Como exportar seu histórico do Disney+',
+    format: 'CSV ou JSON (solicitação de dados)',
+    steps: [
+      'Acesse as Configurações de Privacidade / Perfil da sua conta Disney+ pelo navegador.',
+      'Solicite uma cópia dos seus dados pessoais (LGPD / "Access your data") e confirme o pedido no seu e-mail.',
+      'Após receber o link de download, extraia o pacote e envie o arquivo de histórico (.csv ou .json) no campo abaixo.',
+    ],
+    links: [
+      {
+        label: 'Portal de Privacidade Disney',
+        url: 'https://privacy.thewaltdisneycompany.com/pt-br/direitos-de-privacidade-no-brasil/',
+      },
+    ],
+  },
+  max: {
+    title: 'Como exportar seu histórico da Max / HBO',
+    format: 'CSV ou JSON (solicitação de dados)',
+    steps: [
+      'Entre no Portal de Privacidade da Warner Bros. Discovery / Max e selecione "Solicitar meus dados".',
+      'Informe o e-mail da sua conta Max e conclua a verificação enviada por e-mail.',
+      'Quando receber o arquivo de exportação, extraia o .zip e selecione o arquivo .csv ou .json de histórico no campo abaixo.',
+    ],
+    links: [
+      {
+        label: 'Portal de Privacidade Max',
+        url: 'https://www.max.com/privacy',
+      },
+    ],
+  },
+};
+
 export function ImportView({
   savedUsername,
   googleEmail = '',
@@ -137,6 +206,7 @@ export function ImportView({
   const streamingFileInputRef = useRef<HTMLInputElement | null>(null);
   const [streamingPreview, setStreamingPreview] = useState<StreamingImportPreview | null>(null);
   const [streamingPlatform, setStreamingPlatform] = useState<StreamingPlatformId>('netflix');
+  const [guidePlatform, setGuidePlatform] = useState<StreamingPlatformId | null>(null);
   const [streamingSelectedProfiles, setStreamingSelectedProfiles] = useState<string[]>([]);
   const [streamingStatus, setStreamingStatus] = useState<{
     text: string;
@@ -1050,17 +1120,74 @@ export function ImportView({
               </p>
             )}
           </div>
-          <div className="flex flex-wrap gap-1.5 text-[11px] font-semibold">
-            {(Object.keys(STREAMING_PLATFORMS) as StreamingPlatformId[]).map((pid) => (
-              <span
-                key={pid}
-                className="rounded-md border border-white/10 bg-[#0b1019] px-2 py-0.5 text-[#cbd5e1]"
-              >
-                {STREAMING_PLATFORMS[pid].shortLabel}
-              </span>
-            ))}
+          <div
+            role="group"
+            aria-label="Selecionar plataforma para ver como exportar"
+            className="flex flex-wrap gap-1.5 text-[11px] font-semibold"
+          >
+            {(Object.keys(STREAMING_PLATFORMS) as StreamingPlatformId[]).map((pid) => {
+              const active = guidePlatform === pid;
+              return (
+                <button
+                  key={pid}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => setGuidePlatform((prev) => (prev === pid ? null : pid))}
+                  className={`rounded-md border px-2.5 py-1 transition ${
+                    active
+                      ? 'border-sky-400 bg-sky-400/20 text-sky-100'
+                      : 'border-white/10 bg-[#0b1019] text-[#cbd5e1] hover:border-sky-400/50 hover:text-white'
+                  }`}
+                >
+                  {STREAMING_PLATFORMS[pid].shortLabel}
+                </button>
+              );
+            })}
           </div>
         </div>
+
+        {guidePlatform && (() => {
+          const guide = STREAMING_EXPORT_GUIDES[guidePlatform];
+          return (
+            <div className="space-y-3 rounded-xl border border-sky-400/25 bg-[#0b1019] p-4">
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <h3 className="text-xs font-semibold text-white">{guide.title}</h3>
+                  <p className="mt-0.5 text-[11px] text-sky-300">Formato: {guide.format}</p>
+                </div>
+                <button
+                  type="button"
+                  aria-label="Fechar passo a passo"
+                  onClick={() => setGuidePlatform(null)}
+                  className="rounded-md p-1 text-[#8d9fb6] transition hover:bg-white/10 hover:text-white"
+                >
+                  <X className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              </div>
+              <ol className="list-decimal space-y-1.5 pl-4 text-xs leading-relaxed text-[#cbd5e1]">
+                {guide.steps.map((step, i) => (
+                  <li key={`${guidePlatform}-step-${i}`}>{step}</li>
+                ))}
+              </ol>
+              <div className="flex flex-wrap gap-2 pt-1">
+                {guide.links
+                  .filter((l) => isSafeHttpUrl(l.url))
+                  .map((link) => (
+                    <a
+                      key={link.url}
+                      href={link.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 rounded-lg border border-sky-400/35 bg-sky-400/10 px-2.5 py-1.5 text-[11px] font-semibold text-sky-200 transition hover:bg-sky-400/20"
+                    >
+                      {link.label}
+                      <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                    </a>
+                  ))}
+              </div>
+            </div>
+          );
+        })()}
 
         {streamingStatus && (
           <p

@@ -32,6 +32,7 @@ import {
 import { computeAnimeWatchProgress } from '@/src/lib/progress';
 import type {
   ActivityItem,
+  AniListMedia,
   AnimeCoverCacheItem,
   AnimeSeriesGroup,
   AnimeSeriesMetadata,
@@ -69,9 +70,9 @@ interface ProfileViewProps {
   bannerPref: BannerPreference;
   onSaveBanner: (pref: BannerPreference) => Promise<void>;
   onUploadBanner: (file: File) => Promise<void>;
-  onOpenManga: (id: number) => void;
+  onOpenManga: (id: number, discoverMedia?: AniListMedia) => void;
   onOpenAnimeSeries: (seriesId: string) => void;
-  onOpenAnimeAniList: (id: number) => void;
+  onOpenAnimeAniList: (id: number, discoverMedia?: AniListMedia) => void;
   onNavigateSection?: (section: NavShortcutSection) => void;
 }
 
@@ -596,14 +597,24 @@ export function ProfileView({
                   {collapsedFeedActivities.map((a) => {
                     const richMedia = enrichActivityMedia(a.media);
                     const actTitle = resolveMediaTitle(richMedia, aliases);
+                    const matchedEntry =
+                      a.media.type === 'ANIME'
+                        ? animeEntries.find((e) => e.media.id === a.media.id)
+                        : mangaEntries.find((e) => e.media.id === a.media.id);
+                    const actYear = new Date(a.createdAt * 1000).getFullYear();
+                    const completedYear = matchedEntry?.completedAt?.year;
+                    const showCompletedYear =
+                      Boolean(completedYear) &&
+                      completedYear !== actYear &&
+                      /conclu/i.test(activityActionText(a));
                     return (
                       <button
                         key={a.id}
                         type="button"
                         onClick={() =>
                           a.media.type === 'ANIME'
-                            ? onOpenAnimeAniList(a.media.id)
-                            : onOpenManga(a.media.id)
+                            ? onOpenAnimeAniList(a.media.id, richMedia)
+                            : onOpenManga(a.media.id, richMedia)
                         }
                         className="group w-28 shrink-0 text-left focus-visible:outline-2 focus-visible:outline-[#eab56b]"
                       >
@@ -622,7 +633,9 @@ export function ProfileView({
                           {activityActionText(a)}
                         </p>
                         <p className="tabular-nums text-[10px] text-[#7c8da5]">
-                          {new Date(a.createdAt * 1000).toLocaleDateString('pt-BR')}
+                          {showCompletedYear
+                            ? `Concl. ${completedYear}`
+                            : new Date(a.createdAt * 1000).toLocaleDateString('pt-BR')}
                         </p>
                       </button>
                     );
@@ -637,14 +650,24 @@ export function ProfileView({
                     {activities.slice(0, 15).map((a) => {
                       const richMedia = enrichActivityMedia(a.media);
                       const actTitle = resolveMediaTitle(richMedia, aliases);
+                      const matchedEntry =
+                        a.media.type === 'ANIME'
+                          ? animeEntries.find((e) => e.media.id === a.media.id)
+                          : mangaEntries.find((e) => e.media.id === a.media.id);
+                      const actYear = new Date(a.createdAt * 1000).getFullYear();
+                      const completedYear = matchedEntry?.completedAt?.year;
+                      const showCompletedYear =
+                        Boolean(completedYear) &&
+                        completedYear !== actYear &&
+                        /conclu/i.test(activityActionText(a));
                       return (
                         <button
                           key={`hist-${a.id}`}
                           type="button"
                           onClick={() =>
                             a.media.type === 'ANIME'
-                              ? onOpenAnimeAniList(a.media.id)
-                              : onOpenManga(a.media.id)
+                              ? onOpenAnimeAniList(a.media.id, richMedia)
+                              : onOpenManga(a.media.id, richMedia)
                           }
                           className="flex w-full items-center gap-3 py-2 text-left transition hover:bg-white/[0.03]"
                         >
@@ -662,7 +685,9 @@ export function ProfileView({
                             </p>
                           </div>
                           <time className="tabular-nums shrink-0 text-[11px] text-[#7c8da5]">
-                            {new Date(a.createdAt * 1000).toLocaleDateString('pt-BR')}
+                            {showCompletedYear
+                              ? `Concl. ${completedYear} · reg. ${new Date(a.createdAt * 1000).toLocaleDateString('pt-BR')}`
+                              : new Date(a.createdAt * 1000).toLocaleDateString('pt-BR')}
                           </time>
                         </button>
                       );

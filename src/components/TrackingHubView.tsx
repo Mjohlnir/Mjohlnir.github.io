@@ -832,7 +832,7 @@ export function TrackingHubView({
                       <p className="tabular-nums truncate text-[11px] text-[#7c8da5]">
                         Fontes: {row.sourceTags.join(' + ')}
                         {row.lastActivityTs > 0
-                          ? ` · Ativo em ${new Date(row.lastActivityTs * 1000).toLocaleDateString('pt-BR')}`
+                          ? ` · Atualizado em ${new Date(row.lastActivityTs * 1000).toLocaleDateString('pt-BR')}`
                           : ''}
                         {row.entry && row.entry.score > 0
                           ? ` · ★ ${row.entry.score.toFixed(1)}`

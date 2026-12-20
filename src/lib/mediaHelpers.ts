@@ -1650,7 +1650,7 @@ export function buildWatchEpisodeLinks(
       if (finalUrl && isSafeHttpUrl(finalUrl)) {
         links.push({
           provider: 'jellyfin',
-          label: 'Abrir no Jellyfin',
+          label: directUrl ? 'Assistir no Jellyfin' : 'Buscar no Jellyfin',
           url: finalUrl,
           direct: Boolean(directUrl),
         });
@@ -1746,7 +1746,7 @@ export function buildWatchGroupExternalLinks(params: {
     if (url && isSafeHttpUrl(url)) {
       links.push({
         provider: 'jellyfin',
-        label: directUrl ? 'Abrir no Jellyfin' : 'Buscar no Jellyfin',
+        label: directUrl ? 'Assistir no Jellyfin' : 'Buscar no Jellyfin',
         url,
         direct: Boolean(directUrl),
       });
@@ -1827,7 +1827,7 @@ export function buildAnimeSeasonWatchLinks(params: {
       if (url && isSafeHttpUrl(url)) {
         links.push({
           provider: 'jellyfin',
-          label: `Abrir T${seasonNum} (Jellyfin)`,
+          label: directUrl ? `Assistir T${seasonNum} (Jellyfin)` : `Buscar T${seasonNum} (Jellyfin)`,
           url,
           direct: Boolean(directUrl),
         });

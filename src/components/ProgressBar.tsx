@@ -36,7 +36,14 @@ export function ProgressBar({
     health,
   } = model;
 
-  const isCompleted = complete || entryStatus === 'COMPLETED';
+  const isCompleted =
+    complete ||
+    entryStatus === 'COMPLETED' ||
+    (publicationStatus === 'FINISHED' &&
+      amount !== null &&
+      total !== null &&
+      total > 0 &&
+      amount >= total);
   const isPlanned = !isCompleted && entryStatus === 'PLANNING';
   const isDropped = !isCompleted && entryStatus === 'DROPPED';
   const isHiatus = publicationStatus === 'HIATUS' || health === 'hiatus';

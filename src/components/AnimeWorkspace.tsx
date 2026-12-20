@@ -428,7 +428,17 @@ export function AnimeWorkspace({
           ...(m.studios?.nodes || []).map((s) => s.name),
           m.seasonYear || m.startDate?.year ? String(m.seasonYear || m.startDate?.year) : '',
         ];
-        const statusOk = statusFilter === 'all' || e.status === statusFilter;
+        const watchedOverride = streamingByAniListId.get(e.anilist_id)?.watchedCount || 0;
+        const pubTotal = publishedAnimeCount(m);
+        const effectiveStatus =
+          e.status === 'COMPLETED' ||
+          (m.status === 'FINISHED' &&
+            pubTotal !== null &&
+            pubTotal > 0 &&
+            Math.max(e.progress || 0, watchedOverride) >= pubTotal)
+            ? 'COMPLETED'
+            : e.status || '';
+        const statusOk = statusFilter === 'all' || effectiveStatus === statusFilter;
         const genreOk = !genreFilter || (m.genres || []).includes(genreFilter);
         const formatOk = !formatFilter || (m.format || 'Não informado') === formatFilter;
         const pubOk = !publicationFilter || publicationLabel(m.status) === publicationFilter;
@@ -477,6 +487,7 @@ export function AnimeWorkspace({
       });
   }, [
     animeEntries,
+    streamingByAniListId,
     aliases,
     query,
     statusFilter,
@@ -598,11 +609,26 @@ export function AnimeWorkspace({
             ? [
                 { value: 'all', label: `Todos (${animeEntries.length})` },
                 ...Object.entries(ANIME_STATUS_LABELS)
-                  .map(([code, label]) => ({
-                    value: code,
-                    label: `${label} (${animeEntries.filter((e) => e.status === code).length})`,
-                    count: animeEntries.filter((e) => e.status === code).length,
-                  }))
+                  .map(([code, label]) => {
+                    const count = animeEntries.filter((e) => {
+                      const watchedOverride = streamingByAniListId.get(e.anilist_id)?.watchedCount || 0;
+                      const pubTotal = publishedAnimeCount(e.media);
+                      const eff =
+                        e.status === 'COMPLETED' ||
+                        (e.media.status === 'FINISHED' &&
+                          pubTotal !== null &&
+                          pubTotal > 0 &&
+                          Math.max(e.progress || 0, watchedOverride) >= pubTotal)
+                          ? 'COMPLETED'
+                          : e.status || '';
+                      return eff === code;
+                    }).length;
+                    return {
+                      value: code,
+                      label: `${label} (${count})`,
+                      count,
+                    };
+                  })
                   .filter((x) => x.count > 0),
               ].map((tab) => (
                 <button
@@ -907,17 +933,26 @@ export function AnimeWorkspace({
                 e.progress || 0,
                 streamingInfo?.watchedCount || 0,
               );
+              const pubTotal = publishedAnimeCount(m);
+              const effectiveStatus =
+                e.status === 'COMPLETED' ||
+                (m.status === 'FINISHED' &&
+                  pubTotal !== null &&
+                  pubTotal > 0 &&
+                  effectiveProgress >= pubTotal)
+                  ? 'COMPLETED'
+                  : e.status || '';
               const model = computeProgress(
                 effectiveProgress,
-                publishedAnimeCount(m),
-                e.status === 'COMPLETED',
+                pubTotal,
+                effectiveStatus === 'COMPLETED',
               );
               const studioLabel =
                 m.studios?.nodes?.find((s) => s.isAnimationStudio)?.name ||
                 m.studios?.nodes?.[0]?.name ||
                 '';
 
-              const pubText = publicationLabel(m.status);
+              const pubText = m.status === 'FINISHED' ? 'Finalizado' : publicationLabel(m.status);
               const isHiatus = m.status === 'HIATUS';
               const pubToneClass =
                 isHiatus
@@ -971,7 +1006,7 @@ export function AnimeWorkspace({
                         <ProgressBar
                           model={model}
                           unit="episódios assistidos"
-                          entryStatus={e.status}
+                          entryStatus={effectiveStatus}
                           publicationStatus={m.status}
                         />
                       </div>
@@ -1026,12 +1061,16 @@ export function AnimeWorkspace({
                     >
                       <div>
                         <div className="flex items-center justify-between gap-2 text-[11px]">
-                          <span className="truncate font-medium text-[#43c9bf]">
-                            {ANIME_STATUS_LABELS[e.status || ''] || e.status}
+                          <span
+                            className={`truncate font-medium ${
+                              effectiveStatus === 'COMPLETED' ? 'text-emerald-300' : 'text-[#43c9bf]'
+                            }`}
+                          >
+                            {ANIME_STATUS_LABELS[effectiveStatus] || effectiveStatus}
                           </span>
                           <span className={`inline-flex shrink-0 items-center gap-1 font-medium ${pubToneClass}`}>
                             {isHiatus && <Clock className="h-3 w-3 shrink-0" aria-hidden="true" />}
-                            {pubText}
+                            {effectiveStatus === 'COMPLETED' && m.status === 'FINISHED' ? '' : pubText}
                           </span>
                         </div>
                         <h3
@@ -1051,7 +1090,7 @@ export function AnimeWorkspace({
                         <ProgressBar
                           model={model}
                           unit="episódios"
-                          entryStatus={e.status}
+                          entryStatus={effectiveStatus}
                           publicationStatus={m.status}
                           compact={layout === 'compact' || layout === 'medium'}
                         />

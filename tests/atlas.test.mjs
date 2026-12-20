@@ -3377,7 +3377,7 @@ test('Animes multitemporada (Shokugeki), títulos não identificados (Link Click
     }),
   );
   assert.match(aniListDossierHtml, /Assistir na Crunchyroll|Buscar na Crunchyroll/);
-  assert.match(aniListDossierHtml, /Abrir no Jellyfin|Buscar no Jellyfin/);
+  assert.match(aniListDossierHtml, /Assistir no Jellyfin|Buscar no Jellyfin/);
   assert.match(aniListDossierHtml, /Assistir episódios \(Crunchyroll \/ Jellyfin\)/);
   assert.match(aniListDossierHtml, /Episódio 1/);
   assert.match(aniListDossierHtml, /Episódio 2/);
@@ -4534,4 +4534,203 @@ test('Busca global no topo, Jellyfin sem AniList (Witch Hat Atelier), total de e
   );
   assert.match(unmatchedDossier, /ainda não encontrado na sua lista do AniList/);
 });
+
+test('Correções UX: ProgressBar 13/13 finalizado, Witch Hat em Concluídos, tags clicáveis text-xs, filtro global, Assistir no Jellyfin, seletor de streamings e Atualizado em', async () => {
+  const React = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { ProgressBar } = loadTsModule('src/components/ProgressBar.tsx');
+  const { AnimeWorkspace } = loadTsModule('src/components/AnimeWorkspace.tsx');
+  const { MediaDossier } = loadTsModule('src/components/MediaDossier.tsx');
+  const { GlobalTagResultsView } = loadTsModule('src/components/GlobalTagResultsView.tsx');
+  const { ImportView } = loadTsModule('src/components/ImportView.tsx');
+  const { TrackingHubView } = loadTsModule('src/components/TrackingHubView.tsx');
+  const { buildWatchGroupExternalLinks } = loadTsModule('src/lib/mediaHelpers.ts');
+
+  // 1) ProgressBar marks 13/13 FINISHED as Concluído (not "Em dia (em andamento)")
+  const pbHtml = renderToStaticMarkup(
+    React.createElement(ProgressBar, {
+      model: { amount: 13, total: 13, complete: false, caughtUp: true, percent: 100 },
+      unit: 'episódios',
+      entryStatus: 'CURRENT',
+      publicationStatus: 'FINISHED',
+    }),
+  );
+  assert.match(pbHtml, /Concluído/);
+  assert.doesNotMatch(pbHtml, /Em dia \(em andamento\)/);
+
+  // 2) AnimeWorkspace classifies 13/13 FINISHED Witch Hat Atelier under Concluídos
+  const witchEntry = {
+    media_type: 'ANIME',
+    anilist_id: 99123,
+    status: 'CURRENT',
+    progress: 13,
+    score: 0,
+    media: {
+      id: 99123,
+      type: 'ANIME',
+      status: 'FINISHED',
+      format: 'TV',
+      episodes: 13,
+      averageScore: 85,
+      title: { english: 'Witch Hat Atelier', romaji: 'Tongari Boushi no Atelier' },
+      tags: [{ name: 'Magic', rank: 98 }, { name: 'Witch', rank: 97 }],
+      genres: ['Fantasy'],
+    },
+  };
+  const animeHtml = renderToStaticMarkup(
+    React.createElement(AnimeWorkspace, {
+      animeEntries: [witchEntry],
+      watchEvents: [],
+      animeGroups: [],
+      animeMetadata: {},
+      aliases: {},
+      animeLastSync: null,
+      bannerPref: { mode: 'auto' },
+      onSaveBanner: async () => {},
+      onUploadBanner: async () => {},
+      onOpenAnimeSeries: () => {},
+      onOpenAnimeAniList: () => {},
+    }),
+  );
+  assert.match(animeHtml, /Concluído \(1\)/);
+  assert.doesNotMatch(animeHtml, /Assistindo \(1\)/);
+  assert.doesNotMatch(animeHtml, /Em dia \(em andamento\)/);
+
+  // 3) MediaDossier renders larger clickable tag buttons (text-xs, <button>)
+  const dossierHtml = renderToStaticMarkup(
+    React.createElement(MediaDossier, {
+      target: { kind: 'anilist', mediaType: 'ANIME', entry: witchEntry },
+      allMangaEntries: [],
+      allAnimeEntries: [witchEntry],
+      animeGroups: [],
+      aliases: {},
+      chapterRefs: {},
+      chapterSources: {},
+      animeMetadata: {},
+      mangaRatings: {},
+      animeRatings: {},
+      onBack: () => {},
+      onEditModal: () => {},
+      onSaveCrunchyMetadata: async () => {},
+      onOpenManga: () => {},
+      onOpenAnimeAniList: () => {},
+      onSelectTag: () => {},
+    }),
+  );
+  assert.match(dossierHtml, /<button[^>]*text-xs[^>]*>Magia \(98%\)/);
+
+  // 4) GlobalTagResultsView returns matching animes, mangas, series, and movies
+  const tagHtml = renderToStaticMarkup(
+    React.createElement(GlobalTagResultsView, {
+      tagName: 'Magic',
+      animeEntries: [witchEntry],
+      mangaEntries: [
+        {
+          media_type: 'MANGA',
+          anilist_id: 55111,
+          status: 'CURRENT',
+          progress: 20,
+          score: 9,
+          media: {
+            id: 55111,
+            type: 'MANGA',
+            title: { english: 'Frieren', romaji: 'Sousou no Frieren' },
+            tags: [{ name: 'Magic', rank: 94 }],
+            genres: ['Fantasy'],
+          },
+        },
+      ],
+      animeGroups: [],
+      seriesGroups: [],
+      movieGroups: [],
+      animeMetadata: {},
+      aliases: {},
+      onClear: () => {},
+      onOpenManga: () => {},
+      onOpenAnimeAniList: () => {},
+      onOpenAnimeSeries: () => {},
+    }),
+  );
+  assert.match(tagHtml, /Tag: Magia/);
+  assert.match(tagHtml, /2 obras encontradas/);
+  assert.match(tagHtml, /Witch Hat Atelier/);
+  assert.match(tagHtml, /Frieren/);
+
+  // 5) Jellyfin direct link uses "Assistir no Jellyfin", unmatched uses "Buscar no Jellyfin"
+  const directJfLinks = buildWatchGroupExternalLinks({
+    group: {
+      id: 'jf-series:abc123def456',
+      title: 'Witch Hat Atelier',
+      rows: [
+        {
+          id: 'ep1',
+          provider: 'jellyfin',
+          series_id: 'jf-series:abc123def456',
+          series: 'Witch Hat Atelier',
+          title: 'Ep 1',
+          completed: true,
+        },
+      ],
+    },
+    resolvedTitle: 'Witch Hat Atelier',
+    jellyfinServerUrl: 'https://jellyfin.example.com',
+  });
+  assert.equal(directJfLinks[0]?.label, 'Assistir no Jellyfin');
+
+  const searchJfLinks = buildWatchGroupExternalLinks({
+    group: {
+      id: 'jf-csv-1',
+      title: 'Witch Hat Atelier',
+      rows: [
+        {
+          id: 'ep1',
+          provider: 'jellyfin',
+          series_id: 'jf-csv-1',
+          series: 'Witch Hat Atelier',
+          title: 'Ep 1',
+          completed: true,
+        },
+      ],
+    },
+    resolvedTitle: 'Witch Hat Atelier',
+    jellyfinServerUrl: 'https://jellyfin.example.com',
+  });
+  assert.equal(searchJfLinks[0]?.label, 'Buscar no Jellyfin');
+
+  // 6) ImportView renders streaming chips as interactive buttons
+  const importHtml = renderToStaticMarkup(
+    React.createElement(ImportView, {
+      savedUsername: 'user',
+      onSyncAniList: async () => {},
+      onImportAniListFile: async () => {},
+      onImportCrunchyrollFile: async () => {},
+      onImportCrunchyrollRows: async () => 0,
+      onExportFullBackup: async () => {},
+      onRestoreBackup: async () => ({ library: 0, watch: 0, ratings: 0, preferences: 0 }),
+    }),
+  );
+  assert.match(importHtml, /<button[^>]*aria-pressed="false"[^>]*>Netflix<\/button>/);
+  assert.match(importHtml, /<button[^>]*aria-pressed="false"[^>]*>Prime Video<\/button>/);
+  assert.match(importHtml, /<button[^>]*aria-pressed="false"[^>]*>Disney\+<\/button>/);
+  assert.match(importHtml, /<button[^>]*aria-pressed="false"[^>]*>Max<\/button>/);
+
+  // 7) TrackingHubView shows "Atualizado em" instead of "Ativo em"
+  const trackingHtml = renderToStaticMarkup(
+    React.createElement(TrackingHubView, {
+      mangaEntries: [],
+      animeEntries: [{ ...witchEntry, status: 'CURRENT', progress: 5, updatedAt: 1766102400 }],
+      animeGroups: [],
+      animeMetadata: {},
+      aliases: {},
+      chapterRefs: {},
+      chapterSources: {},
+      onOpenManga: () => {},
+      onOpenAnimeAniList: () => {},
+      onOpenAnimeSeries: () => {},
+    }),
+  );
+  assert.match(trackingHtml, /Atualizado em/);
+  assert.doesNotMatch(trackingHtml, /Ativo em/);
+});
+
 

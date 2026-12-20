@@ -7,6 +7,7 @@ import { AuthGate, PENDING_INVITE_STORAGE_KEY } from '@/src/components/AuthGate'
 import { DataAuditView } from '@/src/components/DataAuditView';
 import { DiscoverView } from '@/src/components/DiscoverView';
 import { GlobalSearchBar } from '@/src/components/GlobalSearchBar';
+import { GlobalTagResultsView } from '@/src/components/GlobalTagResultsView';
 import { ImportView } from '@/src/components/ImportView';
 import { MangaWorkspace } from '@/src/components/MangaWorkspace';
 import { MediaDossier } from '@/src/components/MediaDossier';
@@ -296,6 +297,7 @@ export default function App() {
   const [accountHydratedForUid, setAccountHydratedForUid] = useState('');
   const [modalTarget, setModalTarget] = useState<ModalTarget | null>(null);
   const [dossierTarget, setDossierTarget] = useState<ModalTarget | null>(null);
+  const [globalTagFilter, setGlobalTagFilter] = useState<string | null>(null);
 
   const toastCounter = useRef(0);
   const loadedUserId = useRef('');
@@ -1496,6 +1498,7 @@ export default function App() {
         section={section}
         onSelectSection={(next) => {
           setDossierTarget(null);
+          setGlobalTagFilter(null);
           setSection(next);
         }}
         collapsed={sidebarCollapsed}
@@ -1610,7 +1613,28 @@ export default function App() {
               onOpenManga={(id, discoverMedia) => openMangaDossier(id, discoverMedia)}
               onOpenAnimeAniList={(id, discoverMedia) => openAnimeAniListDossier(id, discoverMedia)}
               onOpenTmdb={openTmdbDossier}
+              onSelectTag={(tag) => {
+                setDossierTarget(null);
+                setGlobalTagFilter(tag);
+              }}
               onHydrateStaff={handleHydrateStaff}
+            />
+          ) : globalTagFilter ? (
+            <GlobalTagResultsView
+              tagName={globalTagFilter}
+              mangaEntries={mangaEntries}
+              animeEntries={animeEntries}
+              animeGroups={watchGroupClassification.animeOnlyGroups}
+              seriesGroups={watchGroupClassification.seriesGroups}
+              movieGroups={watchGroupClassification.movieGroups}
+              animeMetadata={animeMetadata}
+              animeCoverCache={animeCoverCache}
+              tmdbCoverCache={tmdbCoverCache}
+              aliases={aliases}
+              onClear={() => setGlobalTagFilter(null)}
+              onOpenManga={(id, discoverMedia) => openMangaDossier(id, discoverMedia)}
+              onOpenAnimeAniList={(id, discoverMedia) => openAnimeAniListDossier(id, discoverMedia)}
+              onOpenAnimeSeries={openAnimeSeriesDossier}
             />
           ) : section === 'perfil' ? (
             <ProfileView
@@ -1644,10 +1668,13 @@ export default function App() {
                 const updated = await uploadBannerFile(user.id, 'profile', file);
                 setBanners((prev) => ({ ...prev, profile: updated }));
               }}
-              onOpenManga={(id) => openMangaDossier(id)}
+              onOpenManga={(id, discoverMedia) => openMangaDossier(id, discoverMedia)}
               onOpenAnimeSeries={openAnimeSeriesDossier}
-              onOpenAnimeAniList={(id) => openAnimeAniListDossier(id)}
-              onNavigateSection={(next) => setSection(next)}
+              onOpenAnimeAniList={(id, discoverMedia) => openAnimeAniListDossier(id, discoverMedia)}
+              onNavigateSection={(next) => {
+                setGlobalTagFilter(null);
+                setSection(next);
+              }}
             />
           ) : section === 'acompanhamento' ? (
             <TrackingHubView
