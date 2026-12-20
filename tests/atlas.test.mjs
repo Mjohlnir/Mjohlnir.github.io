@@ -5126,3 +5126,50 @@ test('SeriesMoviesWorkspace exibe filtro de plataforma dinâmico apenas para str
   assert.doesNotMatch(html, /Max \(/);
   assert.match(html, /netflix\.com\/search\?q=Dark/);
 });
+
+test('classifyWatchGroupKind permanece instantâneo com centenas de filmes/séries e animes (índice O(1))', () => {
+  const animeEntries = Array.from({ length: 350 }, (_, i) => ({
+    anilist_id: i + 1,
+    media_type: 'ANIME',
+    status: 'COMPLETED',
+    progress: 12,
+    score: 8,
+    media: {
+      id: i + 1,
+      type: 'ANIME',
+      format: 'TV',
+      title: {
+        english: `Some Long Anime Title Number ${i}`,
+        romaji: `Nagaku Nareru Anime ${i}`,
+        native: `長いアニメ ${i}`,
+      },
+      synonyms: [`Alt Title ${i}: Subtitle`, `Another Name ${i}`],
+    },
+  }));
+  const groups = Array.from({ length: 950 }, (_, i) => ({
+    id: `nf-movie:movie-${i}`,
+    title: `Netflix Movie Title That Does Not Match ${i}`,
+    rows: [
+      {
+        id: `r-${i}`,
+        series_id: `nf-movie:movie-${i}`,
+        series: `Netflix Movie Title ${i}`,
+        media_kind: 'movie',
+        provider: 'netflix',
+        date: '2026-01-01',
+      },
+    ],
+    latestDate: '2026-01-01',
+    completeCount: 1,
+    uniqueEpisodeCount: 1,
+    years: new Set(['2026']),
+  }));
+
+  const start = performance.now();
+  for (const g of groups) {
+    assert.equal(mediaHelpers.classifyWatchGroupKind(g, animeEntries, {}, {}, {}), 'movie');
+  }
+  const elapsedMs = performance.now() - start;
+  assert.ok(elapsedMs < 500, `classifyWatchGroupKind lento demais: ${elapsedMs.toFixed(1)}ms`);
+});
+

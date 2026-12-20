@@ -79,12 +79,21 @@ export function GlobalSearchBar({
 }: GlobalSearchBarProps) {
   const [query, setQuery] = useState('');
   const [open, setOpen] = useState(false);
+  const [hasActivated, setHasActivated] = useState(false);
   const [activeIndex, setActiveIndex] = useState(0);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
-  // Build normalized search index across Animes, Mangás, Séries and Filmes
+  const onOpenMangaRef = useRef(onOpenManga);
+  onOpenMangaRef.current = onOpenManga;
+  const onOpenAnimeAniListRef = useRef(onOpenAnimeAniList);
+  onOpenAnimeAniListRef.current = onOpenAnimeAniList;
+  const onOpenAnimeSeriesRef = useRef(onOpenAnimeSeries);
+  onOpenAnimeSeriesRef.current = onOpenAnimeSeries;
+
+  // Build normalized search index lazily when the user focuses or types in the bar
   const searchItems = useMemo<GlobalSearchItem[]>(() => {
+    if (!hasActivated) return [];
     const items: GlobalSearchItem[] = [];
     const matchedAniListIds = new Set<number>();
 
@@ -140,7 +149,7 @@ export function GlobalSearchBar({
         subtitle: parts.join(' · '),
         coverUrl: resolveCoverUrl(m),
         searchText,
-        onSelect: () => onOpenManga(e.anilist_id),
+        onSelect: () => onOpenMangaRef.current(e.anilist_id),
       });
     }
 
@@ -175,7 +184,7 @@ export function GlobalSearchBar({
         subtitle: parts.join(' · '),
         coverUrl: resolveCoverUrl(m),
         searchText,
-        onSelect: () => onOpenAnimeAniList(e.anilist_id),
+        onSelect: () => onOpenAnimeAniListRef.current(e.anilist_id),
       });
     }
 
@@ -213,7 +222,7 @@ export function GlobalSearchBar({
         subtitle: parts.join(' · '),
         coverUrl,
         searchText,
-        onSelect: () => onOpenAnimeSeries(g.id),
+        onSelect: () => onOpenAnimeSeriesRef.current(g.id),
       });
     }
 
@@ -258,7 +267,7 @@ export function GlobalSearchBar({
         subtitle: parts.join(' · '),
         coverUrl,
         searchText,
-        onSelect: () => onOpenAnimeSeries(g.id),
+        onSelect: () => onOpenAnimeSeriesRef.current(g.id),
       });
     }
 
@@ -303,12 +312,13 @@ export function GlobalSearchBar({
         subtitle: parts.join(' · '),
         coverUrl,
         searchText,
-        onSelect: () => onOpenAnimeSeries(g.id),
+        onSelect: () => onOpenAnimeSeriesRef.current(g.id),
       });
     }
 
     return items;
   }, [
+    hasActivated,
     mangaEntries,
     animeEntries,
     animeGroups,
@@ -318,9 +328,6 @@ export function GlobalSearchBar({
     animeCoverCache,
     tmdbCoverCache,
     aliases,
-    onOpenManga,
-    onOpenAnimeAniList,
-    onOpenAnimeSeries,
   ]);
 
   const { grouped, flatResults, totalMatches } = useMemo(() => {
@@ -373,6 +380,7 @@ export function GlobalSearchBar({
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
+        setHasActivated(true);
         inputRef.current?.focus();
         setOpen(true);
       }
@@ -437,8 +445,12 @@ export function GlobalSearchBar({
           aria-label="Buscar animes, mangás, séries e filmes"
           aria-autocomplete="list"
           value={query}
-          onFocus={() => setOpen(true)}
+          onFocus={() => {
+            setHasActivated(true);
+            setOpen(true);
+          }}
           onChange={(e) => {
+            setHasActivated(true);
             setQuery(e.target.value);
             setOpen(true);
           }}

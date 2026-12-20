@@ -1386,14 +1386,18 @@ export function findBestAniListCandidate(
 interface IndexedAnimeEntry {
   entry: LibraryEntry;
   candidateTitles: string[];
+  collapsedTitles: string[];
   candCombined: string;
 }
 
 interface AnimeEntryIndex {
   aliasesRef: Record<string, string> | null;
   aliasesEmpty: boolean;
+  entryByIdMap: Map<number, LibraryEntry>;
   exactMap: Map<string, IndexedAnimeEntry[]>;
   delimiterBaseMap: Map<string, IndexedAnimeEntry[]>;
+  collapsedExactMap: Map<string, IndexedAnimeEntry[]>;
+  collapsedPrefixMap: Map<string, IndexedAnimeEntry[]>;
 }
 
 const animeEntryIndexCache = new WeakMap<LibraryEntry[], AnimeEntryIndex>();
@@ -1426,6 +1430,26 @@ function extractDelimiterBases(text: string): string[] {
   return bases;
 }
 
+const COLLAPSE_NON_ALNUM_RE = /[^\p{L}\p{N}]+/gu;
+
+function collapseNormalizedKey(norm: string): string {
+  return norm.replace(COLLAPSE_NON_ALNUM_RE, ' ').trim();
+}
+
+function collapseTitleKey(text: string): string {
+  return collapseNormalizedKey(normalizeSearchText(stripAnimeEditionSuffix(text)));
+}
+
+function extractWordPrefixes(collapsed: string, minLength = 6): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < collapsed.length; i++) {
+    if (collapsed.charCodeAt(i) === 32 && i >= minLength) {
+      out.push(collapsed.slice(0, i));
+    }
+  }
+  return out;
+}
+
 function getAnimeEntryIndex(
   animeEntries: LibraryEntry[],
   aliases: Record<string, string>,
@@ -1439,8 +1463,11 @@ function getAnimeEntryIndex(
     return existing;
   }
 
+  const entryByIdMap = new Map<number, LibraryEntry>();
   const exactMap = new Map<string, IndexedAnimeEntry[]>();
   const delimiterBaseMap = new Map<string, IndexedAnimeEntry[]>();
+  const collapsedExactMap = new Map<string, IndexedAnimeEntry[]>();
+  const collapsedPrefixMap = new Map<string, IndexedAnimeEntry[]>();
 
   const pushToMap = (map: Map<string, IndexedAnimeEntry[]>, key: string, item: IndexedAnimeEntry) => {
     const arr = map.get(key);
@@ -1453,6 +1480,9 @@ function getAnimeEntryIndex(
 
   for (const entry of animeEntries) {
     const media = entry.media;
+    if (entry.anilist_id != null) entryByIdMap.set(entry.anilist_id, entry);
+    if (media.id != null) entryByIdMap.set(media.id, entry);
+
     const candidateTitles = [
       !aliasesEmpty && media.id != null ? aliases[String(media.id)] : undefined,
       media.title?.english,
@@ -1466,14 +1496,19 @@ function getAnimeEntryIndex(
 
     if (!candidateTitles.length) continue;
 
+    const collapsedTitles: string[] = [];
+    const seenExact = new Set<string>();
+    const seenBase = new Set<string>();
+    const seenCollapsedExact = new Set<string>();
+    const seenCollapsedPrefix = new Set<string>();
+
     const item: IndexedAnimeEntry = {
       entry,
       candidateTitles,
+      collapsedTitles,
       candCombined: candidateTitles.join(' | '),
     };
 
-    const seenExact = new Set<string>();
-    const seenBase = new Set<string>();
     for (const cand of candidateTitles) {
       if (!seenExact.has(cand)) {
         seenExact.add(cand);
@@ -1485,14 +1520,31 @@ function getAnimeEntryIndex(
           pushToMap(delimiterBaseMap, base, item);
         }
       }
+      const cKey = collapseNormalizedKey(cand);
+      if (cKey && !seenCollapsedExact.has(cKey)) {
+        seenCollapsedExact.add(cKey);
+        collapsedTitles.push(cKey);
+        pushToMap(collapsedExactMap, cKey, item);
+        if (cKey.length >= 6) {
+          for (const prefix of extractWordPrefixes(cKey, 6)) {
+            if (!seenCollapsedPrefix.has(prefix)) {
+              seenCollapsedPrefix.add(prefix);
+              pushToMap(collapsedPrefixMap, prefix, item);
+            }
+          }
+        }
+      }
     }
   }
 
   const built: AnimeEntryIndex = {
     aliasesRef: aliasesEmpty ? null : aliases,
     aliasesEmpty,
+    entryByIdMap,
     exactMap,
     delimiterBaseMap,
+    collapsedExactMap,
+    collapsedPrefixMap,
   };
   animeEntryIndexCache.set(animeEntries, built);
   return built;
@@ -1550,12 +1602,6 @@ function scoreIndexedAnimeMatch(
   return best;
 }
 
-function collapseTitleKey(text: string): string {
-  return normalizeSearchText(stripAnimeEditionSuffix(text))
-    .replace(/[^\p{L}\p{N}]+/gu, ' ')
-    .trim();
-}
-
 export function findBestAnimeEntryForSeries(
   seriesTitle: string,
   animeEntries: LibraryEntry[],
@@ -1600,50 +1646,50 @@ export function findBestAnimeEntryForSeries(
   }
   if (bestScore >= 75 && bestEntry) return bestEntry;
 
-  // Fallback: punctuation-stripped franchise/subtitle match (e.g. "Yu-Gi-Oh! Duel Monsters" -> "Yu-Gi-Oh!")
-  const collapsedFull = collapseTitleKey(seriesTitle);
+  // O(1) indexed fallback: punctuation-stripped franchise/subtitle match (e.g. "Yu-Gi-Oh! Duel Monsters" -> "Yu-Gi-Oh!")
+  const collapsedFull = collapseNormalizedKey(fullNorm);
   if (collapsedFull.length >= 6) {
-    let fallbackBest: LibraryEntry | null = null;
-    let fallbackScore = 0;
-    for (const entry of animeEntries) {
-      const m = entry.media;
-      const rawTitles = [
-        !isEmptyAliasesRecord(aliases) && m.id != null ? aliases[String(m.id)] : undefined,
-        m.title?.english,
-        m.title?.romaji,
-        m.title?.native,
-        ...(m.synonyms || []),
-      ].filter((t): t is string => Boolean(t));
+    const fallbackCandidates = new Set<IndexedAnimeEntry>();
+    const exactCollapsed = index.collapsedExactMap.get(collapsedFull);
+    if (exactCollapsed) for (const item of exactCollapsed) fallbackCandidates.add(item);
+    const prefixCollapsed = index.collapsedPrefixMap.get(collapsedFull);
+    if (prefixCollapsed) for (const item of prefixCollapsed) fallbackCandidates.add(item);
+    for (const prefix of extractWordPrefixes(collapsedFull, 6)) {
+      const exactPrefix = index.collapsedExactMap.get(prefix);
+      if (exactPrefix) for (const item of exactPrefix) fallbackCandidates.add(item);
+    }
 
-      let localBest = 0;
-      for (const rt of rawTitles) {
-        const cKey = collapseTitleKey(rt);
-        if (!cKey) continue;
-        if (cKey === collapsedFull) {
-          localBest = Math.max(localBest, 96);
-        } else if (
-          cKey.length >= 6 &&
-          (collapsedFull.startsWith(`${cKey} `) || cKey.startsWith(`${collapsedFull} `))
-        ) {
-          // Ensure it's not confusing a sequel ("Season 2") with season 1
-          const candIsSequel = isSequelNormalizedTitle(cKey);
-          const queryIsSequel = isSequelNormalizedTitle(collapsedFull);
-          if (candIsSequel === queryIsSequel) {
-            localBest = Math.max(localBest, 82);
+    if (fallbackCandidates.size > 0) {
+      const queryIsSequel = isSequelNormalizedTitle(collapsedFull);
+      let fallbackBest: LibraryEntry | null = null;
+      let fallbackScore = 0;
+      for (const item of fallbackCandidates) {
+        let localBest = 0;
+        for (const cKey of item.collapsedTitles) {
+          if (cKey === collapsedFull) {
+            localBest = Math.max(localBest, 96);
+          } else if (
+            cKey.length >= 6 &&
+            (collapsedFull.startsWith(`${cKey} `) || cKey.startsWith(`${collapsedFull} `))
+          ) {
+            if (isSequelNormalizedTitle(cKey) === queryIsSequel) {
+              localBest = Math.max(localBest, 82);
+            }
+          }
+        }
+        if (localBest > 0) {
+          const fmt = item.entry.media.format;
+          if (expectedSeason != null && expectedSeason <= 1 && (fmt === 'MOVIE' || fmt === 'SPECIAL' || fmt === 'OVA')) {
+            localBest -= 10;
+          }
+          if (localBest > fallbackScore) {
+            fallbackScore = localBest;
+            fallbackBest = item.entry;
           }
         }
       }
-      if (localBest > 0) {
-        if (expectedSeason != null && expectedSeason <= 1 && (m.format === 'MOVIE' || m.format === 'SPECIAL' || m.format === 'OVA')) {
-          localBest -= 10;
-        }
-        if (localBest > fallbackScore) {
-          fallbackScore = localBest;
-          fallbackBest = entry;
-        }
-      }
+      if (fallbackScore >= 78 && fallbackBest) return fallbackBest;
     }
-    if (fallbackScore >= 78 && fallbackBest) return fallbackBest;
   }
 
   return null;
@@ -1657,16 +1703,13 @@ export function resolveMatchedAnimeEntryForGroup(
   cachedCover?: AnimeCoverCacheItem | null,
 ): LibraryEntry | null {
   if (!animeEntries.length) return null;
+  const index = getAnimeEntryIndex(animeEntries, aliases);
   if (meta?.anilistId) {
-    const direct = animeEntries.find(
-      (e) => e.anilist_id === meta.anilistId || e.media.id === meta.anilistId,
-    );
+    const direct = index.entryByIdMap.get(meta.anilistId);
     if (direct) return direct;
   }
   if (cachedCover && !cachedCover.unmatched && cachedCover.id) {
-    const byCache = animeEntries.find(
-      (e) => e.anilist_id === cachedCover.id || e.media.id === cachedCover.id,
-    );
+    const byCache = index.entryByIdMap.get(cachedCover.id);
     if (byCache) return byCache;
   }
   const candidateTitle = meta?.customTitle?.trim() || group.title;

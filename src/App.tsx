@@ -434,6 +434,36 @@ export default function App() {
 
   const animeGroups = useMemo(() => groupWatchEventsBySeries(watchEvents), [watchEvents]);
 
+  const animeMatchedCacheIds = useMemo(() => {
+    const matchedIds: Record<string, number> = {};
+    for (const [key, item] of Object.entries(animeCoverCache)) {
+      if (item && !item.unmatched && item.id) {
+        matchedIds[key] = item.id;
+      }
+    }
+    return matchedIds;
+  }, [animeCoverCache]);
+
+  const animeMatchedCacheSig = useMemo(() => {
+    const entries = Object.entries(animeMatchedCacheIds);
+    if (!entries.length) return '';
+    entries.sort((a, b) => a[0].localeCompare(b[0]));
+    return entries.map(([k, v]) => `${k}:${v}`).join('|');
+  }, [animeMatchedCacheIds]);
+
+  const stableAnimeCoverCacheForClassify = useMemo(() => {
+    const obj: Record<string, AnimeCoverCacheItem> = {};
+    if (!animeMatchedCacheSig) return obj;
+    for (const pair of animeMatchedCacheSig.split('|')) {
+      const idx = pair.lastIndexOf(':');
+      if (idx <= 0) continue;
+      const key = pair.slice(0, idx);
+      const id = Number(pair.slice(idx + 1));
+      if (id > 0) obj[key] = { url: null, id };
+    }
+    return obj;
+  }, [animeMatchedCacheSig]);
+
   const watchGroupClassification = useMemo(() => {
     const kindById: Record<string, WatchMediaKind> = {};
     const animeOnlyGroups: AnimeSeriesGroup[] = [];
@@ -444,7 +474,7 @@ export default function App() {
       const kind = classifyWatchGroupKind(
         g,
         animeEntries,
-        animeCoverCache,
+        stableAnimeCoverCacheForClassify,
         aliases,
         categoryOverrides,
       );
@@ -456,7 +486,7 @@ export default function App() {
 
     const animeOnlyWatchEvents = animeOnlyGroups.flatMap((g) => g.rows);
     return { kindById, animeOnlyGroups, seriesGroups, movieGroups, animeOnlyWatchEvents };
-  }, [animeGroups, animeEntries, animeCoverCache, aliases, categoryOverrides]);
+  }, [animeGroups, animeEntries, stableAnimeCoverCacheForClassify, aliases, categoryOverrides]);
 
   const existingCrunchyrollCount = useMemo(
     () => watchEvents.filter((w) => !w.provider || w.provider === 'crunchyroll').length,
