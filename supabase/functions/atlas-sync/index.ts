@@ -4321,7 +4321,7 @@ Deno.serve(async (req: Request) => {
       volUrl.searchParams.set('format', 'json');
       volUrl.searchParams.set(
         'field_list',
-        'id,name,start_year,count_of_issues,publisher,image,deck,description,people,first_issue,last_issue,site_detail_url',
+        'id,name,start_year,count_of_issues,publisher,image,deck,description,people,characters,concepts,locations,first_issue,last_issue,site_detail_url',
       );
       const upstream = await fetch(volUrl.toString(), {
         headers: {
@@ -4349,62 +4349,133 @@ Deno.serve(async (req: Request) => {
       const item = payload.results || {};
       const img = (item.image || {}) as Record<string, unknown>;
       const pub = (item.publisher || {}) as Record<string, unknown>;
-      const firstIssue = (item.first_issue || {}) as Record<string, unknown>;
+      const firstIssueRaw = (item.first_issue || {}) as Record<string, unknown>;
+      const lastIssueRaw = (item.last_issue || {}) as Record<string, unknown>;
       const totalIssues = Number(item.count_of_issues);
       const writers: string[] = [];
       const artists: string[] = [];
-      let releaseDate: string | null = null;
+      const staffCredits: Array<{ name: string; role: string; roleLabel: string }> = [];
+      const staffSeen = new Set<string>();
+      const translateRolePt = (rawRole: string): string => {
+        const r = rawRole.toLowerCase();
+        if (r.includes('writer') || r.includes('script') || r.includes('plotter') || r.includes('story')) return 'Roteirista';
+        if (r.includes('penciler') || r.includes('penciller')) return 'Desenhista';
+        if (r.includes('inker')) return 'Arte-final';
+        if (r.includes('colorist') || r.includes('colourist')) return 'Colorista';
+        if (r.includes('letterer')) return 'Letrista';
+        if (r.includes('cover')) return 'Capa';
+        if (r.includes('editor')) return 'Editor';
+        if (r.includes('creator')) return 'Criador';
+        if (r.includes('artist') || r.includes('illustrator') || r.includes('painter')) return 'Artista';
+        return rawRole ? rawRole.charAt(0).toUpperCase() + rawRole.slice(1) : 'Equipe';
+      };
+      const pushCredit = (pName: string, rawRole: string) => {
+        const cleanName = pName.trim();
+        const rolePart = rawRole.split(',')[0]?.trim() || 'staff';
+        if (!cleanName) return;
+        const roleLabel = translateRolePt(rolePart);
+        const key = `${cleanName.toLowerCase()}|${roleLabel.toLowerCase()}`;
+        if (!staffSeen.has(key) && staffCredits.length < 32) {
+          staffSeen.add(key);
+          staffCredits.push({ name: cleanName, role: rolePart, roleLabel });
+        }
+        const rl = rawRole.toLowerCase();
+        if ((rl.includes('writer') || rl.includes('script') || rl.includes('plotter')) && !writers.includes(cleanName)) {
+          writers.push(cleanName);
+        }
+        if (
+          (rl.includes('penciler') ||
+            rl.includes('penciller') ||
+            rl.includes('artist') ||
+            rl.includes('inker') ||
+            rl.includes('illustrator') ||
+            rl.includes('colorist')) &&
+          !artists.includes(cleanName)
+        ) {
+          artists.push(cleanName);
+        }
+      };
 
-      // Try enriching writers/artists and exact cover_date from the first issue
-      const firstIssueId = String(firstIssue.id || '').trim();
-      if (/^\d{1,12}$/.test(firstIssueId)) {
+      const fetchIssueMeta = async (issueId: string) => {
+        if (!/^\d{1,12}$/.test(issueId)) return null;
         try {
-          const issUrl = new URL(`https://comicvine.gamespot.com/api/issue/4000-${firstIssueId}/`);
+          const issUrl = new URL(`https://comicvine.gamespot.com/api/issue/4000-${issueId}/`);
           issUrl.searchParams.set('api_key', comicVineKey);
           issUrl.searchParams.set('format', 'json');
-          issUrl.searchParams.set('field_list', 'cover_date,person_credits');
+          issUrl.searchParams.set('field_list', 'issue_number,name,cover_date,person_credits,site_detail_url');
           const issRes = await fetch(issUrl.toString(), {
             headers: {
               'User-Agent': 'MangaAtlas/1.0 (+https://mjohlnir.github.io)',
               Accept: 'application/json',
             },
           });
-          if (issRes.ok) {
-            const issJson = (await issRes.json().catch(() => ({}))) as {
-              results?: {
-                cover_date?: string;
-                person_credits?: Array<{ name?: string; role?: string }>;
-              };
+          if (!issRes.ok) return null;
+          const issJson = (await issRes.json().catch(() => ({}))) as {
+            results?: {
+              issue_number?: string;
+              name?: string;
+              cover_date?: string;
+              site_detail_url?: string;
+              person_credits?: Array<{ name?: string; role?: string }>;
             };
-            const covDate = String(issJson.results?.cover_date || '').trim();
-            if (covDate) releaseDate = covDate;
-            for (const person of issJson.results?.person_credits || []) {
-              const pName = String(person.name || '').trim();
-              const role = String(person.role || '').toLowerCase();
-              if (!pName) continue;
-              if (role.includes('writer') && !writers.includes(pName)) {
-                writers.push(pName);
-              }
-              if (
-                (role.includes('penciler') ||
-                  role.includes('artist') ||
-                  role.includes('inker') ||
-                  role.includes('illustrator')) &&
-                !artists.includes(pName)
-              ) {
-                artists.push(pName);
-              }
-            }
-          }
+          };
+          return issJson.results || null;
         } catch {
-          // Non-fatal fallback to volume-level people
+          return null;
+        }
+      };
+
+      const firstIssueId = String(firstIssueRaw.id || '').trim();
+      const lastIssueId = String(lastIssueRaw.id || '').trim();
+      const [firstIssMeta, lastIssMeta] = await Promise.all([
+        fetchIssueMeta(firstIssueId),
+        lastIssueId && lastIssueId !== firstIssueId ? fetchIssueMeta(lastIssueId) : Promise.resolve(null),
+      ]);
+
+      const releaseDate = String(firstIssMeta?.cover_date || '').trim() || null;
+      const lastIssueDate = String(lastIssMeta?.cover_date || (lastIssueId === firstIssueId ? releaseDate : '') || '').trim() || null;
+
+      for (const person of firstIssMeta?.person_credits || []) {
+        pushCredit(String(person.name || ''), String(person.role || 'staff'));
+      }
+      for (const person of lastIssMeta?.person_credits || []) {
+        pushCredit(String(person.name || ''), String(person.role || 'staff'));
+      }
+      if (Array.isArray(item.people)) {
+        for (const p of (item.people as Array<Record<string, unknown>>).slice(0, 16)) {
+          const pName = String(p.name || '').trim();
+          if (pName) {
+            if (!staffCredits.some((c) => c.name.toLowerCase() === pName.toLowerCase())) {
+              pushCredit(pName, 'staff');
+            }
+            if (writers.length === 0 && !writers.includes(pName)) writers.push(pName);
+          }
         }
       }
 
-      if (writers.length === 0 && Array.isArray(item.people)) {
-        for (const p of (item.people as Array<Record<string, unknown>>).slice(0, 6)) {
-          const pName = String(p.name || '').trim();
-          if (pName && !writers.includes(pName)) writers.push(pName);
+      const extractNames = (arr: unknown, cap: number): string[] => {
+        if (!Array.isArray(arr)) return [];
+        const out: string[] = [];
+        for (const entry of arr) {
+          const n = String((entry as Record<string, unknown>)?.name || '').trim();
+          if (n && !out.includes(n)) out.push(n);
+          if (out.length >= cap) break;
+        }
+        return out;
+      };
+
+      const rawDeck = cleanComicVineHtml(item.deck);
+      const rawDesc = cleanComicVineHtml(item.description);
+      const fullDescription =
+        rawDesc && (!rawDeck || rawDesc.length > rawDeck.length + 20)
+          ? rawDesc.slice(0, 4000)
+          : rawDeck || rawDesc || null;
+
+      let publicationStatus: 'RELEASING' | 'FINISHED' | 'UNKNOWN' = 'UNKNOWN';
+      if (lastIssueDate) {
+        const ts = Date.parse(lastIssueDate);
+        if (Number.isFinite(ts)) {
+          publicationStatus = (Date.now() - ts) / 86400000 > 180 ? 'FINISHED' : 'RELEASING';
         }
       }
 
@@ -4420,13 +4491,36 @@ Deno.serve(async (req: Request) => {
             publisher: String(pub.name || '').trim() || 'Independente',
             year: parseComicYear(releaseDate) || parseComicYear(item.start_year),
             releaseDate: releaseDate || (parseComicYear(item.start_year) ? String(parseComicYear(item.start_year)) : null),
+            lastIssueDate,
+            firstIssue: firstIssueRaw.id
+              ? {
+                  number: firstIssMeta?.issue_number || String(firstIssueRaw.issue_number || '') || null,
+                  name: firstIssMeta?.name || String(firstIssueRaw.name || '') || null,
+                  coverDate: releaseDate,
+                  siteUrl: safeComicHttpUrl(firstIssMeta?.site_detail_url || firstIssueRaw.site_detail_url),
+                }
+              : null,
+            lastIssue: lastIssueRaw.id
+              ? {
+                  number: lastIssMeta?.issue_number || String(lastIssueRaw.issue_number || '') || null,
+                  name: lastIssMeta?.name || String(lastIssueRaw.name || '') || null,
+                  coverDate: lastIssueDate,
+                  siteUrl: safeComicHttpUrl(lastIssMeta?.site_detail_url || lastIssueRaw.site_detail_url),
+                }
+              : null,
+            publicationStatus,
             totalIssues: Number.isFinite(totalIssues) && totalIssues > 0 ? Math.round(totalIssues) : null,
             coverUrl: safeComicHttpUrl(
               img.super_url || img.medium_url || img.small_url || img.thumb_url,
             ),
-            description: cleanComicVineHtml(item.deck) || cleanComicVineHtml(item.description),
-            writers: writers.slice(0, 8),
-            artists: artists.slice(0, 8),
+            deck: rawDeck,
+            description: fullDescription,
+            writers: writers.slice(0, 10),
+            artists: artists.slice(0, 10),
+            staffCredits,
+            characters: extractNames(item.characters, 16),
+            concepts: extractNames(item.concepts, 12),
+            locations: extractNames(item.locations, 10),
             siteUrl: safeComicHttpUrl(item.site_detail_url),
           },
         },

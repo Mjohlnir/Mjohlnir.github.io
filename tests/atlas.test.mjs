@@ -6295,13 +6295,57 @@ test('persistência SHARE/REVIEW (migration + fallback 23514 + user_preferences)
   assert.match(reviewsHubSrc, /loadError/);
   assert.match(reviewsHubSrc, /Na biblioteca/);
 
-  // 5) ComicsWorkspace is standardized with clickable dossier, ProgressBar, publication status, and single unified reviews panel
+  // 5) ComicsWorkspace is standardized with clickable full-parity ComicDossier, ProgressBar, publication status, and single unified reviews panel
   const comicsSrc = fs.readFileSync('src/components/ComicsWorkspace.tsx', 'utf8');
-  assert.match(comicsSrc, /Voltar para Quadrinhos/);
+  const comicDossierSrc = fs.readFileSync('src/components/ComicDossier.tsx', 'utf8');
+  assert.match(comicsSrc, /<ComicDossier/);
   assert.match(comicsSrc, /PUB_STATUS_LABELS/);
   assert.match(comicsSrc, /<ProgressBar/);
   assert.match(comicsSrc, /buildComicProgressModel/);
-  assert.match(comicsSrc, /CommunityReviewsPanel/);
-  assert.match(comicsSrc, /mediaKey=\{`comic:\$\{selectedComic\.id\}`\}/);
+  assert.match(comicDossierSrc, /Voltar para Quadrinhos/);
+  assert.match(comicDossierSrc, /Ficha técnica completa/);
+  assert.match(comicDossierSrc, /Equipe técnica e criação/);
+  assert.match(comicDossierSrc, /Personagens principais/);
+  assert.match(comicDossierSrc, /Trailer e vídeos/);
+  assert.match(comicDossierSrc, /Atualizar ficha do Comic Vine/);
+  assert.match(comicDossierSrc, /CommunityReviewsPanel/);
+  assert.match(comicDossierSrc, /mediaKey=\{`comic:\$\{comic\.id\}`\}/);
+  assert.doesNotMatch(comicDossierSrc, /Nota pessoal e anotações/);
   assert.doesNotMatch(comicsSrc, /Nota pessoal e anotações/);
+  assert.doesNotMatch(comicDossierSrc, /dangerouslySetInnerHTML/);
+});
+
+test('filmes da Disney/Pixar não entram no histórico de animes; ComicDossier mantém paridade completa', () => {
+  const { classifyWatchGroupKind, isKnownWesternAnimationTitle } = loadTsModule('src/lib/mediaHelpers.ts');
+  const comicsMod = loadTsModule('src/lib/comicsApi.ts');
+
+  assert.equal(isKnownWesternAnimationTitle('Snow White and the Seven Dwarfs'), true);
+  assert.equal(isKnownWesternAnimationTitle('Frozen (2016)'), true);
+  assert.equal(isKnownWesternAnimationTitle('Cars (2023)'), true);
+  assert.equal(isKnownWesternAnimationTitle('Stitch! (2008)'), false);
+  assert.equal(isKnownWesternAnimationTitle('Look Back (2024)'), false);
+  assert.equal(isKnownWesternAnimationTitle('The Legend of Hei (2019)'), false);
+
+  const mkGroup = (id, title, provider = 'jellyfin', media_kind = 'anime') => ({
+    id,
+    title,
+    years: new Set(['2024']),
+    uniqueEpisodeCount: 1,
+    rows: [{ id: `${id}-1`, series_id: id, series: title, season: 1, episode: 1, provider, media_kind }],
+  });
+
+  // Even if tagged anime in a mixed folder, Disney/Pixar movies must classify as movie
+  assert.equal(classifyWatchGroupKind(mkGroup('jf-1', 'Snow White and the Seven Dwarfs'), [], {}, {}, {}), 'movie');
+  assert.equal(classifyWatchGroupKind(mkGroup('jf-2', 'Frozen (2016)'), [], {}, {}, {}), 'movie');
+  assert.equal(classifyWatchGroupKind(mkGroup('jf-3', 'Cars (2023)'), [], {}, {}, {}), 'movie');
+
+  // Actual anime movies/series remain in anime
+  assert.equal(classifyWatchGroupKind(mkGroup('jf-4', 'Look Back (2024)'), [], {}, {}, {}), 'anime');
+  assert.equal(classifyWatchGroupKind(mkGroup('jf-5', 'Stitch! (2008)'), [], {}, {}, {}), 'anime');
+
+  // Comic Vine helpers
+  assert.equal(comicsMod.translateComicRole('penciler'), 'Desenhista');
+  assert.equal(comicsMod.translateComicRole('colorist'), 'Colorista');
+  assert.equal(comicsMod.translateComicRole('letterer'), 'Letrista');
+  assert.equal(comicsMod.inferComicPublicationStatus('2018-10-31'), 'FINISHED');
 });

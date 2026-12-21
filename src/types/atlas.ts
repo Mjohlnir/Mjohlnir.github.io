@@ -614,12 +614,28 @@ export type ComicStatus = 'CURRENT' | 'COMPLETED' | 'PLANNING' | 'PAUSED' | 'DRO
 
 export type ComicPublicationStatus = 'RELEASING' | 'FINISHED' | 'HIATUS' | 'CANCELLED' | 'UNKNOWN';
 
+export interface ComicStaffCredit {
+  name: string;
+  role: string;
+  roleLabel: string;
+}
+
+export interface ComicIssueMilestone {
+  number?: string | null;
+  name?: string | null;
+  coverDate?: string | null;
+  siteUrl?: string | null;
+}
+
 export interface ComicEntry {
   id: string;
   title: string;
   publisher: string;
   year: number | null;
   releaseDate?: string | null;
+  lastIssueDate?: string | null;
+  firstIssue?: ComicIssueMilestone | null;
+  lastIssue?: ComicIssueMilestone | null;
   issuesRead: number;
   totalIssues: number | null;
   status: ComicStatus;
@@ -628,11 +644,17 @@ export interface ComicEntry {
   coverUrl: string | null;
   writers: string[];
   artists: string[];
+  staffCredits?: ComicStaffCredit[];
+  characters?: string[];
+  concepts?: string[];
+  locations?: string[];
   genres: string[];
   description: string | null;
+  deck?: string | null;
   externalId: string | null;
   source: 'manual' | 'comicvine' | 'metron';
   siteUrl?: string | null;
+  trailerUrl?: string | null;
   notes: string | null;
   updatedAt: string;
 }

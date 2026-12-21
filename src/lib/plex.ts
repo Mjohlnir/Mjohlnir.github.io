@@ -326,10 +326,15 @@ export function inferPlexMediaKind(
     ? item.Genre.map((g) => String(g?.tag || '').trim()).filter(Boolean)
     : [];
 
-  if (/anime|anima[çc][aã]o\s*japonesa/i.test(libraryName)) {
+  const isWesternTitle = /^(?:snow white|frozen|cars|toy story|finding nemo|finding dory|the lion king|aladdin|mulan|tangled|moana|encanto|zootopia|inside out|wall[-\s]?e|ratatouille|brave|coco|soul|luca|turning red|elemental|monsters,?\s*inc|the incredibles|big hero 6|wreck-it ralph|beauty and the beast|cinderella|sleeping beauty|the little mermaid|pocahontas|hercules|tarzan|lilo\s*(?:&|and)\s*stitch|peter pan|bambi|dumbo|pinocchio|fantasia|shrek|madagascar|kung fu panda|how to train your dragon|despicable me|minions|ice age)/i.test(
+    String(item.title || item.grandparentTitle || '').trim(),
+  );
+  const hasExplicitAnimeGenre = genres.some((g) => /^anime$/i.test(g));
+  const isMixedDesenhosFolder = /desenho|cartoon|disney|pixar|infantil|kids/i.test(libraryName);
+  if (!isWesternTitle && /anime|anima[çc][aã]o\s*japonesa/i.test(libraryName) && (!isMixedDesenhosFolder || hasExplicitAnimeGenre)) {
     return 'anime';
   }
-  if (genres.some((g) => /^anime$/i.test(g))) {
+  if (!isWesternTitle && hasExplicitAnimeGenre) {
     return 'anime';
   }
   if (item.type === 'movie' || (collectionType === 'movies' && item.type !== 'episode')) {

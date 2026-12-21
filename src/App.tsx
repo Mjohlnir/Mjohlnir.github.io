@@ -1760,10 +1760,7 @@ export default function App() {
       else if (kind === 'movie') movieGroups.push(g);
       else animeOnlyGroups.push(g);
     }
-    const animeIds = new Set(animeOnlyGroups.map((g) => g.id));
-    const animeOnlyWatchEvents = (sharedProfile.watchEvents || []).filter((e) =>
-      animeIds.has(e.series_id || e.series || ''),
-    );
+    const animeOnlyWatchEvents = animeOnlyGroups.flatMap((g) => g.rows);
     return { kindById, animeOnlyGroups, seriesGroups, movieGroups, animeOnlyWatchEvents };
   }, [sharedProfile, sharedWatchGroups]);
 

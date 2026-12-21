@@ -6,6 +6,7 @@ import {
   type RawAniListListEntry,
 } from '@/src/lib/anilist';
 import { extractRestoreBatches } from '@/src/lib/backup';
+import type { ComicDetailResult } from '@/src/lib/comicsApi';
 import {
   isSafeHttpUrl,
   mergeAnimeCoverCaches,
@@ -2254,20 +2255,7 @@ export async function searchComicsCatalogCloud(query: string): Promise<{
 }
 
 export async function fetchComicDetailCloud(externalId: string): Promise<{
-  detail: {
-    externalId: string;
-    source: 'comicvine' | 'metron';
-    title: string;
-    publisher: string;
-    year: number | null;
-    releaseDate: string | null;
-    totalIssues: number | null;
-    coverUrl: string | null;
-    description: string | null;
-    writers: string[];
-    artists: string[];
-    siteUrl?: string | null;
-  } | null;
+  detail: ComicDetailResult | null;
   error?: string;
 }> {
   const id = String(externalId || '').trim();
@@ -2277,20 +2265,7 @@ export async function fetchComicDetailCloud(externalId: string): Promise<{
   try {
     const edge = await invokeAtlasSyncEdge<{
       configured?: boolean;
-      detail?: {
-        externalId: string;
-        source: 'comicvine' | 'metron';
-        title: string;
-        publisher: string;
-        year: number | null;
-        releaseDate: string | null;
-        totalIssues: number | null;
-        coverUrl: string | null;
-        description: string | null;
-        writers: string[];
-        artists: string[];
-        siteUrl?: string | null;
-      };
+      detail?: ComicDetailResult;
       error?: string;
     }>('comics_detail', { externalId: id });
     if (edge.supported && edge.data.detail) {
@@ -2304,20 +2279,7 @@ export async function fetchComicDetailCloud(externalId: string): Promise<{
     const contentType = localRes.headers.get('content-type') || '';
     if (contentType.includes('application/json')) {
       const localData = (await localRes.json().catch(() => ({}))) as {
-        detail?: {
-          externalId: string;
-          source: 'comicvine' | 'metron';
-          title: string;
-          publisher: string;
-          year: number | null;
-          releaseDate: string | null;
-          totalIssues: number | null;
-          coverUrl: string | null;
-          description: string | null;
-          writers: string[];
-          artists: string[];
-          siteUrl?: string | null;
-        };
+        detail?: ComicDetailResult;
         error?: string;
       };
       if (localRes.ok && localData.detail) {

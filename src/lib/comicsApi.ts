@@ -49,8 +49,45 @@ export interface ComicSearchResult {
 
 export interface ComicDetailResult extends ComicSearchResult {
   releaseDate: string | null;
+  lastIssueDate?: string | null;
+  firstIssue?: { number?: string | null; name?: string | null; coverDate?: string | null; siteUrl?: string | null } | null;
+  lastIssue?: { number?: string | null; name?: string | null; coverDate?: string | null; siteUrl?: string | null } | null;
+  publicationStatus?: 'RELEASING' | 'FINISHED' | 'HIATUS' | 'CANCELLED' | 'UNKNOWN';
+  deck?: string | null;
   writers: string[];
   artists: string[];
+  staffCredits?: Array<{ name: string; role: string; roleLabel: string }>;
+  characters?: string[];
+  concepts?: string[];
+  locations?: string[];
+}
+
+export function translateComicRole(rawRole: string): string {
+  const r = String(rawRole || '').toLowerCase();
+  if (r.includes('writer') || r.includes('script') || r.includes('plotter') || r.includes('story')) {
+    return 'Roteirista';
+  }
+  if (r.includes('penciler') || r.includes('penciller')) return 'Desenhista';
+  if (r.includes('inker')) return 'Arte-final';
+  if (r.includes('colorist') || r.includes('colourist')) return 'Colorista';
+  if (r.includes('letterer')) return 'Letrista';
+  if (r.includes('cover')) return 'Capa';
+  if (r.includes('editor')) return 'Editor';
+  if (r.includes('creator')) return 'Criador';
+  if (r.includes('artist') || r.includes('illustrator') || r.includes('painter')) return 'Artista';
+  return rawRole ? rawRole.charAt(0).toUpperCase() + rawRole.slice(1) : 'Equipe';
+}
+
+export function inferComicPublicationStatus(
+  lastIssueDate?: string | null,
+): 'RELEASING' | 'FINISHED' | 'UNKNOWN' {
+  const raw = String(lastIssueDate || '').trim();
+  if (!raw) return 'UNKNOWN';
+  const parsed = Date.parse(raw);
+  if (!Number.isFinite(parsed)) return 'UNKNOWN';
+  const daysSinceLast = (Date.now() - parsed) / 86400000;
+  if (daysSinceLast > 180) return 'FINISHED';
+  return 'RELEASING';
 }
 
 export function stripComicHtml(raw: unknown): string | null {
@@ -72,29 +109,42 @@ export function stripComicHtml(raw: unknown): string | null {
     .replace(/\n{3,}/g, '\n\n')
     .replace(/[ \t]{2,}/g, ' ')
     .trim();
-  return cleaned ? cleaned.slice(0, 1200) : null;
+  return cleaned ? cleaned.slice(0, 4000) : null;
 }
 
 export function normalizeComicSearchToEntry(
   result: ComicSearchResult | ComicDetailResult,
 ): ComicEntry {
   const detail = result as Partial<ComicDetailResult>;
+  const pubStatus = detail.publicationStatus || inferComicPublicationStatus(detail.lastIssueDate);
+  const concepts = Array.isArray(detail.concepts) ? detail.concepts : [];
   return {
     id: `${result.source}:${result.externalId}`,
     title: result.title,
     publisher: result.publisher || 'Independente',
     year: result.year ?? null,
+    releaseDate: detail.releaseDate ?? null,
+    lastIssueDate: detail.lastIssueDate ?? null,
+    firstIssue: detail.firstIssue ?? null,
+    lastIssue: detail.lastIssue ?? null,
     issuesRead: 0,
     totalIssues: result.totalIssues ?? null,
     status: 'PLANNING',
+    publicationStatus: pubStatus,
     rating: null,
     coverUrl: result.coverUrl ?? null,
     writers: Array.isArray(detail.writers) ? detail.writers : [],
     artists: Array.isArray(detail.artists) ? detail.artists : [],
-    genres: [],
+    staffCredits: Array.isArray(detail.staffCredits) ? detail.staffCredits : [],
+    characters: Array.isArray(detail.characters) ? detail.characters : [],
+    concepts,
+    locations: Array.isArray(detail.locations) ? detail.locations : [],
+    genres: concepts.slice(0, 8),
     description: result.description ?? null,
+    deck: detail.deck ?? null,
     externalId: result.externalId,
     source: result.source,
+    siteUrl: result.siteUrl ?? null,
     notes: null,
     updatedAt: new Date().toISOString(),
   };

@@ -2840,6 +2840,18 @@ export function formatWatchProviderLabel(provider?: string | null): string {
   return WATCH_PROVIDER_LABELS[key] || provider || 'Crunchyroll';
 }
 
+const WESTERN_ANIMATION_MOVIE_RE =
+  /^(?:snow white(?: and the seven dwarfs)?|branca de neve(?: e os sete an[oõ]es)?|frozen|cars|carros|toy story|finding nemo|procurando nemo|finding dory|procurando dory|the lion king|o rei le[aã]o|aladdin|mulan|tangled|enrolados|moana|encanto|zootopia|inside out|divertida mente|up(?:\s+altas aventuras)?|wall[-\s]?e|ratatouille|brave|valente|coco|viva\s*-?\s*a vida [eé] uma festa|soul|luca|turning red|red:\s*crescer [eé] uma fera|elemental|elementos|monsters,?\s*inc\.?|monstros s\.?a\.?|monsters university|universidade monstros|the incredibles|os incr[ií]veis|a bug'?s life|vida de inseto|onward|dois irm[aã]os|lightyear|raya and the last dragon|raya e o [uú]ltimo drag[aã]o|big hero 6|operação big hero|wreck-it ralph|detona ralph|ralph breaks the internet|beauty and the beast|a bela e a fera|cinderella|cinderela|sleeping beauty|a bela adormecida|the little mermaid|a pequena sereia|pocahontas|hercules|h[eé]rcules|tarzan|lilo\s*(?:&|and|e)\s*stitch|peter pan|bambi|dumbo|pinocchio|pin[oó]quio|fantasia|robin hood|the aristocats|aristogatas|the jungle book|mogli|101 dalmatians|101 d[aá]lmatas|the hunchback of notre dame|the emperor'?s new groove|a nova onda do imperador|atlantis:\s*the lost empire|treasure planet|planeta do tesouro|brother bear|irm[aã]o urso|bolt|the princess and the frog|a princesa e o sapo|wish|strange world|mundo estranho|shrek|madagascar|kung fu panda|how to train your dragon|como treinar o seu drag[aã]o|despicable me|meu malvado favorito|minions|the secret life of pets|sing|ice age|a era do gelo|rio|spider-man:\s*(?:into|across|beyond) the spider-verse|puss in boots|gato de botas|megamind|megamente|trolls|the boss baby|o poderoso chefinho|hotel transylvania|hotel transilv[aâ]nia|the lego movie|uma aventura lego|wallace\s*(?:&|and)\s*gromit|chicken run|a fuga das galinhas)(?:\s*[:\-–]\s*.+)?(?:\s*\d+)?(?:\s*\(\d{4}\))?$/i;
+
+export function isKnownWesternAnimationTitle(rawTitle?: string | null): boolean {
+  const clean = String(rawTitle || '')
+    .replace(/\s*\(\d{4}\)\s*$/, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!clean) return false;
+  return WESTERN_ANIMATION_MOVIE_RE.test(clean);
+}
+
 export function isMovieWatchGroup(group: AnimeSeriesGroup): boolean {
   if (group.rows.some((r) => r.media_kind === 'movie')) return true;
   if (
@@ -2868,13 +2880,16 @@ export function classifyWatchGroupKind(
     return override;
   }
 
-  // Crunchyroll events (and legacy rows without provider) always stay in Animes
-  if (group.rows.some((r) => !r.provider || r.provider === 'crunchyroll')) {
-    return 'anime';
+  // Known Western/Disney/Pixar/DreamWorks animated movies never belong in Animes
+  // (e.g. when placed in a shared "Animes & Desenhos" folder or tagged generically).
+  const isWesternAnimMovie = isKnownWesternAnimationTitle(group.title);
+  if (isWesternAnimMovie) {
+    const isSingleMovie = isMovieWatchGroup(group) || group.rows.every((r) => (r.episode ?? 1) === 1);
+    return isSingleMovie ? 'movie' : 'series';
   }
 
-  const explicitKind = group.rows.find((r) => r.media_kind)?.media_kind;
-  if (explicitKind === 'anime') {
+  // Crunchyroll events (and legacy rows without provider) always stay in Animes
+  if (group.rows.some((r) => !r.provider || r.provider === 'crunchyroll')) {
     return 'anime';
   }
 
@@ -2882,6 +2897,9 @@ export function classifyWatchGroupKind(
   if (NON_ANIME_LIVE_ACTION_RE.test(group.title)) {
     return 'series';
   }
+
+  const explicitKind = group.rows.find((r) => r.media_kind)?.media_kind;
+  const isMovie = explicitKind === 'movie' || isMovieWatchGroup(group);
 
   // Keep anime series and anime movies inside Animes even if synced from Jellyfin/Netflix/Prime/Disney+/Max
   const singleSeason = inferGroupSingleSeason(group.rows);
@@ -2899,7 +2917,12 @@ export function classifyWatchGroupKind(
     return 'anime';
   }
 
-  if (explicitKind === 'movie' || isMovieWatchGroup(group)) {
+  // Respect explicit 'anime' media_kind only when it isn't flagged as a Western/non-anime movie
+  if (explicitKind === 'anime' && !isMovie) {
+    return 'anime';
+  }
+
+  if (isMovie) {
     return 'movie';
   }
 

@@ -18,6 +18,7 @@ import {
   getCriticalMean,
   getGroupLatestThumbnail,
   inferGroupSingleSeason,
+  isKnownWesternAnimationTitle,
   isSafeHttpUrl,
   isUnidentifiedWatchTitle,
   MANGA_STATUS_LABELS,
@@ -272,6 +273,7 @@ export function ProfileView({
   const recentAnimes = useMemo(() => {
     const groupMap = new Map(animeGroups.map((g) => [g.id, g]));
     return watchEvents
+      .filter((row) => !isKnownWesternAnimationTitle(row.series || row.title))
       .slice()
       .sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')))
       .slice(0, 6)

@@ -1,6 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
-  ArrowLeft,
   BookMarked,
   CheckCircle2,
   ChevronDown,
@@ -10,12 +9,10 @@ import {
   LayoutGrid,
   List,
   Loader2,
-  Minus,
   Plus,
   Rows3,
   Search,
   Star,
-  Trash2,
   X,
 } from 'lucide-react';
 import type {
@@ -28,7 +25,10 @@ import type {
 } from '@/src/types/atlas';
 import {
   COMICS_API_PROVIDERS,
+  inferComicPublicationStatus,
+  normalizeComicSearchToEntry,
   stripComicHtml,
+  type ComicDetailResult,
   type ComicSearchResult,
 } from '@/src/lib/comicsApi';
 import {
@@ -38,7 +38,7 @@ import {
 } from '@/src/lib/cloud';
 import { isSafeHttpUrl } from '@/src/lib/mediaHelpers';
 import { ProgressBar } from '@/src/components/ProgressBar';
-import { CommunityReviewsPanel } from '@/src/components/CommunityReviewsPanel';
+import { ComicDossier } from '@/src/components/ComicDossier';
 
 const STATUS_LABELS: Record<ComicStatus, string> = {
   CURRENT: 'Lendo',
@@ -134,7 +134,6 @@ export const ComicsWorkspace: React.FC<ComicsWorkspaceProps> = ({
   const [query, setQuery] = useState('');
   const [layout, setLayout] = useState<LayoutMode>('medium');
   const [selectedComicId, setSelectedComicId] = useState<string | null>(null);
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [addOpen, setAddOpen] = useState(false);
 
   // Comic Vine search modal state (Cobra Critic style)
@@ -149,6 +148,7 @@ export const ComicsWorkspace: React.FC<ComicsWorkspaceProps> = ({
     source: 'comicvine' | 'metron';
     title: string;
     siteUrl?: string | null;
+    detail?: ComicDetailResult | null;
   } | null>(null);
   const [manualOpen, setManualOpen] = useState(false);
 
@@ -180,12 +180,6 @@ export const ComicsWorkspace: React.FC<ComicsWorkspaceProps> = ({
     () => (selectedComicId ? comics.find((c) => c.id === selectedComicId) || null : null),
     [comics, selectedComicId],
   );
-
-  useEffect(() => {
-    if (selectedComic) {
-      setConfirmDeleteId(null);
-    }
-  }, [selectedComic?.id]);
 
   const stats = useMemo(() => {
     const total = comics.length;
@@ -265,7 +259,6 @@ export const ComicsWorkspace: React.FC<ComicsWorkspaceProps> = ({
     if (readOnly || !onSaveComics) return;
     await onSaveComics(comics.filter((c) => c.id !== id));
     if (selectedComicId === id) setSelectedComicId(null);
-    setConfirmDeleteId(null);
     onNotify?.('HQ removida da estante.', 'info');
   };
 
@@ -365,9 +358,20 @@ export const ComicsWorkspace: React.FC<ComicsWorkspaceProps> = ({
         if (detail.description) setDescription(stripComicHtml(detail.description) || '');
         if (detail.writers?.length) setWritersInput(detail.writers.join(', '));
         if (detail.artists?.length) setArtistsInput(detail.artists.join(', '));
-        if (detail.siteUrl) {
-          setSelectedExternal((prev) => (prev ? { ...prev, siteUrl: detail.siteUrl } : prev));
-        }
+        const inferredPub =
+          detail.publicationStatus && detail.publicationStatus !== 'UNKNOWN'
+            ? detail.publicationStatus
+            : inferComicPublicationStatus(detail.lastIssueDate);
+        if (inferredPub !== 'UNKNOWN') setPubStatus(inferredPub);
+        setSelectedExternal((prev) =>
+          prev
+            ? {
+                ...prev,
+                siteUrl: detail.siteUrl || prev.siteUrl || null,
+                detail,
+              }
+            : prev,
+        );
       }
     } catch {
       // already populated from search result
@@ -387,27 +391,15 @@ export const ComicsWorkspace: React.FC<ComicsWorkspaceProps> = ({
     try {
       const { detail } = await fetchComicDetailCloud(result.externalId);
       const src = detail || result;
+      const normalized = normalizeComicSearchToEntry(src);
       const entry: ComicEntry = {
-        id: `${src.source}:${src.externalId}`,
-        title: src.title,
-        publisher: src.publisher || 'Independente',
-        year: src.year ?? null,
-        releaseDate: detail?.releaseDate ?? null,
-        issuesRead: 0,
-        totalIssues: src.totalIssues ?? null,
-        status: 'PLANNING',
-        publicationStatus: 'UNKNOWN',
-        rating: null,
+        ...normalized,
         coverUrl: src.coverUrl && isSafeHttpUrl(src.coverUrl) ? src.coverUrl : null,
-        writers: detail?.writers || [],
-        artists: detail?.artists || [],
-        genres: [],
         description: stripComicHtml(src.description),
-        externalId: src.externalId,
-        source: src.source,
-        siteUrl: (detail?.siteUrl || result.siteUrl) ?? null,
-        notes: null,
-        updatedAt: new Date().toISOString(),
+        siteUrl:
+          (detail?.siteUrl || result.siteUrl) && isSafeHttpUrl((detail?.siteUrl || result.siteUrl)!)
+            ? (detail?.siteUrl || result.siteUrl)!
+            : null,
       };
       await onSaveComics([entry, ...comics]);
       onNotify?.(`"${entry.title}" importada do Comic Vine!`, 'success');
@@ -447,19 +439,27 @@ export const ComicsWorkspace: React.FC<ComicsWorkspaceProps> = ({
         .map((a) => a.trim())
         .filter(Boolean);
 
+      const d = selectedExternal?.detail;
       const entryId = selectedExternal
         ? `${selectedExternal.source}:${selectedExternal.externalId}`
         : `manual:${Date.now()}`;
+      const concepts = Array.isArray(d?.concepts) ? d!.concepts! : [];
       const entry: ComicEntry = {
         id: entryId,
         title: title.trim(),
         publisher: publisher.trim() || 'Independente',
         year: finalYear,
         releaseDate: releaseDate.trim() || null,
+        lastIssueDate: d?.lastIssueDate ?? null,
+        firstIssue: d?.firstIssue ?? null,
+        lastIssue: d?.lastIssue ?? null,
         issuesRead: parsedRead,
         totalIssues: totalIssues.trim() && parsedTotal > 0 ? Math.round(parsedTotal) : null,
         status,
-        publicationStatus: pubStatus,
+        publicationStatus:
+          pubStatus !== 'UNKNOWN'
+            ? pubStatus
+            : d?.publicationStatus || inferComicPublicationStatus(d?.lastIssueDate),
         rating:
           rating.trim() && Number.isFinite(parsedRating)
             ? Math.max(0, Math.min(100, Math.round(parsedRating)))
@@ -467,8 +467,13 @@ export const ComicsWorkspace: React.FC<ComicsWorkspaceProps> = ({
         coverUrl: safeCover,
         writers,
         artists,
-        genres: [],
+        staffCredits: d?.staffCredits || [],
+        characters: d?.characters || [],
+        concepts,
+        locations: d?.locations || [],
+        genres: concepts.slice(0, 8),
         description: stripComicHtml(description),
+        deck: d?.deck ?? null,
         externalId: selectedExternal?.externalId ?? null,
         source: selectedExternal?.source ?? 'manual',
         siteUrl:
@@ -491,307 +496,19 @@ export const ComicsWorkspace: React.FC<ComicsWorkspaceProps> = ({
 
   // ==================== COMIC DOSSIER VIEW ====================
   if (selectedComic) {
-    const safeCover =
-      selectedComic.coverUrl && isSafeHttpUrl(selectedComic.coverUrl)
-        ? selectedComic.coverUrl
-        : null;
-    const safeSiteUrl =
-      selectedComic.siteUrl && isSafeHttpUrl(selectedComic.siteUrl)
-        ? selectedComic.siteUrl
-        : null;
-    const pubKey: ComicPublicationStatus = selectedComic.publicationStatus || 'UNKNOWN';
-    const progressModel = buildComicProgressModel(selectedComic);
-
     return (
-      <div className="space-y-6">
-        <button
-          type="button"
-          onClick={() => setSelectedComicId(null)}
-          className="inline-flex items-center gap-2 rounded-xl border border-white/10 bg-[#111824] px-3.5 py-2 text-xs font-semibold text-slate-200 transition hover:bg-white/10"
-        >
-          <ArrowLeft className="h-4 w-4" />
-          Voltar para Quadrinhos
-        </button>
-
-        {/* Hero Section matching MediaDossier */}
-        <section className="relative overflow-hidden rounded-2xl border border-white/[0.08] bg-[#111824]">
-          {safeCover && (
-            <div
-              aria-hidden="true"
-              className="pointer-events-none absolute inset-0 bg-cover bg-center opacity-20 blur-2xl"
-              style={{ backgroundImage: `url(${safeCover})` }}
-            />
-          )}
-          <div className="relative grid gap-6 p-6 md:grid-cols-[220px_1fr] md:p-8">
-            <div className="mx-auto w-48 md:mx-0 md:w-full">
-              <div className="aspect-[2/3] w-full overflow-hidden rounded-2xl border border-white/12 bg-[#0a0d12] shadow-2xl">
-                {safeCover ? (
-                  <img
-                    src={safeCover}
-                    alt={selectedComic.title}
-                    className="h-full w-full object-cover"
-                  />
-                ) : (
-                  <div className="flex h-full w-full flex-col items-center justify-center gap-2 p-4 text-center">
-                    <BookMarked className="h-10 w-10 text-slate-600" />
-                    <span className="text-xs text-slate-400">{selectedComic.publisher}</span>
-                  </div>
-                )}
-              </div>
-            </div>
-
-            <div className="flex min-w-0 flex-col space-y-4">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="rounded-lg bg-amber-500/20 px-2.5 py-1 text-[11px] font-bold uppercase tracking-wider text-amber-300">
-                  Quadrinho
-                </span>
-                <span
-                  className={`rounded-lg px-2.5 py-1 text-[11px] font-bold ${STATUS_BADGE_CLASSES[selectedComic.status]}`}
-                >
-                  {STATUS_LABELS[selectedComic.status]}
-                </span>
-                <span
-                  className={`rounded-lg border px-2.5 py-1 text-[11px] font-semibold ${PUB_STATUS_CLASSES[pubKey]}`}
-                >
-                  {PUB_STATUS_LABELS[pubKey]}
-                </span>
-                {selectedComic.source === 'comicvine' && (
-                  <span className="rounded-lg border border-white/12 bg-white/5 px-2.5 py-1 text-[11px] text-slate-300">
-                    Comic Vine
-                  </span>
-                )}
-              </div>
-
-              <div>
-                <h1 className="font-display text-3xl font-bold text-white md:text-4xl">
-                  {selectedComic.title}
-                </h1>
-                <p className="mt-1.5 text-sm text-slate-300">
-                  {[
-                    selectedComic.publisher,
-                    selectedComic.releaseDate || selectedComic.year || null,
-                    selectedComic.totalIssues ? `${selectedComic.totalIssues} edições` : null,
-                  ]
-                    .filter(Boolean)
-                    .join(' · ')}
-                </p>
-              </div>
-
-              {(selectedComic.writers.length > 0 || selectedComic.artists.length > 0) && (
-                <div className="grid gap-3 text-xs sm:grid-cols-2">
-                  {selectedComic.writers.length > 0 && (
-                    <div className="rounded-xl border border-white/10 bg-[#0b1018]/80 px-3.5 py-2.5">
-                      <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                        Roteirista(s)
-                      </div>
-                      <div className="mt-1 font-medium text-white">
-                        {selectedComic.writers.join(', ')}
-                      </div>
-                    </div>
-                  )}
-                  {selectedComic.artists.length > 0 && (
-                    <div className="rounded-xl border border-white/10 bg-[#0b1018]/80 px-3.5 py-2.5">
-                      <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                        Artista(s)
-                      </div>
-                      <div className="mt-1 font-medium text-white">
-                        {selectedComic.artists.join(', ')}
-                      </div>
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {selectedComic.description && (
-                <p className="max-w-3xl whitespace-pre-line text-sm leading-relaxed text-slate-200">
-                  {selectedComic.description}
-                </p>
-              )}
-
-              {/* Progress Box */}
-              <div className="rounded-xl border border-white/10 bg-[#0b1018]/85 p-4">
-                <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <span className="font-semibold text-white">Progresso de leitura</span>
-                </div>
-                <ProgressBar
-                  model={progressModel}
-                  unit="ed."
-                  entryStatus={selectedComic.status}
-                  publicationStatus={pubKey === 'UNKNOWN' ? null : pubKey}
-                />
-
-                {!readOnly && (
-                  <div className="mt-4 flex flex-wrap items-center gap-2.5">
-                    <div className="inline-flex items-center rounded-xl border border-white/12 bg-[#121824]">
-                      <button
-                        type="button"
-                        onClick={() => handleAdjustIssues(selectedComic, -1)}
-                        className="p-2 text-slate-300 transition hover:bg-white/10 hover:text-white"
-                        aria-label="Diminuir edição"
-                      >
-                        <Minus className="h-4 w-4" />
-                      </button>
-                      <input
-                        type="number"
-                        min={0}
-                        max={selectedComic.totalIssues ?? undefined}
-                        value={selectedComic.issuesRead}
-                        onChange={(e) => {
-                          const nextVal = Math.max(0, Math.round(Number(e.target.value) || 0));
-                          const clamped = selectedComic.totalIssues
-                            ? Math.min(selectedComic.totalIssues, nextVal)
-                            : nextVal;
-                          void updateComic(selectedComic.id, { issuesRead: clamped });
-                        }}
-                        className="w-16 bg-transparent text-center text-sm font-bold tabular-nums text-white outline-none"
-                        aria-label="Edições lidas"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => handleAdjustIssues(selectedComic, 1)}
-                        className="p-2 text-slate-300 transition hover:bg-white/10 hover:text-white"
-                        aria-label="Adicionar edição"
-                      >
-                        <Plus className="h-4 w-4" />
-                      </button>
-                    </div>
-
-                    <select
-                      value={selectedComic.status}
-                      onChange={(e) => {
-                        const nextStatus = e.target.value as ComicStatus;
-                        const patch: Partial<ComicEntry> = { status: nextStatus };
-                        if (
-                          nextStatus === 'COMPLETED' &&
-                          selectedComic.totalIssues &&
-                          selectedComic.issuesRead < selectedComic.totalIssues
-                        ) {
-                          patch.issuesRead = selectedComic.totalIssues;
-                        }
-                        void updateComic(selectedComic.id, patch);
-                      }}
-                      className="rounded-xl border border-white/12 bg-[#121824] px-3 py-2 text-xs font-semibold text-white outline-none"
-                      aria-label="Status de leitura"
-                    >
-                      {(Object.keys(STATUS_LABELS) as ComicStatus[]).map((s) => (
-                        <option key={s} value={s}>
-                          {STATUS_LABELS[s]}
-                        </option>
-                      ))}
-                    </select>
-
-                    <select
-                      value={pubKey}
-                      onChange={(e) =>
-                        updateComic(selectedComic.id, {
-                          publicationStatus: e.target.value as ComicPublicationStatus,
-                        })
-                      }
-                      className="rounded-xl border border-white/12 bg-[#121824] px-3 py-2 text-xs font-semibold text-white outline-none"
-                      aria-label="Status de publicação"
-                    >
-                      {(Object.keys(PUB_STATUS_LABELS) as ComicPublicationStatus[]).map((s) => (
-                        <option key={s} value={s}>
-                          Publicação: {PUB_STATUS_LABELS[s]}
-                        </option>
-                      ))}
-                    </select>
-
-                    {selectedComic.totalIssues && selectedComic.status !== 'COMPLETED' && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          updateComic(selectedComic.id, {
-                            status: 'COMPLETED',
-                            issuesRead: selectedComic.totalIssues!,
-                          })
-                        }
-                        className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500/20 px-3 py-2 text-xs font-semibold text-emerald-300 transition hover:bg-emerald-500/30"
-                      >
-                        <CheckCircle2 className="h-3.5 w-3.5" />
-                        Marcar concluída
-                      </button>
-                    )}
-                  </div>
-                )}
-              </div>
-
-              <div className="mt-auto flex flex-wrap items-center gap-2 pt-2">
-                {safeSiteUrl && (
-                  <a
-                    href={safeSiteUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#eab56b] px-4 py-2 text-xs font-bold text-[#140e06] transition hover:brightness-105"
-                  >
-                    Ver no Comic Vine
-                    <ExternalLink className="h-3.5 w-3.5" />
-                  </a>
-                )}
-
-                {!readOnly && (
-                  confirmDeleteId === selectedComic.id ? (
-                    <div className="inline-flex items-center gap-2 rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-xs text-rose-200">
-                      <span>Remover esta HQ?</span>
-                      <button
-                        type="button"
-                        onClick={() => handleDelete(selectedComic.id)}
-                        className="rounded bg-rose-500 px-2 py-0.5 font-bold text-white hover:bg-rose-400"
-                      >
-                        Confirmar
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setConfirmDeleteId(null)}
-                        className="text-slate-300 hover:text-white"
-                      >
-                        Cancelar
-                      </button>
-                    </div>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => setConfirmDeleteId(selectedComic.id)}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-white/12 bg-white/5 px-3.5 py-2 text-xs font-medium text-slate-300 transition hover:border-rose-500/40 hover:bg-rose-500/15 hover:text-rose-200"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                      Remover da estante
-                    </button>
-                  )
-                )}
-              </div>
-            </div>
-          </div>
-        </section>
-
-        {/* Community Reviews Panel */}
-        <CommunityReviewsPanel
-          mediaKey={`comic:${selectedComic.id}`}
-          category="comic"
-          mediaTitle={selectedComic.title}
-          mediaCoverUrl={safeCover}
-          mediaYear={selectedComic.year}
-          mediaPreview={{
-            coverUrl: safeCover,
-            year: selectedComic.year,
-            creator: selectedComic.writers.length
-              ? selectedComic.writers.join(', ')
-              : selectedComic.publisher,
-            subtitle: [
-              selectedComic.publisher,
-              selectedComic.totalIssues ? `${selectedComic.totalIssues} ed.` : null,
-            ]
-              .filter(Boolean)
-              .join(' · '),
-            synopsis: selectedComic.description,
-          }}
-          currentUserId={currentUserId}
-          currentUserRole={currentUserRole}
-          readOnly={readOnly}
-          preloadedReviews={preloadedReviews}
-          onNotify={onNotify}
-        />
-      </div>
+      <ComicDossier
+        comic={selectedComic}
+        readOnly={readOnly}
+        currentUserId={currentUserId}
+        currentUserRole={currentUserRole}
+        preloadedReviews={preloadedReviews}
+        onBack={() => setSelectedComicId(null)}
+        onUpdate={updateComic}
+        onAdjustIssues={handleAdjustIssues}
+        onDelete={handleDelete}
+        onNotify={onNotify}
+      />
     );
   }
 
