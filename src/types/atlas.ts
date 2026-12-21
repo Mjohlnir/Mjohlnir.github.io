@@ -5,6 +5,8 @@ export type MainSection =
   | 'animes'
   | 'series'
   | 'filmes'
+  | 'quadrinhos'
+  | 'criticas'
   | 'ranking'
   | 'estatisticas'
   | 'retrospectiva'
@@ -515,3 +517,118 @@ export interface BackupPreview {
   warnings: string[];
   raw: Record<string, unknown>;
 }
+
+export type ShareableSection =
+  | 'perfil'
+  | 'acompanhamento'
+  | 'mangas'
+  | 'animes'
+  | 'series'
+  | 'filmes'
+  | 'quadrinhos'
+  | 'criticas'
+  | 'ranking'
+  | 'estatisticas'
+  | 'retrospectiva';
+
+export interface AtlasShareProfileSettings {
+  enabled: boolean;
+  slug: string;
+  sections: ShareableSection[];
+  updatedAt: string | null;
+}
+
+export interface AtlasSharedProfilePayload {
+  owner: {
+    userId: string;
+    displayName: string;
+    role: AtlasUserRole;
+    anilistUsername: string | null;
+  };
+  share: AtlasShareProfileSettings;
+  mangas: LibraryEntry[];
+  animes: LibraryEntry[];
+  watchEvents: WatchEvent[];
+  animeMetadata: Record<string, AnimeSeriesMetadata>;
+  animeCoverCache: Record<string, AnimeCoverCacheItem>;
+  tmdbCoverCache: Record<string, TmdbCoverCacheItem>;
+  mangaRatings: Record<string, Record<string, number>>;
+  animeRatings: Record<string, Record<string, number>>;
+  aliases: Record<string, string>;
+  chapterRefs: Record<string, number>;
+  chapterSources: Record<string, ChapterReference>;
+  banners: Partial<Record<BannerScope, BannerPreference>>;
+  comics: ComicEntry[];
+  reviews: AtlasReview[];
+  lastSync: {
+    manga: string | null;
+    anime: string | null;
+  };
+}
+
+export type ReviewCategory = 'anime' | 'manga' | 'series' | 'movie' | 'comic';
+
+export interface AtlasCommunityMember {
+  userId: string;
+  displayName: string;
+  handle: string;
+  role: AtlasUserRole;
+}
+
+export interface AtlasReviewComment {
+  id: string;
+  authorUserId: string;
+  authorName: string;
+  authorRole: AtlasUserRole;
+  body: string;
+  containsSpoilers: boolean;
+  createdAt: string;
+  mentions: string[];
+}
+
+export interface AtlasReview {
+  id: string;
+  mediaKey: string;
+  category: ReviewCategory;
+  mediaTitle: string;
+  mediaCoverUrl?: string | null;
+  mediaYear?: number | null;
+  authorUserId: string;
+  authorName: string;
+  authorRole: AtlasUserRole;
+  score: number;
+  title: string;
+  body: string;
+  ratingOnly: boolean;
+  containsSpoilers: boolean;
+  source: 'atlas' | 'letterboxd';
+  sourceUrl?: string | null;
+  createdAt: string;
+  updatedAt: string;
+  likes: string[];
+  dislikes: string[];
+  comments: AtlasReviewComment[];
+}
+
+export type ComicStatus = 'CURRENT' | 'COMPLETED' | 'PLANNING' | 'PAUSED' | 'DROPPED';
+
+export interface ComicEntry {
+  id: string;
+  title: string;
+  publisher: string;
+  year: number | null;
+  issuesRead: number;
+  totalIssues: number | null;
+  status: ComicStatus;
+  rating: number | null;
+  coverUrl: string | null;
+  writers: string[];
+  artists: string[];
+  genres: string[];
+  description: string | null;
+  externalId: string | null;
+  source: 'manual' | 'comicvine' | 'metron';
+  notes: string | null;
+  updatedAt: string;
+}
+

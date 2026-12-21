@@ -9,12 +9,15 @@ import {
   Compass,
   DatabaseBackup,
   Film,
+  Library,
   LogOut,
   Menu,
+  MessageSquareQuote,
   PanelLeftClose,
   PanelLeftOpen,
   Radar,
   RefreshCw,
+  Share2,
   ShieldAlert,
   Tv,
   User,
@@ -35,12 +38,17 @@ interface SidebarNavProps {
   syncing: boolean;
   onSyncAniList: () => void;
   onEditProfile: () => void;
+  onShareProfile?: () => void;
   onSignOut: () => void;
+  readOnly?: boolean;
+  allowedSections?: MainSection[];
   counts: {
     mangas: number;
     animes: number;
     series?: number;
     filmes?: number;
+    quadrinhos?: number;
+    criticas?: number;
     ongoingPending: number;
     auditIssues: number;
   };
@@ -71,7 +79,10 @@ export function SidebarNav({
   syncing,
   onSyncAniList,
   onEditProfile,
+  onShareProfile,
   onSignOut,
+  readOnly = false,
+  allowedSections,
   counts,
   contextualTitle,
   contextualSubtitle,
@@ -87,7 +98,7 @@ export function SidebarNav({
     return () => window.removeEventListener('keydown', onKey);
   }, []);
 
-  const groups: NavGroup[] = [
+  const rawGroups: NavGroup[] = [
     {
       heading: 'Coleção',
       items: [
@@ -127,40 +138,66 @@ export function SidebarNav({
           badge: counts.filmes && counts.filmes > 0 ? counts.filmes : undefined,
           badgeTone: 'violet',
         },
+        {
+          id: 'quadrinhos',
+          label: 'Quadrinhos',
+          icon: Library,
+          badge: counts.quadrinhos && counts.quadrinhos > 0 ? counts.quadrinhos : undefined,
+          badgeTone: 'amber',
+        },
       ],
     },
     {
       heading: 'Análise & Crítica',
       items: [
+        {
+          id: 'criticas',
+          label: 'Críticas',
+          icon: MessageSquareQuote,
+          badge: counts.criticas && counts.criticas > 0 ? counts.criticas : undefined,
+          badgeTone: 'amber',
+        },
         { id: 'ranking', label: 'Avaliações e Ranking', icon: Award },
         { id: 'estatisticas', label: 'Atividades e Stats', icon: Activity },
         { id: 'retrospectiva', label: 'Retrospectiva', icon: CalendarRange },
-        { id: 'descobrir', label: 'Descobrir obras', icon: Compass },
+        ...(!readOnly ? [{ id: 'descobrir' as const, label: 'Descobrir obras', icon: Compass }] : []),
       ],
     },
-    {
-      heading: 'Gerenciamento',
-      items: [
-        { id: 'importar', label: 'Importar e Backup', icon: DatabaseBackup },
-        ...(userRole === 'admin'
-          ? [
-              {
-                id: 'usuarios' as const,
-                label: 'Usuários',
-                icon: Users,
-              },
-              {
-                id: 'auditoria' as const,
-                label: 'Auditoria de Dados',
-                icon: ShieldAlert,
-                badge: counts.auditIssues > 0 ? counts.auditIssues : undefined,
-                badgeTone: 'amber' as const,
-              },
-            ]
-          : []),
-      ],
-    },
+    ...(!readOnly
+      ? [
+          {
+            heading: 'Gerenciamento',
+            items: [
+              { id: 'importar' as const, label: 'Importar e Backup', icon: DatabaseBackup },
+              ...(userRole === 'admin'
+                ? [
+                    {
+                      id: 'usuarios' as const,
+                      label: 'Usuários',
+                      icon: Users,
+                    },
+                    {
+                      id: 'auditoria' as const,
+                      label: 'Auditoria de Dados',
+                      icon: ShieldAlert,
+                      badge: counts.auditIssues > 0 ? counts.auditIssues : undefined,
+                      badgeTone: 'amber' as const,
+                    },
+                  ]
+                : []),
+            ],
+          },
+        ]
+      : []),
   ];
+
+  const allowedSet = allowedSections ? new Set<MainSection>(allowedSections) : null;
+  const groups = rawGroups
+    .map((group) => ({
+      ...group,
+      items: allowedSet ? group.items.filter((item) => allowedSet.has(item.id)) : group.items,
+    }))
+    .filter((group) => group.items.length > 0);
 
   const handleSelect = (id: MainSection) => {
     onSelectSection(id);
@@ -321,16 +358,18 @@ export function SidebarNav({
                 </div>
               </div>
 
-              <button
-                type="button"
-                onClick={onSignOut}
-                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-xs font-medium text-rose-300 transition hover:bg-rose-500/10"
-              >
-                <LogOut className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                <span>Sair da conta</span>
-              </button>
+              {!readOnly && (
+                <button
+                  type="button"
+                  onClick={onSignOut}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-xs font-medium text-rose-300 transition hover:bg-rose-500/10"
+                >
+                  <LogOut className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>Sair da conta</span>
+                </button>
+              )}
             </div>
-          ) : (
+          ) : !readOnly ? (
             <button
               type="button"
               title="Sair da conta"
@@ -340,6 +379,13 @@ export function SidebarNav({
             >
               <LogOut className="h-4 w-4" aria-hidden="true" />
             </button>
+          ) : (
+            <span
+              title="Visualização somente leitura"
+              className="mx-auto flex h-9 w-9 items-center justify-center rounded-full border border-[#43c9bf]/40 bg-[#142230] font-display text-xs font-bold text-[#43c9bf]"
+            >
+              {(username || userEmail || 'A').charAt(0).toUpperCase()}
+            </span>
           )}
         </div>
       </div>
@@ -398,26 +444,38 @@ export function SidebarNav({
             </div>
           </div>
 
-          <div className="flex shrink-0 items-center gap-2">
-            <button
-              type="button"
-              disabled={syncing}
-              onClick={onSyncAniList}
-              aria-label="Sincronizar AniList"
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[#eab56b] px-3 py-1.5 text-xs font-bold text-[#140e06] disabled:opacity-60"
-            >
-              <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} aria-hidden="true" />
-              <span>{syncing ? 'Sync…' : 'Sincronizar'}</span>
-            </button>
-            <button
-              type="button"
-              onClick={onEditProfile}
-              aria-label="Editar perfil"
-              className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-white/10 bg-[#111824] text-[#cbd5e1]"
-            >
-              <UserCog className="h-4 w-4" aria-hidden="true" />
-            </button>
-          </div>
+          {!readOnly && (
+            <div className="flex shrink-0 items-center gap-2">
+              <button
+                type="button"
+                disabled={syncing}
+                onClick={onSyncAniList}
+                aria-label="Sincronizar AniList"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#eab56b] px-3 py-1.5 text-xs font-bold text-[#140e06] disabled:opacity-60"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} aria-hidden="true" />
+                <span>{syncing ? 'Sync…' : 'Sincronizar'}</span>
+              </button>
+              {onShareProfile && (
+                <button
+                  type="button"
+                  onClick={onShareProfile}
+                  aria-label="Compartilhar perfil"
+                  className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-white/10 bg-[#111824] text-[#eab56b]"
+                >
+                  <Share2 className="h-4 w-4" aria-hidden="true" />
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onEditProfile}
+                aria-label="Editar perfil"
+                className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-white/10 bg-[#111824] text-[#cbd5e1]"
+              >
+                <UserCog className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
+          )}
         </div>
         {mobileSearchSlot && (
           <div className="border-t border-white/[0.06] px-4 py-2.5">{mobileSearchSlot}</div>
@@ -433,6 +491,8 @@ export function DesktopContextBar({
   syncing,
   onSyncAniList,
   onEditProfile,
+  onShareProfile,
+  readOnly = false,
   searchSlot,
 }: {
   title: string;
@@ -440,6 +500,8 @@ export function DesktopContextBar({
   syncing: boolean;
   onSyncAniList: () => void;
   onEditProfile: () => void;
+  onShareProfile?: () => void;
+  readOnly?: boolean;
   searchSlot?: ReactNode;
 }) {
   return (
@@ -456,26 +518,39 @@ export function DesktopContextBar({
           <div className="flex min-w-0 flex-1 justify-center px-2">{searchSlot}</div>
         )}
 
-        <div className="flex shrink-0 items-center gap-2.5">
-          <button
-            type="button"
-            disabled={syncing}
-            onClick={onSyncAniList}
-            className="inline-flex items-center gap-2 whitespace-nowrap rounded-lg bg-[#eab56b] px-3.5 py-2 text-xs font-bold text-[#140e06] transition hover:brightness-105 disabled:opacity-60"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} aria-hidden="true" />
-            <span>{syncing ? 'Sincronizando…' : 'Sincronizar'}</span>
-          </button>
+        {!readOnly && (
+          <div className="flex shrink-0 items-center gap-2.5">
+            <button
+              type="button"
+              disabled={syncing}
+              onClick={onSyncAniList}
+              className="inline-flex items-center gap-2 whitespace-nowrap rounded-lg bg-[#eab56b] px-3.5 py-2 text-xs font-bold text-[#140e06] transition hover:brightness-105 disabled:opacity-60"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} aria-hidden="true" />
+              <span>{syncing ? 'Sincronizando…' : 'Sincronizar'}</span>
+            </button>
 
-          <button
-            type="button"
-            onClick={onEditProfile}
-            className="inline-flex items-center gap-2 whitespace-nowrap rounded-lg border border-white/10 bg-[#121925] px-3.5 py-2 text-xs font-semibold text-[#e2e8f0] transition hover:border-[#eab56b]/50 hover:text-white"
-          >
-            <UserCog className="h-3.5 w-3.5 text-[#eab56b]" aria-hidden="true" />
-            <span>Editar perfil</span>
-          </button>
-        </div>
+            {onShareProfile && (
+              <button
+                type="button"
+                onClick={onShareProfile}
+                className="inline-flex items-center gap-2 whitespace-nowrap rounded-lg border border-white/10 bg-[#121925] px-3.5 py-2 text-xs font-semibold text-[#e2e8f0] transition hover:border-[#eab56b]/50 hover:text-white"
+              >
+                <Share2 className="h-3.5 w-3.5 text-[#43c9bf]" aria-hidden="true" />
+                <span>Compartilhar</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={onEditProfile}
+              className="inline-flex items-center gap-2 whitespace-nowrap rounded-lg border border-white/10 bg-[#121925] px-3.5 py-2 text-xs font-semibold text-[#e2e8f0] transition hover:border-[#eab56b]/50 hover:text-white"
+            >
+              <UserCog className="h-3.5 w-3.5 text-[#eab56b]" aria-hidden="true" />
+              <span>Editar perfil</span>
+            </button>
+          </div>
+        )}
       </div>
     </header>
   );

@@ -2777,7 +2777,7 @@ test('SeriesMoviesWorkspace, SidebarNav, MediaDossier e ImportView suportam Sér
   assert.match(importHtml, /Já salvos no Atlas:/);
   assert.match(importHtml, /3\.180/);
   assert.match(importHtml, /412/);
-  assert.match(importHtml, /v0\.4\.2/);
+  assert.match(importHtml, /v0\.4\.3/);
 });
 
 test('TMDB helpers: gera queries limpas, desambigua candidatos por ano/tipo e encontra recomendações cross-media', () => {
@@ -6000,7 +6000,123 @@ test('Regressões de UI/Sync: rodapé fixo nos cards de anime, capas TMDB para f
   assert.match(atlasSyncSrc, /externalLinks\{url site type\}/);
 });
 
+test('Letterboxd CSV: mescla watched, ratings e reviews com nota 0-100, spoiler e filtro de URL', () => {
+  const {
+    parseLetterboxdCsvFiles,
+    convertLetterboxdRecordsToWatchRows,
+    convertLetterboxdRecordsToReviews,
+  } = loadTsModule('src/lib/letterboxd.ts');
 
+  const watchedCsv = [
+    'Date,Name,Year,Letterboxd URI',
+    '2026-10-01,Dune: Part Two,2024,https://letterboxd.com/film/dune-part-two/',
+    '2026-10-02,Suspect Film,2023,javascript:alert(1)',
+  ].join('\n');
 
+  const ratingsCsv = [
+    'Date,Name,Year,Letterboxd URI,Rating',
+    '2026-10-01,Dune: Part Two,2024,https://letterboxd.com/film/dune-part-two/,4.5',
+    '2026-10-03,Chernobyl,2019,https://boxd.it/chernobyl,5',
+  ].join('\n');
 
+  const reviewsCsv = [
+    'Date,Name,Year,Letterboxd URI,Rating,Rewatch,Review,Tags,Watched Date',
+    '2026-10-01,Dune: Part Two,2024,https://letterboxd.com/film/dune-part-two/,4.5,Yes,"Épico visual e sonoro, final marcante.","sci-fi, spoiler",2026-09-28',
+    '2026-10-03,Chernobyl,2019,https://boxd.it/chernobyl,5,No,"Obra-prima tensa do início ao fim.","miniseries, drama",2026-10-02',
+  ].join('\n');
 
+  const preview = parseLetterboxdCsvFiles([
+    { name: 'watched.csv', content: watchedCsv },
+    { name: 'ratings.csv', content: ratingsCsv },
+    { name: 'reviews.csv', content: reviewsCsv },
+  ]);
+
+  assert.equal(preview.filesProcessed.length, 3);
+  assert.equal(preview.watchedCount, 3);
+  assert.equal(preview.ratedCount, 2);
+  assert.equal(preview.reviewTextCount, 2);
+  assert.equal(preview.seriesCount, 1);
+
+  const dune = preview.records.find((r) => r.title === 'Dune: Part Two');
+  assert.ok(dune);
+  assert.equal(dune.score100, 90);
+  assert.equal(dune.containsSpoilers, true);
+  assert.equal(dune.rewatch, true);
+  assert.equal(dune.letterboxdUri, 'https://letterboxd.com/film/dune-part-two/');
+
+  const suspect = preview.records.find((r) => r.title === 'Suspect Film');
+  assert.equal(suspect?.letterboxdUri, null);
+
+  const watchRows = convertLetterboxdRecordsToWatchRows(preview.records);
+  assert.equal(watchRows.length, 3);
+  assert.ok(watchRows.every((w) => w.provider === 'letterboxd'));
+
+  const reviews = convertLetterboxdRecordsToReviews(preview.records);
+  assert.equal(reviews.length, 2);
+  assert.equal(reviews.find((r) => r.mediaTitle === 'Chernobyl')?.category, 'series');
+  assert.equal(reviews.find((r) => r.mediaTitle === 'Chernobyl')?.score, 100);
+});
+
+test('Críticas, menções @usuario, compartilhamento e estrutura de quadrinhos', async () => {
+  const fs = await import('node:fs');
+  const reviewsMod = loadTsModule('src/lib/reviews.ts');
+  const comicsMod = loadTsModule('src/lib/comicsApi.ts');
+
+  assert.equal(reviewsMod.SHAREABLE_SECTIONS.length, 11);
+  assert.equal(reviewsMod.normalizeShareSlug('Rodrigo Tomasi! @2026'), 'rodrigo-tomasi-2026');
+  assert.equal(reviewsMod.getScoreBandMeta(95).label, 'Aclamação Universal');
+  assert.equal(reviewsMod.getScoreBandMeta(78).label, 'Favorável');
+  assert.equal(reviewsMod.getScoreBandMeta(60).label, 'Misto');
+  assert.equal(reviewsMod.getScoreBandMeta(30).label, 'Desfavorável');
+
+  const summary = reviewsMod.summarizeReviews([
+    { score: 96 },
+    { score: 70 },
+    { score: 40 },
+  ]);
+  assert.deepEqual(summary, {
+    count: 3,
+    mean: 69,
+    positive: 1,
+    mixed: 1,
+    negative: 1,
+    min: 40,
+    max: 96,
+  });
+
+  const handles = reviewsMod.extractMentionHandles('Concordo com @marllon e @rodrigo.t!');
+  assert.deepEqual(handles, ['marllon', 'rodrigo.t']);
+
+  const tokens = reviewsMod.tokenizeCommentWithMentions('Oi @marllon, boa crítica!');
+  assert.equal(tokens.some((t) => t.type === 'mention' && t.value === '@marllon'), true);
+
+  assert.ok(comicsMod.COMICS_API_PROVIDERS.length >= 2);
+  const entry = comicsMod.normalizeComicSearchToEntry({
+    externalId: '4050-1',
+    source: 'comicvine',
+    title: 'Watchmen',
+    publisher: 'DC Comics',
+    year: 1986,
+    totalIssues: 12,
+    coverUrl: 'https://example.com/watchmen.jpg',
+    description: 'Classic graphic novel.',
+  });
+  assert.equal(entry.id, 'comicvine:4050-1');
+  assert.equal(entry.totalIssues, 12);
+
+  // Static security & hygiene assertions
+  for (const file of [
+    'src/components/ShareProfileModal.tsx',
+    'src/components/ReviewEditorModal.tsx',
+    'src/components/CommunityReviewsPanel.tsx',
+    'src/components/ReviewsHubView.tsx',
+    'src/components/ComicsWorkspace.tsx',
+  ]) {
+    const content = fs.readFileSync(file, 'utf8');
+    assert.doesNotMatch(content, /dangerouslySetInnerHTML/);
+    assert.doesNotMatch(content, /VITE_COMICVINE|VITE_METRON/);
+  }
+  const envExample = fs.readFileSync('.env.example', 'utf8');
+  assert.match(envExample, /^COMICVINE_API_KEY=/m);
+  assert.match(envExample, /^METRON_API_TOKEN=/m);
+});

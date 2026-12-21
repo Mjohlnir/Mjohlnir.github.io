@@ -50,6 +50,10 @@ import {
 } from '@/src/lib/plex';
 import { isSafeHttpUrl } from '@/src/lib/mediaHelpers';
 import {
+  parseLetterboxdCsvFiles,
+  type LetterboxdImportPreview,
+} from '@/src/lib/letterboxd';
+import {
   convertStreamingRecordsToWatchRows,
   MAX_STREAMING_IMPORT_BYTES,
   parseStreamingHistoryFile,
@@ -78,6 +82,9 @@ interface ImportViewProps {
     platform: StreamingPlatformId,
     rows: Record<string, unknown>[],
   ) => Promise<number>;
+  onImportLetterboxdFiles?: (
+    files: Array<{ name: string; content: string }>,
+  ) => Promise<{ watched: number; reviews: number }>;
   onExportFullBackup: () => Promise<void>;
   onGetFullBackupData?: () => Promise<Record<string, unknown>>;
   onRestoreBackup: (preview: BackupPreview) => Promise<{
@@ -180,6 +187,7 @@ export function ImportView({
   onImportJellyfinRows,
   onImportPlexRows,
   onImportStreamingRows,
+  onImportLetterboxdFiles,
   onExportFullBackup,
   onGetFullBackupData,
   onRestoreBackup,
@@ -241,6 +249,14 @@ export function ImportView({
   const [guidePlatform, setGuidePlatform] = useState<StreamingPlatformId | null>(null);
   const [streamingSelectedProfiles, setStreamingSelectedProfiles] = useState<string[]>([]);
   const [streamingStatus, setStreamingStatus] = useState<{
+    text: string;
+    tone: 'info' | 'error' | 'success';
+  } | null>(null);
+
+  // Letterboxd multi-CSV migration
+  const [letterboxdFiles, setLetterboxdFiles] = useState<Array<{ name: string; content: string }>>([]);
+  const [letterboxdPreview, setLetterboxdPreview] = useState<LetterboxdImportPreview | null>(null);
+  const [letterboxdStatus, setLetterboxdStatus] = useState<{
     text: string;
     tone: 'info' | 'error' | 'success';
   } | null>(null);
@@ -1783,6 +1799,144 @@ export function ImportView({
           );
         })()}
       </section>
+
+      {/* Letterboxd Migration Card */}
+      {onImportLetterboxdFiles && (
+        <section className="space-y-4 rounded-2xl border border-emerald-400/20 bg-[#111824] p-6">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h2 className="font-display text-base font-semibold text-white">
+                Migrar do Letterboxd (.csv)
+              </h2>
+              <p className="mt-1 text-xs text-[#9eb0c7]">
+                Selecione um ou vários arquivos exportados do Letterboxd (<span className="font-mono text-white">watched.csv</span>,{' '}
+                <span className="font-mono text-white">ratings.csv</span>,{' '}
+                <span className="font-mono text-white">diary.csv</span>,{' '}
+                <span className="font-mono text-white">reviews.csv</span>). Suas notas e análises são migradas automaticamente para o histórico e para a aba Críticas.
+              </p>
+            </div>
+            <a
+              href="https://letterboxd.com/settings/data/"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-400/30 bg-emerald-500/10 px-3 py-1.5 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/20"
+            >
+              Exportar dados no Letterboxd
+              <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+            </a>
+          </div>
+
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
+            <input
+              type="file"
+              accept=".csv,text/csv"
+              multiple
+              onChange={async (e) => {
+                const selected = Array.from(e.target.files || []);
+                if (!selected.length) return;
+                setLetterboxdStatus(null);
+                try {
+                  const loaded = await Promise.all(
+                    selected.map(async (f) => ({ name: f.name, content: await f.text() })),
+                  );
+                  const preview = parseLetterboxdCsvFiles(loaded);
+                  setLetterboxdFiles(loaded);
+                  setLetterboxdPreview(preview);
+                } catch (err) {
+                  setLetterboxdStatus({
+                    text:
+                      err instanceof Error
+                        ? err.message
+                        : 'Não foi possível ler os arquivos CSV do Letterboxd.',
+                    tone: 'error',
+                  });
+                }
+              }}
+              className="flex-1 rounded-xl border border-white/10 bg-[#090d14] px-3 py-2 text-xs text-[#cbd5e1] file:mr-3 file:rounded-md file:border-0 file:bg-emerald-500/20 file:px-3 file:py-1 file:text-xs file:font-medium file:text-emerald-200"
+            />
+            <button
+              type="button"
+              disabled={busy !== null || !letterboxdPreview || letterboxdPreview.records.length === 0}
+              onClick={async () => {
+                if (!letterboxdFiles.length) return;
+                setBusy('letterboxd');
+                setLetterboxdStatus(null);
+                try {
+                  const result = await onImportLetterboxdFiles(letterboxdFiles);
+                  setLetterboxdStatus({
+                    text: `Migração concluída: ${result.watched} títulos salvos no histórico e ${result.reviews} notas/críticas publicadas na comunidade.`,
+                    tone: 'success',
+                  });
+                } catch (err) {
+                  setLetterboxdStatus({
+                    text:
+                      err instanceof Error
+                        ? err.message
+                        : 'Falha ao importar arquivos do Letterboxd.',
+                    tone: 'error',
+                  });
+                } finally {
+                  setBusy(null);
+                }
+              }}
+              className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-emerald-500 px-4 py-2 text-xs font-bold text-[#051a14] transition hover:bg-emerald-400 disabled:opacity-40"
+            >
+              <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+              {busy === 'letterboxd' ? 'Migrando…' : 'Migrar para o Atlas'}
+            </button>
+          </div>
+
+          {letterboxdPreview && (
+            <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+              <div className="rounded-lg border border-white/[0.06] bg-[#0b1019] px-3 py-2">
+                <p className="text-[11px] text-[#8d9fb6]">Títulos</p>
+                <p className="tabular-nums text-base font-bold text-white">
+                  {letterboxdPreview.watchedCount}
+                </p>
+              </div>
+              <div className="rounded-lg border border-white/[0.06] bg-[#0b1019] px-3 py-2">
+                <p className="text-[11px] text-[#8d9fb6]">Com nota</p>
+                <p className="tabular-nums text-base font-bold text-emerald-300">
+                  {letterboxdPreview.ratedCount}
+                </p>
+              </div>
+              <div className="rounded-lg border border-white/[0.06] bg-[#0b1019] px-3 py-2">
+                <p className="text-[11px] text-[#8d9fb6]">Críticas escritas</p>
+                <p className="tabular-nums text-base font-bold text-amber-300">
+                  {letterboxdPreview.reviewTextCount}
+                </p>
+              </div>
+              <div className="rounded-lg border border-white/[0.06] bg-[#0b1019] px-3 py-2">
+                <p className="text-[11px] text-[#8d9fb6]">Arquivos lidos</p>
+                <p className="tabular-nums text-base font-bold text-white">
+                  {letterboxdPreview.filesProcessed.length}
+                </p>
+              </div>
+            </div>
+          )}
+
+          {letterboxdPreview && letterboxdPreview.warnings.length > 0 && (
+            <ul className="space-y-1 text-xs text-amber-200">
+              {letterboxdPreview.warnings.map((w, idx) => (
+                <li key={idx}>• {w}</li>
+              ))}
+            </ul>
+          )}
+
+          {letterboxdStatus && (
+            <div
+              role="status"
+              className={`rounded-xl border px-4 py-2.5 text-xs ${
+                letterboxdStatus.tone === 'error'
+                  ? 'border-rose-500/35 bg-rose-500/10 text-rose-200'
+                  : 'border-emerald-500/35 bg-emerald-500/10 text-emerald-200'
+              }`}
+            >
+              {letterboxdStatus.text}
+            </div>
+          )}
+        </section>
+      )}
 
       {/* JSON Importers Card */}
       <section className="grid grid-cols-1 gap-6 rounded-2xl border border-white/[0.08] bg-[#111824] p-6 lg:grid-cols-2">

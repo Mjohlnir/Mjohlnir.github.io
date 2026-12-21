@@ -28,10 +28,17 @@ import type {
   BannerPreference,
   BannerScope,
   ChapterReference,
+  ComicEntry,
   LibraryEntry,
   MediaType,
+  ReviewCategory,
+  ShareableSection,
   TmdbCoverCacheItem,
   WatchEvent,
+  AtlasCommunityMember,
+  AtlasReview,
+  AtlasShareProfileSettings,
+  AtlasSharedProfilePayload,
 } from '@/src/types/atlas';
 
 const BATCH_SIZE = 75;
@@ -502,7 +509,18 @@ export async function invokeAtlasSyncEdge<T = Record<string, unknown>>(
     | 'admin_revoke_invite'
     | 'admin_list_users'
     | 'admin_update_user'
-    | 'admin_get_user_library',
+    | 'admin_get_user_library'
+    | 'get_share_settings'
+    | 'save_share_settings'
+    | 'list_community_members'
+    | 'list_reviews'
+    | 'upsert_review'
+    | 'batch_import_reviews'
+    | 'delete_review'
+    | 'toggle_review_reaction'
+    | 'add_review_comment'
+    | 'delete_review_comment'
+    | 'comics_status',
   payload: Record<string, unknown>,
 ): Promise<{ supported: true; data: T } | { supported: false; status?: number; error?: string }> {
   try {
@@ -969,6 +987,14 @@ export async function importStreamingRowsToCloud(
   onStatus?: (text: string) => void,
 ): Promise<number> {
   return importWatchRowsForSource(userId, platform, rows, onStatus);
+}
+
+export async function importLetterboxdRowsToCloud(
+  userId: string,
+  rows: Record<string, unknown>[],
+  onStatus?: (text: string) => void,
+): Promise<number> {
+  return importWatchRowsForSource(userId, 'letterboxd', rows, onStatus);
 }
 
 export async function importCrunchyrollFileToCloud(
@@ -1902,3 +1928,193 @@ export async function restoreAccountBackup(
     preferences: prefRows.length,
   };
 }
+
+async function callAtlasEdge<T = Record<string, unknown>>(
+  action: Parameters<typeof invokeAtlasSyncEdge>[0],
+  payload: Record<string, unknown> = {},
+): Promise<T> {
+  const res = await invokeAtlasSyncEdge<T>(action, payload);
+  if (!res.supported) {
+    throw new Error(
+      res.error ||
+        'Serviço do servidor indisponível no momento. Verifique se a função atlas-sync foi publicada.',
+    );
+  }
+  return res.data;
+}
+
+export async function getShareProfileSettings(): Promise<AtlasShareProfileSettings> {
+  const res = await callAtlasEdge<{ settings?: AtlasShareProfileSettings }>(
+    'get_share_settings',
+    {},
+  );
+  return (
+    res.settings || {
+      enabled: false,
+      slug: '',
+      sections: ['perfil', 'mangas', 'animes', 'series', 'filmes', 'criticas', 'ranking'],
+      updatedAt: null,
+    }
+  );
+}
+
+export async function saveShareProfileSettings(params: {
+  enabled: boolean;
+  slug: string;
+  sections: ShareableSection[];
+}): Promise<AtlasShareProfileSettings> {
+  const res = await callAtlasEdge<{ settings: AtlasShareProfileSettings }>(
+    'save_share_settings',
+    params,
+  );
+  return res.settings;
+}
+
+export async function fetchPublicSharedProfile(slug: string): Promise<AtlasSharedProfilePayload> {
+  const cfg = getAtlasConfig();
+  const res = await fetch(`${cfg.supabaseUrl}/functions/v1/atlas-sync`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      apikey: cfg.supabaseAnonKey,
+    },
+    body: JSON.stringify({ action: 'get_shared_profile', slug }),
+  });
+  const data = (await res.json().catch(() => ({}))) as AtlasSharedProfilePayload & { error?: string };
+  if (!res.ok) {
+    throw new Error(data.error || 'Perfil compartilhado não encontrado ou desativado.');
+  }
+  return data;
+}
+
+export async function listCommunityMembers(): Promise<AtlasCommunityMember[]> {
+  const res = await callAtlasEdge<{ members?: AtlasCommunityMember[] }>(
+    'list_community_members',
+    {},
+  );
+  return Array.isArray(res.members) ? res.members : [];
+}
+
+export async function listReviewsCloud(params?: {
+  mediaKey?: string;
+  category?: ReviewCategory | 'all';
+  authorUserId?: string;
+}): Promise<AtlasReview[]> {
+  const res = await callAtlasEdge<{ reviews?: AtlasReview[] }>(
+    'list_reviews',
+    (params || {}) as Record<string, unknown>,
+  );
+  return Array.isArray(res.reviews) ? res.reviews : [];
+}
+
+export async function upsertReviewCloud(params: {
+  mediaKey: string;
+  category: ReviewCategory;
+  mediaTitle: string;
+  mediaCoverUrl?: string | null;
+  mediaYear?: number | null;
+  score: number;
+  title: string;
+  body: string;
+  ratingOnly: boolean;
+  containsSpoilers: boolean;
+  source?: 'atlas' | 'letterboxd';
+  sourceUrl?: string | null;
+}): Promise<AtlasReview> {
+  const res = await callAtlasEdge<{ review: AtlasReview }>(
+    'upsert_review',
+    params as unknown as Record<string, unknown>,
+  );
+  return res.review;
+}
+
+export async function batchImportReviewsCloud(
+  reviews: Array<{
+    mediaKey: string;
+    category: ReviewCategory;
+    mediaTitle: string;
+    mediaYear?: number | null;
+    score: number;
+    title: string;
+    body: string;
+    ratingOnly: boolean;
+    containsSpoilers: boolean;
+    source: 'letterboxd';
+    sourceUrl?: string | null;
+    createdAt?: string | null;
+  }>,
+): Promise<number> {
+  let totalImported = 0;
+  for (let i = 0; i < reviews.length; i += 250) {
+    const chunk = reviews.slice(i, i + 250);
+    const res = await callAtlasEdge<{ imported?: number }>('batch_import_reviews', {
+      reviews: chunk,
+    });
+    totalImported += Number(res.imported || 0);
+  }
+  return totalImported;
+}
+
+export async function deleteReviewCloud(reviewId: string): Promise<void> {
+  await callAtlasEdge('delete_review', { reviewId });
+}
+
+export async function toggleReviewReactionCloud(
+  reviewId: string,
+  reaction: 'like' | 'dislike',
+): Promise<AtlasReview> {
+  const res = await callAtlasEdge<{ review: AtlasReview }>('toggle_review_reaction', {
+    reviewId,
+    reaction,
+  });
+  return res.review;
+}
+
+export async function addReviewCommentCloud(
+  reviewId: string,
+  body: string,
+  containsSpoilers: boolean,
+): Promise<AtlasReview> {
+  const res = await callAtlasEdge<{ review: AtlasReview }>('add_review_comment', {
+    reviewId,
+    body,
+    containsSpoilers,
+  });
+  return res.review;
+}
+
+export async function deleteReviewCommentCloud(
+  reviewId: string,
+  commentId: string,
+): Promise<AtlasReview> {
+  const res = await callAtlasEdge<{ review: AtlasReview }>('delete_review_comment', {
+    reviewId,
+    commentId,
+  });
+  return res.review;
+}
+
+export async function loadComicsLibrary(userId: string): Promise<ComicEntry[]> {
+  const rows = await getPreference<ComicEntry[]>(userId, 'comics_library', []);
+  return Array.isArray(rows) ? rows : [];
+}
+
+export async function saveComicsLibrary(userId: string, comics: ComicEntry[]): Promise<void> {
+  await setPreference(userId, 'comics_library', comics);
+}
+
+export async function checkComicsApiStatusCloud(): Promise<{
+  configured: boolean;
+  provider: 'comicvine' | 'metron' | null;
+}> {
+  try {
+    const res = await callAtlasEdge<{
+      configured?: boolean;
+      provider?: 'comicvine' | 'metron' | null;
+    }>('comics_status', {});
+    return { configured: Boolean(res.configured), provider: res.provider ?? null };
+  } catch {
+    return { configured: false, provider: null };
+  }
+}
+

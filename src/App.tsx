@@ -4,6 +4,7 @@ import { X } from 'lucide-react';
 import { AdminUsersView } from '@/src/components/AdminUsersView';
 import { AnimeWorkspace } from '@/src/components/AnimeWorkspace';
 import { AuthGate, PENDING_INVITE_STORAGE_KEY } from '@/src/components/AuthGate';
+import { ComicsWorkspace } from '@/src/components/ComicsWorkspace';
 import { DataAuditView } from '@/src/components/DataAuditView';
 import { DiscoverView } from '@/src/components/DiscoverView';
 import { GlobalSearchBar } from '@/src/components/GlobalSearchBar';
@@ -14,7 +15,9 @@ import { MediaDossier } from '@/src/components/MediaDossier';
 import { MediaModal, type ModalTarget } from '@/src/components/MediaModal';
 import { ProfileView } from '@/src/components/ProfileView';
 import { RatingsRankingView } from '@/src/components/RatingsRankingView';
+import { ReviewsHubView } from '@/src/components/ReviewsHubView';
 import { SeriesMoviesWorkspace } from '@/src/components/SeriesMoviesWorkspace';
+import { ShareProfileModal } from '@/src/components/ShareProfileModal';
 import { DesktopContextBar, SidebarNav } from '@/src/components/SidebarNav';
 import { StatsActivityView } from '@/src/components/StatsActivityView';
 import { TrackingHubView } from '@/src/components/TrackingHubView';
@@ -36,18 +39,22 @@ import {
   writeCachedAniListActivities,
 } from '@/src/lib/anilist';
 import {
+  batchImportReviewsCloud,
   exportFullAccountBackup,
   fetchAtlasAccessProfile,
   fetchChapterReferencesFromEdge,
+  fetchPublicSharedProfile,
   getPreference,
   getPreferencesBatch,
   importAniListFileToCloud,
   importCrunchyrollFileToCloud,
   importCrunchyrollRowsToCloud,
   importJellyfinRowsToCloud,
+  importLetterboxdRowsToCloud,
   importPlexRowsToCloud,
   importStreamingRowsToCloud,
   loadAllAnimeSeriesMetadata,
+  loadComicsLibrary,
   loadCriticalRatings,
   loadLibraryEntries,
   loadSyncedAnimeCoverCache,
@@ -63,6 +70,7 @@ import {
   saveAniListUsername,
   saveBanner,
   saveBatchCriticalRatings,
+  saveComicsLibrary,
   saveCriticalRating,
   saveSyncedAnimeCoverCache,
   saveSyncedTmdbCoverCache,
@@ -73,6 +81,11 @@ import {
   updateLibraryEntryMediaStaffInCloud,
   uploadBannerFile,
 } from '@/src/lib/cloud';
+import {
+  convertLetterboxdRecordsToReviews,
+  convertLetterboxdRecordsToWatchRows,
+  parseLetterboxdCsvFiles,
+} from '@/src/lib/letterboxd';
 import { enrichMissingMangaChapters, mergeChapterReferences } from '@/src/lib/chapterLookup';
 import {
   classifyWatchGroupKind,
@@ -97,11 +110,13 @@ import type {
   AnimeCoverCacheItem,
   AnimeSeriesGroup,
   AnimeSeriesMetadata,
+  AtlasSharedProfilePayload,
   AtlasUserPermissions,
   AtlasUserRole,
   BannerPreference,
   BannerScope,
   ChapterReference,
+  ComicEntry,
   LibraryEntry,
   MainSection,
   MediaType,
@@ -149,6 +164,14 @@ const SECTION_META: Record<MainSection, { title: string; subtitle: string }> = {
   filmes: {
     title: 'Filmes',
     subtitle: 'Filmes e especiais (não-anime) sincronizados dos seus streamings',
+  },
+  quadrinhos: {
+    title: 'Quadrinhos',
+    subtitle: 'Estante de HQs e graphic novels preparada para Comic Vine / Metron',
+  },
+  criticas: {
+    title: 'Críticas',
+    subtitle: 'Notas e análises da comunidade com comentários e menções @usuario',
   },
   ranking: {
     title: 'Avaliações e Ranking',
@@ -261,10 +284,27 @@ export default function App() {
   const [syncing, setSyncing] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
-  // Profile quick-edit modal
+  // Profile quick-edit & share modals
   const [profileEditOpen, setProfileEditOpen] = useState(false);
+  const [shareModalOpen, setShareModalOpen] = useState(false);
   const [profileNameDraft, setProfileNameDraft] = useState('');
   const [savingProfileEdit, setSavingProfileEdit] = useState(false);
+
+  // Public shared read-only profile mode (?share=<slug>)
+  const [sharedSlug, setSharedSlug] = useState<string | null>(() => {
+    try {
+      const raw = new URLSearchParams(window.location.search).get('share');
+      return raw && raw.trim() ? raw.trim() : null;
+    } catch {
+      return null;
+    }
+  });
+  const [sharedProfile, setSharedProfile] = useState<AtlasSharedProfilePayload | null>(null);
+  const [sharedLoading, setSharedLoading] = useState(false);
+  const [sharedError, setSharedError] = useState<string | null>(null);
+  const [sharedSection, setSharedSection] = useState<MainSection>('perfil');
+  const [sharedDossierTarget, setSharedDossierTarget] = useState<ModalTarget | null>(null);
+  const [sharedTagFilter, setSharedTagFilter] = useState<string | null>(null);
 
   // Persistent account state
   const [username, setUsername] = useState('');
@@ -272,6 +312,7 @@ export default function App() {
   const [animeEntries, setAnimeEntries] = useState<LibraryEntry[]>([]);
   const [animeLastSync, setAnimeLastSync] = useState<string | null>(null);
   const [watchEvents, setWatchEvents] = useState<WatchEvent[]>([]);
+  const [comics, setComics] = useState<ComicEntry[]>([]);
   const [aliases, setAliases] = useState<Record<string, string>>({});
   const [chapterRefs, setChapterRefs] = useState<Record<string, number>>({});
   const [chapterSources, setChapterSources] = useState<Record<string, ChapterReference>>(readChapterCache);
@@ -661,7 +702,7 @@ export default function App() {
       setLoadingAccount(true);
       try {
         // Phase 1: Critical path — batch lightweight prefs into 1 single roundtrip
-        const [lightPrefs, lib, watch, ratings, animeMeta] = await Promise.all([
+        const [lightPrefs, lib, watch, ratings, animeMeta, savedComics] = await Promise.all([
           getPreferencesBatch(uid, [
             'anilist_username',
             'aliases',
@@ -677,6 +718,7 @@ export default function App() {
           loadWatchEvents(uid),
           loadCriticalRatings(uid),
           loadAllAnimeSeriesMetadata(uid),
+          loadComicsLibrary(uid).catch(() => [] as ComicEntry[]),
         ]);
 
         const rawSavedName = lightPrefs.anilist_username as string | { name?: string } | undefined;
@@ -734,6 +776,7 @@ export default function App() {
         setMangaRatings(ratings.manga);
         setAnimeRatings(ratings.anime);
         setAnimeMetadata(animeMeta);
+        setComics(savedComics);
         setBanners(rawBanners);
 
         if (!lib.mangas.length && !lib.animes.length && !watch.length) {
@@ -1088,6 +1131,37 @@ export default function App() {
       subscription.subscription.unsubscribe();
     };
   }, [loadAccountData]);
+
+  useEffect(() => {
+    if (!sharedSlug) return;
+    let active = true;
+    setSharedLoading(true);
+    setSharedError(null);
+    setSharedDossierTarget(null);
+    setSharedTagFilter(null);
+    fetchPublicSharedProfile(sharedSlug)
+      .then((payload) => {
+        if (!active) return;
+        setSharedProfile(payload);
+        const firstAllowed = (payload.share.sections?.[0] || 'perfil') as MainSection;
+        setSharedSection(firstAllowed);
+      })
+      .catch((err) => {
+        if (!active) return;
+        setSharedProfile(null);
+        setSharedError(
+          err instanceof Error
+            ? err.message
+            : 'Perfil compartilhado não encontrado ou desativado.',
+        );
+      })
+      .finally(() => {
+        if (active) setSharedLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [sharedSlug]);
 
   useEffect(() => {
     if ((section === 'auditoria' || section === 'usuarios') && userRole !== 'admin') {
@@ -1660,6 +1734,461 @@ export default function App() {
     pushToast(`Movido para ${label}.`, 'success');
   }
 
+  const sharedWatchGroups = useMemo(
+    () => (sharedProfile ? groupWatchEventsBySeries(sharedProfile.watchEvents || []) : []),
+    [sharedProfile],
+  );
+
+  const sharedClassification = useMemo(() => {
+    const kindById: Record<string, WatchMediaKind> = {};
+    const animeOnlyGroups: AnimeSeriesGroup[] = [];
+    const seriesGroups: AnimeSeriesGroup[] = [];
+    const movieGroups: AnimeSeriesGroup[] = [];
+    if (!sharedProfile) {
+      return { kindById, animeOnlyGroups, seriesGroups, movieGroups, animeOnlyWatchEvents: [] as WatchEvent[] };
+    }
+    for (const g of sharedWatchGroups) {
+      const kind = classifyWatchGroupKind(
+        g,
+        sharedProfile.animes || [],
+        sharedProfile.animeCoverCache || {},
+        sharedProfile.aliases || {},
+        {},
+      );
+      kindById[g.id] = kind;
+      if (kind === 'series') seriesGroups.push(g);
+      else if (kind === 'movie') movieGroups.push(g);
+      else animeOnlyGroups.push(g);
+    }
+    const animeIds = new Set(animeOnlyGroups.map((g) => g.id));
+    const animeOnlyWatchEvents = (sharedProfile.watchEvents || []).filter((e) =>
+      animeIds.has(e.series_id || e.series || ''),
+    );
+    return { kindById, animeOnlyGroups, seriesGroups, movieGroups, animeOnlyWatchEvents };
+  }, [sharedProfile, sharedWatchGroups]);
+
+  const exitSharedMode = () => {
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.delete('share');
+      window.history.replaceState({}, '', url.pathname + url.search + url.hash);
+    } catch {
+      // ignore
+    }
+    setSharedSlug(null);
+    setSharedProfile(null);
+    setSharedError(null);
+    setSharedDossierTarget(null);
+    setSharedTagFilter(null);
+  };
+
+  if (sharedSlug) {
+    if (sharedLoading) {
+      return (
+        <div className="flex min-h-screen flex-col items-center justify-center gap-4 bg-[#090d14] text-[#eab56b]">
+          <div className="h-10 w-10 animate-spin rounded-full border-2 border-[#253145] border-t-[#eab56b]" />
+          <p className="text-sm font-medium text-[#cbd5e1]">Carregando perfil compartilhado…</p>
+        </div>
+      );
+    }
+    if (sharedError || !sharedProfile) {
+      return (
+        <div className="flex min-h-screen flex-col items-center justify-center gap-4 bg-[#090d14] px-4 text-center">
+          <h1 className="font-display text-2xl font-bold text-white">Perfil indisponível</h1>
+          <p className="max-w-md text-sm text-[#9eb0c7]">
+            {sharedError || 'Este link de compartilhamento não existe ou foi desativado pelo dono.'}
+          </p>
+          <button
+            type="button"
+            onClick={exitSharedMode}
+            className="rounded-xl bg-[#eab56b] px-5 py-2.5 text-sm font-bold text-[#140e06]"
+          >
+            Voltar para o Manga Atlas
+          </button>
+        </div>
+      );
+    }
+
+    const allowedSections = (sharedProfile.share.sections || ['perfil']) as MainSection[];
+    const effectiveSection = allowedSections.includes(sharedSection)
+      ? sharedSection
+      : allowedSections[0] || 'perfil';
+    const spMangas = sharedProfile.mangas || [];
+    const spAnimes = sharedProfile.animes || [];
+    const spAliases = sharedProfile.aliases || {};
+    const spMeta = sharedProfile.animeMetadata || {};
+    const spAnimeCache = sharedProfile.animeCoverCache || {};
+    const spTmdbCache = sharedProfile.tmdbCoverCache || {};
+    const spComics = sharedProfile.comics || [];
+    const spReviews = sharedProfile.reviews || [];
+    const spOwnerName = sharedProfile.owner.displayName || 'Usuário Atlas';
+
+    const openSharedManga = (id: number, discoverMedia?: AniListMedia) => {
+      const existing = spMangas.find((e) => e.media.id === id);
+      if (existing) setSharedDossierTarget({ kind: 'anilist', mediaType: 'MANGA', entry: existing });
+      else if (discoverMedia) {
+        setSharedDossierTarget({
+          kind: 'anilist',
+          mediaType: 'MANGA',
+          entry: { media_type: 'MANGA', anilist_id: discoverMedia.id, media: discoverMedia, status: 'DISCOVER', progress: 0, score: 0 },
+        });
+      }
+    };
+    const openSharedAnimeAniList = (id: number, discoverMedia?: AniListMedia) => {
+      const existing = spAnimes.find((e) => e.media.id === id);
+      if (existing) setSharedDossierTarget({ kind: 'anilist', mediaType: 'ANIME', entry: existing });
+      else if (discoverMedia) {
+        setSharedDossierTarget({
+          kind: 'anilist',
+          mediaType: 'ANIME',
+          entry: { media_type: 'ANIME', anilist_id: discoverMedia.id, media: discoverMedia, status: 'DISCOVER', progress: 0, score: 0 },
+        });
+      }
+    };
+    const openSharedWatchGroup = (seriesId: string) => {
+      const group = sharedWatchGroups.find((g) => g.id === seriesId);
+      if (group) setSharedDossierTarget({ kind: 'crunchyroll', group });
+    };
+    const openSharedTmdb = (tmdbId: number, mediaType: TmdbMediaType, preview?: TmdbSummaryItem) => {
+      const group = sharedWatchGroups.find((g) => {
+        const meta = spMeta[g.id];
+        const cached = spTmdbCache[g.id];
+        return meta?.tmdbId === tmdbId || (!cached?.unmatched && cached?.id === tmdbId);
+      });
+      if (group) setSharedDossierTarget({ kind: 'crunchyroll', group });
+      else setSharedDossierTarget({ kind: 'tmdb', mediaType, tmdbId, preview });
+    };
+
+    const spMetaTitle = sharedDossierTarget
+      ? {
+          title: 'Dossiê da Obra',
+          subtitle:
+            sharedDossierTarget.kind === 'crunchyroll'
+              ? resolveWatchGroupTitle(
+                  sharedDossierTarget.group,
+                  spMeta[sharedDossierTarget.group.id],
+                  null,
+                  spAnimeCache[sharedDossierTarget.group.id],
+                  spAliases,
+                )
+              : sharedDossierTarget.kind === 'tmdb'
+                ? sharedDossierTarget.preview?.title || 'Detalhes completos'
+                : resolveMediaTitle(sharedDossierTarget.entry.media, spAliases) || 'Detalhes completos',
+        }
+      : SECTION_META[effectiveSection];
+
+    const noopAsync = async () => {};
+
+    return (
+      <div className="flex min-h-screen flex-col bg-[#090d14] text-[#eef2f7]">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-emerald-400/25 bg-[#0c1a18] px-4 py-2 text-xs text-emerald-100">
+          <span>
+            Visualizando biblioteca compartilhada de <strong>{spOwnerName}</strong> · Somente leitura (filtros, links e dossiês ativos)
+          </span>
+          <button
+            type="button"
+            onClick={exitSharedMode}
+            className="rounded-lg border border-emerald-400/35 bg-emerald-500/15 px-3 py-1 font-semibold text-emerald-100 hover:bg-emerald-500/25"
+          >
+            {user ? 'Voltar para minha conta' : 'Entrar no Manga Atlas'}
+          </button>
+        </div>
+
+        <div className="flex flex-1 flex-col lg:flex-row">
+          <SidebarNav
+            section={effectiveSection}
+            onSelectSection={(next) => {
+              setSharedDossierTarget(null);
+              setSharedTagFilter(null);
+              setSharedSection(next);
+            }}
+            collapsed={sidebarCollapsed}
+            onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
+            userEmail="Visualização somente leitura"
+            username={spOwnerName}
+            userRole={sharedProfile.owner.role}
+            syncing={false}
+            onSyncAniList={() => {}}
+            onEditProfile={() => {}}
+            onSignOut={() => {}}
+            readOnly
+            allowedSections={allowedSections}
+            counts={{
+              mangas: spMangas.length,
+              animes: spAnimes.length + sharedClassification.animeOnlyGroups.length,
+              series: sharedClassification.seriesGroups.length,
+              filmes: sharedClassification.movieGroups.length,
+              quadrinhos: spComics.length,
+              criticas: spReviews.length,
+              ongoingPending: 0,
+              auditIssues: 0,
+            }}
+            contextualTitle={spMetaTitle.title}
+            contextualSubtitle={spMetaTitle.subtitle}
+            mobileSearchSlot={
+              <GlobalSearchBar
+                compact
+                mangaEntries={spMangas}
+                animeEntries={spAnimes}
+                animeGroups={sharedClassification.animeOnlyGroups}
+                seriesGroups={sharedClassification.seriesGroups}
+                movieGroups={sharedClassification.movieGroups}
+                animeMetadata={spMeta}
+                animeCoverCache={spAnimeCache}
+                tmdbCoverCache={spTmdbCache}
+                aliases={spAliases}
+                onOpenManga={(id) => openSharedManga(id)}
+                onOpenAnimeAniList={(id) => openSharedAnimeAniList(id)}
+                onOpenAnimeSeries={(id) => openSharedWatchGroup(id)}
+              />
+            }
+          />
+
+          <div className="flex min-w-0 flex-1 flex-col">
+            <DesktopContextBar
+              title={spMetaTitle.title}
+              subtitle={spMetaTitle.subtitle}
+              syncing={false}
+              onSyncAniList={() => {}}
+              onEditProfile={() => {}}
+              readOnly
+              searchSlot={
+                <GlobalSearchBar
+                  mangaEntries={spMangas}
+                  animeEntries={spAnimes}
+                  animeGroups={sharedClassification.animeOnlyGroups}
+                  seriesGroups={sharedClassification.seriesGroups}
+                  movieGroups={sharedClassification.movieGroups}
+                  animeMetadata={spMeta}
+                  animeCoverCache={spAnimeCache}
+                  tmdbCoverCache={spTmdbCache}
+                  aliases={spAliases}
+                  onOpenManga={(id) => openSharedManga(id)}
+                  onOpenAnimeAniList={(id) => openSharedAnimeAniList(id)}
+                  onOpenAnimeSeries={(id) => openSharedWatchGroup(id)}
+                />
+              }
+            />
+
+            <main className="mx-auto w-full max-w-[1440px] flex-1 px-4 py-7 sm:px-6 lg:px-8">
+              {sharedDossierTarget ? (
+                <MediaDossier
+                  target={sharedDossierTarget}
+                  watchGroupKind={
+                    sharedDossierTarget.kind === 'crunchyroll'
+                      ? sharedClassification.kindById[sharedDossierTarget.group.id]
+                      : undefined
+                  }
+                  allMangaEntries={spMangas}
+                  allAnimeEntries={spAnimes}
+                  animeGroups={sharedClassification.animeOnlyGroups}
+                  aliases={spAliases}
+                  chapterRefs={sharedProfile.chapterRefs || {}}
+                  chapterSources={sharedProfile.chapterSources || {}}
+                  animeMetadata={spMeta}
+                  animeCoverCache={spAnimeCache}
+                  tmdbCoverCache={spTmdbCache}
+                  mangaRatings={sharedProfile.mangaRatings || {}}
+                  animeRatings={sharedProfile.animeRatings || {}}
+                  onBack={() => setSharedDossierTarget(null)}
+                  onEditModal={() => {}}
+                  onSaveCrunchyMetadata={noopAsync}
+                  onOpenManga={(id, dm) => openSharedManga(id, dm)}
+                  onOpenAnimeAniList={(id, dm) => openSharedAnimeAniList(id, dm)}
+                  onOpenTmdb={openSharedTmdb}
+                  onSelectTag={(tag) => {
+                    setSharedDossierTarget(null);
+                    setSharedTagFilter(tag);
+                  }}
+                  readOnly
+                  preloadedReviews={spReviews}
+                />
+              ) : sharedTagFilter ? (
+                <GlobalTagResultsView
+                  tagName={sharedTagFilter}
+                  mangaEntries={spMangas}
+                  animeEntries={spAnimes}
+                  animeGroups={sharedClassification.animeOnlyGroups}
+                  seriesGroups={sharedClassification.seriesGroups}
+                  movieGroups={sharedClassification.movieGroups}
+                  animeMetadata={spMeta}
+                  animeCoverCache={spAnimeCache}
+                  tmdbCoverCache={spTmdbCache}
+                  aliases={spAliases}
+                  onClear={() => setSharedTagFilter(null)}
+                  onOpenManga={(id, dm) => openSharedManga(id, dm)}
+                  onOpenAnimeAniList={(id, dm) => openSharedAnimeAniList(id, dm)}
+                  onOpenAnimeSeries={openSharedWatchGroup}
+                />
+              ) : effectiveSection === 'perfil' ? (
+                <ProfileView
+                  username={sharedProfile.owner.anilistUsername || spOwnerName}
+                  userRole={sharedProfile.owner.role}
+                  mangaEntries={spMangas}
+                  animeEntries={spAnimes}
+                  watchEvents={sharedClassification.animeOnlyWatchEvents}
+                  animeGroups={sharedClassification.animeOnlyGroups}
+                  animeMetadata={spMeta}
+                  animeCoverCache={spAnimeCache}
+                  aliases={spAliases}
+                  chapterRefs={sharedProfile.chapterRefs || {}}
+                  chapterSources={sharedProfile.chapterSources || {}}
+                  mangaRatings={sharedProfile.mangaRatings || {}}
+                  animeRatings={sharedProfile.animeRatings || {}}
+                  activities={[]}
+                  activityError=""
+                  activityLoading={false}
+                  animeLastSync={sharedProfile.lastSync?.anime || null}
+                  onRefreshActivity={() => {}}
+                  onRefreshChapterSources={noopAsync}
+                  bannerPref={sharedProfile.banners?.profile || { mode: 'automatic' }}
+                  onSaveBanner={noopAsync}
+                  onUploadBanner={noopAsync}
+                  onOpenManga={(id, dm) => openSharedManga(id, dm)}
+                  onOpenAnimeSeries={openSharedWatchGroup}
+                  onOpenAnimeAniList={(id, dm) => openSharedAnimeAniList(id, dm)}
+                  onNavigateSection={(next) => {
+                    if (allowedSections.includes(next)) {
+                      setSharedTagFilter(null);
+                      setSharedSection(next);
+                    }
+                  }}
+                />
+              ) : effectiveSection === 'acompanhamento' ? (
+                <TrackingHubView
+                  mangaEntries={spMangas}
+                  animeEntries={spAnimes}
+                  animeGroups={sharedClassification.animeOnlyGroups}
+                  animeMetadata={spMeta}
+                  animeCoverCache={spAnimeCache}
+                  aliases={spAliases}
+                  chapterRefs={sharedProfile.chapterRefs || {}}
+                  chapterSources={sharedProfile.chapterSources || {}}
+                  onRefreshChapterSources={noopAsync}
+                  onSaveChapterRef={noopAsync}
+                  onOpenManga={(id) => openSharedManga(id)}
+                  onOpenAnimeAniList={(id) => openSharedAnimeAniList(id)}
+                  onOpenAnimeSeries={openSharedWatchGroup}
+                />
+              ) : effectiveSection === 'mangas' ? (
+                <MangaWorkspace
+                  entries={spMangas}
+                  aliases={spAliases}
+                  chapterRefs={sharedProfile.chapterRefs || {}}
+                  chapterSources={sharedProfile.chapterSources || {}}
+                  bannerPref={sharedProfile.banners?.mangas || { mode: 'automatic' }}
+                  missingStaffCount={0}
+                  onSaveBanner={noopAsync}
+                  onUploadBanner={noopAsync}
+                  onRefreshChapterSources={noopAsync}
+                  onOpenManga={(id) => openSharedManga(id)}
+                />
+              ) : effectiveSection === 'animes' ? (
+                <AnimeWorkspace
+                  animeEntries={spAnimes}
+                  animeLastSync={sharedProfile.lastSync?.anime || null}
+                  watchEvents={sharedClassification.animeOnlyWatchEvents}
+                  animeGroups={sharedClassification.animeOnlyGroups}
+                  animeMetadata={spMeta}
+                  animeCoverCache={spAnimeCache}
+                  aliases={spAliases}
+                  bannerPref={sharedProfile.banners?.animes || { mode: 'automatic' }}
+                  onSaveBanner={noopAsync}
+                  onUploadBanner={noopAsync}
+                  onOpenAnimeSeries={openSharedWatchGroup}
+                  onOpenAnimeAniList={(id) => openSharedAnimeAniList(id)}
+                />
+              ) : effectiveSection === 'series' ? (
+                <SeriesMoviesWorkspace
+                  mode="series"
+                  groups={sharedClassification.seriesGroups}
+                  animeMetadata={spMeta}
+                  tmdbCoverCache={spTmdbCache}
+                  bannerPref={sharedProfile.banners?.series || { mode: 'automatic' }}
+                  onSaveBanner={noopAsync}
+                  onUploadBanner={noopAsync}
+                  onOpenGroup={openSharedWatchGroup}
+                />
+              ) : effectiveSection === 'filmes' ? (
+                <SeriesMoviesWorkspace
+                  mode="movie"
+                  groups={sharedClassification.movieGroups}
+                  animeMetadata={spMeta}
+                  tmdbCoverCache={spTmdbCache}
+                  bannerPref={sharedProfile.banners?.filmes || { mode: 'automatic' }}
+                  onSaveBanner={noopAsync}
+                  onUploadBanner={noopAsync}
+                  onOpenGroup={openSharedWatchGroup}
+                />
+              ) : effectiveSection === 'quadrinhos' ? (
+                <ComicsWorkspace comics={spComics} readOnly />
+              ) : effectiveSection === 'criticas' ? (
+                <ReviewsHubView
+                  readOnly
+                  preloadedReviews={spReviews}
+                  ownerDisplayName={spOwnerName}
+                />
+              ) : effectiveSection === 'ranking' ? (
+                <RatingsRankingView
+                  mangaEntries={spMangas}
+                  animeEntries={spAnimes}
+                  mangaRatings={sharedProfile.mangaRatings || {}}
+                  animeRatings={sharedProfile.animeRatings || {}}
+                  aliases={spAliases}
+                  onOpenManga={(id) => openSharedManga(id)}
+                  onOpenAnimeAniList={(id) => openSharedAnimeAniList(id)}
+                  onExportRatings={() => {}}
+                  onImportRatings={noopAsync}
+                />
+              ) : effectiveSection === 'estatisticas' ? (
+                <StatsActivityView
+                  mangaEntries={spMangas}
+                  animeEntries={spAnimes}
+                  watchEvents={sharedClassification.animeOnlyWatchEvents}
+                  animeGroups={sharedClassification.animeOnlyGroups}
+                  animeMetadata={spMeta}
+                  animeCoverCache={spAnimeCache}
+                  mangaRatings={sharedProfile.mangaRatings || {}}
+                  animeRatings={sharedProfile.animeRatings || {}}
+                  activities={[]}
+                  activityLoading={false}
+                  activityError=""
+                  aliases={spAliases}
+                  onRefreshActivity={() => {}}
+                  onOpenWrapped={() => allowedSections.includes('retrospectiva') && setSharedSection('retrospectiva')}
+                  onOpenManga={(id) => openSharedManga(id)}
+                  onOpenAnimeAniList={(id) => openSharedAnimeAniList(id)}
+                  onOpenAnimeSeries={openSharedWatchGroup}
+                />
+              ) : (
+                <WrappedView
+                  username={sharedProfile.owner.anilistUsername || spOwnerName}
+                  activities={[]}
+                  activityLoading={false}
+                  activityError=""
+                  activityLastSyncedAt={null}
+                  activityPartial={false}
+                  mangaEntries={spMangas}
+                  animeEntries={spAnimes}
+                  watchEvents={sharedClassification.animeOnlyWatchEvents}
+                  animeMetadata={spMeta}
+                  animeCoverCache={spAnimeCache}
+                  mangaRatings={sharedProfile.mangaRatings || {}}
+                  animeRatings={sharedProfile.animeRatings || {}}
+                  aliases={spAliases}
+                  onRefreshActivity={() => {}}
+                  onOpenManga={(id) => openSharedManga(id)}
+                  onOpenAnimeAniList={(id) => openSharedAnimeAniList(id)}
+                  onOpenAnimeSeries={openSharedWatchGroup}
+                />
+              )}
+            </main>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   if (!authReady || loadingAccount) {
     return (
       <div className="flex min-h-screen flex-col items-center justify-center gap-4 bg-[#090d14] text-[#eab56b]">
@@ -1711,6 +2240,7 @@ export default function App() {
           setProfileNameDraft(username);
           setProfileEditOpen(true);
         }}
+        onShareProfile={() => setShareModalOpen(true)}
         onSignOut={async () => {
           await getSupabase().auth.signOut();
         }}
@@ -1719,6 +2249,7 @@ export default function App() {
           animes: animeEntries.length + watchGroupClassification.animeOnlyGroups.length,
           series: watchGroupClassification.seriesGroups.length,
           filmes: watchGroupClassification.movieGroups.length,
+          quadrinhos: comics.length,
           ongoingPending: ongoingPendingCount,
           auditIssues: auditIssues.length,
         }}
@@ -1753,6 +2284,7 @@ export default function App() {
             setProfileNameDraft(username);
             setProfileEditOpen(true);
           }}
+          onShareProfile={() => setShareModalOpen(true)}
           searchSlot={
             <GlobalSearchBar
               mangaEntries={mangaEntries}
@@ -1817,6 +2349,9 @@ export default function App() {
                 setGlobalTagFilter(tag);
               }}
               onHydrateStaff={handleHydrateStaff}
+              currentUserId={user.id}
+              currentUserRole={userRole}
+              onNotify={pushToast}
             />
           ) : globalTagFilter ? (
             <GlobalTagResultsView
@@ -1969,6 +2504,21 @@ export default function App() {
                 setBanners((prev) => ({ ...prev, filmes: updated }));
               }}
               onOpenGroup={openAnimeSeriesDossier}
+            />
+          ) : section === 'quadrinhos' ? (
+            <ComicsWorkspace
+              comics={comics}
+              onSaveComics={async (next) => {
+                setComics(next);
+                await saveComicsLibrary(user.id, next);
+              }}
+              onNotify={pushToast}
+            />
+          ) : section === 'criticas' ? (
+            <ReviewsHubView
+              currentUserId={user.id}
+              currentUserRole={userRole}
+              onNotify={pushToast}
             />
           ) : section === 'ranking' ? (
             <RatingsRankingView
@@ -2188,6 +2738,27 @@ export default function App() {
                 );
                 return count;
               }}
+              onImportLetterboxdFiles={async (files) => {
+                const preview = parseLetterboxdCsvFiles(files);
+                const watchRows = convertLetterboxdRecordsToWatchRows(preview.records);
+                const reviewDrafts = convertLetterboxdRecordsToReviews(preview.records);
+                let watchedSaved = 0;
+                if (watchRows.length > 0) {
+                  watchedSaved = await importLetterboxdRowsToCloud(user.id, watchRows);
+                  const watch = await loadWatchEvents(user.id);
+                  watchEventIdsRef.current = new Set(watch.map((w) => w.id));
+                  setWatchEvents(watch);
+                }
+                let reviewsSaved = 0;
+                if (reviewDrafts.length > 0) {
+                  reviewsSaved = await batchImportReviewsCloud(reviewDrafts);
+                }
+                pushToast(
+                  `Letterboxd migrado: ${watchedSaved} títulos e ${reviewsSaved} notas/críticas.`,
+                  'success',
+                );
+                return { watched: watchedSaved, reviews: reviewsSaved };
+              }}
               onExportFullBackup={async () => {
                 const data = await exportFullAccountBackup(user.id);
                 downloadJsonFile('manga-atlas-backup-completo.json', data);
@@ -2206,6 +2777,14 @@ export default function App() {
           )}
         </main>
       </div>
+
+      {/* Share Profile Modal */}
+      <ShareProfileModal
+        open={shareModalOpen}
+        onClose={() => setShareModalOpen(false)}
+        defaultDisplayName={username || user.email?.split('@')[0] || 'meu-atlas'}
+        onNotify={pushToast}
+      />
 
       {/* Edit Profile Modal */}
       {profileEditOpen && (

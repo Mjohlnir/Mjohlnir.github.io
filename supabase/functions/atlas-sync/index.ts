@@ -2342,6 +2342,308 @@ Deno.serve(async (req: Request) => {
     return Response.json({ ok: true, processed: summary.length, summary }, { headers });
   }
 
+  // Public shared profile (strictly gated by owner-enabled share slug; never returns email or unchecked sections)
+  if (action === 'get_shared_profile') {
+    const rawSlug = String(body.slug || '')
+      .trim()
+      .toLowerCase();
+    if (!/^[a-z0-9-]{4,48}$/.test(rawSlug)) {
+      return Response.json({ error: 'Link de compartilhamento inválido.' }, { status: 400, headers });
+    }
+    const { data: slugRow } = await admin
+      .from('atlas_media_cache')
+      .select('payload')
+      .eq('cache_key', `share_slug:${rawSlug}`)
+      .maybeSingle();
+    const slugMeta = (slugRow?.payload || null) as {
+      userId?: string;
+      enabled?: boolean;
+      sections?: string[];
+    } | null;
+    if (!slugMeta?.userId || !slugMeta.enabled) {
+      return Response.json(
+        { error: 'Este perfil compartilhado não está disponível ou foi desativado.' },
+        { status: 404, headers },
+      );
+    }
+
+    const ownerId = String(slugMeta.userId);
+    const { data: ownerPrefRow } = await admin
+      .from('user_preferences')
+      .select('value')
+      .eq('user_id', ownerId)
+      .eq('preference_key', 'share_profile_settings')
+      .maybeSingle();
+    const liveShare = (ownerPrefRow?.value || null) as {
+      enabled?: boolean;
+      slug?: string;
+      sections?: string[];
+      updatedAt?: string | null;
+    } | null;
+    if (!liveShare?.enabled || String(liveShare.slug || '').toLowerCase() !== rawSlug) {
+      return Response.json(
+        { error: 'Este link de compartilhamento foi desativado pelo proprietário.' },
+        { status: 404, headers },
+      );
+    }
+
+    const VALID_SHARE_SECTIONS = new Set([
+      'perfil',
+      'acompanhamento',
+      'mangas',
+      'animes',
+      'series',
+      'filmes',
+      'quadrinhos',
+      'criticas',
+      'ranking',
+      'estatisticas',
+      'retrospectiva',
+    ]);
+    const allowedSections = (Array.isArray(liveShare.sections) ? liveShare.sections : []).filter(
+      (s): s is string => VALID_SHARE_SECTIONS.has(String(s)),
+    );
+    const allowedSet = new Set(allowedSections);
+
+    const needsMangas =
+      allowedSet.has('mangas') ||
+      allowedSet.has('perfil') ||
+      allowedSet.has('acompanhamento') ||
+      allowedSet.has('ranking') ||
+      allowedSet.has('estatisticas') ||
+      allowedSet.has('retrospectiva');
+    const needsAnimes =
+      allowedSet.has('animes') ||
+      allowedSet.has('perfil') ||
+      allowedSet.has('acompanhamento') ||
+      allowedSet.has('ranking') ||
+      allowedSet.has('estatisticas') ||
+      allowedSet.has('retrospectiva');
+    const needsWatch =
+      allowedSet.has('animes') ||
+      allowedSet.has('series') ||
+      allowedSet.has('filmes') ||
+      allowedSet.has('perfil') ||
+      allowedSet.has('acompanhamento') ||
+      allowedSet.has('estatisticas') ||
+      allowedSet.has('retrospectiva');
+
+    const fetchRows = async (table: string, columns: string, orderCol: string | null, maxRows: number) => {
+      const out: Array<Record<string, unknown>> = [];
+      const pageSize = 1000;
+      for (let from = 0; from < maxRows; from += pageSize) {
+        let q = admin.from(table).select(columns).eq('user_id', ownerId);
+        if (orderCol) q = q.order(orderCol, { ascending: false });
+        q = q.range(from, from + pageSize - 1);
+        const { data, error } = await q;
+        if (error) break;
+        const batch = (data || []) as Array<Record<string, unknown>>;
+        out.push(...batch);
+        if (batch.length < pageSize) break;
+      }
+      return out;
+    };
+
+    const [ownerProfileRes, prefsRes, syncRes, libRows, watchRows, ratingRows, revIdxRes] =
+      await Promise.all([
+        admin
+          .from('atlas_profiles')
+          .select('display_name, role, email')
+          .eq('user_id', ownerId)
+          .maybeSingle(),
+        admin
+          .from('user_preferences')
+          .select('preference_key, value')
+          .eq('user_id', ownerId)
+          .in('preference_key', [
+            'anilist_username',
+            'hidden_library_ids',
+            'anime_series_metadata',
+            'anime_cover_cache',
+            'tmdb_cover_cache',
+            'custom_aliases',
+            'chapter_refs',
+            'chapter_sources',
+            'comics_library',
+            'profile_banner',
+            'mangas_banner',
+            'animes_banner',
+            'series_banner',
+            'filmes_banner',
+          ]),
+        admin.from('sync_state').select('media_type, last_success').eq('user_id', ownerId),
+        needsMangas || needsAnimes
+          ? fetchRows(
+              'library_entries',
+              'media_type, anilist_id, status, progress, personal_score, payload',
+              'updated_at',
+              5000,
+            )
+          : Promise.resolve([]),
+        needsWatch
+          ? fetchRows(
+              'watch_events',
+              'source, source_event_id, crunchyroll_series_id, watched_at, completed, playhead_seconds, duration_ms, payload',
+              'watched_at',
+              5000,
+            )
+          : Promise.resolve([]),
+        allowedSet.has('ranking') || allowedSet.has('perfil') || allowedSet.has('estatisticas') || allowedSet.has('retrospectiva')
+          ? fetchRows('critical_ratings', 'media_type, anilist_id, dimensions', null, 5000)
+          : Promise.resolve([]),
+        allowedSet.has('criticas')
+          ? admin.from('atlas_media_cache').select('payload').eq('cache_key', 'reviews:index:v1').maybeSingle()
+          : Promise.resolve({ data: null }),
+      ]);
+
+    const prefMap: Record<string, unknown> = {};
+    for (const p of (prefsRes.data || []) as Array<{ preference_key?: string; value?: unknown }>) {
+      if (p.preference_key) prefMap[p.preference_key] = p.value;
+    }
+
+    const rawUser = prefMap.anilist_username;
+    const anilistUsername =
+      typeof rawUser === 'string'
+        ? rawUser.trim()
+        : rawUser && typeof rawUser === 'object' && typeof (rawUser as { name?: unknown }).name === 'string'
+          ? String((rawUser as { name: string }).name).trim()
+          : '';
+    const safeAniList = /^[\w-]{2,50}$/.test(anilistUsername) ? anilistUsername : null;
+    const ownerProfile = ownerProfileRes.data as { display_name?: string | null; role?: string | null; email?: string | null } | null;
+    const ownerEmail = String(ownerProfile?.email || '').trim().toLowerCase();
+    const displayName =
+      String(ownerProfile?.display_name || '').trim() || safeAniList || 'Usuário Atlas';
+    const ownerRole = ownerEmail === ADMIN_OWNER_EMAIL || ownerProfile?.role === 'admin' ? 'admin' : 'member';
+
+    const hiddenObj = (prefMap.hidden_library_ids || {}) as { MANGA?: unknown[]; ANIME?: unknown[] };
+    const hiddenManga = new Set((Array.isArray(hiddenObj.MANGA) ? hiddenObj.MANGA : []).map(Number));
+    const hiddenAnime = new Set((Array.isArray(hiddenObj.ANIME) ? hiddenObj.ANIME : []).map(Number));
+
+    const mapLib = (row: Record<string, unknown>) => {
+      const payload = (row.payload && typeof row.payload === 'object' ? row.payload : {}) as Record<string, unknown>;
+      const mediaType = String(row.media_type || 'MANGA').toUpperCase() === 'ANIME' ? 'ANIME' : 'MANGA';
+      return {
+        media_type: mediaType,
+        anilist_id: Number(row.anilist_id),
+        status: (row.status as string | null) ?? (payload.status as string | null) ?? null,
+        progress: Number(row.progress ?? payload.progress ?? 0) || 0,
+        progressVolumes: Number(payload.progressVolumes ?? 0) || undefined,
+        score: Number(row.personal_score ?? payload.score ?? 0) || 0,
+        updatedAt: typeof payload.updatedAt === 'number' ? payload.updatedAt : null,
+        notes: typeof payload.notes === 'string' ? payload.notes : null,
+        startedAt: payload.startedAt || null,
+        completedAt: payload.completedAt || null,
+        media: (payload.media && typeof payload.media === 'object' ? payload.media : { id: Number(row.anilist_id), type: mediaType }) as Record<string, unknown>,
+      };
+    };
+
+    const mappedMangas = needsMangas
+      ? libRows
+          .filter((r) => String(r.media_type || '').toUpperCase() !== 'ANIME' && !hiddenManga.has(Number(r.anilist_id)))
+          .map(mapLib)
+      : [];
+    const mappedAnimes = needsAnimes
+      ? libRows
+          .filter((r) => String(r.media_type || '').toUpperCase() === 'ANIME' && !hiddenAnime.has(Number(r.anilist_id)))
+          .map(mapLib)
+      : [];
+
+    const mappedWatch = needsWatch
+      ? watchRows.map((row) => {
+          const payload = (row.payload && typeof row.payload === 'object' ? row.payload : {}) as Record<string, unknown>;
+          return {
+            id: String(row.source_event_id || payload.id || ''),
+            episode_id: payload.episode_id ?? row.source_event_id ?? null,
+            series_total_episodes: payload.series_total_episodes ?? null,
+            series_id: (row.crunchyroll_series_id as string | null) ?? (payload.series_id as string | null) ?? null,
+            series: String(payload.series || ''),
+            season: payload.season != null ? Number(payload.season) : null,
+            episode: payload.episode != null ? Number(payload.episode) : null,
+            title: String(payload.title || ''),
+            date: (row.watched_at as string | null) ?? (payload.date as string | null) ?? null,
+            playhead: row.playhead_seconds != null ? Number(row.playhead_seconds) : null,
+            duration_ms: row.duration_ms != null ? Number(row.duration_ms) : null,
+            completed: Boolean(row.completed ?? payload.completed),
+            thumbnail: typeof payload.thumbnail === 'string' ? payload.thumbnail : null,
+            metadata: Boolean(payload.metadata),
+            provider: String(payload.provider || row.source || 'crunchyroll'),
+            media_kind: payload.media_kind ?? undefined,
+            jellyfin_library: payload.jellyfin_library ?? null,
+            genres: Array.isArray(payload.genres) ? payload.genres : undefined,
+            overview: typeof payload.overview === 'string' ? payload.overview : null,
+            community_rating: payload.community_rating != null ? Number(payload.community_rating) : null,
+            official_rating: typeof payload.official_rating === 'string' ? payload.official_rating : null,
+            production_year: payload.production_year != null ? Number(payload.production_year) : null,
+            season_id: typeof payload.season_id === 'string' ? payload.season_id : null,
+            series_url: typeof payload.series_url === 'string' ? payload.series_url : null,
+            episode_url: typeof payload.episode_url === 'string' ? payload.episode_url : null,
+          };
+        })
+      : [];
+
+    const mangaRatings: Record<string, Record<string, number>> = {};
+    const animeRatings: Record<string, Record<string, number>> = {};
+    for (const r of ratingRows) {
+      const dims = r.dimensions && typeof r.dimensions === 'object' ? (r.dimensions as Record<string, number>) : {};
+      const id = String(r.anilist_id);
+      if (String(r.media_type || '').toUpperCase() === 'ANIME') animeRatings[id] = dims;
+      else mangaRatings[id] = dims;
+    }
+
+    const lastSync = { manga: null as string | null, anime: null as string | null };
+    for (const s of (syncRes.data || []) as Array<{ media_type?: string; last_success?: string | null }>) {
+      if (s.media_type === 'MANGA') lastSync.manga = s.last_success ?? null;
+      if (s.media_type === 'ANIME') lastSync.anime = s.last_success ?? null;
+    }
+
+    const allReviews = Array.isArray((revIdxRes?.data as { payload?: { reviews?: unknown[] } } | null)?.payload?.reviews)
+      ? ((revIdxRes!.data as { payload: { reviews: Array<{ authorUserId?: string }> } }).payload.reviews)
+      : [];
+    const ownerReviews = allowedSet.has('criticas')
+      ? allReviews.filter((r) => String(r.authorUserId || '') === ownerId)
+      : [];
+
+    return Response.json(
+      {
+        ok: true,
+        owner: {
+          userId: ownerId,
+          displayName,
+          role: ownerRole,
+          anilistUsername: safeAniList,
+        },
+        share: {
+          enabled: true,
+          slug: rawSlug,
+          sections: allowedSections,
+          updatedAt: liveShare.updatedAt || null,
+        },
+        mangas: mappedMangas,
+        animes: mappedAnimes,
+        watchEvents: mappedWatch,
+        animeMetadata: (prefMap.anime_series_metadata && typeof prefMap.anime_series_metadata === 'object' ? prefMap.anime_series_metadata : {}) as Record<string, unknown>,
+        animeCoverCache: (prefMap.anime_cover_cache && typeof prefMap.anime_cover_cache === 'object' ? prefMap.anime_cover_cache : {}) as Record<string, unknown>,
+        tmdbCoverCache: (prefMap.tmdb_cover_cache && typeof prefMap.tmdb_cover_cache === 'object' ? prefMap.tmdb_cover_cache : {}) as Record<string, unknown>,
+        mangaRatings,
+        animeRatings,
+        aliases: (prefMap.custom_aliases && typeof prefMap.custom_aliases === 'object' ? prefMap.custom_aliases : {}) as Record<string, unknown>,
+        chapterRefs: (prefMap.chapter_refs && typeof prefMap.chapter_refs === 'object' ? prefMap.chapter_refs : {}) as Record<string, unknown>,
+        chapterSources: (prefMap.chapter_sources && typeof prefMap.chapter_sources === 'object' ? prefMap.chapter_sources : {}) as Record<string, unknown>,
+        banners: {
+          profile: prefMap.profile_banner || { mode: 'automatic' },
+          mangas: prefMap.mangas_banner || { mode: 'automatic' },
+          animes: prefMap.animes_banner || { mode: 'automatic' },
+          series: prefMap.series_banner || { mode: 'automatic' },
+          filmes: prefMap.filmes_banner || { mode: 'automatic' },
+        },
+        comics: allowedSet.has('quadrinhos') && Array.isArray(prefMap.comics_library) ? prefMap.comics_library : [],
+        reviews: ownerReviews,
+        lastSync,
+      },
+      { headers },
+    );
+  }
+
   // User-authenticated actions
   const authHeader = req.headers.get('authorization') || '';
   const token = authHeader.replace(/^Bearer\s+/i, '').trim();
@@ -3192,6 +3494,501 @@ Deno.serve(async (req: Request) => {
       }
       const dossier = await fetchAndCacheTmdbDossier(admin, tmdbId, mediaType);
       return Response.json({ ok: true, configured: true, dossier }, { headers });
+    }
+
+    if (action === 'get_share_settings') {
+      const { data: row } = await admin
+        .from('user_preferences')
+        .select('value')
+        .eq('user_id', user.id)
+        .eq('preference_key', 'share_profile_settings')
+        .maybeSingle();
+      const raw = (row?.value || null) as {
+        enabled?: boolean;
+        slug?: string;
+        sections?: string[];
+        updatedAt?: string | null;
+      } | null;
+      return Response.json(
+        {
+          ok: true,
+          settings: raw || {
+            enabled: false,
+            slug: '',
+            sections: ['perfil', 'mangas', 'animes', 'series', 'filmes', 'criticas', 'ranking'],
+            updatedAt: null,
+          },
+        },
+        { headers },
+      );
+    }
+
+    if (action === 'save_share_settings') {
+      const enabled = Boolean(body.enabled);
+      const rawSlug = String(body.slug || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase()
+        .replace(/[^a-z0-9-]+/g, '-')
+        .replace(/-+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 48);
+      if (rawSlug.length < 4) {
+        return Response.json(
+          { error: 'O identificador do link deve ter ao menos 4 caracteres (letras, números ou hífen).' },
+          { status: 400, headers },
+        );
+      }
+
+      const VALID_SECTIONS = new Set([
+        'perfil',
+        'acompanhamento',
+        'mangas',
+        'animes',
+        'series',
+        'filmes',
+        'quadrinhos',
+        'criticas',
+        'ranking',
+        'estatisticas',
+        'retrospectiva',
+      ]);
+      const sections = [...new Set(
+        (Array.isArray(body.sections) ? body.sections : [])
+          .map((s) => String(s))
+          .filter((s) => VALID_SECTIONS.has(s)),
+      )];
+      if (enabled && !sections.length) {
+        return Response.json(
+          { error: 'Selecione pelo menos uma tela para compartilhar.' },
+          { status: 400, headers },
+        );
+      }
+
+      // Check slug collision with other users
+      const { data: existingSlug } = await admin
+        .from('atlas_media_cache')
+        .select('payload')
+        .eq('cache_key', `share_slug:${rawSlug}`)
+        .maybeSingle();
+      const existingOwner = (existingSlug?.payload as { userId?: string } | null)?.userId;
+      if (existingOwner && existingOwner !== user.id) {
+        return Response.json(
+          { error: 'Este identificador de link já está em uso por outro usuário.' },
+          { status: 409, headers },
+        );
+      }
+
+      // Release previous slug if user renamed it
+      const { data: prevPref } = await admin
+        .from('user_preferences')
+        .select('value')
+        .eq('user_id', user.id)
+        .eq('preference_key', 'share_profile_settings')
+        .maybeSingle();
+      const prevSlug = String((prevPref?.value as { slug?: string } | null)?.slug || '').toLowerCase();
+      if (prevSlug && prevSlug !== rawSlug) {
+        await admin.from('atlas_media_cache').delete().eq('cache_key', `share_slug:${prevSlug}`);
+      }
+
+      const nowIso = new Date().toISOString();
+      const settings = { enabled, slug: rawSlug, sections, updatedAt: nowIso };
+      await admin.from('user_preferences').upsert(
+        {
+          user_id: user.id,
+          preference_key: 'share_profile_settings',
+          value: settings,
+          updated_at: nowIso,
+        },
+        { onConflict: 'user_id,preference_key' },
+      );
+
+      await admin.from('atlas_media_cache').upsert(
+        {
+          cache_key: `share_slug:${rawSlug}`,
+          media_type: 'SHARE',
+          anilist_id: 0,
+          payload: { userId: user.id, slug: rawSlug, enabled, sections },
+          expires_at: '2099-12-31T23:59:59.000Z',
+          updated_at: nowIso,
+        },
+        { onConflict: 'cache_key' },
+      );
+
+      return Response.json({ ok: true, settings }, { headers });
+    }
+
+    if (action === 'list_community_members') {
+      const { data: profs } = await admin
+        .from('atlas_profiles')
+        .select('user_id, display_name, role, status, email')
+        .limit(200);
+      const members = (profs || [])
+        .filter((p) => String((p as { status?: string }).status || 'active') !== 'suspended')
+        .map((p) => {
+          const row = p as { user_id: string; display_name?: string | null; role?: string | null; email?: string | null };
+          const emailPrefix = String(row.email || '').split('@')[0] || 'membro';
+          const displayName = String(row.display_name || '').trim() || emailPrefix;
+          const handle = displayName
+            .normalize('NFD')
+            .replace(/[\u0300-\u036f]/g, '')
+            .toLowerCase()
+            .replace(/[^a-z0-9._-]+/g, '')
+            .slice(0, 28) || 'membro';
+          const role =
+            String(row.email || '').toLowerCase() === ADMIN_OWNER_EMAIL || row.role === 'admin'
+              ? 'admin'
+              : 'member';
+          return { userId: String(row.user_id), displayName, handle, role };
+        });
+      return Response.json({ ok: true, members }, { headers });
+    }
+
+    const readReviewsIndex = async (): Promise<Array<Record<string, unknown>>> => {
+      const { data } = await admin
+        .from('atlas_media_cache')
+        .select('payload')
+        .eq('cache_key', 'reviews:index:v1')
+        .maybeSingle();
+      const arr = (data?.payload as { reviews?: unknown[] } | null)?.reviews;
+      return Array.isArray(arr) ? (arr as Array<Record<string, unknown>>) : [];
+    };
+
+    const writeReviewsIndex = async (reviews: Array<Record<string, unknown>>) => {
+      await admin.from('atlas_media_cache').upsert(
+        {
+          cache_key: 'reviews:index:v1',
+          media_type: 'REVIEW',
+          anilist_id: 0,
+          payload: { reviews: reviews.slice(0, 2500) },
+          expires_at: '2099-12-31T23:59:59.000Z',
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'cache_key' },
+      );
+    };
+
+    const resolveCallerIdentity = async () => {
+      const access = await resolveUserAccess(admin, user);
+      const { data: prof } = await admin
+        .from('atlas_profiles')
+        .select('display_name')
+        .eq('user_id', user.id)
+        .maybeSingle();
+      const fallback = String(user.email || '').split('@')[0] || 'Usuário Atlas';
+      const displayName = String((prof as { display_name?: string | null } | null)?.display_name || '').trim() || fallback;
+      return { role: access.role, displayName };
+    };
+
+    const sanitizeSafeUrl = (raw: unknown): string | null => {
+      const s = String(raw || '').trim();
+      if (!s) return null;
+      try {
+        const parsed = new URL(s);
+        return parsed.protocol === 'https:' || parsed.protocol === 'http:' ? parsed.toString() : null;
+      } catch {
+        return null;
+      }
+    };
+
+    const extractMentionsSafe = (text: string): string[] => {
+      const out = new Set<string>();
+      const re = /(?:^|\s)@([a-zA-Z0-9._-]{2,32})/g;
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(text)) !== null) {
+        out.add(m[1].toLowerCase());
+        if (out.size >= 10) break;
+      }
+      return [...out];
+    };
+
+    if (action === 'list_reviews') {
+      const mediaKey = typeof body.mediaKey === 'string' ? body.mediaKey.trim() : '';
+      const category = typeof body.category === 'string' ? body.category.trim().toLowerCase() : '';
+      const authorUserId = typeof body.authorUserId === 'string' ? body.authorUserId.trim() : '';
+      const all = await readReviewsIndex();
+      let filtered = all;
+      if (mediaKey) filtered = filtered.filter((r) => String(r.mediaKey || '') === mediaKey);
+      if (category && category !== 'all') filtered = filtered.filter((r) => String(r.category || '') === category);
+      if (authorUserId) filtered = filtered.filter((r) => String(r.authorUserId || '') === authorUserId);
+      filtered = filtered
+        .slice()
+        .sort((a, b) => String(b.updatedAt || b.createdAt || '').localeCompare(String(a.updatedAt || a.createdAt || '')));
+      return Response.json({ ok: true, reviews: filtered.slice(0, 500) }, { headers });
+    }
+
+    if (action === 'upsert_review') {
+      const mediaKey = String(body.mediaKey || '').trim().slice(0, 140);
+      const validCats = new Set(['anime', 'manga', 'series', 'movie', 'comic']);
+      const category = validCats.has(String(body.category || '')) ? String(body.category) : '';
+      const mediaTitle = String(body.mediaTitle || '').trim().slice(0, 220);
+      if (!mediaKey || !category || !mediaTitle) {
+        return Response.json({ error: 'Dados da obra incompletos para salvar a crítica.' }, { status: 400, headers });
+      }
+      const score = Math.max(0, Math.min(100, Math.round(Number(body.score) || 0)));
+      const ratingOnly = Boolean(body.ratingOnly);
+      const title = ratingOnly ? '' : String(body.title || '').trim().slice(0, 140);
+      const bodyText = ratingOnly ? '' : String(body.body || '').trim().slice(0, 4000);
+      const containsSpoilers = ratingOnly ? false : Boolean(body.containsSpoilers);
+      const mediaCoverUrl = sanitizeSafeUrl(body.mediaCoverUrl);
+      const mediaYear =
+        body.mediaYear != null && Number.isInteger(Number(body.mediaYear)) ? Number(body.mediaYear) : null;
+      const source = body.source === 'letterboxd' ? 'letterboxd' : 'atlas';
+      const sourceUrl = sanitizeSafeUrl(body.sourceUrl);
+
+      const { role, displayName } = await resolveCallerIdentity();
+      const nowIso = new Date().toISOString();
+      const all = await readReviewsIndex();
+      const idx = all.findIndex(
+        (r) => String(r.mediaKey || '') === mediaKey && String(r.authorUserId || '') === user.id,
+      );
+
+      let saved: Record<string, unknown>;
+      if (idx !== -1) {
+        const prev = all[idx];
+        saved = {
+          ...prev,
+          category,
+          mediaTitle,
+          mediaCoverUrl: mediaCoverUrl ?? prev.mediaCoverUrl ?? null,
+          mediaYear: mediaYear ?? prev.mediaYear ?? null,
+          authorName: displayName,
+          authorRole: role,
+          score,
+          title,
+          body: bodyText,
+          ratingOnly,
+          containsSpoilers,
+          source,
+          sourceUrl: sourceUrl ?? prev.sourceUrl ?? null,
+          updatedAt: nowIso,
+        };
+        all[idx] = saved;
+      } else {
+        saved = {
+          id: crypto.randomUUID(),
+          mediaKey,
+          category,
+          mediaTitle,
+          mediaCoverUrl,
+          mediaYear,
+          authorUserId: user.id,
+          authorName: displayName,
+          authorRole: role,
+          score,
+          title,
+          body: bodyText,
+          ratingOnly,
+          containsSpoilers,
+          source,
+          sourceUrl,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          likes: [],
+          dislikes: [],
+          comments: [],
+        };
+        all.unshift(saved);
+      }
+
+      await writeReviewsIndex(all);
+      return Response.json({ ok: true, review: saved }, { headers });
+    }
+
+    if (action === 'batch_import_reviews') {
+      const incoming = Array.isArray(body.reviews) ? body.reviews.slice(0, 500) : [];
+      if (!incoming.length) {
+        return Response.json({ ok: true, imported: 0 }, { headers });
+      }
+      const { role, displayName } = await resolveCallerIdentity();
+      const validCats = new Set(['anime', 'manga', 'series', 'movie', 'comic']);
+      const all = await readReviewsIndex();
+      const indexByKey = new Map<string, number>();
+      all.forEach((r, i) => {
+        indexByKey.set(`${String(r.authorUserId || '')}::${String(r.mediaKey || '')}`, i);
+      });
+
+      let imported = 0;
+      const nowIso = new Date().toISOString();
+      for (const rawItem of incoming) {
+        const item = (rawItem || {}) as Record<string, unknown>;
+        const mediaKey = String(item.mediaKey || '').trim().slice(0, 140);
+        const category = validCats.has(String(item.category || '')) ? String(item.category) : 'movie';
+        const mediaTitle = String(item.mediaTitle || '').trim().slice(0, 220);
+        if (!mediaKey || !mediaTitle) continue;
+        const score = Math.max(0, Math.min(100, Math.round(Number(item.score) || 0)));
+        const bodyText = String(item.body || '').trim().slice(0, 4000);
+        const ratingOnly = Boolean(item.ratingOnly) || !bodyText;
+        const title = ratingOnly ? '' : String(item.title || '').trim().slice(0, 140);
+        const containsSpoilers = Boolean(item.containsSpoilers);
+        const sourceUrl = sanitizeSafeUrl(item.sourceUrl);
+        const mediaYear =
+          item.mediaYear != null && Number.isInteger(Number(item.mediaYear)) ? Number(item.mediaYear) : null;
+        const createdAt =
+          typeof item.createdAt === 'string' && !Number.isNaN(Date.parse(item.createdAt))
+            ? item.createdAt
+            : nowIso;
+
+        const lookupKey = `${user.id}::${mediaKey}`;
+        const existingIdx = indexByKey.get(lookupKey);
+        if (existingIdx !== undefined) {
+          const prev = all[existingIdx];
+          all[existingIdx] = {
+            ...prev,
+            score,
+            title: title || prev.title || '',
+            body: bodyText.length >= String(prev.body || '').length ? bodyText : prev.body,
+            ratingOnly: bodyText ? false : Boolean(prev.ratingOnly),
+            containsSpoilers: Boolean(prev.containsSpoilers) || containsSpoilers,
+            sourceUrl: sourceUrl ?? prev.sourceUrl ?? null,
+            updatedAt: nowIso,
+          };
+        } else {
+          const entry: Record<string, unknown> = {
+            id: crypto.randomUUID(),
+            mediaKey,
+            category,
+            mediaTitle,
+            mediaCoverUrl: null,
+            mediaYear,
+            authorUserId: user.id,
+            authorName: displayName,
+            authorRole: role,
+            score,
+            title,
+            body: bodyText,
+            ratingOnly,
+            containsSpoilers,
+            source: 'letterboxd',
+            sourceUrl,
+            createdAt,
+            updatedAt: nowIso,
+            likes: [],
+            dislikes: [],
+            comments: [],
+          };
+          all.unshift(entry);
+          indexByKey.set(lookupKey, 0);
+          imported++;
+        }
+      }
+      await writeReviewsIndex(all);
+      return Response.json({ ok: true, imported }, { headers });
+    }
+
+    if (action === 'delete_review') {
+      const reviewId = String(body.reviewId || '').trim();
+      const { role } = await resolveCallerIdentity();
+      const all = await readReviewsIndex();
+      const target = all.find((r) => String(r.id || '') === reviewId);
+      if (!target) {
+        return Response.json({ error: 'Crítica não encontrada.' }, { status: 404, headers });
+      }
+      if (String(target.authorUserId || '') !== user.id && role !== 'admin') {
+        return Response.json({ error: 'Você só pode excluir suas próprias críticas.' }, { status: 403, headers });
+      }
+      const next = all.filter((r) => String(r.id || '') !== reviewId);
+      await writeReviewsIndex(next);
+      return Response.json({ ok: true }, { headers });
+    }
+
+    if (action === 'toggle_review_reaction') {
+      const reviewId = String(body.reviewId || '').trim();
+      const reaction = body.reaction === 'dislike' ? 'dislike' : 'like';
+      const all = await readReviewsIndex();
+      const idx = all.findIndex((r) => String(r.id || '') === reviewId);
+      if (idx === -1) {
+        return Response.json({ error: 'Crítica não encontrada.' }, { status: 404, headers });
+      }
+      const item = all[idx];
+      const likes = new Set(Array.isArray(item.likes) ? (item.likes as string[]) : []);
+      const dislikes = new Set(Array.isArray(item.dislikes) ? (item.dislikes as string[]) : []);
+      if (reaction === 'like') {
+        if (likes.has(user.id)) likes.delete(user.id);
+        else {
+          likes.add(user.id);
+          dislikes.delete(user.id);
+        }
+      } else {
+        if (dislikes.has(user.id)) dislikes.delete(user.id);
+        else {
+          dislikes.add(user.id);
+          likes.delete(user.id);
+        }
+      }
+      const updated = { ...item, likes: [...likes], dislikes: [...dislikes] };
+      all[idx] = updated;
+      await writeReviewsIndex(all);
+      return Response.json({ ok: true, review: updated }, { headers });
+    }
+
+    if (action === 'add_review_comment') {
+      const reviewId = String(body.reviewId || '').trim();
+      const commentBody = String(body.body || '').trim().slice(0, 1200);
+      if (!commentBody) {
+        return Response.json({ error: 'Escreva um comentário antes de enviar.' }, { status: 400, headers });
+      }
+      const containsSpoilers = Boolean(body.containsSpoilers);
+      const { role, displayName } = await resolveCallerIdentity();
+      const all = await readReviewsIndex();
+      const idx = all.findIndex((r) => String(r.id || '') === reviewId);
+      if (idx === -1) {
+        return Response.json({ error: 'Crítica não encontrada.' }, { status: 404, headers });
+      }
+      const item = all[idx];
+      const comments = Array.isArray(item.comments) ? [...(item.comments as Array<Record<string, unknown>>)] : [];
+      const newComment = {
+        id: crypto.randomUUID(),
+        authorUserId: user.id,
+        authorName: displayName,
+        authorRole: role,
+        body: commentBody,
+        containsSpoilers,
+        createdAt: new Date().toISOString(),
+        mentions: extractMentionsSafe(commentBody),
+      };
+      comments.push(newComment);
+      const updated = { ...item, comments };
+      all[idx] = updated;
+      await writeReviewsIndex(all);
+      return Response.json({ ok: true, review: updated, comment: newComment }, { headers });
+    }
+
+    if (action === 'delete_review_comment') {
+      const reviewId = String(body.reviewId || '').trim();
+      const commentId = String(body.commentId || '').trim();
+      const { role } = await resolveCallerIdentity();
+      const all = await readReviewsIndex();
+      const idx = all.findIndex((r) => String(r.id || '') === reviewId);
+      if (idx === -1) {
+        return Response.json({ error: 'Crítica não encontrada.' }, { status: 404, headers });
+      }
+      const item = all[idx];
+      const comments = Array.isArray(item.comments) ? (item.comments as Array<Record<string, unknown>>) : [];
+      const target = comments.find((c) => String(c.id || '') === commentId);
+      if (!target) {
+        return Response.json({ error: 'Comentário não encontrado.' }, { status: 404, headers });
+      }
+      if (String(target.authorUserId || '') !== user.id && role !== 'admin') {
+        return Response.json({ error: 'Você só pode excluir seus próprios comentários.' }, { status: 403, headers });
+      }
+      const updated = { ...item, comments: comments.filter((c) => String(c.id || '') !== commentId) };
+      all[idx] = updated;
+      await writeReviewsIndex(all);
+      return Response.json({ ok: true, review: updated }, { headers });
+    }
+
+    if (action === 'comics_status') {
+      const hasComicVine = Boolean((Deno.env.get('COMICVINE_API_KEY') || '').trim());
+      const hasMetron = Boolean((Deno.env.get('METRON_API_TOKEN') || '').trim());
+      return Response.json(
+        {
+          ok: true,
+          configured: hasComicVine || hasMetron,
+          provider: hasComicVine ? 'comicvine' : hasMetron ? 'metron' : null,
+        },
+        { headers },
+      );
     }
 
     return Response.json({ error: 'Unknown action' }, { status: 400, headers });

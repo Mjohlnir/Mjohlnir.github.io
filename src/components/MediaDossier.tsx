@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, ExternalLink, Search } from 'lucide-react';
+import { CommunityReviewsPanel } from '@/src/components/CommunityReviewsPanel';
 import { MediaImage } from '@/src/components/MediaImage';
 import type { ModalTarget } from '@/src/components/MediaModal';
 import { ProgressBar } from '@/src/components/ProgressBar';
@@ -87,8 +88,11 @@ import type {
   AnimeCoverCacheItem,
   AnimeSeriesGroup,
   AnimeSeriesMetadata,
+  AtlasReview,
+  AtlasUserRole,
   ChapterReference,
   LibraryEntry,
+  ReviewCategory,
   TmdbCoverCacheItem,
   TmdbDossier,
   TmdbMediaType,
@@ -149,6 +153,11 @@ interface MediaDossierProps {
     anilistId: number,
     staff: NonNullable<AniListMedia['staff']>,
   ) => void;
+  currentUserId?: string;
+  currentUserRole?: AtlasUserRole;
+  readOnly?: boolean;
+  preloadedReviews?: AtlasReview[];
+  onNotify?: (text: string, tone?: 'info' | 'error' | 'success') => void;
 }
 
 export function MediaDossier({
@@ -179,6 +188,11 @@ export function MediaDossier({
   onOpenTmdb,
   onSelectTag,
   onHydrateStaff,
+  currentUserId,
+  currentUserRole,
+  readOnly = false,
+  preloadedReviews,
+  onNotify,
 }: MediaDossierProps) {
   const [details, setDetails] = useState<AniListMedia | null>(null);
   const [hop2Media, setHop2Media] = useState<AniListMedia[]>([]);
@@ -1690,7 +1704,7 @@ export function MediaDossier({
                       Verificado em {formatIsoDate(chapterRefSource.checkedAt)}
                     </p>
                   )}
-                  {onSaveChapterRef && (
+                  {!readOnly && onSaveChapterRef && (
                     <div className="pt-1">
                       {editingChapterRef ? (
                         <div className="flex flex-wrap items-center gap-2 rounded-lg border border-white/10 bg-[#0b1019] p-2.5">
@@ -1806,7 +1820,7 @@ export function MediaDossier({
                 );
               })}
 
-              {target.kind === 'anilist' && (
+              {!readOnly && target.kind === 'anilist' && (
                 <button
                   type="button"
                   onClick={() => onEditModal(target)}
@@ -1816,7 +1830,7 @@ export function MediaDossier({
                 </button>
               )}
 
-              {target.kind === 'crunchyroll' && !isNonAnimeWatch && (
+              {!readOnly && target.kind === 'crunchyroll' && !isNonAnimeWatch && (
                 <button
                   type="button"
                   disabled={searchingMatch}
@@ -1847,7 +1861,7 @@ export function MediaDossier({
                 </button>
               )}
 
-              {target.kind === 'crunchyroll' && isNonAnimeWatch && (
+              {!readOnly && target.kind === 'crunchyroll' && isNonAnimeWatch && (
                 <button
                   type="button"
                   disabled={searchingTmdb}
@@ -1874,7 +1888,7 @@ export function MediaDossier({
                 </button>
               )}
 
-              {target.kind === 'crunchyroll' && onReclassifyWatchGroup && (
+              {!readOnly && target.kind === 'crunchyroll' && onReclassifyWatchGroup && (
                 <div
                   role="group"
                   aria-label="Categoria no Atlas"
@@ -1971,7 +1985,8 @@ export function MediaDossier({
                 </a>
               )}
 
-              {target.kind === 'anilist' &&
+              {!readOnly &&
+                target.kind === 'anilist' &&
                 target.entry.status !== 'DISCOVER' &&
                 onRemoveFromLibrary &&
                 (confirmRemove ? (
@@ -3241,6 +3256,59 @@ export function MediaDossier({
             </section>
           );
         })()}
+
+      {/* Community Reviews & Comments (Cobra Critic style) */}
+      {(() => {
+        const reviewCategory: ReviewCategory =
+          target.kind === 'anilist'
+            ? target.mediaType === 'MANGA'
+              ? 'manga'
+              : 'anime'
+            : target.kind === 'tmdb'
+              ? target.mediaType === 'tv'
+                ? 'series'
+                : 'movie'
+              : effectiveWatchKind === 'series'
+                ? 'series'
+                : effectiveWatchKind === 'movie'
+                  ? 'movie'
+                  : 'anime';
+        const reviewMediaKey =
+          target.kind === 'anilist'
+            ? `${reviewCategory}:al:${target.entry.media.id}`
+            : target.kind === 'tmdb'
+              ? `${reviewCategory}:tmdb:${target.tmdbId}`
+              : primaryMedia?.id
+                ? `anime:al:${primaryMedia.id}`
+                : tmdbDossier?.id
+                  ? `${reviewCategory}:tmdb:${tmdbDossier.id}`
+                  : `${reviewCategory}:watch:${target.group.id}`;
+        const reviewYear =
+          target.kind === 'anilist'
+            ? target.entry.media.startDate?.year ?? null
+            : target.kind === 'tmdb'
+              ? Number((tmdbDossier?.releaseDate || '').slice(0, 4)) || null
+              : primaryMedia?.startDate?.year ??
+                (Number((tmdbDossier?.releaseDate || '').slice(0, 4)) || null);
+        return (
+          <CommunityReviewsPanel
+            mediaKey={reviewMediaKey}
+            category={reviewCategory}
+            mediaTitle={pageTitle}
+            mediaCoverUrl={
+              isTmdbMode
+                ? tmdbDossier?.posterUrl || null
+                : resolveCoverUrl(primaryMedia) || null
+            }
+            mediaYear={reviewYear}
+            currentUserId={currentUserId}
+            currentUserRole={currentUserRole}
+            readOnly={readOnly}
+            preloadedReviews={preloadedReviews}
+            onNotify={onNotify}
+          />
+        );
+      })()}
 
       {/* Local Similar Works */}
       {similarLocal.length > 0 && (
