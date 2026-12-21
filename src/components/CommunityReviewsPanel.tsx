@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ExternalLink,
   Eye,
@@ -33,7 +33,11 @@ import {
   upsertReviewCloud,
 } from '@/src/lib/cloud';
 import { isSafeHttpUrl } from '@/src/lib/mediaHelpers';
-import { ReviewEditorModal, type ReviewEditorDraft } from '@/src/components/ReviewEditorModal';
+import {
+  ReviewEditorModal,
+  type ReviewEditorDraft,
+  type ReviewMediaPreviewMeta,
+} from '@/src/components/ReviewEditorModal';
 
 function formatPtDate(iso: string): string {
   const d = new Date(iso);
@@ -509,6 +513,13 @@ interface CommunityReviewsPanelProps {
   mediaTitle: string;
   mediaCoverUrl?: string | null;
   mediaYear?: number | null;
+  mediaPreview?: ReviewMediaPreviewMeta | null;
+  initialDimensions?: Record<string, number> | null;
+  onSaveDimensions?: (dims: Record<string, number>) => Promise<void>;
+  allowPreferredTitleEdit?: boolean;
+  initialPreferredTitle?: string;
+  onSavePreferredTitle?: (nextTitle: string) => Promise<void>;
+  openEditorSignal?: number;
   currentUserId?: string;
   currentUserRole?: AtlasUserRole;
   readOnly?: boolean;
@@ -522,6 +533,13 @@ export const CommunityReviewsPanel: React.FC<CommunityReviewsPanelProps> = ({
   mediaTitle,
   mediaCoverUrl,
   mediaYear,
+  mediaPreview,
+  initialDimensions,
+  onSaveDimensions,
+  allowPreferredTitleEdit = false,
+  initialPreferredTitle,
+  onSavePreferredTitle,
+  openEditorSignal = 0,
   currentUserId,
   currentUserRole,
   readOnly = false,
@@ -534,6 +552,15 @@ export const CommunityReviewsPanel: React.FC<CommunityReviewsPanelProps> = ({
   const [members, setMembers] = useState<AtlasCommunityMember[]>([]);
   const [loading, setLoading] = useState(!readOnly);
   const [editorOpen, setEditorOpen] = useState(false);
+  const reviewsAnchorRef = useRef<HTMLDivElement | null>(null);
+  const lastSignalRef = useRef(0);
+
+  useEffect(() => {
+    if (!readOnly && openEditorSignal > 0 && openEditorSignal !== lastSignalRef.current) {
+      lastSignalRef.current = openEditorSignal;
+      setEditorOpen(true);
+    }
+  }, [openEditorSignal, readOnly]);
 
   useEffect(() => {
     if (readOnly) {
@@ -575,6 +602,12 @@ export const CommunityReviewsPanel: React.FC<CommunityReviewsPanelProps> = ({
   const negativePct = summary.count ? (summary.negative / summary.count) * 100 : 0;
 
   const handleSave = async (draft: ReviewEditorDraft) => {
+    if (draft.dimensions && Object.keys(draft.dimensions).length > 0 && onSaveDimensions) {
+      await onSaveDimensions(draft.dimensions);
+    }
+    if (allowPreferredTitleEdit && draft.preferredTitle !== undefined && onSavePreferredTitle) {
+      await onSavePreferredTitle(draft.preferredTitle);
+    }
     const saved = await upsertReviewCloud({
       mediaKey,
       category,
@@ -593,10 +626,13 @@ export const CommunityReviewsPanel: React.FC<CommunityReviewsPanelProps> = ({
       return [saved, ...rest];
     });
     onNotify?.('Sua avaliação foi publicada!', 'success');
+    window.setTimeout(() => {
+      reviewsAnchorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 120);
   };
 
   return (
-    <section className="space-y-4">
+    <section ref={reviewsAnchorRef} id="atlas-community-reviews" className="scroll-mt-24 space-y-4">
       <div className="rounded-2xl border border-white/10 bg-[#10141c] p-5">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div className="flex items-center gap-4">
@@ -710,7 +746,16 @@ export const CommunityReviewsPanel: React.FC<CommunityReviewsPanelProps> = ({
           open={editorOpen}
           mediaTitle={mediaTitle}
           category={category}
+          mediaPreview={
+            mediaPreview || {
+              coverUrl: mediaCoverUrl ?? null,
+              year: mediaYear ?? null,
+            }
+          }
           initialReview={myReview}
+          initialDimensions={initialDimensions}
+          allowPreferredTitleEdit={allowPreferredTitleEdit}
+          initialPreferredTitle={initialPreferredTitle}
           onClose={() => setEditorOpen(false)}
           onSave={handleSave}
         />

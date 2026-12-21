@@ -1,0 +1,245 @@
+import type {
+  AnimeCoverCacheItem,
+  AnimeSeriesGroup,
+  AnimeSeriesMetadata,
+  ComicEntry,
+  LibraryEntry,
+  ReviewCategory,
+  TmdbCoverCacheItem,
+} from '@/src/types/atlas';
+import {
+  isSafeHttpUrl,
+  resolveCoverUrl,
+  resolveMediaTitle,
+} from '@/src/lib/mediaHelpers';
+
+export interface LocalReviewCatalogItem {
+  mediaKey: string;
+  category: ReviewCategory;
+  title: string;
+  alternateTitles: string[];
+  year: number | null;
+  coverUrl: string | null;
+  creator: string | null;
+  subtitle: string | null;
+  synopsis: string | null;
+  anilistId?: number | null;
+  anilistMediaType?: 'MANGA' | 'ANIME' | null;
+}
+
+function normalizeSearchText(raw: string): string {
+  return String(raw || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+function cleanSynopsis(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const cleaned = String(raw)
+    .replace(/<br\s*\/?>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+  return cleaned ? cleaned.slice(0, 600) : null;
+}
+
+function safeCover(raw: string | null | undefined): string | null {
+  return raw && isSafeHttpUrl(raw) ? raw : null;
+}
+
+function extractStaffCreator(entry: LibraryEntry): string | null {
+  const edges = entry.media.staff?.edges || [];
+  const primary = edges
+    .filter((e) => {
+      const r = String(e.role || '').toLowerCase();
+      return r.includes('story') || r.includes('original') || r.includes('art') || r.includes('director');
+    })
+    .map((e) => e.node?.name?.full)
+    .filter((n): n is string => Boolean(n && n.trim()));
+  if (primary.length > 0) return [...new Set(primary)].slice(0, 2).join(', ');
+  const anyStudio = entry.media.studios?.nodes?.[0]?.name;
+  return anyStudio || null;
+}
+
+export interface BuildLocalReviewCatalogInput {
+  mangaEntries?: LibraryEntry[];
+  animeEntries?: LibraryEntry[];
+  animeGroups?: AnimeSeriesGroup[];
+  seriesGroups?: AnimeSeriesGroup[];
+  movieGroups?: AnimeSeriesGroup[];
+  comics?: ComicEntry[];
+  animeMetadata?: Record<string, AnimeSeriesMetadata>;
+  animeCoverCache?: Record<string, AnimeCoverCacheItem>;
+  tmdbCoverCache?: Record<string, TmdbCoverCacheItem>;
+  aliases?: Record<string, string>;
+}
+
+export function buildLocalReviewCatalog(
+  input: BuildLocalReviewCatalogInput,
+): LocalReviewCatalogItem[] {
+  const items: LocalReviewCatalogItem[] = [];
+  const seenKeys = new Set<string>();
+  const aliases = input.aliases || {};
+  const metaMap = input.animeMetadata || {};
+  const animeCovers = input.animeCoverCache || {};
+  const tmdbCovers = input.tmdbCoverCache || {};
+
+  const pushUnique = (item: LocalReviewCatalogItem) => {
+    if (!item.title.trim() || seenKeys.has(item.mediaKey)) return;
+    seenKeys.add(item.mediaKey);
+    items.push(item);
+  };
+
+  for (const entry of input.mangaEntries || []) {
+    const m = entry.media;
+    const title = resolveMediaTitle(m, aliases);
+    const alts = [m.title?.romaji, m.title?.english, m.title?.native, aliases[String(m.id)]]
+      .filter((t): t is string => Boolean(t && t.trim()));
+    pushUnique({
+      mediaKey: `manga:al:${m.id}`,
+      category: 'manga',
+      title,
+      alternateTitles: [...new Set(alts)],
+      year: m.startDate?.year ?? null,
+      coverUrl: safeCover(resolveCoverUrl(m)),
+      creator: extractStaffCreator(entry),
+      subtitle: m.format || (m.genres?.slice(0, 2).join(' · ') || 'Mangá'),
+      synopsis: cleanSynopsis(m.description),
+      anilistId: m.id,
+      anilistMediaType: 'MANGA',
+    });
+  }
+
+  for (const entry of input.animeEntries || []) {
+    const m = entry.media;
+    const title = resolveMediaTitle(m, aliases);
+    const alts = [m.title?.romaji, m.title?.english, m.title?.native, aliases[String(m.id)]]
+      .filter((t): t is string => Boolean(t && t.trim()));
+    pushUnique({
+      mediaKey: `anime:al:${m.id}`,
+      category: 'anime',
+      title,
+      alternateTitles: [...new Set(alts)],
+      year: m.startDate?.year ?? null,
+      coverUrl: safeCover(resolveCoverUrl(m)),
+      creator: extractStaffCreator(entry),
+      subtitle: [m.format, m.episodes ? `${m.episodes} ep.` : null].filter(Boolean).join(' · ') || 'Anime',
+      synopsis: cleanSynopsis(m.description),
+      anilistId: m.id,
+      anilistMediaType: 'ANIME',
+    });
+  }
+
+  const pushWatchGroups = (groups: AnimeSeriesGroup[], cat: 'anime' | 'series' | 'movie') => {
+    for (const g of groups) {
+      const meta = metaMap[g.id];
+      const mediaKey =
+        cat === 'anime' && meta?.anilistId
+          ? `anime:al:${meta.anilistId}`
+          : meta?.tmdbId
+            ? `${cat}:tmdb:${meta.tmdbId}`
+            : `${cat}:watch:${g.id}`;
+      const animeCache = animeCovers[g.title.toLowerCase()] || animeCovers[g.id];
+      const tmdbCache =
+        (meta?.tmdbId ? tmdbCovers[`${cat === 'movie' ? 'movie' : 'tv'}:${meta.tmdbId}`] : undefined) ||
+        tmdbCovers[g.title.toLowerCase()] ||
+        tmdbCovers[g.id];
+      const yearFromSet = [...g.years]
+        .map((y) => Number(String(y).slice(0, 4)))
+        .filter((y) => Number.isFinite(y) && y > 1900)
+        .sort()[0];
+      const displayTitle =
+        meta?.customTitle ||
+        (cat === 'anime' ? animeCache?.title : tmdbCache?.title) ||
+        g.title;
+      const alts = [g.title, meta?.customTitle, animeCache?.title, tmdbCache?.title, tmdbCache?.originalTitle, tmdbCache?.englishTitle]
+        .filter((t): t is string => Boolean(t && t.trim()));
+      const sourceLabel = meta?.sourceLabel || g.rows?.[0]?.provider || null;
+      pushUnique({
+        mediaKey,
+        category: cat,
+        title: displayTitle,
+        alternateTitles: [...new Set(alts)],
+        year: tmdbCache?.year || animeCache?.seasonYear || yearFromSet || null,
+        coverUrl: safeCover(tmdbCache?.url || animeCache?.url),
+        creator: sourceLabel ? `Streaming: ${sourceLabel}` : null,
+        subtitle:
+          (cat === 'movie'
+            ? tmdbCache?.genres?.slice(0, 2).join(' · ') || 'Filme'
+            : g.uniqueEpisodeCount > 0
+              ? `${g.uniqueEpisodeCount} ep. registrados`
+              : cat === 'series'
+                ? 'Série'
+                : 'Anime'),
+        synopsis: cleanSynopsis(tmdbCache?.overview || null),
+        anilistId: cat === 'anime' && meta?.anilistId ? meta.anilistId : null,
+        anilistMediaType: cat === 'anime' && meta?.anilistId ? 'ANIME' : null,
+      });
+    }
+  };
+
+  pushWatchGroups(input.animeGroups || [], 'anime');
+  pushWatchGroups(input.seriesGroups || [], 'series');
+  pushWatchGroups(input.movieGroups || [], 'movie');
+
+  for (const comic of input.comics || []) {
+    pushUnique({
+      mediaKey: `comic:${comic.id}`,
+      category: 'comic',
+      title: comic.title,
+      alternateTitles: [comic.title],
+      year: comic.year ?? null,
+      coverUrl: safeCover(comic.coverUrl),
+      creator: comic.writers?.length ? comic.writers.slice(0, 2).join(', ') : comic.publisher || null,
+      subtitle: [comic.publisher, comic.totalIssues ? `${comic.totalIssues} ed.` : null]
+        .filter(Boolean)
+        .join(' · ') || 'Quadrinho',
+      synopsis: cleanSynopsis(comic.description || comic.notes),
+      anilistId: null,
+      anilistMediaType: null,
+    });
+  }
+
+  return items;
+}
+
+export function searchLocalReviewCatalog(
+  catalog: LocalReviewCatalogItem[],
+  query: string,
+  category: ReviewCategory | 'all' = 'all',
+  limit = 20,
+): LocalReviewCatalogItem[] {
+  const scoped = category === 'all' ? catalog : catalog.filter((item) => item.category === category);
+  const qNorm = normalizeSearchText(query);
+  if (!qNorm) {
+    return scoped.slice(0, limit);
+  }
+  const scored: Array<{ item: LocalReviewCatalogItem; score: number }> = [];
+  for (const item of scoped) {
+    const titleNorm = normalizeSearchText(item.title);
+    const altNorms = item.alternateTitles.map(normalizeSearchText);
+    const creatorNorm = normalizeSearchText(item.creator || '');
+    let score = 0;
+    if (titleNorm === qNorm || altNorms.includes(qNorm)) {
+      score = 100;
+    } else if (titleNorm.startsWith(qNorm) || altNorms.some((a) => a.startsWith(qNorm))) {
+      score = 80;
+    } else if (titleNorm.includes(qNorm) || altNorms.some((a) => a.includes(qNorm))) {
+      score = 60;
+    } else if (creatorNorm && creatorNorm.includes(qNorm)) {
+      score = 30;
+    }
+    if (score > 0) {
+      scored.push({ item, score });
+    }
+  }
+  scored.sort((a, b) => b.score - a.score || a.item.title.localeCompare(b.item.title));
+  return scored.slice(0, limit).map((s) => s.item);
+}

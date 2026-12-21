@@ -153,6 +153,12 @@ interface MediaDossierProps {
     anilistId: number,
     staff: NonNullable<AniListMedia['staff']>,
   ) => void;
+  onSaveRating?: (
+    mediaType: 'MANGA' | 'ANIME',
+    anilistId: number,
+    dimensions: Record<string, number>,
+  ) => Promise<void>;
+  onSaveAlias?: (anilistId: number, alias: string) => Promise<void>;
   currentUserId?: string;
   currentUserRole?: AtlasUserRole;
   readOnly?: boolean;
@@ -188,12 +194,15 @@ export function MediaDossier({
   onOpenTmdb,
   onSelectTag,
   onHydrateStaff,
+  onSaveRating,
+  onSaveAlias,
   currentUserId,
   currentUserRole,
   readOnly = false,
   preloadedReviews,
   onNotify,
 }: MediaDossierProps) {
+  const [openReviewSignal, setOpenReviewSignal] = useState(0);
   const [details, setDetails] = useState<AniListMedia | null>(null);
   const [hop2Media, setHop2Media] = useState<AniListMedia[]>([]);
   const [tmdbDossier, setTmdbDossier] = useState<TmdbDossier | null>(initialTmdbDossier);
@@ -1823,7 +1832,13 @@ export function MediaDossier({
               {!readOnly && target.kind === 'anilist' && (
                 <button
                   type="button"
-                  onClick={() => onEditModal(target)}
+                  onClick={() => {
+                    if (currentUserId) {
+                      setOpenReviewSignal((n) => n + 1);
+                    } else {
+                      onEditModal(target);
+                    }
+                  }}
                   className="rounded-lg bg-[#eab56b] px-4 py-2 text-xs font-bold text-[#140e06] transition hover:brightness-105"
                 >
                   Editar avaliação crítica e título
@@ -3290,17 +3305,66 @@ export function MediaDossier({
               ? Number((tmdbDossier?.releaseDate || '').slice(0, 4)) || null
               : primaryMedia?.startDate?.year ??
                 (Number((tmdbDossier?.releaseDate || '').slice(0, 4)) || null);
+        const reviewCoverUrl = isTmdbMode
+          ? tmdbDossier?.posterUrl || null
+          : resolveCoverUrl(primaryMedia) || null;
+        const anilistTargetId =
+          target.kind === 'anilist'
+            ? target.entry.media.id
+            : primaryMedia?.id || null;
+        const anilistTargetType: 'MANGA' | 'ANIME' | null =
+          target.kind === 'anilist'
+            ? target.mediaType
+            : primaryMedia?.id && !isTmdbMode
+              ? 'ANIME'
+              : null;
+        const initialDims =
+          anilistTargetId && anilistTargetType === 'MANGA'
+            ? mangaRatings[String(anilistTargetId)] || null
+            : anilistTargetId && anilistTargetType === 'ANIME'
+              ? animeRatings[String(anilistTargetId)] || null
+              : null;
+        const studioLabel = isTmdbMode
+          ? null
+          : primaryMedia?.studios?.nodes?.[0]?.name || null;
+        const cleanBriefSynopsis = synopsis
+          ? String(synopsis)
+              .replace(/<br\s*\/?>/gi, ' ')
+              .replace(/<[^>]+>/g, ' ')
+              .replace(/\s{2,}/g, ' ')
+              .trim()
+              .slice(0, 420)
+          : null;
         return (
           <CommunityReviewsPanel
             mediaKey={reviewMediaKey}
             category={reviewCategory}
             mediaTitle={pageTitle}
-            mediaCoverUrl={
-              isTmdbMode
-                ? tmdbDossier?.posterUrl || null
-                : resolveCoverUrl(primaryMedia) || null
-            }
+            mediaCoverUrl={reviewCoverUrl}
             mediaYear={reviewYear}
+            mediaPreview={{
+              coverUrl: reviewCoverUrl,
+              year: reviewYear,
+              creator: studioLabel,
+              subtitle: isTmdbMode ? (reviewCategory === 'movie' ? 'Filme' : 'Série') : primaryMedia?.format || null,
+              synopsis: cleanBriefSynopsis,
+            }}
+            initialDimensions={initialDims}
+            onSaveDimensions={
+              anilistTargetId && anilistTargetType && onSaveRating
+                ? (dims) => onSaveRating(anilistTargetType, anilistTargetId, dims)
+                : undefined
+            }
+            allowPreferredTitleEdit={Boolean(target.kind === 'anilist' && onSaveAlias)}
+            initialPreferredTitle={
+              target.kind === 'anilist' ? aliases[String(target.entry.media.id)] || '' : ''
+            }
+            onSavePreferredTitle={
+              target.kind === 'anilist' && onSaveAlias
+                ? (next) => onSaveAlias(target.entry.media.id, next)
+                : undefined
+            }
+            openEditorSignal={openReviewSignal}
             currentUserId={currentUserId}
             currentUserRole={currentUserRole}
             readOnly={readOnly}

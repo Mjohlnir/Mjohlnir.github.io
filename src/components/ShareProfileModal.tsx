@@ -24,6 +24,8 @@ export const ShareProfileModal: React.FC<ShareProfileModalProps> = ({
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [enabled, setEnabled] = useState(false);
+  const [savedEnabled, setSavedEnabled] = useState(false);
+  const [savedSlug, setSavedSlug] = useState('');
   const [slug, setSlug] = useState('');
   const [sections, setSections] = useState<ShareableSection[]>(DEFAULT_SHARED_SECTIONS);
   const [error, setError] = useState<string | null>(null);
@@ -39,9 +41,13 @@ export const ShareProfileModal: React.FC<ShareProfileModalProps> = ({
     getShareProfileSettings()
       .then((settings: AtlasShareProfileSettings) => {
         if (!active) return;
-        setEnabled(Boolean(settings.enabled));
+        const isPub = Boolean(settings.enabled);
+        setEnabled(isPub);
+        setSavedEnabled(isPub);
         const fallbackSlug = normalizeShareSlug(defaultDisplayName || '');
-        setSlug(settings.slug || fallbackSlug || 'meu-atlas');
+        const resolvedSlug = settings.slug || fallbackSlug || 'meu-atlas';
+        setSlug(resolvedSlug);
+        setSavedSlug(settings.slug || '');
         setSections(
           Array.isArray(settings.sections) && settings.sections.length
             ? settings.sections
@@ -90,11 +96,24 @@ export const ShareProfileModal: React.FC<ShareProfileModalProps> = ({
     setSections([]);
   };
 
+  const hasUnsavedEnable = enabled && (!savedEnabled || savedSlug !== normalizedSlug);
+
   const handleCopy = async () => {
+    if (!savedEnabled || hasUnsavedEnable) {
+      onNotify?.(
+        'Atenção: ative o link público e clique em "Salvar compartilhamento" antes de enviar este endereço.',
+        'info',
+      );
+    }
     try {
       await navigator.clipboard.writeText(shareUrl);
       setCopied(true);
-      onNotify?.('Link de compartilhamento copiado!', 'success');
+      onNotify?.(
+        savedEnabled && !hasUnsavedEnable
+          ? 'Link de compartilhamento copiado!'
+          : 'Link copiado, mas ainda precisa ser ativado e salvo para funcionar.',
+        savedEnabled && !hasUnsavedEnable ? 'success' : 'info',
+      );
       window.setTimeout(() => setCopied(false), 2200);
     } catch {
       onNotify?.('Selecione e copie o link manualmente.', 'info');
@@ -102,8 +121,8 @@ export const ShareProfileModal: React.FC<ShareProfileModalProps> = ({
   };
 
   const handleSave = async () => {
-    if (enabled && normalizedSlug.length < 3) {
-      setError('Escolha um identificador com pelo menos 3 letras ou números.');
+    if (enabled && normalizedSlug.length < 4) {
+      setError('Escolha um identificador com pelo menos 4 letras, números ou hífen.');
       return;
     }
     if (enabled && sections.length === 0) {
@@ -119,7 +138,9 @@ export const ShareProfileModal: React.FC<ShareProfileModalProps> = ({
         sections,
       });
       setSlug(saved.slug);
+      setSavedSlug(saved.slug);
       setEnabled(saved.enabled);
+      setSavedEnabled(saved.enabled);
       setSections(saved.sections);
       setSavedAt(saved.updatedAt);
       onNotify?.(
@@ -213,12 +234,24 @@ export const ShareProfileModal: React.FC<ShareProfileModalProps> = ({
                   aria-label="Ativar ou desativar compartilhamento"
                 >
                   <span
-                    className={`absolute top-0.5 h-5.5 w-5.5 rounded-full bg-white shadow transition-all ${
-                      enabled ? 'left-5.5' : 'left-0.5'
+                    className={`block h-5 w-5 rounded-full bg-white shadow transition-transform ${
+                      enabled ? 'translate-x-6' : 'translate-x-0.5'
                     }`}
                   />
                 </button>
               </div>
+
+              {!enabled && (
+                <div className="rounded-xl border border-amber-400/30 bg-amber-500/10 px-4 py-3 text-xs leading-relaxed text-amber-100">
+                  <strong>Seu perfil ainda está privado.</strong> Enquanto a chave acima estiver desligada, quem abrir o link verá <em>&ldquo;Perfil indisponível&rdquo;</em>. Ative a chave e clique em <strong>Salvar compartilhamento</strong> antes de compartilhar o endereço.
+                </div>
+              )}
+
+              {hasUnsavedEnable && (
+                <div className="rounded-xl border border-emerald-400/30 bg-emerald-500/10 px-4 py-3 text-xs leading-relaxed text-emerald-100">
+                  Falta clicar em <strong>Salvar compartilhamento</strong> abaixo para ativar este endereço público.
+                </div>
+              )}
 
               <div className="space-y-2">
                 <label className="block text-xs font-medium uppercase tracking-wider text-slate-400">
@@ -244,7 +277,7 @@ export const ShareProfileModal: React.FC<ShareProfileModalProps> = ({
                 </div>
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
                   <span className="truncate font-mono text-slate-300">{shareUrl}</span>
-                  {enabled && savedAt && (
+                  {savedEnabled && !hasUnsavedEnable && savedAt && (
                     <a
                       href={shareUrl}
                       target="_blank"

@@ -6120,3 +6120,96 @@ test('Críticas, menções @usuario, compartilhamento e estrutura de quadrinhos'
   assert.match(envExample, /^COMICVINE_API_KEY=/m);
   assert.match(envExample, /^METRON_API_TOKEN=/m);
 });
+
+test('filled slider gradient, comic HTML sanitizer, local review catalog search, and UX wiring', async () => {
+  const fs = await import('node:fs');
+  const reviewsMod = loadTsModule('src/lib/reviews.ts');
+  const comicsMod = loadTsModule('src/lib/comicsApi.ts');
+  const catalogMod = loadTsModule('src/lib/reviewCatalog.ts');
+
+  const greenTrack = reviewsMod.getScoreSliderTrackBackground(85);
+  assert.match(greenTrack, /#10b981 85%/);
+  const amberTrack = reviewsMod.getScoreSliderTrackBackground(62);
+  assert.match(amberTrack, /#f59e0b 62%/);
+  const roseTrack = reviewsMod.getScoreSliderTrackBackground(30);
+  assert.match(roseTrack, /#f43f5e 30%/);
+
+  const stripped = comicsMod.stripComicHtml('<p>Hello <b>Old Man Logan</b> &amp; friends!<script>alert(1)</script></p>');
+  assert.equal(stripped, 'Hello Old Man Logan & friends!');
+
+  const catalog = catalogMod.buildLocalReviewCatalog({
+    animeEntries: [
+      {
+        id: 1,
+        anilist_id: 20464,
+        media_type: 'ANIME',
+        status: 'COMPLETED',
+        progress: 25,
+        score: 90,
+        media: {
+          id: 20464,
+          title: { romaji: 'Haikyuu!!', english: 'Haikyu!!' },
+          startDate: { year: 2014 },
+          format: 'TV',
+          episodes: 25,
+          coverImage: { large: 'https://s4.anilist.co/file/haikyu.jpg' },
+          description: '<p>Volleyball drama.</p>',
+        },
+      },
+    ],
+    comics: [
+      {
+        id: 'comicvine:123',
+        title: 'Wolverine: Old Man Logan',
+        publisher: 'Marvel',
+        year: 2016,
+        issuesRead: 0,
+        totalIssues: 50,
+        status: 'PLANNING',
+        rating: null,
+        coverUrl: 'https://comicvine.gamespot.com/a/uploads/scale_medium/logan.jpg',
+        writers: ['Jeff Lemire'],
+        artists: ['Andrea Sorrentino'],
+        genres: [],
+        description: 'Wasteland survivor.',
+        externalId: '123',
+        source: 'comicvine',
+        notes: null,
+        updatedAt: '2026-12-21T00:00:00.000Z',
+      },
+    ],
+  });
+
+  const haikyuHits = catalogMod.searchLocalReviewCatalog(catalog, 'haikyu', 'anime');
+  assert.equal(haikyuHits.length, 1);
+  assert.equal(haikyuHits[0].anilistId, 20464);
+  assert.equal(haikyuHits[0].year, 2014);
+  assert.equal(haikyuHits[0].synopsis, 'Volleyball drama.');
+
+  const comicHits = catalogMod.searchLocalReviewCatalog(catalog, 'old man logan', 'comic');
+  assert.equal(comicHits.length, 1);
+  assert.equal(comicHits[0].creator, 'Jeff Lemire');
+
+  const shareSrc = fs.readFileSync('src/components/ShareProfileModal.tsx', 'utf8');
+  assert.match(shareSrc, /Seu perfil ainda está privado/);
+  assert.match(shareSrc, /translate-x-6/);
+  assert.doesNotMatch(shareSrc, /left-5\.5|h-5\.5/);
+
+  const dossierSrc = fs.readFileSync('src/components/MediaDossier.tsx', 'utf8');
+  assert.match(dossierSrc, /setOpenReviewSignal\(\(n\) => n \+ 1\)/);
+  assert.match(dossierSrc, /openEditorSignal=\{openReviewSignal\}/);
+
+  const comicsSrc = fs.readFileSync('src/components/ComicsWorkspace.tsx', 'utf8');
+  assert.match(comicsSrc, /searchComicsCatalogCloud/);
+  assert.match(comicsSrc, /fetchComicDetailCloud/);
+  assert.match(comicsSrc, /Importar dados do Comic Vine/);
+
+  const panelSrc = fs.readFileSync('src/components/CommunityReviewsPanel.tsx', 'utf8');
+  assert.match(panelSrc, /scrollIntoView\(\{ behavior: 'smooth', block: 'start' \}\)/);
+
+  const reviewEditorSrc = fs.readFileSync('src/components/ReviewEditorModal.tsx', 'utf8');
+  assert.match(reviewEditorSrc, /9 dimensões/);
+  assert.match(reviewEditorSrc, /Nota simples/);
+  assert.match(reviewEditorSrc, /ScoreRangeSlider/);
+});
+

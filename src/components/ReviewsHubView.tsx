@@ -1,18 +1,45 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { MessageSquareQuote, Plus, Search, X } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  CheckCircle2,
+  EyeOff,
+  MessageSquareQuote,
+  Plus,
+  Search,
+  SlidersHorizontal,
+  Sparkles,
+  X,
+} from 'lucide-react';
 import type {
+  AnimeCoverCacheItem,
+  AnimeSeriesGroup,
+  AnimeSeriesMetadata,
   AtlasCommunityMember,
   AtlasReview,
   AtlasUserRole,
+  ComicEntry,
+  LibraryEntry,
   ReviewCategory,
+  TmdbCoverCacheItem,
 } from '@/src/types/atlas';
 import { getScoreBandMeta, REVIEW_CATEGORY_LABELS } from '@/src/lib/reviews';
+import {
+  buildLocalReviewCatalog,
+  searchLocalReviewCatalog,
+  type LocalReviewCatalogItem,
+} from '@/src/lib/reviewCatalog';
+import {
+  CRITICAL_DIMENSIONS,
+  getCriticalMean,
+  isSafeHttpUrl,
+  normalizeCriticalDimensions,
+} from '@/src/lib/mediaHelpers';
 import {
   listCommunityMembers,
   listReviewsCloud,
   upsertReviewCloud,
 } from '@/src/lib/cloud';
 import { CommunityReviewCard } from '@/src/components/CommunityReviewsPanel';
+import { NineDimensionsGrid, ScoreRangeSlider } from '@/src/components/ReviewEditorModal';
 
 interface ReviewsHubViewProps {
   currentUserId?: string;
@@ -20,6 +47,23 @@ interface ReviewsHubViewProps {
   readOnly?: boolean;
   preloadedReviews?: AtlasReview[];
   ownerDisplayName?: string;
+  mangaEntries?: LibraryEntry[];
+  animeEntries?: LibraryEntry[];
+  animeGroups?: AnimeSeriesGroup[];
+  seriesGroups?: AnimeSeriesGroup[];
+  movieGroups?: AnimeSeriesGroup[];
+  comics?: ComicEntry[];
+  animeMetadata?: Record<string, AnimeSeriesMetadata>;
+  animeCoverCache?: Record<string, AnimeCoverCacheItem>;
+  tmdbCoverCache?: Record<string, TmdbCoverCacheItem>;
+  aliases?: Record<string, string>;
+  mangaRatings?: Record<string, Record<string, number>>;
+  animeRatings?: Record<string, Record<string, number>>;
+  onSaveDimensions?: (
+    mediaType: 'MANGA' | 'ANIME',
+    anilistId: number,
+    dimensions: Record<string, number>,
+  ) => Promise<void>;
   onNotify?: (text: string, tone?: 'info' | 'error' | 'success') => void;
 }
 
@@ -50,6 +94,19 @@ export const ReviewsHubView: React.FC<ReviewsHubViewProps> = ({
   readOnly = false,
   preloadedReviews,
   ownerDisplayName,
+  mangaEntries = [],
+  animeEntries = [],
+  animeGroups = [],
+  seriesGroups = [],
+  movieGroups = [],
+  comics = [],
+  animeMetadata = {},
+  animeCoverCache = {},
+  tmdbCoverCache = {},
+  aliases = {},
+  mangaRatings = {},
+  animeRatings = {},
+  onSaveDimensions,
   onNotify,
 }) => {
   const [reviews, setReviews] = useState<AtlasReview[]>(preloadedReviews || []);
@@ -60,12 +117,26 @@ export const ReviewsHubView: React.FC<ReviewsHubViewProps> = ({
   const [sort, setSort] = useState<SortMode>('recent');
   const [newOpen, setNewOpen] = useState(false);
   const [editingReview, setEditingReview] = useState<AtlasReview | null>(null);
+  const reviewsFeedRef = useRef<HTMLDivElement | null>(null);
+
+  // Visual catalog search state
+  const [searchCat, setSearchCat] = useState<ReviewCategory | 'all'>('all');
+  const [catalogQuery, setCatalogQuery] = useState('');
+  const [catalogSearched, setCatalogSearched] = useState(false);
+  const [selectedItem, setSelectedItem] = useState<LocalReviewCatalogItem | null>(null);
+  const [manualMode, setManualMode] = useState(false);
 
   // Composer state for New/Edit Review modal
   const [draftCategory, setDraftCategory] = useState<ReviewCategory>('anime');
   const [draftMediaTitle, setDraftMediaTitle] = useState('');
   const [draftMediaYear, setDraftMediaYear] = useState('');
+  const [draftCoverUrl, setDraftCoverUrl] = useState<string | null>(null);
+  const [draftCreator, setDraftCreator] = useState<string | null>(null);
+  const [draftSubtitle, setDraftSubtitle] = useState<string | null>(null);
+  const [draftSynopsis, setDraftSynopsis] = useState<string | null>(null);
+  const [ratingMode, setRatingMode] = useState<'simple' | 'dimensions'>('simple');
   const [draftScore, setDraftScore] = useState(85);
+  const [dimensionInputs, setDimensionInputs] = useState<Record<string, string>>({});
   const [draftRatingOnly, setDraftRatingOnly] = useState(false);
   const [draftTitle, setDraftTitle] = useState('');
   const [draftBody, setDraftBody] = useState('');
@@ -106,6 +177,39 @@ export const ReviewsHubView: React.FC<ReviewsHubViewProps> = ({
     };
   }, [readOnly, preloadedReviews]);
 
+  const localCatalog = useMemo(
+    () =>
+      buildLocalReviewCatalog({
+        mangaEntries,
+        animeEntries,
+        animeGroups,
+        seriesGroups,
+        movieGroups,
+        comics,
+        animeMetadata,
+        animeCoverCache,
+        tmdbCoverCache,
+        aliases,
+      }),
+    [
+      mangaEntries,
+      animeEntries,
+      animeGroups,
+      seriesGroups,
+      movieGroups,
+      comics,
+      animeMetadata,
+      animeCoverCache,
+      tmdbCoverCache,
+      aliases,
+    ],
+  );
+
+  const searchResults = useMemo(
+    () => searchLocalReviewCatalog(localCatalog, catalogQuery, searchCat, 24),
+    [localCatalog, catalogQuery, searchCat],
+  );
+
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     const list = reviews.filter((r) => {
@@ -134,12 +238,50 @@ export const ReviewsHubView: React.FC<ReviewsHubViewProps> = ({
     return map;
   }, [reviews]);
 
+  const parsedDimensions = useMemo(() => {
+    const out: Record<string, number> = {};
+    for (const dim of CRITICAL_DIMENSIONS) {
+      const raw = (dimensionInputs[dim] || '').trim().replace(',', '.');
+      if (!raw) continue;
+      const n = Number(raw);
+      if (Number.isFinite(n) && n >= 0 && n <= 10) out[dim] = n;
+    }
+    return out;
+  }, [dimensionInputs]);
+
+  const dimMean10 = useMemo(() => getCriticalMean(parsedDimensions), [parsedDimensions]);
+  const effectiveScore =
+    ratingMode === 'dimensions' && dimMean10 !== null
+      ? Math.max(0, Math.min(100, Math.round(dimMean10 * 10)))
+      : Math.max(0, Math.min(100, Math.round(draftScore)));
+
+  const resetDimensions = (dims?: Record<string, number> | null) => {
+    const norm = normalizeCriticalDimensions(dims || null);
+    const next: Record<string, string> = {};
+    for (const dim of CRITICAL_DIMENSIONS) {
+      next[dim] = norm[dim] !== undefined ? String(norm[dim]) : '';
+    }
+    setDimensionInputs(next);
+    return Object.keys(norm).length > 0 ? norm : null;
+  };
+
   const openNewModal = () => {
     setEditingReview(null);
-    setDraftCategory(category === 'all' ? 'movie' : category);
+    setSelectedItem(null);
+    setManualMode(false);
+    setSearchCat(category);
+    setCatalogQuery('');
+    setCatalogSearched(false);
+    setDraftCategory(category === 'all' ? 'anime' : category);
     setDraftMediaTitle('');
     setDraftMediaYear('');
+    setDraftCoverUrl(null);
+    setDraftCreator(null);
+    setDraftSubtitle(null);
+    setDraftSynopsis(null);
+    setRatingMode('simple');
     setDraftScore(85);
+    resetDimensions(null);
     setDraftRatingOnly(false);
     setDraftTitle('');
     setDraftBody('');
@@ -148,12 +290,55 @@ export const ReviewsHubView: React.FC<ReviewsHubViewProps> = ({
     setNewOpen(true);
   };
 
+  const handleSelectCatalogItem = (item: LocalReviewCatalogItem) => {
+    setSelectedItem(item);
+    setManualMode(false);
+    setDraftCategory(item.category);
+    setDraftMediaTitle(item.title);
+    setDraftMediaYear(item.year ? String(item.year) : '');
+    setDraftCoverUrl(item.coverUrl);
+    setDraftCreator(item.creator);
+    setDraftSubtitle(item.subtitle);
+    setDraftSynopsis(item.synopsis);
+    setFormError(null);
+    const existingDims =
+      item.anilistId && item.anilistMediaType === 'MANGA'
+        ? mangaRatings[String(item.anilistId)]
+        : item.anilistId && item.anilistMediaType === 'ANIME'
+          ? animeRatings[String(item.anilistId)]
+          : null;
+    const norm = resetDimensions(existingDims || null);
+    if (norm) {
+      const m = getCriticalMean(norm);
+      if (m !== null) {
+        setDraftScore(Math.round(m * 10));
+        setRatingMode('dimensions');
+      }
+    } else {
+      setRatingMode('simple');
+    }
+  };
+
   const openEditModal = (review: AtlasReview) => {
     setEditingReview(review);
+    setSelectedItem(null);
+    setManualMode(true);
     setDraftCategory(review.category);
     setDraftMediaTitle(review.mediaTitle);
     setDraftMediaYear(review.mediaYear ? String(review.mediaYear) : '');
+    setDraftCoverUrl(review.mediaCoverUrl ?? null);
+    setDraftCreator(null);
+    setDraftSubtitle(REVIEW_CATEGORY_LABELS[review.category]);
+    setDraftSynopsis(null);
     setDraftScore(Math.round(review.score));
+    const alMatch = review.mediaKey.match(/^(manga|anime):al:(\d+)$/);
+    const existingDims = alMatch
+      ? alMatch[1] === 'manga'
+        ? mangaRatings[alMatch[2]]
+        : animeRatings[alMatch[2]]
+      : null;
+    const norm = resetDimensions(existingDims || null);
+    setRatingMode(norm ? 'dimensions' : 'simple');
     setDraftRatingOnly(review.ratingOnly);
     setDraftTitle(review.title);
     setDraftBody(review.body);
@@ -166,11 +351,15 @@ export const ReviewsHubView: React.FC<ReviewsHubViewProps> = ({
     e.preventDefault();
     const titleTrim = draftMediaTitle.trim();
     if (!titleTrim) {
-      setFormError('Informe o nome da obra.');
+      setFormError('Busque e selecione uma obra da sua biblioteca ou preencha manualmente.');
       return;
     }
     if (!draftRatingOnly && !draftBody.trim()) {
       setFormError('Escreva sua crítica ou marque "Dar apenas nota".');
+      return;
+    }
+    if (ratingMode === 'dimensions' && Object.keys(parsedDimensions).length === 0) {
+      setFormError('Preencha ao menos uma das 9 dimensões ou mude para "Nota simples".');
       return;
     }
     const yearNum = Number(draftMediaYear);
@@ -180,18 +369,34 @@ export const ReviewsHubView: React.FC<ReviewsHubViewProps> = ({
         : null;
     const mediaKey =
       editingReview?.mediaKey ||
+      selectedItem?.mediaKey ||
       `${draftCategory}:manual:${slugifyKey(titleTrim) || 'obra'}${mediaYear ? `-${mediaYear}` : ''}`;
 
     setSaving(true);
     setFormError(null);
     try {
+      const alMatch = mediaKey.match(/^(manga|anime):al:(\d+)$/);
+      if (
+        onSaveDimensions &&
+        Object.keys(parsedDimensions).length > 0 &&
+        (selectedItem?.anilistId && selectedItem.anilistMediaType
+          ? true
+          : Boolean(alMatch))
+      ) {
+        const targetType = selectedItem?.anilistMediaType || (alMatch![1] === 'manga' ? 'MANGA' : 'ANIME');
+        const targetId = selectedItem?.anilistId || Number(alMatch![2]);
+        if (targetId > 0) {
+          await onSaveDimensions(targetType, targetId, parsedDimensions);
+        }
+      }
+
       const saved = await upsertReviewCloud({
         mediaKey,
         category: draftCategory,
         mediaTitle: titleTrim,
-        mediaCoverUrl: editingReview?.mediaCoverUrl ?? null,
+        mediaCoverUrl: draftCoverUrl ?? editingReview?.mediaCoverUrl ?? null,
         mediaYear,
-        score: Math.max(0, Math.min(100, Math.round(draftScore))),
+        score: effectiveScore,
         title: draftRatingOnly ? '' : draftTitle.trim().slice(0, 140),
         body: draftRatingOnly ? '' : draftBody.trim().slice(0, 4000),
         ratingOnly: draftRatingOnly,
@@ -200,8 +405,13 @@ export const ReviewsHubView: React.FC<ReviewsHubViewProps> = ({
         sourceUrl: editingReview?.sourceUrl ?? null,
       });
       setReviews((prev) => [saved, ...prev.filter((item) => item.id !== saved.id)]);
+      setCategory('all');
+      setQuery('');
       setNewOpen(false);
-      onNotify?.('Crítica salva com sucesso!', 'success');
+      onNotify?.('Crítica publicada com sucesso!', 'success');
+      window.setTimeout(() => {
+        reviewsFeedRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }, 120);
     } catch (err) {
       setFormError(err instanceof Error ? err.message : 'Não foi possível salvar a crítica.');
     } finally {
@@ -209,7 +419,8 @@ export const ReviewsHubView: React.FC<ReviewsHubViewProps> = ({
     }
   };
 
-  const band = getScoreBandMeta(draftScore);
+  const band = getScoreBandMeta(effectiveScore);
+  const showComposerForm = Boolean(editingReview || selectedItem || manualMode);
 
   return (
     <div className="space-y-6">
@@ -286,42 +497,44 @@ export const ReviewsHubView: React.FC<ReviewsHubViewProps> = ({
         </div>
       </div>
 
-      {loading ? (
-        <div className="rounded-2xl border border-white/10 bg-[#0f131b] p-8 text-center text-sm text-slate-400">
-          Carregando críticas...
-        </div>
-      ) : filtered.length === 0 ? (
-        <div className="rounded-2xl border border-dashed border-white/12 bg-[#0d1118] p-10 text-center">
-          <p className="text-sm font-medium text-slate-200">
-            Nenhuma crítica encontrada para os filtros atuais.
-          </p>
-          <p className="mt-1 text-xs text-slate-400">
-            Você pode avaliar qualquer obra direto no dossiê, importar seu CSV do Letterboxd ou clicar em "Nova crítica".
-          </p>
-        </div>
-      ) : (
-        <div className="space-y-4">
-          {filtered.map((review) => (
-            <CommunityReviewCard
-              key={review.id}
-              review={review}
-              currentUserId={currentUserId}
-              currentUserRole={currentUserRole}
-              members={members}
-              readOnly={readOnly}
-              showMediaHeader
-              onEdit={openEditModal}
-              onUpdated={(updated) =>
-                setReviews((prev) => prev.map((r) => (r.id === updated.id ? updated : r)))
-              }
-              onDeleted={(reviewId) =>
-                setReviews((prev) => prev.filter((r) => r.id !== reviewId))
-              }
-              onNotify={onNotify}
-            />
-          ))}
-        </div>
-      )}
+      <div ref={reviewsFeedRef} className="scroll-mt-24">
+        {loading ? (
+          <div className="rounded-2xl border border-white/10 bg-[#0f131b] p-8 text-center text-sm text-slate-400">
+            Carregando críticas...
+          </div>
+        ) : filtered.length === 0 ? (
+          <div className="rounded-2xl border border-dashed border-white/12 bg-[#0d1118] p-10 text-center">
+            <p className="text-sm font-medium text-slate-200">
+              Nenhuma crítica encontrada para os filtros atuais.
+            </p>
+            <p className="mt-1 text-xs text-slate-400">
+              Você pode avaliar qualquer obra direto no dossiê, importar seu CSV do Letterboxd ou clicar em &ldquo;Nova crítica&rdquo;.
+            </p>
+          </div>
+        ) : (
+          <div className="space-y-4">
+            {filtered.map((review) => (
+              <CommunityReviewCard
+                key={review.id}
+                review={review}
+                currentUserId={currentUserId}
+                currentUserRole={currentUserRole}
+                members={members}
+                readOnly={readOnly}
+                showMediaHeader
+                onEdit={openEditModal}
+                onUpdated={(updated) =>
+                  setReviews((prev) => prev.map((r) => (r.id === updated.id ? updated : r)))
+                }
+                onDeleted={(reviewId) =>
+                  setReviews((prev) => prev.filter((r) => r.id !== reviewId))
+                }
+                onNotify={onNotify}
+              />
+            ))}
+          </div>
+        )}
+      </div>
 
       {!readOnly && newOpen && (
         <div
@@ -332,129 +545,367 @@ export const ReviewsHubView: React.FC<ReviewsHubViewProps> = ({
         >
           <form
             onSubmit={handleSave}
-            className="flex max-h-[92vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-white/12 bg-[#0d1016] shadow-2xl"
+            className="flex max-h-[92vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-white/12 bg-[#0d1016] shadow-2xl"
           >
-            <div className="flex items-center justify-between border-b border-white/10 px-6 py-5">
-              <h3 className="text-lg font-bold text-white">
-                {editingReview ? 'Editar crítica' : 'Publicar nova crítica'}
-              </h3>
+            <div className="flex items-start justify-between gap-4 border-b border-white/10 px-6 py-5">
+              <div>
+                <h3 className="text-xl font-bold text-white">
+                  {editingReview ? 'Editar crítica' : 'Publicar nova crítica'}
+                </h3>
+                <p className="mt-0.5 text-xs text-slate-400">
+                  {editingReview
+                    ? 'Atualize sua nota (simples ou 9 dimensões) e sua análise.'
+                    : 'Busque uma obra já importada na sua biblioteca para preencher capa e ficha técnica automaticamente.'}
+                </p>
+              </div>
               <button
                 type="button"
                 onClick={() => setNewOpen(false)}
                 className="rounded-lg p-1.5 text-slate-400 hover:bg-white/10 hover:text-white"
+                aria-label="Fechar"
               >
                 <X className="h-5 w-5" />
               </button>
             </div>
 
-            <div className="flex-1 space-y-4 overflow-y-auto px-6 py-5">
+            <div className="flex-1 space-y-5 overflow-y-auto px-6 py-5">
               {formError && (
                 <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 px-4 py-3 text-sm text-rose-200">
                   {formError}
                 </div>
               )}
 
-              <div className="grid gap-3 sm:grid-cols-[160px_1fr_100px]">
-                <select
-                  value={draftCategory}
-                  onChange={(e) => setDraftCategory(e.target.value as ReviewCategory)}
-                  disabled={Boolean(editingReview)}
-                  className="rounded-xl border border-white/12 bg-[#0a0d12] px-3 py-2.5 text-sm text-white outline-none focus:border-amber-400/50 disabled:opacity-60"
-                >
-                  {(Object.keys(REVIEW_CATEGORY_LABELS) as ReviewCategory[]).map((cat) => (
-                    <option key={cat} value={cat}>
-                      {REVIEW_CATEGORY_LABELS[cat]}
-                    </option>
-                  ))}
-                </select>
-                <input
-                  type="text"
-                  value={draftMediaTitle}
-                  onChange={(e) => setDraftMediaTitle(e.target.value)}
-                  disabled={Boolean(editingReview)}
-                  placeholder="Nome da obra"
-                  className="rounded-xl border border-white/12 bg-[#0a0d12] px-3.5 py-2.5 text-sm text-white outline-none placeholder:text-slate-500 focus:border-amber-400/50 disabled:opacity-60"
-                />
-                <input
-                  type="number"
-                  value={draftMediaYear}
-                  onChange={(e) => setDraftMediaYear(e.target.value)}
-                  placeholder="Ano"
-                  className="rounded-xl border border-white/12 bg-[#0a0d12] px-3 py-2.5 text-sm text-white outline-none placeholder:text-slate-500 focus:border-amber-400/50"
-                />
-              </div>
-
-              <div className="rounded-xl border border-white/10 bg-[#12161f] p-4">
-                <div className="flex items-center justify-between gap-4">
-                  <div>
-                    <div className="text-xs text-slate-400">Sua nota (0 a 100)</div>
-                    <div className={`text-base font-bold ${band.textClass}`}>{band.label}</div>
+              {!editingReview && (
+                <div className="rounded-2xl border border-white/10 bg-[#11161f] p-4">
+                  <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-emerald-400">
+                      Buscar obra na sua biblioteca local
+                    </span>
+                    <span className="text-[11px] text-slate-400">
+                      {localCatalog.length} obras disponíveis · sem nova consulta externa
+                    </span>
                   </div>
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="number"
-                      min={0}
-                      max={100}
-                      value={draftScore}
-                      onChange={(e) =>
-                        setDraftScore(Math.max(0, Math.min(100, Math.round(Number(e.target.value) || 0))))
-                      }
-                      className="h-11 w-16 rounded-xl border border-white/12 bg-[#0a0d12] text-center text-base font-bold text-white"
-                    />
-                    <div
-                      className={`flex h-11 w-11 items-center justify-center rounded-xl text-lg font-extrabold ${band.badgeBg} ${band.badgeText}`}
+
+                  <div className="flex flex-col gap-2 sm:flex-row">
+                    <select
+                      value={searchCat}
+                      onChange={(e) => {
+                        setSearchCat(e.target.value as ReviewCategory | 'all');
+                        setCatalogSearched(true);
+                      }}
+                      className="rounded-xl border border-white/12 bg-[#0a0d12] px-3 py-2.5 text-sm text-white outline-none focus:border-emerald-400/60"
                     >
-                      {draftScore}
+                      <option value="all">Todas categorias</option>
+                      {(Object.keys(REVIEW_CATEGORY_LABELS) as ReviewCategory[]).map((cat) => (
+                        <option key={cat} value={cat}>
+                          {REVIEW_CATEGORY_LABELS[cat]}
+                        </option>
+                      ))}
+                    </select>
+                    <div className="relative flex-1">
+                      <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-500" />
+                      <input
+                        type="text"
+                        value={catalogQuery}
+                        onChange={(e) => {
+                          setCatalogQuery(e.target.value);
+                          setCatalogSearched(true);
+                        }}
+                        placeholder="Ex: Haikyu, Berserk, Duna, Akira..."
+                        className="w-full rounded-xl border border-white/12 bg-[#0a0d12] py-2.5 pl-9 pr-3 text-sm text-white outline-none placeholder:text-slate-500 focus:border-emerald-400/60"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setCatalogSearched(true)}
+                      className="rounded-xl bg-emerald-600 px-5 py-2.5 text-sm font-semibold text-white transition hover:bg-emerald-500"
+                    >
+                      Buscar
+                    </button>
+                  </div>
+
+                  {catalogSearched && !selectedItem && (
+                    <div className="mt-3 max-h-64 space-y-1.5 overflow-y-auto pr-1">
+                      {searchResults.length === 0 ? (
+                        <div className="rounded-xl border border-dashed border-white/10 bg-[#0a0d12] px-4 py-5 text-center text-xs text-slate-400">
+                          Nenhuma obra encontrada na biblioteca local para &ldquo;{catalogQuery}&rdquo;. Você pode clicar em &ldquo;Preencher manualmente&rdquo; abaixo.
+                        </div>
+                      ) : (
+                        searchResults.map((item) => (
+                          <button
+                            key={item.mediaKey}
+                            type="button"
+                            onClick={() => handleSelectCatalogItem(item)}
+                            className="flex w-full items-center gap-3 rounded-xl border border-white/8 bg-[#0a0d12] p-2.5 text-left transition hover:border-emerald-400/40 hover:bg-[#0e141c]"
+                          >
+                            {item.coverUrl ? (
+                              <img
+                                src={item.coverUrl}
+                                alt={item.title}
+                                className="h-14 w-10 shrink-0 rounded-md border border-white/10 object-cover"
+                              />
+                            ) : (
+                              <div className="flex h-14 w-10 shrink-0 items-center justify-center rounded-md border border-white/10 bg-white/5 text-[10px] font-bold text-slate-400">
+                                {REVIEW_CATEGORY_LABELS[item.category].slice(0, 2).toUpperCase()}
+                              </div>
+                            )}
+                            <div className="min-w-0 flex-1">
+                              <div className="truncate text-sm font-semibold text-white">
+                                {item.title}
+                              </div>
+                              <div className="mt-0.5 truncate text-xs text-slate-400">
+                                {[
+                                  REVIEW_CATEGORY_LABELS[item.category],
+                                  item.year || null,
+                                  item.subtitle || null,
+                                  item.creator || null,
+                                ]
+                                  .filter(Boolean)
+                                  .join(' · ')}
+                              </div>
+                            </div>
+                            <span className="shrink-0 rounded-lg px-2.5 py-1 text-xs font-semibold text-emerald-400">
+                              Selecionar
+                            </span>
+                          </button>
+                        ))
+                      )}
+                    </div>
+                  )}
+
+                  {!selectedItem && (
+                    <div className="mt-3">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setManualMode((v) => !v);
+                          setSelectedItem(null);
+                        }}
+                        className="rounded-lg border border-white/10 bg-[#0a0d12] px-3 py-1.5 text-xs text-slate-300 transition hover:bg-white/5"
+                      >
+                        {manualMode ? 'Ocultar cadastro manual' : 'Não encontrou? Preencher obra manualmente'}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {selectedItem && !editingReview && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-4 py-2.5 text-xs text-emerald-200">
+                  <span className="inline-flex items-center gap-2 font-medium">
+                    <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
+                    Obra selecionada da biblioteca local: <strong>{selectedItem.title}</strong>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedItem(null);
+                      setCatalogSearched(true);
+                    }}
+                    className="font-semibold text-emerald-300 underline hover:text-emerald-200"
+                  >
+                    Trocar obra
+                  </button>
+                </div>
+              )}
+
+              {showComposerForm && (
+                <>
+                  <div className="grid gap-4 rounded-xl border border-white/10 bg-[#12161f] p-4 sm:grid-cols-[1fr_132px]">
+                    <div className="space-y-3">
+                      <div>
+                        <label className="mb-1 block text-xs font-medium text-slate-400">
+                          Título da obra
+                        </label>
+                        <input
+                          type="text"
+                          value={draftMediaTitle}
+                          onChange={(e) => setDraftMediaTitle(e.target.value)}
+                          disabled={Boolean(editingReview || selectedItem)}
+                          placeholder="Nome da obra"
+                          className="w-full rounded-xl border border-white/12 bg-[#0a0d12] px-3.5 py-2 text-sm font-medium text-white outline-none placeholder:text-slate-500 focus:border-amber-400/50 disabled:opacity-80"
+                        />
+                      </div>
+                      <div className="grid gap-3 sm:grid-cols-2">
+                        <div>
+                          <label className="mb-1 block text-xs font-medium text-slate-400">
+                            Categoria
+                          </label>
+                          <select
+                            value={draftCategory}
+                            onChange={(e) => setDraftCategory(e.target.value as ReviewCategory)}
+                            disabled={Boolean(editingReview || selectedItem)}
+                            className="w-full rounded-xl border border-white/12 bg-[#0a0d12] px-3 py-2 text-sm text-white outline-none disabled:opacity-80"
+                          >
+                            {(Object.keys(REVIEW_CATEGORY_LABELS) as ReviewCategory[]).map((cat) => (
+                              <option key={cat} value={cat}>
+                                {REVIEW_CATEGORY_LABELS[cat]}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <div>
+                          <label className="mb-1 block text-xs font-medium text-slate-400">
+                            Ano de lançamento
+                          </label>
+                          <input
+                            type="number"
+                            value={draftMediaYear}
+                            onChange={(e) => setDraftMediaYear(e.target.value)}
+                            disabled={Boolean(selectedItem && selectedItem.year)}
+                            placeholder="Ex: 2014"
+                            className="w-full rounded-xl border border-white/12 bg-[#0a0d12] px-3 py-2 text-sm text-white outline-none disabled:opacity-80"
+                          />
+                        </div>
+                      </div>
+                      {(draftCreator || draftSubtitle) && (
+                        <div className="text-xs text-slate-300">
+                          {[draftCreator, draftSubtitle].filter(Boolean).join(' · ')}
+                        </div>
+                      )}
+                      {draftSynopsis && (
+                        <p className="line-clamp-3 text-xs leading-relaxed text-slate-400">
+                          {draftSynopsis}
+                        </p>
+                      )}
+                    </div>
+
+                    <div className="flex flex-col items-center">
+                      <span className="mb-1.5 text-[11px] font-medium text-slate-400">
+                        Prévia da capa
+                      </span>
+                      {draftCoverUrl && isSafeHttpUrl(draftCoverUrl) ? (
+                        <img
+                          src={draftCoverUrl}
+                          alt={draftMediaTitle || 'Capa'}
+                          className="aspect-[2/3] w-28 rounded-xl border border-white/10 object-cover shadow-lg"
+                        />
+                      ) : (
+                        <div className="flex aspect-[2/3] w-28 items-center justify-center rounded-xl border border-dashed border-white/15 bg-[#0a0d12] text-center text-[11px] text-slate-500">
+                          Sem capa
+                        </div>
+                      )}
                     </div>
                   </div>
-                </div>
-                <input
-                  type="range"
-                  min={0}
-                  max={100}
-                  value={draftScore}
-                  onChange={(e) => setDraftScore(Number(e.target.value))}
-                  className="mt-3 h-2 w-full cursor-pointer accent-emerald-500"
-                />
-              </div>
 
-              <label className="flex cursor-pointer items-center gap-3 rounded-xl border border-white/10 bg-[#12161f] px-4 py-3 text-sm text-white">
-                <input
-                  type="checkbox"
-                  checked={draftRatingOnly}
-                  onChange={(e) => setDraftRatingOnly(e.target.checked)}
-                  className="h-4 w-4 accent-emerald-500"
-                />
-                Dar apenas nota (sem texto de crítica)
-              </label>
+                  <div className="rounded-xl border border-white/10 bg-[#12161f] p-4">
+                    <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+                      <div className="inline-flex rounded-xl border border-white/10 bg-[#0a0d12] p-1">
+                        <button
+                          type="button"
+                          onClick={() => setRatingMode('simple')}
+                          className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                            ratingMode === 'simple'
+                              ? 'bg-white/15 text-white'
+                              : 'text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          <Sparkles className="h-3.5 w-3.5" />
+                          Nota simples
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setRatingMode('dimensions')}
+                          className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                            ratingMode === 'dimensions'
+                              ? 'bg-amber-500/20 text-amber-200'
+                              : 'text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          <SlidersHorizontal className="h-3.5 w-3.5" />
+                          9 dimensões
+                        </button>
+                      </div>
 
-              {!draftRatingOnly && (
-                <>
-                  <input
-                    type="text"
-                    maxLength={140}
-                    value={draftTitle}
-                    onChange={(e) => setDraftTitle(e.target.value)}
-                    placeholder="Título da crítica (opcional)"
-                    className="w-full rounded-xl border border-white/12 bg-[#0a0d12] px-3.5 py-2.5 text-sm text-white outline-none placeholder:text-slate-500 focus:border-amber-400/50"
-                  />
-                  <textarea
-                    rows={5}
-                    maxLength={4000}
-                    value={draftBody}
-                    onChange={(e) => setDraftBody(e.target.value)}
-                    placeholder="Escreva sua análise completa..."
-                    className="w-full rounded-xl border border-white/12 bg-[#0a0d12] px-3.5 py-3 text-sm text-white outline-none placeholder:text-slate-500 focus:border-amber-400/50"
-                  />
+                      <div className="flex items-center gap-2">
+                        <div className="text-right">
+                          <div className="text-[11px] text-slate-400">Sua nota (0 a 100)</div>
+                          <div className={`text-sm font-bold ${band.textClass}`}>{band.label}</div>
+                        </div>
+                        {ratingMode === 'simple' && (
+                          <input
+                            type="number"
+                            min={0}
+                            max={100}
+                            value={draftScore}
+                            onChange={(e) =>
+                              setDraftScore(
+                                Math.max(0, Math.min(100, Math.round(Number(e.target.value) || 0))),
+                              )
+                            }
+                            className="h-11 w-16 rounded-xl border border-white/12 bg-[#0a0d12] text-center text-base font-bold text-white"
+                          />
+                        )}
+                        <div
+                          className={`flex h-11 w-11 items-center justify-center rounded-xl text-lg font-extrabold ${band.badgeBg} ${band.badgeText}`}
+                        >
+                          {effectiveScore}
+                        </div>
+                      </div>
+                    </div>
+
+                    {ratingMode === 'simple' ? (
+                      <div>
+                        <ScoreRangeSlider score={draftScore} onChange={setDraftScore} />
+                        <div className="mt-2 flex justify-between text-[11px] text-slate-400">
+                          <span>0 · Rejeição</span>
+                          <span>50 · Misto</span>
+                          <span>75 · Favorável</span>
+                          <span>100 · Obra-prima</span>
+                        </div>
+                      </div>
+                    ) : (
+                      <NineDimensionsGrid
+                        values={dimensionInputs}
+                        onChange={(dim, val) =>
+                          setDimensionInputs((prev) => ({ ...prev, [dim]: val }))
+                        }
+                      />
+                    )}
+                  </div>
+
                   <label className="flex cursor-pointer items-center gap-3 rounded-xl border border-white/10 bg-[#12161f] px-4 py-3 text-sm text-white">
                     <input
                       type="checkbox"
-                      checked={draftSpoilers}
-                      onChange={(e) => setDraftSpoilers(e.target.checked)}
-                      className="h-4 w-4 accent-amber-500"
+                      checked={draftRatingOnly}
+                      onChange={(e) => setDraftRatingOnly(e.target.checked)}
+                      className="h-4 w-4 accent-emerald-500"
                     />
-                    Esta crítica contém spoilers
+                    Dar apenas nota (sem texto de crítica)
                   </label>
+
+                  {!draftRatingOnly && (
+                    <>
+                      <input
+                        type="text"
+                        maxLength={140}
+                        value={draftTitle}
+                        onChange={(e) => setDraftTitle(e.target.value)}
+                        placeholder="Título da crítica (opcional)"
+                        className="w-full rounded-xl border border-white/12 bg-[#0a0d12] px-3.5 py-2.5 text-sm text-white outline-none placeholder:text-slate-500 focus:border-amber-400/50"
+                      />
+                      <textarea
+                        rows={5}
+                        maxLength={4000}
+                        value={draftBody}
+                        onChange={(e) => setDraftBody(e.target.value)}
+                        placeholder="Escreva sua análise completa..."
+                        className="w-full rounded-xl border border-white/12 bg-[#0a0d12] px-3.5 py-3 text-sm text-white outline-none placeholder:text-slate-500 focus:border-amber-400/50"
+                      />
+                      <label className="flex cursor-pointer items-center gap-3 rounded-xl border border-white/10 bg-[#12161f] px-4 py-3 text-sm text-white">
+                        <input
+                          type="checkbox"
+                          checked={draftSpoilers}
+                          onChange={(e) => setDraftSpoilers(e.target.checked)}
+                          className="h-4 w-4 accent-amber-500"
+                        />
+                        <span className="inline-flex items-center gap-1.5">
+                          <EyeOff className="h-4 w-4 text-amber-400" />
+                          Esta crítica contém spoilers
+                        </span>
+                      </label>
+                    </>
+                  )}
                 </>
               )}
             </div>
@@ -469,10 +920,10 @@ export const ReviewsHubView: React.FC<ReviewsHubViewProps> = ({
               </button>
               <button
                 type="submit"
-                disabled={saving}
-                className="rounded-xl bg-white px-5 py-2 text-sm font-semibold text-[#0d1016] hover:bg-slate-200 disabled:opacity-50"
+                disabled={saving || !showComposerForm}
+                className="rounded-xl bg-white px-5 py-2 text-sm font-semibold text-[#0d1016] hover:bg-slate-200 disabled:opacity-40"
               >
-                {saving ? 'Salvando...' : 'Publicar'}
+                {saving ? 'Salvando...' : editingReview ? 'Salvar alterações' : 'Publicar'}
               </button>
             </div>
           </form>

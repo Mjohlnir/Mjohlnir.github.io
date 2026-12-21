@@ -2360,9 +2360,23 @@ Deno.serve(async (req: Request) => {
       enabled?: boolean;
       sections?: string[];
     } | null;
-    if (!slugMeta?.userId || !slugMeta.enabled) {
+    if (!slugMeta?.userId) {
       return Response.json(
-        { error: 'Este perfil compartilhado não está disponível ou foi desativado.' },
+        {
+          code: 'not_found',
+          error:
+            'Este perfil compartilhado não foi encontrado. Verifique se o proprietário já ativou e salvou o link público em "Compartilhar perfil".',
+        },
+        { status: 404, headers },
+      );
+    }
+    if (!slugMeta.enabled) {
+      return Response.json(
+        {
+          code: 'disabled',
+          error:
+            'Este perfil está privado no momento. Ative a chave "Link público ativado" e clique em "Salvar compartilhamento" para liberar o acesso somente leitura.',
+        },
         { status: 404, headers },
       );
     }
@@ -2382,7 +2396,11 @@ Deno.serve(async (req: Request) => {
     } | null;
     if (!liveShare?.enabled || String(liveShare.slug || '').toLowerCase() !== rawSlug) {
       return Response.json(
-        { error: 'Este link de compartilhamento foi desativado pelo proprietário.' },
+        {
+          code: 'disabled',
+          error:
+            'Este link de compartilhamento está desativado pelo proprietário. Peça para ativar e salvar o compartilhamento.',
+        },
         { status: 404, headers },
       );
     }
@@ -3978,6 +3996,44 @@ Deno.serve(async (req: Request) => {
       return Response.json({ ok: true, review: updated }, { headers });
     }
 
+    const cleanComicVineHtml = (raw: unknown): string | null => {
+      const input = String(raw || '').trim();
+      if (!input) return null;
+      const stripped = input
+        .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+        .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+        .replace(/<br\s*\/?>/gi, '\n')
+        .replace(/<\/(p|div|li|h[1-6])>/gi, '\n')
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/&nbsp;/gi, ' ')
+        .replace(/&amp;/gi, '&')
+        .replace(/&quot;/gi, '"')
+        .replace(/&#39;|&apos;/gi, "'")
+        .replace(/&lt;/gi, '<')
+        .replace(/&gt;/gi, '>')
+        .replace(/[ \t]+\n/g, '\n')
+        .replace(/\n{3,}/g, '\n\n')
+        .replace(/[ \t]{2,}/g, ' ')
+        .trim();
+      return stripped ? stripped.slice(0, 1200) : null;
+    };
+
+    const safeComicHttpUrl = (raw: unknown): string | null => {
+      const s = String(raw || '').trim();
+      if (!s) return null;
+      try {
+        const u = new URL(s);
+        return u.protocol === 'https:' || u.protocol === 'http:' ? u.toString() : null;
+      } catch {
+        return null;
+      }
+    };
+
+    const parseComicYear = (raw: unknown): number | null => {
+      const match = String(raw || '').match(/(19|20)\d{2}/);
+      return match ? Number(match[0]) : null;
+    };
+
     if (action === 'comics_status') {
       const hasComicVine = Boolean((Deno.env.get('COMICVINE_API_KEY') || '').trim());
       const hasMetron = Boolean((Deno.env.get('METRON_API_TOKEN') || '').trim());
@@ -3986,6 +4042,240 @@ Deno.serve(async (req: Request) => {
           ok: true,
           configured: hasComicVine || hasMetron,
           provider: hasComicVine ? 'comicvine' : hasMetron ? 'metron' : null,
+        },
+        { headers },
+      );
+    }
+
+    if (action === 'comics_search') {
+      const comicVineKey = (Deno.env.get('COMICVINE_API_KEY') || '').trim();
+      const queryText = String(body.query || '').trim().slice(0, 120);
+      if (!comicVineKey) {
+        return Response.json(
+          {
+            ok: false,
+            configured: false,
+            provider: null,
+            error:
+              'A chave COMICVINE_API_KEY ainda não está configurada nos segredos do servidor Supabase (Edge Function atlas-sync).',
+            results: [],
+          },
+          { status: 503, headers },
+        );
+      }
+      if (queryText.length < 2) {
+        return Response.json(
+          { ok: true, configured: true, provider: 'comicvine', results: [] },
+          { headers },
+        );
+      }
+      const url = new URL('https://comicvine.gamespot.com/api/search/');
+      url.searchParams.set('api_key', comicVineKey);
+      url.searchParams.set('format', 'json');
+      url.searchParams.set('resources', 'volume');
+      url.searchParams.set('query', queryText);
+      url.searchParams.set('limit', '15');
+      url.searchParams.set(
+        'field_list',
+        'id,name,start_year,count_of_issues,publisher,image,deck,description,site_detail_url',
+      );
+      const upstream = await fetch(url.toString(), {
+        headers: {
+          'User-Agent': 'MangaAtlas/1.0 (+https://mjohlnir.github.io)',
+          Accept: 'application/json',
+        },
+      });
+      if (!upstream.ok) {
+        return Response.json(
+          {
+            ok: false,
+            configured: true,
+            provider: 'comicvine',
+            error: `Comic Vine respondeu com erro (${upstream.status}). Verifique a chave COMICVINE_API_KEY.`,
+            results: [],
+          },
+          { status: 502, headers },
+        );
+      }
+      const payload = (await upstream.json().catch(() => ({}))) as {
+        status_code?: number;
+        error?: string;
+        results?: Array<Record<string, unknown>>;
+      };
+      if (payload.status_code && payload.status_code !== 1) {
+        return Response.json(
+          {
+            ok: false,
+            configured: true,
+            provider: 'comicvine',
+            error: payload.error || 'Falha ao consultar o catálogo Comic Vine.',
+            results: [],
+          },
+          { status: 502, headers },
+        );
+      }
+      const results = (Array.isArray(payload.results) ? payload.results : [])
+        .map((item) => {
+          const id = String(item.id || '').trim();
+          const name = String(item.name || '').trim();
+          if (!id || !name) return null;
+          const img = (item.image || {}) as Record<string, unknown>;
+          const pub = (item.publisher || {}) as Record<string, unknown>;
+          const totalIssues = Number(item.count_of_issues);
+          return {
+            externalId: id,
+            source: 'comicvine',
+            title: name,
+            publisher: String(pub.name || '').trim() || 'Independente',
+            year: parseComicYear(item.start_year),
+            totalIssues: Number.isFinite(totalIssues) && totalIssues > 0 ? Math.round(totalIssues) : null,
+            coverUrl: safeComicHttpUrl(
+              img.super_url || img.medium_url || img.small_url || img.thumb_url,
+            ),
+            description: cleanComicVineHtml(item.deck) || cleanComicVineHtml(item.description),
+            siteUrl: safeComicHttpUrl(item.site_detail_url),
+          };
+        })
+        .filter((r): r is NonNullable<typeof r> => r !== null);
+      return Response.json(
+        { ok: true, configured: true, provider: 'comicvine', results },
+        { headers },
+      );
+    }
+
+    if (action === 'comics_detail') {
+      const comicVineKey = (Deno.env.get('COMICVINE_API_KEY') || '').trim();
+      const rawId = String(body.externalId || '').trim();
+      if (!comicVineKey) {
+        return Response.json(
+          {
+            ok: false,
+            configured: false,
+            error:
+              'A chave COMICVINE_API_KEY ainda não está configurada nos segredos do servidor Supabase.',
+          },
+          { status: 503, headers },
+        );
+      }
+      if (!/^\d{1,12}$/.test(rawId)) {
+        return Response.json(
+          { ok: false, configured: true, error: 'Identificador de volume inválido.' },
+          { status: 400, headers },
+        );
+      }
+      const volUrl = new URL(`https://comicvine.gamespot.com/api/volume/4050-${rawId}/`);
+      volUrl.searchParams.set('api_key', comicVineKey);
+      volUrl.searchParams.set('format', 'json');
+      volUrl.searchParams.set(
+        'field_list',
+        'id,name,start_year,count_of_issues,publisher,image,deck,description,people,first_issue,last_issue,site_detail_url',
+      );
+      const upstream = await fetch(volUrl.toString(), {
+        headers: {
+          'User-Agent': 'MangaAtlas/1.0 (+https://mjohlnir.github.io)',
+          Accept: 'application/json',
+        },
+      });
+      if (!upstream.ok) {
+        return Response.json(
+          { ok: false, configured: true, error: `Comic Vine respondeu com erro (${upstream.status}).` },
+          { status: 502, headers },
+        );
+      }
+      const payload = (await upstream.json().catch(() => ({}))) as {
+        status_code?: number;
+        error?: string;
+        results?: Record<string, unknown>;
+      };
+      if (payload.status_code && payload.status_code !== 1) {
+        return Response.json(
+          { ok: false, configured: true, error: payload.error || 'Volume não encontrado no Comic Vine.' },
+          { status: 502, headers },
+        );
+      }
+      const item = payload.results || {};
+      const img = (item.image || {}) as Record<string, unknown>;
+      const pub = (item.publisher || {}) as Record<string, unknown>;
+      const firstIssue = (item.first_issue || {}) as Record<string, unknown>;
+      const totalIssues = Number(item.count_of_issues);
+      const writers: string[] = [];
+      const artists: string[] = [];
+      let releaseDate: string | null = null;
+
+      // Try enriching writers/artists and exact cover_date from the first issue
+      const firstIssueId = String(firstIssue.id || '').trim();
+      if (/^\d{1,12}$/.test(firstIssueId)) {
+        try {
+          const issUrl = new URL(`https://comicvine.gamespot.com/api/issue/4000-${firstIssueId}/`);
+          issUrl.searchParams.set('api_key', comicVineKey);
+          issUrl.searchParams.set('format', 'json');
+          issUrl.searchParams.set('field_list', 'cover_date,person_credits');
+          const issRes = await fetch(issUrl.toString(), {
+            headers: {
+              'User-Agent': 'MangaAtlas/1.0 (+https://mjohlnir.github.io)',
+              Accept: 'application/json',
+            },
+          });
+          if (issRes.ok) {
+            const issJson = (await issRes.json().catch(() => ({}))) as {
+              results?: {
+                cover_date?: string;
+                person_credits?: Array<{ name?: string; role?: string }>;
+              };
+            };
+            const covDate = String(issJson.results?.cover_date || '').trim();
+            if (covDate) releaseDate = covDate;
+            for (const person of issJson.results?.person_credits || []) {
+              const pName = String(person.name || '').trim();
+              const role = String(person.role || '').toLowerCase();
+              if (!pName) continue;
+              if (role.includes('writer') && !writers.includes(pName)) {
+                writers.push(pName);
+              }
+              if (
+                (role.includes('penciler') ||
+                  role.includes('artist') ||
+                  role.includes('inker') ||
+                  role.includes('illustrator')) &&
+                !artists.includes(pName)
+              ) {
+                artists.push(pName);
+              }
+            }
+          }
+        } catch {
+          // Non-fatal fallback to volume-level people
+        }
+      }
+
+      if (writers.length === 0 && Array.isArray(item.people)) {
+        for (const p of (item.people as Array<Record<string, unknown>>).slice(0, 6)) {
+          const pName = String(p.name || '').trim();
+          if (pName && !writers.includes(pName)) writers.push(pName);
+        }
+      }
+
+      return Response.json(
+        {
+          ok: true,
+          configured: true,
+          provider: 'comicvine',
+          detail: {
+            externalId: rawId,
+            source: 'comicvine',
+            title: String(item.name || '').trim() || `Volume ${rawId}`,
+            publisher: String(pub.name || '').trim() || 'Independente',
+            year: parseComicYear(releaseDate) || parseComicYear(item.start_year),
+            releaseDate: releaseDate || (parseComicYear(item.start_year) ? String(parseComicYear(item.start_year)) : null),
+            totalIssues: Number.isFinite(totalIssues) && totalIssues > 0 ? Math.round(totalIssues) : null,
+            coverUrl: safeComicHttpUrl(
+              img.super_url || img.medium_url || img.small_url || img.thumb_url,
+            ),
+            description: cleanComicVineHtml(item.deck) || cleanComicVineHtml(item.description),
+            writers: writers.slice(0, 8),
+            artists: artists.slice(0, 8),
+            siteUrl: safeComicHttpUrl(item.site_detail_url),
+          },
         },
         { headers },
       );

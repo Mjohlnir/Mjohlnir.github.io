@@ -520,7 +520,9 @@ export async function invokeAtlasSyncEdge<T = Record<string, unknown>>(
     | 'toggle_review_reaction'
     | 'add_review_comment'
     | 'delete_review_comment'
-    | 'comics_status',
+    | 'comics_status'
+    | 'comics_search'
+    | 'comics_detail',
   payload: Record<string, unknown>,
 ): Promise<{ supported: true; data: T } | { supported: false; status?: number; error?: string }> {
   try {
@@ -1980,9 +1982,20 @@ export async function fetchPublicSharedProfile(slug: string): Promise<AtlasShare
     },
     body: JSON.stringify({ action: 'get_shared_profile', slug }),
   });
-  const data = (await res.json().catch(() => ({}))) as AtlasSharedProfilePayload & { error?: string };
+  const data = (await res.json().catch(() => ({}))) as AtlasSharedProfilePayload & {
+    error?: string;
+    code?: string;
+  };
   if (!res.ok) {
-    throw new Error(data.error || 'Perfil compartilhado não encontrado ou desativado.');
+    if (data.error === 'Unknown action') {
+      throw new Error(
+        'A função de compartilhamento ainda não foi atualizada no servidor Supabase (redeploy de atlas-sync necessário).',
+      );
+    }
+    throw new Error(
+      data.error ||
+        'Perfil compartilhado não encontrado ou privado. Peça ao proprietário para ativar e salvar o link público.',
+    );
   }
   return data;
 }
@@ -2106,15 +2119,210 @@ export async function saveComicsLibrary(userId: string, comics: ComicEntry[]): P
 export async function checkComicsApiStatusCloud(): Promise<{
   configured: boolean;
   provider: 'comicvine' | 'metron' | null;
+  runtime?: 'supabase' | 'dev-preview' | null;
 }> {
   try {
     const res = await callAtlasEdge<{
       configured?: boolean;
       provider?: 'comicvine' | 'metron' | null;
     }>('comics_status', {});
-    return { configured: Boolean(res.configured), provider: res.provider ?? null };
+    if (res.configured) {
+      return { configured: true, provider: res.provider ?? null, runtime: 'supabase' };
+    }
   } catch {
-    return { configured: false, provider: null };
+    // Fallback to local dev preview proxy below
   }
+  try {
+    const localRes = await fetch('/api/comics/status');
+    if (localRes.ok) {
+      const data = (await localRes.json().catch(() => ({}))) as {
+        configured?: boolean;
+        provider?: 'comicvine' | 'metron' | null;
+      };
+      if (data.configured) {
+        return { configured: true, provider: data.provider ?? 'comicvine', runtime: 'dev-preview' };
+      }
+    }
+  } catch {
+    // Static host without /api/comics proxy
+  }
+  return { configured: false, provider: null, runtime: null };
 }
 
+export async function searchComicsCatalogCloud(query: string): Promise<{
+  configured: boolean;
+  results: Array<{
+    externalId: string;
+    source: 'comicvine' | 'metron';
+    title: string;
+    publisher: string;
+    year: number | null;
+    totalIssues: number | null;
+    coverUrl: string | null;
+    description: string | null;
+    siteUrl?: string | null;
+  }>;
+  runtime: 'supabase' | 'dev-preview' | null;
+  error?: string;
+}> {
+  const q = query.trim();
+  if (q.length < 2) {
+    return { configured: true, results: [], runtime: null };
+  }
+  let edgeError: string | undefined;
+  try {
+    const edge = await invokeAtlasSyncEdge<{
+      ok?: boolean;
+      configured?: boolean;
+      results?: Array<{
+        externalId: string;
+        source: 'comicvine' | 'metron';
+        title: string;
+        publisher: string;
+        year: number | null;
+        totalIssues: number | null;
+        coverUrl: string | null;
+        description: string | null;
+        siteUrl?: string | null;
+      }>;
+      error?: string;
+    }>('comics_search', { query: q });
+    if (edge.supported && edge.data.configured && Array.isArray(edge.data.results)) {
+      return {
+        configured: true,
+        results: edge.data.results,
+        runtime: 'supabase',
+        error: edge.data.error,
+      };
+    }
+    if (!edge.supported) {
+      edgeError = edge.error;
+    } else {
+      edgeError = edge.data.error;
+    }
+  } catch (err) {
+    edgeError = err instanceof Error ? err.message : undefined;
+  }
+
+  // Try Vite dev-preview proxy (/api/comics/search) when available
+  try {
+    const localRes = await fetch(`/api/comics/search?q=${encodeURIComponent(q)}`);
+    const contentType = localRes.headers.get('content-type') || '';
+    if (contentType.includes('application/json')) {
+      const localData = (await localRes.json().catch(() => ({}))) as {
+        configured?: boolean;
+        results?: Array<{
+          externalId: string;
+          source: 'comicvine' | 'metron';
+          title: string;
+          publisher: string;
+          year: number | null;
+          totalIssues: number | null;
+          coverUrl: string | null;
+          description: string | null;
+          siteUrl?: string | null;
+        }>;
+        error?: string;
+      };
+      if (localRes.ok && localData.configured) {
+        return {
+          configured: true,
+          results: Array.isArray(localData.results) ? localData.results : [],
+          runtime: 'dev-preview',
+        };
+      }
+      if (localData.error) {
+        edgeError = localData.error;
+      }
+    }
+  } catch {
+    // Ignore on static hosts
+  }
+
+  return {
+    configured: false,
+    results: [],
+    runtime: null,
+    error:
+      edgeError ||
+      'A chave COMICVINE_API_KEY precisa ser configurada nos segredos do Supabase (atlas-sync) e a função republicada para funcionar em produção.',
+  };
+}
+
+export async function fetchComicDetailCloud(externalId: string): Promise<{
+  detail: {
+    externalId: string;
+    source: 'comicvine' | 'metron';
+    title: string;
+    publisher: string;
+    year: number | null;
+    releaseDate: string | null;
+    totalIssues: number | null;
+    coverUrl: string | null;
+    description: string | null;
+    writers: string[];
+    artists: string[];
+    siteUrl?: string | null;
+  } | null;
+  error?: string;
+}> {
+  const id = String(externalId || '').trim();
+  if (!/^\d{1,12}$/.test(id)) {
+    return { detail: null, error: 'Identificador inválido.' };
+  }
+  try {
+    const edge = await invokeAtlasSyncEdge<{
+      configured?: boolean;
+      detail?: {
+        externalId: string;
+        source: 'comicvine' | 'metron';
+        title: string;
+        publisher: string;
+        year: number | null;
+        releaseDate: string | null;
+        totalIssues: number | null;
+        coverUrl: string | null;
+        description: string | null;
+        writers: string[];
+        artists: string[];
+        siteUrl?: string | null;
+      };
+      error?: string;
+    }>('comics_detail', { externalId: id });
+    if (edge.supported && edge.data.detail) {
+      return { detail: edge.data.detail };
+    }
+  } catch {
+    // fallback to dev-preview proxy
+  }
+  try {
+    const localRes = await fetch(`/api/comics/detail?id=${encodeURIComponent(id)}`);
+    const contentType = localRes.headers.get('content-type') || '';
+    if (contentType.includes('application/json')) {
+      const localData = (await localRes.json().catch(() => ({}))) as {
+        detail?: {
+          externalId: string;
+          source: 'comicvine' | 'metron';
+          title: string;
+          publisher: string;
+          year: number | null;
+          releaseDate: string | null;
+          totalIssues: number | null;
+          coverUrl: string | null;
+          description: string | null;
+          writers: string[];
+          artists: string[];
+          siteUrl?: string | null;
+        };
+        error?: string;
+      };
+      if (localRes.ok && localData.detail) {
+        return { detail: localData.detail };
+      }
+      return { detail: null, error: localData.error };
+    }
+  } catch {
+    // ignore
+  }
+  return { detail: null, error: 'Não foi possível carregar os detalhes completos deste volume.' };
+}

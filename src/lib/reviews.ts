@@ -43,6 +43,7 @@ export interface ScoreBandMeta {
   badgeText: string;
   textClass: string;
   barClass: string;
+  hexColor: string;
 }
 
 export function getScoreBandMeta(score: number): ScoreBandMeta {
@@ -55,6 +56,7 @@ export function getScoreBandMeta(score: number): ScoreBandMeta {
       badgeText: 'text-white',
       textClass: 'text-emerald-400',
       barClass: 'bg-emerald-500',
+      hexColor: '#10b981',
     };
   }
   if (s >= 75) {
@@ -65,6 +67,7 @@ export function getScoreBandMeta(score: number): ScoreBandMeta {
       badgeText: 'text-white',
       textClass: 'text-emerald-400',
       barClass: 'bg-emerald-500',
+      hexColor: '#10b981',
     };
   }
   if (s >= 50) {
@@ -75,6 +78,7 @@ export function getScoreBandMeta(score: number): ScoreBandMeta {
       badgeText: 'text-[#140e06]',
       textClass: 'text-amber-300',
       barClass: 'bg-amber-400',
+      hexColor: '#f59e0b',
     };
   }
   return {
@@ -84,7 +88,14 @@ export function getScoreBandMeta(score: number): ScoreBandMeta {
     badgeText: 'text-white',
     textClass: 'text-rose-400',
     barClass: 'bg-rose-500',
+    hexColor: '#f43f5e',
   };
+}
+
+export function getScoreSliderTrackBackground(score: number): string {
+  const s = Math.max(0, Math.min(100, Math.round(Number(score) || 0)));
+  const band = getScoreBandMeta(s);
+  return `linear-gradient(to right, ${band.hexColor} 0%, ${band.hexColor} ${s}%, rgba(255, 255, 255, 0.14) ${s}%, rgba(255, 255, 255, 0.14) 100%)`;
 }
 
 export interface ReviewAggregateSummary {

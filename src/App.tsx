@@ -2349,6 +2349,23 @@ export default function App() {
                 setGlobalTagFilter(tag);
               }}
               onHydrateStaff={handleHydrateStaff}
+              onSaveRating={async (mediaType, id, dimensions) => {
+                await saveCriticalRating(user.id, mediaType, id, dimensions);
+                if (mediaType === 'ANIME') {
+                  setAnimeRatings((prev) => ({ ...prev, [String(id)]: dimensions }));
+                } else {
+                  setMangaRatings((prev) => ({ ...prev, [String(id)]: dimensions }));
+                }
+                pushToast('Avaliação crítica salva.', 'success');
+              }}
+              onSaveAlias={async (id, alias) => {
+                const next = { ...aliases };
+                if (alias) next[String(id)] = alias;
+                else delete next[String(id)];
+                await setPreference(user.id, 'aliases', next);
+                setAliases(next);
+                pushToast('Título preferido atualizado.', 'success');
+              }}
               currentUserId={user.id}
               currentUserRole={userRole}
               onNotify={pushToast}
@@ -2518,6 +2535,27 @@ export default function App() {
             <ReviewsHubView
               currentUserId={user.id}
               currentUserRole={userRole}
+              mangaEntries={mangaEntries}
+              animeEntries={animeEntries}
+              animeGroups={watchGroupClassification.animeOnlyGroups}
+              seriesGroups={watchGroupClassification.seriesGroups}
+              movieGroups={watchGroupClassification.movieGroups}
+              comics={comics}
+              animeMetadata={animeMetadata}
+              animeCoverCache={animeCoverCache}
+              tmdbCoverCache={tmdbCoverCache}
+              aliases={aliases}
+              mangaRatings={mangaRatings}
+              animeRatings={animeRatings}
+              onSaveDimensions={async (mediaType, id, dimensions) => {
+                await saveCriticalRating(user.id, mediaType, id, dimensions);
+                if (mediaType === 'ANIME') {
+                  setAnimeRatings((prev) => ({ ...prev, [String(id)]: dimensions }));
+                } else {
+                  setMangaRatings((prev) => ({ ...prev, [String(id)]: dimensions }));
+                }
+                pushToast('Avaliação crítica salva.', 'success');
+              }}
               onNotify={pushToast}
             />
           ) : section === 'ranking' ? (

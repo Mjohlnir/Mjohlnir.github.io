@@ -44,39 +44,53 @@ export interface ComicSearchResult {
   totalIssues: number | null;
   coverUrl: string | null;
   description: string | null;
+  siteUrl?: string | null;
 }
 
-// Placeholder API client ready to connect via Supabase Edge Function proxy (`atlas-sync`)
-// once COMICVINE_API_KEY or METRON_API_TOKEN is configured in server secrets.
-export async function checkComicsApiStatus(): Promise<ComicsApiStatus> {
-  return {
-    configured: false,
-    provider: null,
-    message:
-      'Integração de API preparada e aguardando chave no servidor (COMICVINE_API_KEY ou METRON_API_TOKEN).',
-  };
+export interface ComicDetailResult extends ComicSearchResult {
+  releaseDate: string | null;
+  writers: string[];
+  artists: string[];
 }
 
-export async function searchComicsCatalog(_query: string): Promise<{
-  configured: boolean;
-  results: ComicSearchResult[];
-}> {
-  return { configured: false, results: [] };
+export function stripComicHtml(raw: unknown): string | null {
+  const input = String(raw || '').trim();
+  if (!input) return null;
+  const cleaned = input
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(p|div|li|h[1-6])>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .replace(/[ \t]{2,}/g, ' ')
+    .trim();
+  return cleaned ? cleaned.slice(0, 1200) : null;
 }
 
-export function normalizeComicSearchToEntry(result: ComicSearchResult): ComicEntry {
+export function normalizeComicSearchToEntry(
+  result: ComicSearchResult | ComicDetailResult,
+): ComicEntry {
+  const detail = result as Partial<ComicDetailResult>;
   return {
     id: `${result.source}:${result.externalId}`,
     title: result.title,
-    publisher: result.publisher || 'Editora não informada',
+    publisher: result.publisher || 'Independente',
     year: result.year ?? null,
     issuesRead: 0,
     totalIssues: result.totalIssues ?? null,
     status: 'PLANNING',
     rating: null,
     coverUrl: result.coverUrl ?? null,
-    writers: [],
-    artists: [],
+    writers: Array.isArray(detail.writers) ? detail.writers : [],
+    artists: Array.isArray(detail.artists) ? detail.artists : [],
     genres: [],
     description: result.description ?? null,
     externalId: result.externalId,
