@@ -1362,3 +1362,119 @@ export function extractCachedStaffByMediaId(): Map<number, NonNullable<AniListMe
   }
   return map;
 }
+
+export interface CachedAnimeExternalMeta {
+  externalLinks?: AniListMedia['externalLinks'];
+  relations?: AniListMedia['relations'];
+  expiresAt: number;
+}
+
+export const ANIME_EXTERNAL_META_STORAGE_KEY = 'atlasAnimeExternalMetaV1';
+const ANIME_EXTERNAL_META_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+export function readCachedAnimeExternalMeta(): Record<number, CachedAnimeExternalMeta> {
+  if (typeof localStorage === 'undefined') return {};
+  try {
+    const raw = JSON.parse(localStorage.getItem(ANIME_EXTERNAL_META_STORAGE_KEY) || '{}');
+    if (!raw || typeof raw !== 'object') return {};
+    const now = Date.now();
+    const out: Record<number, CachedAnimeExternalMeta> = {};
+    for (const [k, v] of Object.entries(raw as Record<string, CachedAnimeExternalMeta>)) {
+      const id = Number(k);
+      if (!Number.isSafeInteger(id) || id <= 0 || !v || typeof v !== 'object') continue;
+      if (Number(v.expiresAt) > now) {
+        out[id] = v;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function writeCachedAnimeExternalMeta(store: Record<number, CachedAnimeExternalMeta>): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    localStorage.setItem(ANIME_EXTERNAL_META_STORAGE_KEY, JSON.stringify(store));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export async function batchFetchAnimeStreamingAndRelations(
+  ids: number[],
+): Promise<Map<number, CachedAnimeExternalMeta>> {
+  const result = new Map<number, CachedAnimeExternalMeta>();
+  const store = readCachedAnimeExternalMeta();
+  const now = Date.now();
+  const missing: number[] = [];
+
+  for (const rawId of [...new Set(ids)]) {
+    const id = Number(rawId);
+    if (!Number.isSafeInteger(id) || id <= 0) continue;
+    const cached = store[id];
+    if (cached && Number(cached.expiresAt) > now) {
+      result.set(id, cached);
+    } else {
+      missing.push(id);
+    }
+  }
+
+  if (!missing.length) return result;
+  const sorted = missing.sort((a, b) => a - b);
+  let dirty = false;
+
+  for (let i = 0; i < sorted.length; i += 50) {
+    const slice = sorted.slice(i, i + 50);
+    try {
+      const data = await anilistQuery<{ Page?: { media?: AniListMedia[] } }>(
+        `query($ids:[Int]){
+          Page(perPage:50){
+            media(id_in:$ids,type:ANIME){
+              id
+              externalLinks{url site type}
+              relations{edges{relationType node{id type format}}}
+            }
+          }
+        }`,
+        { ids: slice },
+        { persistKey: `anime-ext-meta:v1:${slice.join(',')}`, ttlMs: ANIME_EXTERNAL_META_TTL_MS },
+      );
+      const seen = new Set<number>();
+      for (const m of data.Page?.media || []) {
+        if (!m?.id) continue;
+        seen.add(m.id);
+        const entry: CachedAnimeExternalMeta = {
+          externalLinks: Array.isArray(m.externalLinks) ? m.externalLinks : [],
+          relations: m.relations,
+          expiresAt: Date.now() + ANIME_EXTERNAL_META_TTL_MS,
+        };
+        store[m.id] = entry;
+        result.set(m.id, entry);
+        dirty = true;
+      }
+      for (const reqId of slice) {
+        if (!seen.has(reqId)) {
+          const empty: CachedAnimeExternalMeta = {
+            externalLinks: [],
+            expiresAt: Date.now() + 24 * 60 * 60 * 1000,
+          };
+          store[reqId] = empty;
+          result.set(reqId, empty);
+          dirty = true;
+        }
+      }
+    } catch (err) {
+      if (isRateLimitError(err) || result.size > 0) {
+        break;
+      }
+      throw err;
+    }
+  }
+
+  if (dirty) {
+    writeCachedAnimeExternalMeta(store);
+  }
+  return result;
+}
+

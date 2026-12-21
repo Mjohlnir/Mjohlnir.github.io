@@ -7,6 +7,7 @@ import {
   buildFranchiseTimeline,
   fetchMainlineSeriesEpisodes,
   fetchRemainingStaffEdges,
+  readCachedAnimeExternalMeta,
   searchAnimeOnAniList,
   type FranchiseRelationEntry,
 } from '@/src/lib/anilist';
@@ -14,7 +15,7 @@ import {
   fetchFranchiseRelationsCloudFirst,
   fetchMediaDossierCloudFirst,
 } from '@/src/lib/cloud';
-import { loadSavedJellyfinSession } from '@/src/lib/jellyfin';
+import { loadSavedJellyfinSession, readJellyfinCatalogCache } from '@/src/lib/jellyfin';
 import { loadSavedPlexSession } from '@/src/lib/plex';
 import {
   aggregateWatchGroupMeta,
@@ -23,6 +24,7 @@ import {
   buildAniListAnimeExternalLinks,
   buildAniListEpisodeLinks,
   buildAnimeSeasonWatchLinks,
+  buildFranchiseStreamingLinksMap,
   buildWatchEpisodeLinks,
   buildWatchGroupExternalLinks,
   classifyMangaOrigin,
@@ -31,6 +33,7 @@ import {
   extractAnimeSearchQueries,
   findBestAniListCandidate,
   findBestAnimeEntryForSeries,
+  findJellyfinCatalogMatch,
   formatFuzzyDate,
   formatIsoDate,
   formatWatchProviderLabel,
@@ -225,6 +228,10 @@ export function MediaDossier({
 
   const jellyfinServerUrl = useMemo(() => loadSavedJellyfinSession()?.serverUrl || null, []);
   const plexServerUrl = useMemo(() => loadSavedPlexSession()?.serverUrl || null, []);
+  const jellyfinCatalog = useMemo(
+    () => readJellyfinCatalogCache(jellyfinServerUrl).items,
+    [jellyfinServerUrl],
+  );
 
   const targetIdentity =
     target.kind === 'anilist'
@@ -1072,6 +1079,68 @@ export function MediaDossier({
     [matchedAnimeWatchGroups],
   );
 
+  const cachedAnimeExternalMeta = useMemo(() => {
+    void targetIdentity;
+    return readCachedAnimeExternalMeta();
+  }, [targetIdentity]);
+
+  const directAnimeLinksById = useMemo(() => {
+    const map = new Map<number, ReturnType<typeof buildAniListAnimeExternalLinks>>();
+    if (target.kind !== 'anilist' || target.mediaType !== 'ANIME') return map;
+    for (const e of allAnimeEntries) {
+      const m = e.media;
+      const eTitle = resolveMediaTitle(m, aliases);
+      const eGroups = animeGroups.filter((g) => {
+        const gMeta = animeMetadata[g.id];
+        const gCached = coverCache[g.id];
+        if (gMeta?.anilistId === e.anilist_id) return true;
+        if (gCached && !gCached.unmatched && gCached.id === e.anilist_id) return true;
+        return false;
+      });
+      const jfMatch = findJellyfinCatalogMatch(
+        [eTitle, m.title?.english, m.title?.romaji, ...(m.synonyms || [])],
+        m.seasonYear || m.startDate?.year || null,
+        jellyfinCatalog,
+        String(m.format || '').toUpperCase() === 'MOVIE' ? 'Movie' : 'Series',
+      );
+      const extLinks = m.externalLinks?.length
+        ? m.externalLinks
+        : cachedAnimeExternalMeta[e.anilist_id]?.externalLinks;
+      const links = buildAniListAnimeExternalLinks({
+        title: eTitle,
+        matchedGroups: eGroups,
+        externalLinks: extLinks,
+        jellyfinServerUrl,
+        jellyfinCatalogMatch: jfMatch,
+        plexServerUrl,
+      });
+      if (links.length) map.set(e.anilist_id, links);
+    }
+    return map;
+  }, [
+    target,
+    allAnimeEntries,
+    aliases,
+    animeGroups,
+    animeMetadata,
+    coverCache,
+    jellyfinCatalog,
+    cachedAnimeExternalMeta,
+    jellyfinServerUrl,
+    plexServerUrl,
+  ]);
+
+  const inheritedAnimeLinksById = useMemo(
+    () =>
+      buildFranchiseStreamingLinksMap({
+        animeEntries: allAnimeEntries,
+        directLinksByAniListId: directAnimeLinksById,
+        externalMetaById: cachedAnimeExternalMeta,
+        aliases,
+      }),
+    [allAnimeEntries, directAnimeLinksById, cachedAnimeExternalMeta, aliases],
+  );
+
   const heroWatchLinks = useMemo(() => {
     if (target.kind === 'crunchyroll') {
       return buildWatchGroupExternalLinks({
@@ -1082,16 +1151,41 @@ export function MediaDossier({
       });
     }
     if (target.kind === 'anilist' && target.mediaType === 'ANIME') {
+      const m = target.entry.media;
+      const jfMatch = findJellyfinCatalogMatch(
+        [pageTitle, m.title?.english, m.title?.romaji, ...(m.synonyms || [])],
+        m.seasonYear || m.startDate?.year || null,
+        jellyfinCatalog,
+        String(m.format || '').toUpperCase() === 'MOVIE' ? 'Movie' : 'Series',
+      );
+      const extLinks =
+        details?.externalLinks?.length
+          ? details.externalLinks
+          : m.externalLinks?.length
+            ? m.externalLinks
+            : cachedAnimeExternalMeta[target.entry.anilist_id]?.externalLinks;
       return buildAniListAnimeExternalLinks({
         title: pageTitle,
         matchedGroups: matchedAnimeWatchGroups,
-        externalLinks: details?.externalLinks || target.entry.media.externalLinks,
+        externalLinks: extLinks,
         jellyfinServerUrl,
+        jellyfinCatalogMatch: jfMatch,
         plexServerUrl,
+        inheritedLinks: inheritedAnimeLinksById.get(target.entry.anilist_id) || [],
       });
     }
     return [];
-  }, [target, pageTitle, jellyfinServerUrl, plexServerUrl, details?.externalLinks, matchedAnimeWatchGroups]);
+  }, [
+    target,
+    pageTitle,
+    jellyfinServerUrl,
+    plexServerUrl,
+    jellyfinCatalog,
+    details?.externalLinks,
+    cachedAnimeExternalMeta,
+    matchedAnimeWatchGroups,
+    inheritedAnimeLinksById,
+  ]);
 
   const seasonWatchLinks = useMemo(() => {
     if (target.kind === 'crunchyroll' && !isNonAnimeWatch) {
@@ -2674,11 +2768,24 @@ export function MediaDossier({
                     if (gCached && !gCached.unmatched && gCached.id === node.id) return true;
                     return false;
                   });
+                  const fullNode = node as Partial<AniListMedia>;
+                  const nodeJfMatch = findJellyfinCatalogMatch(
+                    [itemTitle, node.title?.english, node.title?.romaji, ...(fullNode.synonyms || [])],
+                    node.seasonYear || node.startDate?.year || null,
+                    jellyfinCatalog,
+                    String(node.format || '').toUpperCase() === 'MOVIE' ? 'Movie' : 'Series',
+                  );
+                  const nodeExtLinks = fullNode.externalLinks?.length
+                    ? fullNode.externalLinks
+                    : cachedAnimeExternalMeta[node.id]?.externalLinks;
                   const watchItemLinks = buildAniListAnimeExternalLinks({
                     title: itemTitle,
                     matchedGroups: matchedNodeGroups,
+                    externalLinks: nodeExtLinks,
                     jellyfinServerUrl,
+                    jellyfinCatalogMatch: nodeJfMatch,
                     plexServerUrl,
+                    inheritedLinks: inheritedAnimeLinksById.get(node.id) || [],
                   });
                   return (
                     <div

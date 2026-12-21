@@ -110,6 +110,7 @@ const ANIME_FIELDS = `
   episodes duration nextAiringEpisode{episode airingAt}
   genres tags{name rank}
   averageScore popularity siteUrl
+  externalLinks{url site type}
   studios(isMain:true){nodes{name isAnimationStudio}}
   staff(perPage:10){edges{role node{id name{full}}}}
 `;
@@ -1779,6 +1780,15 @@ async function searchTmdbCatalog(
     delete baseParams.primary_release_year;
     delete baseParams.first_air_date_year;
     data = await tmdbFetch<{ results?: Array<Record<string, unknown>> }>(path, baseParams);
+    results = Array.isArray(data.results) ? data.results : [];
+  }
+
+  if (!results.length) {
+    const enParams: Record<string, string | number | boolean | undefined> = {
+      ...baseParams,
+      language: 'en-US',
+    };
+    data = await tmdbFetch<{ results?: Array<Record<string, unknown>> }>(path, enParams);
     results = Array.isArray(data.results) ? data.results : [];
   }
 

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Itamae Atlas - Exportador e Sync Crunchyroll
 // @namespace    https://github.com/Mjohlnir/Atlas
-// @version      0.4.2-atlas
+// @version      0.4.3-atlas
 // @description  Exporta JSON e sincroniza todo histórico disponível no Crunchyroll automaticamente com o Manga Atlas
 // @match        https://www.crunchyroll.com/*
 // @match        https://crunchyroll.com/*
@@ -10,7 +10,7 @@
 // ==/UserScript==
 (() => {
   'use strict';
-  const VERSION = '0.4.2-atlas';
+  const VERSION = '0.4.3-atlas';
   const entries = new Map();
   const historyUrl = /\/content\/v2\/[^/?]+\/watch-history(?:[/?#]|$)/i;
   const protocol = 'atlas-crunchy-v1';
@@ -72,7 +72,8 @@
 
   const label = () => {
     if (status && loading) {
-      const totalSuffix = expectedApiTotal ? ` / ${expectedApiTotal}` : '';
+      const totalSuffix =
+        expectedApiTotal && expectedApiTotal > entries.size ? ` / ${expectedApiTotal}` : '';
       status.textContent = `Carregando histórico: ${entries.size}${totalSuffix} registros…`;
     } else if (status && !enabled) {
       if (hasAutoSyncHash() && !hasActiveOpener()) {
@@ -254,10 +255,6 @@
   function ingest(url, data) {
     if (!historyUrl.test(String(url))) return 0;
     try {
-      const totalCandidate = Number(data?.total ?? data?.meta?.total_before_filter ?? data?.meta?.total);
-      if (Number.isFinite(totalCandidate) && totalCandidate > (expectedApiTotal || 0)) {
-        expectedApiTotal = totalCandidate;
-      }
       const rows = Array.isArray(data?.data)
         ? data.data
         : Array.isArray(data?.data?.items)
@@ -265,6 +262,14 @@
           : Array.isArray(data?.items)
             ? data.items
             : [];
+      const totalCandidate = Number(data?.total ?? data?.meta?.total_before_filter ?? data?.meta?.total);
+      if (
+        Number.isFinite(totalCandidate) &&
+        totalCandidate > rows.length &&
+        totalCandidate > (expectedApiTotal || 0)
+      ) {
+        expectedApiTotal = totalCandidate;
+      }
       for (const item of rows) {
         const key = eventKey(item) || JSON.stringify(item);
         entries.set(key, item);
@@ -505,12 +510,18 @@
 
   async function startSend() {
     if (!hasActiveOpener()) {
+      console.info('[Itamae Atlas] Vínculo direto indisponível — usando fallback de cópia JSON.', {
+        version: VERSION,
+        hasOpener: Boolean(window.opener),
+        openerClosed: Boolean(window.opener?.closed),
+        atlasOrigin,
+      });
       if (!entries.size) {
         const ok = await autoLoad();
         if (!ok) return;
       }
       await copyJson(
-        `Conexão direta bloqueada pelo navegador. ${entries.size} registros copiados! Volte ao Atlas e use "Ou colar JSON copiado".`,
+        `O navegador isolou a aba do Atlas. ${entries.size} registros copiados! Volte ao Atlas e use "Ou colar JSON copiado".`,
       );
       return;
     }

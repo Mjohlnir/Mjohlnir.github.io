@@ -269,6 +269,117 @@ export async function fetchJellyfinPlayedItems(
   return [...byId.values()];
 }
 
+export interface JellyfinCatalogItem {
+  id: string;
+  name: string;
+  type: 'Movie' | 'Series';
+  year: number | null;
+}
+
+const CATALOG_STORAGE_KEY = 'atlas-jellyfin-catalog-v1';
+const CATALOG_TTL_MS = 12 * 60 * 60 * 1000;
+
+interface StoredJellyfinCatalog {
+  serverUrl: string;
+  updatedAt: number;
+  items: JellyfinCatalogItem[];
+}
+
+export function buildJellyfinDirectItemUrl(serverUrl: string, itemId: string): string | null {
+  const base = normalizeJellyfinServerUrl(serverUrl);
+  const cleanId = String(itemId || '').trim();
+  if (!base || !cleanId) return null;
+  return `${base}/web/#/details?id=${encodeURIComponent(cleanId)}`;
+}
+
+export function readJellyfinCatalogCache(serverUrl?: string | null): {
+  items: JellyfinCatalogItem[];
+  fresh: boolean;
+} {
+  if (typeof localStorage === 'undefined') return { items: [], fresh: false };
+  const expectedBase = serverUrl ? normalizeJellyfinServerUrl(serverUrl) : '';
+  try {
+    const raw = JSON.parse(localStorage.getItem(CATALOG_STORAGE_KEY) || 'null') as StoredJellyfinCatalog | null;
+    if (!raw || !Array.isArray(raw.items)) return { items: [], fresh: false };
+    if (expectedBase && normalizeJellyfinServerUrl(raw.serverUrl || '') !== expectedBase) {
+      return { items: [], fresh: false };
+    }
+    const fresh = Date.now() - Number(raw.updatedAt || 0) < CATALOG_TTL_MS && raw.items.length > 0;
+    return { items: raw.items, fresh };
+  } catch {
+    return { items: [], fresh: false };
+  }
+}
+
+export function writeJellyfinCatalogCache(serverUrl: string, items: JellyfinCatalogItem[]): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    const payload: StoredJellyfinCatalog = {
+      serverUrl: normalizeJellyfinServerUrl(serverUrl),
+      updatedAt: Date.now(),
+      items,
+    };
+    localStorage.setItem(CATALOG_STORAGE_KEY, JSON.stringify(payload));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export async function fetchJellyfinCatalog(
+  session: JellyfinSession,
+): Promise<JellyfinCatalogItem[]> {
+  const params = new URLSearchParams({
+    userId: session.userId,
+    Recursive: 'true',
+    IncludeItemTypes: 'Movie,Series',
+    Fields: 'ProductionYear',
+  });
+
+  let res: Response;
+  try {
+    res = await fetch(`${session.serverUrl}/Items?${params.toString()}`, {
+      headers: {
+        Authorization: buildAuthHeader(session.accessToken),
+      },
+    });
+  } catch {
+    throw new JellyfinNetworkError(
+      'Conexão direta bloqueada pelo navegador (CORS).',
+    );
+  }
+
+  if (res.status === 401) {
+    throw new Error('Sessão Jellyfin expirada.');
+  }
+  if (!res.ok) {
+    throw new Error(`Falha ao listar catálogo do Jellyfin (HTTP ${res.status}).`);
+  }
+
+  const data = (await res.json().catch(() => null)) as {
+    Items?: Array<{ Id?: string; Name?: string | null; Type?: string; ProductionYear?: number | null }>;
+  } | null;
+
+  const items: JellyfinCatalogItem[] = [];
+  for (const raw of data?.Items || []) {
+    if (!raw?.Id || !raw?.Name) continue;
+    const type = raw.Type === 'Series' ? 'Series' : raw.Type === 'Movie' ? 'Movie' : null;
+    if (!type) continue;
+    const year =
+      typeof raw.ProductionYear === 'number' && Number.isInteger(raw.ProductionYear)
+        ? raw.ProductionYear
+        : null;
+    items.push({
+      id: raw.Id,
+      name: raw.Name.trim(),
+      type,
+      year,
+    });
+  }
+
+  writeJellyfinCatalogCache(session.serverUrl, items);
+  return items;
+}
+
 export function inferJellyfinMediaKind(
   item: JellyfinItem,
   lib?: { name?: string | null; collectionType?: string | null } | null,

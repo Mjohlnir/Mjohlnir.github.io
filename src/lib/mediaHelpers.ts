@@ -3515,17 +3515,247 @@ export function extractConfirmedStreamingLinksFromAniList(
   return out;
 }
 
+export interface JellyfinCatalogItemRef {
+  id: string;
+  name: string;
+  type: 'Movie' | 'Series';
+  year: number | null;
+}
+
+function normalizeCatalogTitle(raw: string): string {
+  return stripAnimeEditionSuffix(String(raw || ''))
+    .replace(/\s*\(\s*(?:19|20)\d{2}\s*\)\s*$/g, '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[:\-–—_.'’"!?/]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function findJellyfinCatalogMatch(
+  titles: Array<string | null | undefined>,
+  year: number | null | undefined,
+  catalog: JellyfinCatalogItemRef[] = [],
+  preferredType?: 'Movie' | 'Series' | null,
+): JellyfinCatalogItemRef | null {
+  if (!catalog.length) return null;
+  const normTitles = [...new Set(titles.map((t) => normalizeCatalogTitle(String(t || ''))).filter((t) => t.length >= 2))];
+  if (!normTitles.length) return null;
+
+  const targetYear =
+    typeof year === 'number' && Number.isInteger(year) && year >= 1900 && year <= 2100 ? year : null;
+
+  let best: { item: JellyfinCatalogItemRef; score: number } | null = null;
+  for (const item of catalog) {
+    const itemNorm = normalizeCatalogTitle(item.name);
+    if (!itemNorm || !normTitles.includes(itemNorm)) continue;
+
+    if (targetYear !== null && item.year !== null && Math.abs(targetYear - item.year) >= 3) {
+      continue;
+    }
+
+    let score = 100;
+    if (preferredType && item.type === preferredType) score += 20;
+    if (targetYear !== null && item.year !== null) {
+      const diff = Math.abs(targetYear - item.year);
+      if (diff === 0) score += 30;
+      else if (diff === 1) score += 15;
+    }
+
+    if (!best || score > best.score) {
+      best = { item, score };
+    }
+  }
+  return best?.item ?? null;
+}
+
+const SEASON_SERIES_FORMATS = new Set(['TV', 'TV_SHORT', 'ONA']);
+
+export function extractBaseFranchiseTitleKey(rawTitle: string): string | null {
+  const cleaned = stripAnimeEditionSuffix(String(rawTitle || ''))
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim();
+  if (!cleaned) return null;
+
+  const stripped = cleaned
+    .replace(
+      /\s*(?:[:\-–—]\s*)?(?:the\s+)?final\s+season(?:\s*(?:part|parte|cour)\s*\d+)?$/i,
+      '',
+    )
+    .replace(/\s*(?:[:\-–—]\s*)?(?:season|temporada|part|parte|cour)\s*\d+$/i, '')
+    .replace(/\s*(?:[:\-–—]\s*)?\d+(?:st|nd|rd|th)\s+season$/i, '')
+    .replace(/\s*(?:[:\-–—]\s*)?s\d{1,2}$/i, '')
+    .replace(/\s+(?:ii|iii|iv|v|vi|2|3|4|5)$/i, '')
+    .replace(/[:\-–—_.'’"!?/]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (stripped.length < 3) return null;
+  return stripped;
+}
+
+export function buildFranchiseStreamingLinksMap(params: {
+  animeEntries: LibraryEntry[];
+  directLinksByAniListId: Map<number, WatchLinkItem[]>;
+  externalMetaById?: Record<number, { relations?: AniListMedia['relations'] }>;
+  aliases?: Record<string, string>;
+}): Map<number, WatchLinkItem[]> {
+  const { animeEntries, directLinksByAniListId, externalMetaById = {}, aliases = {} } = params;
+  const entryById = new Map<number, LibraryEntry>();
+  const adjacency = new Map<number, Set<number>>();
+  const byBaseTitle = new Map<string, number[]>();
+
+  const connect = (a: number, b: number) => {
+    if (a === b) return;
+    if (!adjacency.has(a)) adjacency.set(a, new Set());
+    if (!adjacency.has(b)) adjacency.set(b, new Set());
+    adjacency.get(a)!.add(b);
+    adjacency.get(b)!.add(a);
+  };
+
+  const isSeriesLike = (entry?: LibraryEntry | null): boolean => {
+    const f = String(entry?.media?.format || 'TV').toUpperCase();
+    return SEASON_SERIES_FORMATS.has(f);
+  };
+
+  for (const e of animeEntries) {
+    entryById.set(e.anilist_id, e);
+    if (!isSeriesLike(e)) continue;
+
+    const rawCandidates = [
+      e.media.title?.romaji,
+      e.media.title?.english,
+      resolveMediaTitle(e.media, aliases),
+    ].filter((t): t is string => Boolean(t && t.trim()));
+
+    const keys = new Set<string>();
+    for (const t of rawCandidates) {
+      const k = extractBaseFranchiseTitleKey(t);
+      if (k) keys.add(k);
+    }
+    for (const k of keys) {
+      const arr = byBaseTitle.get(k) ?? [];
+      arr.push(e.anilist_id);
+      byBaseTitle.set(k, arr);
+    }
+  }
+
+  // 1) Connect same-series entries by conservative base title key
+  for (const ids of byBaseTitle.values()) {
+    if (ids.length < 2) continue;
+    for (let i = 1; i < ids.length; i++) {
+      connect(ids[0], ids[i]);
+    }
+  }
+
+  // 2) Connect same-series entries by AniList PREQUEL / SEQUEL / PARENT relations
+  const INHERIT_RELATIONS = new Set(['PREQUEL', 'SEQUEL', 'PARENT']);
+  for (const e of animeEntries) {
+    if (!isSeriesLike(e)) continue;
+    const relations = e.media.relations?.edges || externalMetaById[e.anilist_id]?.relations?.edges || [];
+    for (const edge of relations) {
+      const relType = String(edge?.relationType || '').toUpperCase();
+      if (!INHERIT_RELATIONS.has(relType)) continue;
+      const node = edge?.node;
+      if (!node?.id || String(node.type || '').toUpperCase() !== 'ANIME') continue;
+      const nodeFormat = String(node.format || '').toUpperCase();
+      if (nodeFormat && !SEASON_SERIES_FORMATS.has(nodeFormat)) continue;
+      if (entryById.has(node.id) && isSeriesLike(entryById.get(node.id))) {
+        connect(e.anilist_id, node.id);
+      }
+    }
+  }
+
+  // 3) Collect inherited links per connected component
+  const inherited = new Map<number, WatchLinkItem[]>();
+  const visited = new Set<number>();
+  for (const e of animeEntries) {
+    const startId = e.anilist_id;
+    if (visited.has(startId) || !adjacency.has(startId)) continue;
+
+    const component: number[] = [];
+    const queue = [startId];
+    visited.add(startId);
+    while (queue.length > 0) {
+      const cur = queue.shift()!;
+      component.push(cur);
+      for (const next of adjacency.get(cur) || []) {
+        if (!visited.has(next)) {
+          visited.add(next);
+          queue.push(next);
+        }
+      }
+    }
+    if (component.length < 2) continue;
+
+    // Sort earlier entries first so Season 1's direct links win over later entries
+    component.sort((a, b) => {
+      const ya = entryById.get(a)?.media?.seasonYear || entryById.get(a)?.media?.startDate?.year || 9999;
+      const yb = entryById.get(b)?.media?.seasonYear || entryById.get(b)?.media?.startDate?.year || 9999;
+      return ya - yb || a - b;
+    });
+
+    const pool = new Map<WatchLinkProvider, WatchLinkItem>();
+    for (const id of component) {
+      for (const link of directLinksByAniListId.get(id) || []) {
+        const existing = pool.get(link.provider);
+        if (!existing || (!existing.direct && link.direct)) {
+          pool.set(link.provider, link);
+        }
+      }
+    }
+    if (!pool.size) continue;
+
+    for (const id of component) {
+      const ownProviders = new Set((directLinksByAniListId.get(id) || []).map((l) => l.provider));
+      const extras: WatchLinkItem[] = [];
+      for (const [provider, link] of pool.entries()) {
+        if (!ownProviders.has(provider)) {
+          extras.push(link);
+        }
+      }
+      if (extras.length > 0) {
+        inherited.set(id, extras);
+      }
+    }
+  }
+
+  return inherited;
+}
+
 export function buildAniListAnimeExternalLinks(params: {
   title: string;
   matchedGroups?: AnimeSeriesGroup[];
   externalLinks?: AniListMedia['externalLinks'];
   jellyfinServerUrl?: string | null;
+  jellyfinCatalogMatch?: JellyfinCatalogItemRef | null;
   plexServerUrl?: string | null;
+  inheritedLinks?: WatchLinkItem[];
 }): WatchLinkItem[] {
-  const { title, matchedGroups = [], externalLinks, jellyfinServerUrl, plexServerUrl } = params;
+  const {
+    title,
+    matchedGroups = [],
+    externalLinks,
+    jellyfinServerUrl,
+    jellyfinCatalogMatch,
+    plexServerUrl,
+    inheritedLinks = [],
+  } = params;
   const links: WatchLinkItem[] = [];
 
-  // 1) Include ONLY platforms where the user actually watched/has this title
+  const upsert = (item: WatchLinkItem) => {
+    const idx = links.findIndex((existing) => existing.provider === item.provider);
+    if (idx === -1) {
+      links.push(item);
+    } else if (!links[idx].direct && item.direct) {
+      links[idx] = item;
+    }
+  };
+
+  // 1) Include platforms where the user actually watched/has this title in history
   if (matchedGroups.length > 0) {
     for (const g of matchedGroups) {
       const groupLinks = buildWatchGroupExternalLinks({
@@ -3535,17 +3765,33 @@ export function buildAniListAnimeExternalLinks(params: {
         plexServerUrl,
       });
       for (const item of groupLinks) {
-        if (!links.some((existing) => existing.provider === item.provider)) {
-          links.push(item);
-        }
+        upsert(item);
       }
     }
   }
 
-  // 2) Include confirmed official streaming links reported by AniList (no blind search fallbacks!)
+  // 2) Include direct link if this title exists on the user's real Jellyfin library catalog
+  if (jellyfinServerUrl && jellyfinCatalogMatch?.id) {
+    const directUrl = buildJellyfinItemUrl(jellyfinServerUrl, jellyfinCatalogMatch.id);
+    if (directUrl && isSafeHttpUrl(directUrl)) {
+      upsert({
+        provider: 'jellyfin',
+        label: STREAMING_ACTION_LABEL.jellyfin,
+        url: directUrl,
+        direct: true,
+      });
+    }
+  }
+
+  // 3) Include confirmed official streaming links reported by AniList (no blind search fallbacks!)
   for (const confirmed of extractConfirmedStreamingLinksFromAniList(externalLinks)) {
-    if (!links.some((existing) => existing.provider === confirmed.provider)) {
-      links.push(confirmed);
+    upsert(confirmed);
+  }
+
+  // 4) Include franchise-inherited streaming links for multi-season series (e.g. S2/S3 on same platform as S1)
+  for (const inherited of inheritedLinks) {
+    if (inherited && isSafeHttpUrl(inherited.url) && !links.some((x) => x.provider === inherited.provider)) {
+      links.push(inherited);
     }
   }
 

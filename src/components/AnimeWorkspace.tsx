@@ -13,19 +13,32 @@ import {
 import { BannerHeader, type BannerOption } from '@/src/components/BannerHeader';
 import { MediaImage } from '@/src/components/MediaImage';
 import { ProgressBar } from '@/src/components/ProgressBar';
-import { batchLookupAnimeCovers, fetchMainlineSeriesEpisodes } from '@/src/lib/anilist';
-import { loadSavedJellyfinSession } from '@/src/lib/jellyfin';
+import {
+  batchFetchAnimeStreamingAndRelations,
+  batchLookupAnimeCovers,
+  fetchMainlineSeriesEpisodes,
+  readCachedAnimeExternalMeta,
+  type CachedAnimeExternalMeta,
+} from '@/src/lib/anilist';
+import {
+  fetchJellyfinCatalog,
+  loadSavedJellyfinSession,
+  readJellyfinCatalogCache,
+  type JellyfinCatalogItem,
+} from '@/src/lib/jellyfin';
 import { loadSavedPlexSession } from '@/src/lib/plex';
 import {
   ANIME_MATCHER_VERSION,
   ANIME_STATUS_LABELS,
   buildAniListAnimeExternalLinks,
   buildAnimeSeasonWatchLinks,
+  buildFranchiseStreamingLinksMap,
   buildWatchEpisodeLinks,
   buildWatchGroupExternalLinks,
   compareWatchEventsByDayAndEpisode,
   computeWatchStatus,
   findBestAniListCandidate,
+  findJellyfinCatalogMatch,
   formatIsoDate,
   formatMediaFormatLabel,
   formatWatchProviderLabel,
@@ -64,6 +77,7 @@ import type {
   LibraryEntry,
   WatchEvent,
 } from '@/src/types/atlas';
+import type { WatchLinkItem } from '@/src/lib/mediaHelpers';
 
 interface AnimeWorkspaceProps {
   animeEntries: LibraryEntry[];
@@ -129,9 +143,17 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
   const coverCache = syncedCoverCache ?? localCoverCache;
   const attemptedGroupLookupRef = useRef<Set<string>>(new Set());
   const attemptedSeriesTotalRef = useRef<Set<string>>(new Set());
+  const attemptedExternalMetaRef = useRef<Set<number>>(new Set());
   const [seriesTotalTick, setSeriesTotalTick] = useState(0);
+  const [externalMetaTick, setExternalMetaTick] = useState(0);
+  const [externalMetaCache, setExternalMetaCache] = useState<Record<number, CachedAnimeExternalMeta>>(
+    readCachedAnimeExternalMeta,
+  );
   const jellyfinServerUrl = useMemo(() => loadSavedJellyfinSession()?.serverUrl || null, []);
   const plexServerUrl = useMemo(() => loadSavedPlexSession()?.serverUrl || null, []);
+  const [jellyfinCatalog, setJellyfinCatalog] = useState<JellyfinCatalogItem[]>(
+    () => readJellyfinCatalogCache(loadSavedJellyfinSession()?.serverUrl || null).items,
+  );
 
   const matchedEntryByGroupId = useMemo(() => {
     const map = new Map<string, LibraryEntry | null>();
@@ -197,6 +219,137 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
     }
     return map;
   }, [animeGroups, matchedEntryByGroupId]);
+
+  const jellyfinMatchByAniListId = useMemo(() => {
+    const map = new Map<number, JellyfinCatalogItem>();
+    if (!jellyfinCatalog.length || !jellyfinServerUrl) return map;
+    for (const e of animeEntries) {
+      const m = e.media;
+      const titles = [
+        resolveMediaTitle(m, aliases),
+        m.title?.english,
+        m.title?.romaji,
+        ...(m.synonyms || []),
+      ];
+      const year = m.seasonYear || m.startDate?.year || null;
+      const preferredType = String(m.format || '').toUpperCase() === 'MOVIE' ? 'Movie' : 'Series';
+      const match = findJellyfinCatalogMatch(titles, year, jellyfinCatalog, preferredType);
+      if (match) map.set(e.anilist_id, match);
+    }
+    return map;
+  }, [animeEntries, jellyfinCatalog, jellyfinServerUrl, aliases]);
+
+  const directLinksByAniListId = useMemo(() => {
+    const map = new Map<number, WatchLinkItem[]>();
+    for (const e of animeEntries) {
+      const m = e.media;
+      const name = resolveMediaTitle(m, aliases);
+      const streamingInfo = streamingByAniListId.get(e.anilist_id);
+      const extLinks = m.externalLinks?.length
+        ? m.externalLinks
+        : externalMetaCache[e.anilist_id]?.externalLinks;
+      const links = buildAniListAnimeExternalLinks({
+        title: name,
+        matchedGroups: streamingInfo?.groups || [],
+        externalLinks: extLinks,
+        jellyfinServerUrl,
+        jellyfinCatalogMatch: jellyfinMatchByAniListId.get(e.anilist_id) || null,
+        plexServerUrl,
+      });
+      if (links.length > 0) map.set(e.anilist_id, links);
+    }
+    return map;
+  }, [
+    animeEntries,
+    aliases,
+    streamingByAniListId,
+    externalMetaCache,
+    jellyfinServerUrl,
+    jellyfinMatchByAniListId,
+    plexServerUrl,
+  ]);
+
+  const inheritedLinksByAniListId = useMemo(
+    () =>
+      buildFranchiseStreamingLinksMap({
+        animeEntries,
+        directLinksByAniListId,
+        externalMetaById: externalMetaCache,
+        aliases,
+      }),
+    [animeEntries, directLinksByAniListId, externalMetaCache, aliases],
+  );
+
+  // Load/refresh real Jellyfin library catalog once if connected (silent on CORS/network errors)
+  useEffect(() => {
+    const session = loadSavedJellyfinSession();
+    if (!session) return;
+    const cached = readJellyfinCatalogCache(session.serverUrl);
+    if (cached.fresh) {
+      if (cached.items.length && !jellyfinCatalog.length) {
+        setJellyfinCatalog(cached.items);
+      }
+      return;
+    }
+    let cancelled = false;
+    fetchJellyfinCatalog(session)
+      .then((items) => {
+        if (!cancelled && items.length) {
+          setJellyfinCatalog(items);
+        }
+      })
+      .catch(() => {
+        // silent on CORS/expired token; user can reconnect in Importar
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [jellyfinCatalog.length]);
+
+  // Progressive backfill for AniList externalLinks + franchise relations on existing entries
+  useEffect(() => {
+    if (!animeEntries.length) return;
+    const missing = animeEntries
+      .filter((e) => {
+        if (e.media.externalLinks !== undefined && e.media.relations?.edges?.length) return false;
+        if (externalMetaCache[e.anilist_id]) return false;
+        if (attemptedExternalMetaRef.current.has(e.anilist_id)) return false;
+        return true;
+      })
+      .map((e) => e.anilist_id);
+
+    if (!missing.length) return;
+    const batch = missing.slice(0, 50);
+    const hasMore = missing.length > batch.length;
+    for (const id of batch) attemptedExternalMetaRef.current.add(id);
+
+    let cancelled = false;
+    let timerId: number | undefined;
+    batchFetchAnimeStreamingAndRelations(batch)
+      .then((fetched) => {
+        if (cancelled || !fetched.size) return;
+        setExternalMetaCache((prev) => {
+          const next = { ...prev };
+          for (const [id, meta] of fetched.entries()) {
+            next[id] = meta;
+          }
+          return next;
+        });
+      })
+      .catch(() => {
+        // silent; will retry next session
+      })
+      .finally(() => {
+        if (!cancelled && hasMore) {
+          timerId = window.setTimeout(() => setExternalMetaTick((t) => t + 1), 800);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+      if (timerId) window.clearTimeout(timerId);
+    };
+  }, [animeEntries, externalMetaCache, externalMetaTick]);
 
   useEffect(() => {
     try {
@@ -1067,12 +1220,17 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
                       ? 'text-rose-300/90'
                       : 'text-[#8d9fb6]';
 
+              const extLinks = m.externalLinks?.length
+                ? m.externalLinks
+                : externalMetaCache[e.anilist_id]?.externalLinks;
               const watchLinks = buildAniListAnimeExternalLinks({
                 title: name,
                 matchedGroups: streamingInfo?.groups || [],
-                externalLinks: m.externalLinks,
+                externalLinks: extLinks,
                 jellyfinServerUrl,
+                jellyfinCatalogMatch: jellyfinMatchByAniListId.get(e.anilist_id) || null,
                 plexServerUrl,
+                inheritedLinks: inheritedLinksByAniListId.get(e.anilist_id) || [],
               });
 
               if (layout === 'list') {
@@ -1223,47 +1381,45 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
                       </div>
                     </div>
                   </button>
-                  {watchLinks.length > 0 && (
-                    <div className="flex flex-wrap items-center justify-between gap-1.5 border-t border-white/[0.06] bg-[#0b1019]/70 px-3 py-1.5">
-                      <div className="flex flex-wrap items-center gap-2">
-                        {watchLinks.map((wl) => {
-                          const textClass =
-                            wl.provider === 'crunchyroll'
-                              ? 'text-[#ffb074]'
-                              : wl.provider === 'plex'
-                                ? 'text-[#f0b429]'
-                                : wl.provider === 'netflix'
-                                  ? 'text-rose-300'
-                                  : wl.provider === 'primevideo'
-                                    ? 'text-sky-300'
-                                    : wl.provider === 'disneyplus'
-                                      ? 'text-indigo-300'
-                                      : wl.provider === 'max'
-                                        ? 'text-purple-300'
-                                        : 'text-violet-300';
-                          return (
-                            <a
-                              key={`${e.anilist_id}-${wl.provider}`}
-                              href={wl.url}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className={`inline-flex items-center gap-1 text-[11px] font-semibold hover:underline ${textClass}`}
-                            >
-                              {formatWatchProviderLabel(wl.provider)}
-                              <ExternalLink className="h-3 w-3" aria-hidden="true" />
-                            </a>
-                          );
-                        })}
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => onOpenAnimeAniList(e.anilist_id)}
-                        className="text-[11px] font-medium text-[#43c9bf] hover:underline"
-                      >
-                        Episódios
-                      </button>
+                  <div className="flex min-h-[32px] flex-wrap items-center justify-between gap-1.5 border-t border-white/[0.06] bg-[#0b1019]/70 px-3 py-1.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      {watchLinks.map((wl) => {
+                        const textClass =
+                          wl.provider === 'crunchyroll'
+                            ? 'text-[#ffb074]'
+                            : wl.provider === 'plex'
+                              ? 'text-[#f0b429]'
+                              : wl.provider === 'netflix'
+                                ? 'text-rose-300'
+                                : wl.provider === 'primevideo'
+                                  ? 'text-sky-300'
+                                  : wl.provider === 'disneyplus'
+                                    ? 'text-indigo-300'
+                                    : wl.provider === 'max'
+                                      ? 'text-purple-300'
+                                      : 'text-violet-300';
+                        return (
+                          <a
+                            key={`${e.anilist_id}-${wl.provider}`}
+                            href={wl.url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className={`inline-flex items-center gap-1 text-[11px] font-semibold hover:underline ${textClass}`}
+                          >
+                            {formatWatchProviderLabel(wl.provider)}
+                            <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                          </a>
+                        );
+                      })}
                     </div>
-                  )}
+                    <button
+                      type="button"
+                      onClick={() => onOpenAnimeAniList(e.anilist_id)}
+                      className="ml-auto shrink-0 text-[11px] font-medium text-[#43c9bf] hover:underline"
+                    >
+                      Episódios
+                    </button>
+                  </div>
                 </article>
               );
             })}

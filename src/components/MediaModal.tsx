@@ -2,7 +2,8 @@ import { useEffect, useMemo, useState } from 'react';
 import { ExternalLink, X } from 'lucide-react';
 import { MediaImage } from '@/src/components/MediaImage';
 import { ProgressBar } from '@/src/components/ProgressBar';
-import { loadSavedJellyfinSession } from '@/src/lib/jellyfin';
+import { readCachedAnimeExternalMeta } from '@/src/lib/anilist';
+import { loadSavedJellyfinSession, readJellyfinCatalogCache } from '@/src/lib/jellyfin';
 import { loadSavedPlexSession } from '@/src/lib/plex';
 import {
   ANIME_STATUS_LABELS,
@@ -13,6 +14,7 @@ import {
   compareWatchEventsByDayAndEpisode,
   computeMean,
   CRITICAL_DIMENSIONS,
+  findJellyfinCatalogMatch,
   formatIsoDate,
   formatWatchProviderLabel,
   MANGA_STATUS_LABELS,
@@ -564,8 +566,16 @@ export function MediaModal({
             {mediaType === 'ANIME' &&
               buildAniListAnimeExternalLinks({
                 title,
-                externalLinks: m.externalLinks,
+                externalLinks: m.externalLinks?.length
+                  ? m.externalLinks
+                  : readCachedAnimeExternalMeta()[m.id]?.externalLinks,
                 jellyfinServerUrl,
+                jellyfinCatalogMatch: findJellyfinCatalogMatch(
+                  [title, m.title?.english, m.title?.romaji, ...(m.synonyms || [])],
+                  m.seasonYear || m.startDate?.year || null,
+                  readJellyfinCatalogCache(jellyfinServerUrl).items,
+                  String(m.format || '').toUpperCase() === 'MOVIE' ? 'Movie' : 'Series',
+                ),
                 plexServerUrl,
               }).map((wl) => (
                 <a

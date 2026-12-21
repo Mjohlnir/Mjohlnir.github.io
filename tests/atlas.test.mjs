@@ -5861,6 +5861,145 @@ test('Matching AniList diferencia Berserk/Memorial Edition, JUJUTSU KAISEN/ZERO 
   assert.equal(mediaHelpers.isCompatibleCachedAnimeMatch('ONE PIECE: A Série', 'One Piece'), false);
 });
 
+test('findJellyfinCatalogMatch vincula Akira, Ghost in the Shell e FMA:B com precisão sem falso positivo', () => {
+  const catalog = [
+    { id: 'jf-akira-id', name: 'Akira', type: 'Movie', year: 1988 },
+    { id: 'jf-gits-id', name: 'Ghost in the Shell', type: 'Movie', year: 1995 },
+    { id: 'jf-fmab-id', name: 'Fullmetal Alchemist: Brotherhood', type: 'Series', year: 2009 },
+    { id: 'jf-monster-id', name: 'Monster', type: 'Series', year: 2004 },
+  ];
+
+  assert.equal(
+    mediaHelpers.findJellyfinCatalogMatch(['Akira'], 1988, catalog, 'Movie')?.id,
+    'jf-akira-id',
+  );
+  assert.equal(
+    mediaHelpers.findJellyfinCatalogMatch(['Ghost in the Shell'], 1995, catalog, 'Movie')?.id,
+    'jf-gits-id',
+  );
+  assert.equal(
+    mediaHelpers.findJellyfinCatalogMatch(['Fullmetal Alchemist: Brotherhood'], 2009, catalog, 'Series')?.id,
+    'jf-fmab-id',
+  );
+  assert.equal(
+    mediaHelpers.findJellyfinCatalogMatch(['Monster Hunter: Legends of the Guild'], 2021, catalog, 'Movie'),
+    null,
+  );
+  assert.equal(
+    mediaHelpers.findJellyfinCatalogMatch(['Ghost in the Shell'], 2017, catalog, 'Movie'),
+    null,
+  );
+});
+
+test('Streaming links preservam Netflix oficial, catálogo real Jellyfin e herança de temporadas sem links falsos em Grimgar', () => {
+  const serverUrl = 'https://jellyfin.porthunt.xyz';
+
+  // Japan Sinks: 2020 -> Netflix confirmed link from AniList externalLinks
+  const japanSinksLinks = mediaHelpers.buildAniListAnimeExternalLinks({
+    title: 'Japan Sinks: 2020',
+    externalLinks: [{ url: 'https://www.netflix.com/title/80993018', site: 'Netflix', type: 'STREAMING' }],
+    jellyfinServerUrl: serverUrl,
+  });
+  assert.deepEqual(
+    japanSinksLinks.map((l) => l.provider),
+    ['netflix'],
+  );
+  assert.equal(japanSinksLinks[0].direct, true);
+
+  // Akira -> both Netflix (AniList) AND direct Jellyfin item URL (real server catalog)
+  const akiraLinks = mediaHelpers.buildAniListAnimeExternalLinks({
+    title: 'Akira',
+    externalLinks: [{ url: 'https://www.netflix.com/title/60021103', site: 'Netflix', type: 'STREAMING' }],
+    jellyfinServerUrl: serverUrl,
+    jellyfinCatalogMatch: { id: 'jf-akira-id', name: 'Akira', type: 'Movie', year: 1988 },
+  });
+  assert.deepEqual(
+    akiraLinks.map((l) => l.provider).sort(),
+    ['jellyfin', 'netflix'],
+  );
+  assert.match(
+    akiraLinks.find((l) => l.provider === 'jellyfin')?.url || '',
+    /^https:\/\/jellyfin\.porthunt\.xyz\/web\/#\/details\?id=jf-akira-id$/,
+  );
+
+  // Grimgar -> NO watched group, NO AniList streaming link, NO Jellyfin catalog match -> empty!
+  const grimgarLinks = mediaHelpers.buildAniListAnimeExternalLinks({
+    title: 'Grimgar: Ashes and Illusions',
+    externalLinks: [],
+    jellyfinServerUrl: serverUrl,
+    jellyfinCatalogMatch: null,
+  });
+  assert.deepEqual(grimgarLinks, []);
+
+  // Franchise inheritance: HAIKYU!! S2 & S3 inherit Crunchyroll + Jellyfin from S1
+  const haikyuEntries = [
+    {
+      media_type: 'ANIME',
+      anilist_id: 20464,
+      status: 'COMPLETED',
+      progress: 25,
+      score: 9,
+      media: { id: 20464, type: 'ANIME', format: 'TV', seasonYear: 2014, title: { english: 'HAIKYU!!' } },
+    },
+    {
+      media_type: 'ANIME',
+      anilist_id: 20992,
+      status: 'COMPLETED',
+      progress: 25,
+      score: 9,
+      media: { id: 20992, type: 'ANIME', format: 'TV', seasonYear: 2015, title: { english: 'HAIKYU!! 2nd Season' } },
+    },
+    {
+      media_type: 'ANIME',
+      anilist_id: 21698,
+      status: 'COMPLETED',
+      progress: 10,
+      score: 9,
+      media: { id: 21698, type: 'ANIME', format: 'TV', seasonYear: 2016, title: { english: 'HAIKYU!! 3rd Season' } },
+    },
+  ];
+  const directMap = new Map([
+    [
+      20464,
+      [
+        { provider: 'crunchyroll', label: 'Assistir na Crunchyroll', url: 'https://www.crunchyroll.com/pt-br/series/GY8VM8MWY', direct: true },
+        { provider: 'jellyfin', label: 'Assistir no Jellyfin', url: 'https://jellyfin.porthunt.xyz/web/#/details?id=jf-hq', direct: true },
+      ],
+    ],
+  ]);
+  const inherited = mediaHelpers.buildFranchiseStreamingLinksMap({
+    animeEntries: haikyuEntries,
+    directLinksByAniListId: directMap,
+  });
+  assert.deepEqual(
+    (inherited.get(20992) || []).map((l) => l.provider).sort(),
+    ['crunchyroll', 'jellyfin'],
+  );
+  assert.deepEqual(
+    (inherited.get(21698) || []).map((l) => l.provider).sort(),
+    ['crunchyroll', 'jellyfin'],
+  );
+  assert.equal(inherited.has(20464), false);
+});
+
+test('Regressões de UI/Sync: rodapé fixo nos cards de anime, capas TMDB para filmes e externalLinks no atlas-sync', async () => {
+  const fs = await import('node:fs');
+  const animeWorkspaceSrc = fs.readFileSync('src/components/AnimeWorkspace.tsx', 'utf8');
+  const seriesMoviesSrc = fs.readFileSync('src/components/SeriesMoviesWorkspace.tsx', 'utf8');
+  const atlasSyncSrc = fs.readFileSync('supabase/functions/atlas-sync/index.ts', 'utf8');
+
+  assert.match(animeWorkspaceSrc, /min-h-\[32px\] flex-wrap items-center justify-between/);
+  assert.doesNotMatch(
+    animeWorkspaceSrc,
+    /\{watchLinks\.length > 0 && \(\s*<div className="flex flex-wrap items-center justify-between gap-1\.5 border-t/,
+  );
+
+  assert.match(seriesMoviesSrc, /if \(!hasPoster\) return true;/);
+  assert.match(seriesMoviesSrc, /setTmdbTick\(\(t\) => t \+ 1\)/);
+
+  assert.match(atlasSyncSrc, /externalLinks\{url site type\}/);
+});
+
 
 
 
