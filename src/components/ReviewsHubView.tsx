@@ -2,6 +2,8 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
   EyeOff,
+  Globe2,
+  Loader2,
   MessageSquareQuote,
   Plus,
   Search,
@@ -32,10 +34,15 @@ import {
   getCriticalMean,
   isSafeHttpUrl,
   normalizeCriticalDimensions,
+  resolveCoverUrl,
+  resolveMediaTitle,
 } from '@/src/lib/mediaHelpers';
+import { searchMediaOnAniList } from '@/src/lib/anilist';
+import { searchTmdbCloud } from '@/src/lib/tmdb';
 import {
   listCommunityMembers,
   listReviewsCloud,
+  searchComicsCatalogCloud,
   upsertReviewCloud,
 } from '@/src/lib/cloud';
 import { CommunityReviewCard } from '@/src/components/CommunityReviewsPanel';
@@ -112,6 +119,7 @@ export const ReviewsHubView: React.FC<ReviewsHubViewProps> = ({
   const [reviews, setReviews] = useState<AtlasReview[]>(preloadedReviews || []);
   const [members, setMembers] = useState<AtlasCommunityMember[]>([]);
   const [loading, setLoading] = useState(!readOnly);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [category, setCategory] = useState<ReviewCategory | 'all'>('all');
   const [query, setQuery] = useState('');
   const [sort, setSort] = useState<SortMode>('recent');
@@ -124,6 +132,10 @@ export const ReviewsHubView: React.FC<ReviewsHubViewProps> = ({
   const [catalogQuery, setCatalogQuery] = useState('');
   const [catalogSearched, setCatalogSearched] = useState(false);
   const [selectedItem, setSelectedItem] = useState<LocalReviewCatalogItem | null>(null);
+  const [externalResults, setExternalResults] = useState<LocalReviewCatalogItem[]>([]);
+  const [externalSearching, setExternalSearching] = useState(false);
+  const [externalSearched, setExternalSearched] = useState(false);
+  const [externalError, setExternalError] = useState<string | null>(null);
   const [manualMode, setManualMode] = useState(false);
 
   // Composer state for New/Edit Review modal
@@ -148,10 +160,12 @@ export const ReviewsHubView: React.FC<ReviewsHubViewProps> = ({
     if (readOnly) {
       setReviews(preloadedReviews || []);
       setLoading(false);
+      setLoadError(null);
       return;
     }
     let active = true;
     setLoading(true);
+    setLoadError(null);
     Promise.all([
       listReviewsCloud(),
       listCommunityMembers().catch(() => [] as AtlasCommunityMember[]),
@@ -163,10 +177,10 @@ export const ReviewsHubView: React.FC<ReviewsHubViewProps> = ({
       })
       .catch((err) => {
         if (active) {
-          onNotify?.(
-            err instanceof Error ? err.message : 'Não foi possível carregar as críticas.',
-            'error',
-          );
+          const msg =
+            err instanceof Error ? err.message : 'Não foi possível carregar as críticas.';
+          setLoadError(msg);
+          onNotify?.(msg, 'error');
         }
       })
       .finally(() => {
@@ -205,8 +219,8 @@ export const ReviewsHubView: React.FC<ReviewsHubViewProps> = ({
     ],
   );
 
-  const searchResults = useMemo(
-    () => searchLocalReviewCatalog(localCatalog, catalogQuery, searchCat, 24),
+  const localSearchResults = useMemo(
+    () => searchLocalReviewCatalog(localCatalog, catalogQuery, searchCat, 15),
     [localCatalog, catalogQuery, searchCat],
   );
 
@@ -272,6 +286,9 @@ export const ReviewsHubView: React.FC<ReviewsHubViewProps> = ({
     setSearchCat(category);
     setCatalogQuery('');
     setCatalogSearched(false);
+    setExternalResults([]);
+    setExternalSearched(false);
+    setExternalError(null);
     setDraftCategory(category === 'all' ? 'anime' : category);
     setDraftMediaTitle('');
     setDraftMediaYear('');
@@ -288,6 +305,115 @@ export const ReviewsHubView: React.FC<ReviewsHubViewProps> = ({
     setDraftSpoilers(false);
     setFormError(null);
     setNewOpen(true);
+  };
+
+  const handleSearchExternal = async () => {
+    const q = catalogQuery.trim();
+    if (q.length < 2) {
+      setExternalError('Digite pelo menos 2 caracteres para buscar fora da biblioteca.');
+      return;
+    }
+    setExternalSearching(true);
+    setExternalSearched(true);
+    setExternalError(null);
+    const localKeySet = new Set(localSearchResults.map((x) => x.mediaKey));
+    const found: LocalReviewCatalogItem[] = [];
+    try {
+      const cat = searchCat === 'all' ? 'anime' : searchCat;
+      if (cat === 'anime' || cat === 'manga') {
+        const mediaType = cat === 'manga' ? 'MANGA' : 'ANIME';
+        const rows = await searchMediaOnAniList(q, mediaType);
+        for (const m of rows) {
+          const mediaKey = `${cat}:al:${m.id}`;
+          if (localKeySet.has(mediaKey)) continue;
+          found.push({
+            mediaKey,
+            category: cat,
+            title: resolveMediaTitle(m, aliases),
+            alternateTitles: [m.title?.romaji, m.title?.english, m.title?.native].filter(
+              (x): x is string => Boolean(x),
+            ),
+            year: m.seasonYear || m.startDate?.year || null,
+            coverUrl: resolveCoverUrl(m) || null,
+            creator: m.studios?.nodes?.[0]?.name || null,
+            subtitle: [
+              m.format || (cat === 'manga' ? 'Mangá' : 'Anime'),
+              cat === 'manga'
+                ? m.chapters
+                  ? `${m.chapters} cap.`
+                  : null
+                : m.episodes
+                  ? `${m.episodes} ep.`
+                  : null,
+            ]
+              .filter(Boolean)
+              .join(' · '),
+            synopsis: m.description ? String(m.description).slice(0, 500) : null,
+            anilistId: m.id,
+            anilistMediaType: mediaType,
+            inLibrary: false,
+            episodeCount: cat === 'manga' ? m.chapters ?? null : m.episodes ?? null,
+          });
+        }
+      } else if (cat === 'movie' || cat === 'series') {
+        const tmdbType = cat === 'movie' ? 'movie' : 'tv';
+        const res = await searchTmdbCloud(q, tmdbType);
+        if (!res.configured || res.error) {
+          setExternalError(res.error || 'Busca externa TMDB indisponível no momento.');
+        }
+        for (const item of res.results || []) {
+          const mediaKey = `${cat}:tmdb:${item.id}`;
+          if (localKeySet.has(mediaKey)) continue;
+          found.push({
+            mediaKey,
+            category: cat,
+            title: item.title,
+            alternateTitles: [item.originalTitle].filter((x): x is string => Boolean(x)),
+            year: item.year ?? null,
+            coverUrl: item.posterUrl || null,
+            creator: null,
+            subtitle: cat === 'movie' ? 'Filme · TMDB' : 'Série · TMDB',
+            synopsis: item.overview || null,
+            anilistId: null,
+            anilistMediaType: null,
+            inLibrary: false,
+          });
+        }
+      } else if (cat === 'comic') {
+        const res = await searchComicsCatalogCloud(q);
+        if (!res.configured || res.error) {
+          setExternalError(res.error || 'Busca externa Comic Vine indisponível no momento.');
+        }
+        for (const item of res.results || []) {
+          const mediaKey = `comic:${item.source}:${item.externalId}`;
+          if (localKeySet.has(mediaKey)) continue;
+          found.push({
+            mediaKey,
+            category: 'comic',
+            title: item.title,
+            alternateTitles: [item.title],
+            year: item.year ?? null,
+            coverUrl: item.coverUrl || null,
+            creator: item.publisher || null,
+            subtitle: [item.publisher, item.totalIssues ? `${item.totalIssues} ed.` : null]
+              .filter(Boolean)
+              .join(' · '),
+            synopsis: item.description || null,
+            anilistId: null,
+            anilistMediaType: null,
+            inLibrary: false,
+          });
+        }
+      }
+      setExternalResults(found);
+    } catch (err) {
+      setExternalError(
+        err instanceof Error ? err.message : 'Falha ao consultar catálogo externo.',
+      );
+      setExternalResults([]);
+    } finally {
+      setExternalSearching(false);
+    }
   };
 
   const handleSelectCatalogItem = (item: LocalReviewCatalogItem) => {
@@ -351,7 +477,7 @@ export const ReviewsHubView: React.FC<ReviewsHubViewProps> = ({
     e.preventDefault();
     const titleTrim = draftMediaTitle.trim();
     if (!titleTrim) {
-      setFormError('Busque e selecione uma obra da sua biblioteca ou preencha manualmente.');
+      setFormError('Busque e selecione uma obra da sua biblioteca ou do catálogo externo.');
       return;
     }
     if (!draftRatingOnly && !draftBody.trim()) {
@@ -408,7 +534,7 @@ export const ReviewsHubView: React.FC<ReviewsHubViewProps> = ({
       setCategory('all');
       setQuery('');
       setNewOpen(false);
-      onNotify?.('Crítica publicada com sucesso!', 'success');
+      onNotify?.('Crítica salva e publicada com sucesso!', 'success');
       window.setTimeout(() => {
         reviewsFeedRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
       }, 120);
@@ -421,6 +547,54 @@ export const ReviewsHubView: React.FC<ReviewsHubViewProps> = ({
 
   const band = getScoreBandMeta(effectiveScore);
   const showComposerForm = Boolean(editingReview || selectedItem || manualMode);
+
+  const renderResultRow = (item: LocalReviewCatalogItem) => (
+    <button
+      key={item.mediaKey}
+      type="button"
+      onClick={() => handleSelectCatalogItem(item)}
+      className="flex w-full items-center gap-3 rounded-xl border border-white/8 bg-[#0a0d12] p-2.5 text-left transition hover:border-emerald-400/40 hover:bg-[#0e141c]"
+    >
+      {item.coverUrl ? (
+        <img
+          src={item.coverUrl}
+          alt={item.title}
+          className="h-14 w-10 shrink-0 rounded-md border border-white/10 object-cover"
+        />
+      ) : (
+        <div className="flex h-14 w-10 shrink-0 items-center justify-center rounded-md border border-white/10 bg-white/5 text-[10px] font-bold text-slate-400">
+          {REVIEW_CATEGORY_LABELS[item.category].slice(0, 2).toUpperCase()}
+        </div>
+      )}
+      <div className="min-w-0 flex-1">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="truncate text-sm font-semibold text-white">{item.title}</span>
+          {item.inLibrary ? (
+            <span className="shrink-0 rounded border border-emerald-400/35 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
+              Na biblioteca
+            </span>
+          ) : (
+            <span className="shrink-0 rounded border border-sky-400/30 bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-medium text-sky-300">
+              Externo
+            </span>
+          )}
+        </div>
+        <div className="mt-0.5 truncate text-xs text-slate-400">
+          {[
+            REVIEW_CATEGORY_LABELS[item.category],
+            item.year || null,
+            item.subtitle || null,
+            item.creator || null,
+          ]
+            .filter(Boolean)
+            .join(' · ')}
+        </div>
+      </div>
+      <span className="shrink-0 rounded-lg px-2.5 py-1 text-xs font-semibold text-emerald-400">
+        Selecionar
+      </span>
+    </button>
+  );
 
   return (
     <div className="space-y-6">
@@ -451,6 +625,12 @@ export const ReviewsHubView: React.FC<ReviewsHubViewProps> = ({
           </button>
         )}
       </div>
+
+      {loadError && (
+        <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 px-4 py-3 text-sm text-rose-200">
+          {loadError}
+        </div>
+      )}
 
       <div className="flex flex-col gap-3 rounded-2xl border border-white/10 bg-[#0f131b] p-4">
         <div className="flex flex-wrap items-center gap-2">
@@ -555,7 +735,7 @@ export const ReviewsHubView: React.FC<ReviewsHubViewProps> = ({
                 <p className="mt-0.5 text-xs text-slate-400">
                   {editingReview
                     ? 'Atualize sua nota (simples ou 9 dimensões) e sua análise.'
-                    : 'Busque uma obra já importada na sua biblioteca para preencher capa e ficha técnica automaticamente.'}
+                    : 'Mostramos primeiro obras da sua biblioteca para vincular direto ao dossiê, com opção de buscar fora dela.'}
                 </p>
               </div>
               <button
@@ -579,10 +759,10 @@ export const ReviewsHubView: React.FC<ReviewsHubViewProps> = ({
                 <div className="rounded-2xl border border-white/10 bg-[#11161f] p-4">
                   <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
                     <span className="text-xs font-semibold text-emerald-400">
-                      Buscar obra na sua biblioteca local
+                      Buscar obra (biblioteca primeiro)
                     </span>
                     <span className="text-[11px] text-slate-400">
-                      {localCatalog.length} obras disponíveis · sem nova consulta externa
+                      {localCatalog.length} obras na biblioteca
                     </span>
                   </div>
 
@@ -592,6 +772,8 @@ export const ReviewsHubView: React.FC<ReviewsHubViewProps> = ({
                       onChange={(e) => {
                         setSearchCat(e.target.value as ReviewCategory | 'all');
                         setCatalogSearched(true);
+                        setExternalSearched(false);
+                        setExternalResults([]);
                       }}
                       className="rounded-xl border border-white/12 bg-[#0a0d12] px-3 py-2.5 text-sm text-white outline-none focus:border-emerald-400/60"
                     >
@@ -610,8 +792,10 @@ export const ReviewsHubView: React.FC<ReviewsHubViewProps> = ({
                         onChange={(e) => {
                           setCatalogQuery(e.target.value);
                           setCatalogSearched(true);
+                          setExternalSearched(false);
+                          setExternalResults([]);
                         }}
-                        placeholder="Ex: Haikyu, Berserk, Duna, Akira..."
+                        placeholder="Ex: Haikyu, Berserk, Duna, Old Man Logan..."
                         className="w-full rounded-xl border border-white/12 bg-[#0a0d12] py-2.5 pl-9 pr-3 text-sm text-white outline-none placeholder:text-slate-500 focus:border-emerald-400/60"
                       />
                     </div>
@@ -625,55 +809,70 @@ export const ReviewsHubView: React.FC<ReviewsHubViewProps> = ({
                   </div>
 
                   {catalogSearched && !selectedItem && (
-                    <div className="mt-3 max-h-64 space-y-1.5 overflow-y-auto pr-1">
-                      {searchResults.length === 0 ? (
-                        <div className="rounded-xl border border-dashed border-white/10 bg-[#0a0d12] px-4 py-5 text-center text-xs text-slate-400">
-                          Nenhuma obra encontrada na biblioteca local para &ldquo;{catalogQuery}&rdquo;. Você pode clicar em &ldquo;Preencher manualmente&rdquo; abaixo.
+                    <div className="mt-3 space-y-3">
+                      <div className="max-h-64 space-y-1.5 overflow-y-auto pr-1">
+                        {localSearchResults.length === 0 ? (
+                          <div className="rounded-xl border border-dashed border-white/10 bg-[#0a0d12] px-4 py-4 text-center text-xs text-slate-400">
+                            Nenhuma obra encontrada na sua biblioteca para &ldquo;{catalogQuery}&rdquo;.
+                          </div>
+                        ) : (
+                          localSearchResults.map(renderResultRow)
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 border-t border-white/8 pt-3">
+                        <button
+                          type="button"
+                          onClick={handleSearchExternal}
+                          disabled={externalSearching || catalogQuery.trim().length < 2}
+                          className="inline-flex items-center gap-2 rounded-xl border border-sky-400/30 bg-sky-500/10 px-3.5 py-2 text-xs font-semibold text-sky-200 transition hover:bg-sky-500/20 disabled:opacity-45"
+                        >
+                          {externalSearching ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Globe2 className="h-3.5 w-3.5" />
+                          )}
+                          Buscar fora da minha biblioteca
+                          {searchCat !== 'all'
+                            ? ` (${REVIEW_CATEGORY_LABELS[searchCat]})`
+                            : ' (AniList / catálogo)'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setManualMode((v) => !v);
+                            setSelectedItem(null);
+                          }}
+                          className="rounded-xl border border-white/10 bg-[#0a0d12] px-3 py-2 text-xs text-slate-300 transition hover:bg-white/5"
+                        >
+                          {manualMode ? 'Ocultar manual' : 'Preencher manualmente'}
+                        </button>
+                      </div>
+
+                      {externalError && (
+                        <div className="rounded-xl border border-amber-400/30 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-100">
+                          {externalError}
                         </div>
-                      ) : (
-                        searchResults.map((item) => (
-                          <button
-                            key={item.mediaKey}
-                            type="button"
-                            onClick={() => handleSelectCatalogItem(item)}
-                            className="flex w-full items-center gap-3 rounded-xl border border-white/8 bg-[#0a0d12] p-2.5 text-left transition hover:border-emerald-400/40 hover:bg-[#0e141c]"
-                          >
-                            {item.coverUrl ? (
-                              <img
-                                src={item.coverUrl}
-                                alt={item.title}
-                                className="h-14 w-10 shrink-0 rounded-md border border-white/10 object-cover"
-                              />
-                            ) : (
-                              <div className="flex h-14 w-10 shrink-0 items-center justify-center rounded-md border border-white/10 bg-white/5 text-[10px] font-bold text-slate-400">
-                                {REVIEW_CATEGORY_LABELS[item.category].slice(0, 2).toUpperCase()}
-                              </div>
-                            )}
-                            <div className="min-w-0 flex-1">
-                              <div className="truncate text-sm font-semibold text-white">
-                                {item.title}
-                              </div>
-                              <div className="mt-0.5 truncate text-xs text-slate-400">
-                                {[
-                                  REVIEW_CATEGORY_LABELS[item.category],
-                                  item.year || null,
-                                  item.subtitle || null,
-                                  item.creator || null,
-                                ]
-                                  .filter(Boolean)
-                                  .join(' · ')}
-                              </div>
+                      )}
+
+                      {externalSearched && !externalSearching && (
+                        <div className="max-h-60 space-y-1.5 overflow-y-auto pr-1">
+                          <div className="text-[11px] font-semibold uppercase tracking-wider text-sky-300/90">
+                            Resultados fora da sua biblioteca ({externalResults.length})
+                          </div>
+                          {externalResults.length === 0 && !externalError ? (
+                            <div className="rounded-xl border border-dashed border-white/10 bg-[#0a0d12] px-4 py-3 text-center text-xs text-slate-400">
+                              Nenhum título adicional encontrado.
                             </div>
-                            <span className="shrink-0 rounded-lg px-2.5 py-1 text-xs font-semibold text-emerald-400">
-                              Selecionar
-                            </span>
-                          </button>
-                        ))
+                          ) : (
+                            externalResults.map(renderResultRow)
+                          )}
+                        </div>
                       )}
                     </div>
                   )}
 
-                  {!selectedItem && (
+                  {!catalogSearched && !selectedItem && (
                     <div className="mt-3">
                       <button
                         type="button"
@@ -694,7 +893,8 @@ export const ReviewsHubView: React.FC<ReviewsHubViewProps> = ({
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-4 py-2.5 text-xs text-emerald-200">
                   <span className="inline-flex items-center gap-2 font-medium">
                     <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
-                    Obra selecionada da biblioteca local: <strong>{selectedItem.title}</strong>
+                    {selectedItem.inLibrary ? 'Obra selecionada da biblioteca:' : 'Obra selecionada do catálogo externo:'}{' '}
+                    <strong>{selectedItem.title}</strong>
                   </span>
                   <button
                     type="button"

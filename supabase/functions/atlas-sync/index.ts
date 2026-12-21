@@ -2355,11 +2355,33 @@ Deno.serve(async (req: Request) => {
       .select('payload')
       .eq('cache_key', `share_slug:${rawSlug}`)
       .maybeSingle();
-    const slugMeta = (slugRow?.payload || null) as {
+    let slugMeta = (slugRow?.payload || null) as {
       userId?: string;
       enabled?: boolean;
       sections?: string[];
     } | null;
+
+    // Fallback: look up directly in user_preferences if the share_slug cache row wasn't written yet
+    // (for example, when saved before the media_type CHECK constraint migration was applied).
+    if (!slugMeta?.userId) {
+      const { data: prefCandidates } = await admin
+        .from('user_preferences')
+        .select('user_id, value')
+        .eq('preference_key', 'share_profile_settings')
+        .limit(500);
+      const matched = (prefCandidates || []).find((row) => {
+        const val = (row as { value?: { slug?: string } }).value;
+        return String(val?.slug || '').trim().toLowerCase() === rawSlug;
+      }) as { user_id: string; value?: { enabled?: boolean; slug?: string; sections?: string[] } } | undefined;
+      if (matched?.user_id) {
+        slugMeta = {
+          userId: String(matched.user_id),
+          enabled: Boolean(matched.value?.enabled),
+          sections: Array.isArray(matched.value?.sections) ? matched.value!.sections : [],
+        };
+      }
+    }
+
     if (!slugMeta?.userId) {
       return Response.json(
         {
@@ -3611,7 +3633,7 @@ Deno.serve(async (req: Request) => {
 
       const nowIso = new Date().toISOString();
       const settings = { enabled, slug: rawSlug, sections, updatedAt: nowIso };
-      await admin.from('user_preferences').upsert(
+      const { error: prefErr } = await admin.from('user_preferences').upsert(
         {
           user_id: user.id,
           preference_key: 'share_profile_settings',
@@ -3620,18 +3642,32 @@ Deno.serve(async (req: Request) => {
         },
         { onConflict: 'user_id,preference_key' },
       );
+      if (prefErr) {
+        throw new Error(`Não foi possível salvar preferências de compartilhamento: ${prefErr.message}`);
+      }
 
-      await admin.from('atlas_media_cache').upsert(
-        {
-          cache_key: `share_slug:${rawSlug}`,
-          media_type: 'SHARE',
-          anilist_id: 0,
-          payload: { userId: user.id, slug: rawSlug, enabled, sections },
-          expires_at: '2099-12-31T23:59:59.000Z',
-          updated_at: nowIso,
-        },
-        { onConflict: 'cache_key' },
-      );
+      const upsertShareRow = async (mediaTypeLabel: string) =>
+        admin.from('atlas_media_cache').upsert(
+          {
+            cache_key: `share_slug:${rawSlug}`,
+            media_type: mediaTypeLabel,
+            anilist_id: 0,
+            payload: { userId: user.id, slug: rawSlug, enabled, sections },
+            expires_at: '2099-12-31T23:59:59.000Z',
+            updated_at: nowIso,
+          },
+          { onConflict: 'cache_key' },
+        );
+
+      let { error: slugErr } = await upsertShareRow('SHARE');
+      if (slugErr && (slugErr.code === '23514' || /media_type.*check/i.test(slugErr.message || ''))) {
+        // Legacy DB constraint only allows MANGA/ANIME; retry cleanly until SQL migration runs
+        const retry = await upsertShareRow('ANIME');
+        slugErr = retry.error;
+      }
+      if (slugErr) {
+        throw new Error(`Não foi possível registrar o link público no banco: ${slugErr.message}`);
+      }
 
       return Response.json({ ok: true, settings }, { headers });
     }
@@ -3663,27 +3699,42 @@ Deno.serve(async (req: Request) => {
     }
 
     const readReviewsIndex = async (): Promise<Array<Record<string, unknown>>> => {
-      const { data } = await admin
+      const { data, error } = await admin
         .from('atlas_media_cache')
         .select('payload')
         .eq('cache_key', 'reviews:index:v1')
         .maybeSingle();
+      if (error) {
+        throw new Error(`Não foi possível carregar o índice de críticas: ${error.message}`);
+      }
       const arr = (data?.payload as { reviews?: unknown[] } | null)?.reviews;
       return Array.isArray(arr) ? (arr as Array<Record<string, unknown>>) : [];
     };
 
     const writeReviewsIndex = async (reviews: Array<Record<string, unknown>>) => {
-      await admin.from('atlas_media_cache').upsert(
-        {
-          cache_key: 'reviews:index:v1',
-          media_type: 'REVIEW',
-          anilist_id: 0,
-          payload: { reviews: reviews.slice(0, 2500) },
-          expires_at: '2099-12-31T23:59:59.000Z',
-          updated_at: new Date().toISOString(),
-        },
-        { onConflict: 'cache_key' },
-      );
+      const nowIso = new Date().toISOString();
+      const attempt = async (mediaTypeLabel: string) =>
+        admin.from('atlas_media_cache').upsert(
+          {
+            cache_key: 'reviews:index:v1',
+            media_type: mediaTypeLabel,
+            anilist_id: 0,
+            payload: { reviews: reviews.slice(0, 2500) },
+            expires_at: '2099-12-31T23:59:59.000Z',
+            updated_at: nowIso,
+          },
+          { onConflict: 'cache_key' },
+        );
+
+      let { error } = await attempt('REVIEW');
+      if (error && (error.code === '23514' || /media_type.*check/i.test(error.message || ''))) {
+        // Legacy DB constraint only allows MANGA/ANIME; retry cleanly until SQL migration runs
+        const retry = await attempt('ANIME');
+        error = retry.error;
+      }
+      if (error) {
+        throw new Error(`Não foi possível salvar a crítica no banco de dados: ${error.message}`);
+      }
     };
 
     const resolveCallerIdentity = async () => {

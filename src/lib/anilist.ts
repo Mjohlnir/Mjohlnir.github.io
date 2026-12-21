@@ -1250,6 +1250,27 @@ export async function searchAnimeOnAniList(search: string): Promise<AniListMedia
   return data.Page?.media || [];
 }
 
+export async function searchMediaOnAniList(
+  search: string,
+  mediaType: 'ANIME' | 'MANGA',
+): Promise<AniListMedia[]> {
+  const data = await anilistQuery<{ Page?: { media?: AniListMedia[] } }>(
+    `query($search:String,$type:MediaType){
+      Page(perPage:15){
+        media(search:$search,type:$type){
+          id type title{english romaji native} synonyms coverImage{extraLarge large medium} description(asHtml:false) genres startDate{year} seasonYear format episodes chapters status averageScore popularity studios(isMain:true){nodes{name}} siteUrl
+        }
+      }
+    }`,
+    { search, type: mediaType },
+    {
+      persistKey: `search-review-${mediaType.toLowerCase()}:${search.trim().toLowerCase()}`,
+      ttlMs: ANILIST_DAILY_TTL_MS,
+    },
+  );
+  return data.Page?.media || [];
+}
+
 export async function batchLookupAnimeCovers(
   titles: string[],
 ): Promise<Record<string, AniListMedia[]>> {

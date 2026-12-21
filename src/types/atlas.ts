@@ -612,14 +612,18 @@ export interface AtlasReview {
 
 export type ComicStatus = 'CURRENT' | 'COMPLETED' | 'PLANNING' | 'PAUSED' | 'DROPPED';
 
+export type ComicPublicationStatus = 'RELEASING' | 'FINISHED' | 'HIATUS' | 'CANCELLED' | 'UNKNOWN';
+
 export interface ComicEntry {
   id: string;
   title: string;
   publisher: string;
   year: number | null;
+  releaseDate?: string | null;
   issuesRead: number;
   totalIssues: number | null;
   status: ComicStatus;
+  publicationStatus?: ComicPublicationStatus | null;
   rating: number | null;
   coverUrl: string | null;
   writers: string[];
@@ -628,6 +632,7 @@ export interface ComicEntry {
   description: string | null;
   externalId: string | null;
   source: 'manual' | 'comicvine' | 'metron';
+  siteUrl?: string | null;
   notes: string | null;
   updatedAt: string;
 }

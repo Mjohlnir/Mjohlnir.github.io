@@ -2121,7 +2121,11 @@ export default function App() {
                   onOpenGroup={openSharedWatchGroup}
                 />
               ) : effectiveSection === 'quadrinhos' ? (
-                <ComicsWorkspace comics={spComics} readOnly />
+                <ComicsWorkspace
+                  comics={spComics}
+                  readOnly
+                  preloadedReviews={spReviews}
+                />
               ) : effectiveSection === 'criticas' ? (
                 <ReviewsHubView
                   readOnly
@@ -2525,6 +2529,8 @@ export default function App() {
           ) : section === 'quadrinhos' ? (
             <ComicsWorkspace
               comics={comics}
+              currentUserId={user.id}
+              currentUserRole={userRole}
               onSaveComics={async (next) => {
                 setComics(next);
                 await saveComicsLibrary(user.id, next);

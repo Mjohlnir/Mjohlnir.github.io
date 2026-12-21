@@ -25,6 +25,8 @@ export interface LocalReviewCatalogItem {
   synopsis: string | null;
   anilistId?: number | null;
   anilistMediaType?: 'MANGA' | 'ANIME' | null;
+  inLibrary?: boolean;
+  episodeCount?: number | null;
 }
 
 function normalizeSearchText(raw: string): string {
@@ -97,6 +99,7 @@ export function buildLocalReviewCatalog(
     items.push(item);
   };
 
+  // 1) AniList library entries ALWAYS take priority so review mediaKey matches the dossier exactly
   for (const entry of input.mangaEntries || []) {
     const m = entry.media;
     const title = resolveMediaTitle(m, aliases);
@@ -110,10 +113,14 @@ export function buildLocalReviewCatalog(
       year: m.startDate?.year ?? null,
       coverUrl: safeCover(resolveCoverUrl(m)),
       creator: extractStaffCreator(entry),
-      subtitle: m.format || (m.genres?.slice(0, 2).join(' · ') || 'Mangá'),
+      subtitle: [m.format || 'Mangá', m.chapters ? `${m.chapters} cap.` : null]
+        .filter(Boolean)
+        .join(' · '),
       synopsis: cleanSynopsis(m.description),
       anilistId: m.id,
       anilistMediaType: 'MANGA',
+      inLibrary: true,
+      episodeCount: m.chapters ?? null,
     });
   }
 
@@ -130,12 +137,23 @@ export function buildLocalReviewCatalog(
       year: m.startDate?.year ?? null,
       coverUrl: safeCover(resolveCoverUrl(m)),
       creator: extractStaffCreator(entry),
-      subtitle: [m.format, m.episodes ? `${m.episodes} ep.` : null].filter(Boolean).join(' · ') || 'Anime',
+      subtitle: [m.format || 'Anime', m.episodes ? `${m.episodes} ep.` : null]
+        .filter(Boolean)
+        .join(' · '),
       synopsis: cleanSynopsis(m.description),
       anilistId: m.id,
       anilistMediaType: 'ANIME',
+      inLibrary: true,
+      episodeCount: m.episodes ?? null,
     });
   }
+
+  // 2) Streaming/watch groups (skip anime groups whose AniList ID or exact normalized title is already covered)
+  const existingAnimeTitleSet = new Set(
+    items
+      .filter((i) => i.category === 'anime' && i.inLibrary)
+      .flatMap((i) => [normalizeSearchText(i.title), ...i.alternateTitles.map(normalizeSearchText)]),
+  );
 
   const pushWatchGroups = (groups: AnimeSeriesGroup[], cat: 'anime' | 'series' | 'movie') => {
     for (const g of groups) {
@@ -146,6 +164,8 @@ export function buildLocalReviewCatalog(
           : meta?.tmdbId
             ? `${cat}:tmdb:${meta.tmdbId}`
             : `${cat}:watch:${g.id}`;
+      if (seenKeys.has(mediaKey)) continue;
+
       const animeCache = animeCovers[g.title.toLowerCase()] || animeCovers[g.id];
       const tmdbCache =
         (meta?.tmdbId ? tmdbCovers[`${cat === 'movie' ? 'movie' : 'tv'}:${meta.tmdbId}`] : undefined) ||
@@ -159,6 +179,11 @@ export function buildLocalReviewCatalog(
         meta?.customTitle ||
         (cat === 'anime' ? animeCache?.title : tmdbCache?.title) ||
         g.title;
+      // Avoid creating duplicate shadow entry for an anime already in AniList library
+      if (cat === 'anime' && !meta?.anilistId && existingAnimeTitleSet.has(normalizeSearchText(displayTitle))) {
+        continue;
+      }
+
       const alts = [g.title, meta?.customTitle, animeCache?.title, tmdbCache?.title, tmdbCache?.originalTitle, tmdbCache?.englishTitle]
         .filter((t): t is string => Boolean(t && t.trim()));
       const sourceLabel = meta?.sourceLabel || g.rows?.[0]?.provider || null;
@@ -171,16 +196,18 @@ export function buildLocalReviewCatalog(
         coverUrl: safeCover(tmdbCache?.url || animeCache?.url),
         creator: sourceLabel ? `Streaming: ${sourceLabel}` : null,
         subtitle:
-          (cat === 'movie'
+          cat === 'movie'
             ? tmdbCache?.genres?.slice(0, 2).join(' · ') || 'Filme'
             : g.uniqueEpisodeCount > 0
               ? `${g.uniqueEpisodeCount} ep. registrados`
               : cat === 'series'
                 ? 'Série'
-                : 'Anime'),
+                : 'Anime',
         synopsis: cleanSynopsis(tmdbCache?.overview || null),
         anilistId: cat === 'anime' && meta?.anilistId ? meta.anilistId : null,
         anilistMediaType: cat === 'anime' && meta?.anilistId ? 'ANIME' : null,
+        inLibrary: true,
+        episodeCount: g.uniqueEpisodeCount || null,
       });
     }
   };
@@ -189,6 +216,7 @@ export function buildLocalReviewCatalog(
   pushWatchGroups(input.seriesGroups || [], 'series');
   pushWatchGroups(input.movieGroups || [], 'movie');
 
+  // 3) Comics library
   for (const comic of input.comics || []) {
     pushUnique({
       mediaKey: `comic:${comic.id}`,
@@ -204,6 +232,8 @@ export function buildLocalReviewCatalog(
       synopsis: cleanSynopsis(comic.description || comic.notes),
       anilistId: null,
       anilistMediaType: null,
+      inLibrary: true,
+      episodeCount: comic.totalIssues ?? null,
     });
   }
 
@@ -237,9 +267,16 @@ export function searchLocalReviewCatalog(
       score = 30;
     }
     if (score > 0) {
+      if (item.inLibrary) score += 25;
+      if (item.anilistId) score += 10;
       scored.push({ item, score });
     }
   }
-  scored.sort((a, b) => b.score - a.score || a.item.title.localeCompare(b.item.title));
+  scored.sort(
+    (a, b) =>
+      b.score - a.score ||
+      Number(Boolean(b.item.inLibrary)) - Number(Boolean(a.item.inLibrary)) ||
+      a.item.title.localeCompare(b.item.title),
+  );
   return scored.slice(0, limit).map((s) => s.item);
 }

@@ -6213,3 +6213,88 @@ test('filled slider gradient, comic HTML sanitizer, local review catalog search,
   assert.match(reviewEditorSrc, /ScoreRangeSlider/);
 });
 
+test('persistência SHARE/REVIEW (migration + fallback 23514 + user_preferences), busca priorizando biblioteca e Quadrinhos padronizado', async () => {
+  const fs = await import('node:fs');
+  const catalogMod = loadTsModule('src/lib/reviewCatalog.ts');
+
+  // 1) Migration must expand atlas_media_cache.media_type CHECK constraint
+  const migrationSql = fs.readFileSync(
+    'supabase/migrations/20261221100000_allow_share_review_cache_types.sql',
+    'utf8',
+  );
+  assert.match(migrationSql, /'MANGA'/);
+  assert.match(migrationSql, /'ANIME'/);
+  assert.match(migrationSql, /'SHARE'/);
+  assert.match(migrationSql, /'REVIEW'/);
+  assert.match(migrationSql, /atlas_media_cache_media_type_check/);
+
+  // 2) atlas-sync checks errors, handles 23514 constraint fallback, and falls back to user_preferences
+  const syncSrc = fs.readFileSync('supabase/functions/atlas-sync/index.ts', 'utf8');
+  assert.match(syncSrc, /23514/);
+  assert.match(syncSrc, /share_profile_settings/);
+  assert.match(syncSrc, /readReviewsIndex/);
+  assert.match(syncSrc, /writeReviewsIndex/);
+
+  // 3) reviewCatalog prioritizes AniList library items and deduplicates shadow anime watch groups
+  const catalog = catalogMod.buildLocalReviewCatalog({
+    animeEntries: [
+      {
+        id: 1,
+        anilist_id: 20464,
+        media_type: 'ANIME',
+        status: 'COMPLETED',
+        progress: 25,
+        score: 90,
+        media: {
+          id: 20464,
+          title: { romaji: 'Haikyuu!!', english: 'Haikyu!!' },
+          startDate: { year: 2014 },
+          format: 'TV',
+          episodes: 25,
+          coverImage: { large: 'https://s4.anilist.co/file/haikyu.jpg' },
+          description: '<p>Volleyball.</p>',
+        },
+      },
+    ],
+    animeGroups: [
+      {
+        id: 'cr-haikyu',
+        title: 'Haikyu!!',
+        years: new Set(['2014']),
+        uniqueEpisodeCount: 85,
+        rows: [{ provider: 'crunchyroll' }],
+      },
+      {
+        id: 'cr-other-anime',
+        title: 'Haikyu Special Shadow',
+        years: new Set(['2016']),
+        uniqueEpisodeCount: 5,
+        rows: [{ provider: 'crunchyroll' }],
+      },
+    ],
+  });
+
+  const hits = catalogMod.searchLocalReviewCatalog(catalog, 'haikyu', 'anime');
+  // Shadow group with exact normalized title 'Haikyu!!' must be deduplicated in favor of AniList library entry (25 ep.)
+  const exactHaikyuHits = hits.filter((h) => h.title.toLowerCase().includes('haikyu!!'));
+  assert.equal(exactHaikyuHits.length, 1);
+  assert.equal(exactHaikyuHits[0].inLibrary, true);
+  assert.equal(exactHaikyuHits[0].mediaKey, 'anime:al:20464');
+  assert.equal(hits.length, 2);
+  assert.equal(hits[0].mediaKey, 'anime:al:20464');
+
+  // 4) ReviewsHubView exposes external lookup and visible load error
+  const reviewsHubSrc = fs.readFileSync('src/components/ReviewsHubView.tsx', 'utf8');
+  assert.match(reviewsHubSrc, /Buscar fora da minha biblioteca/);
+  assert.match(reviewsHubSrc, /loadError/);
+  assert.match(reviewsHubSrc, /Na biblioteca/);
+
+  // 5) ComicsWorkspace is standardized with clickable dossier, ProgressBar, publication status, and reviews panel
+  const comicsSrc = fs.readFileSync('src/components/ComicsWorkspace.tsx', 'utf8');
+  assert.match(comicsSrc, /Voltar para Quadrinhos/);
+  assert.match(comicsSrc, /PUB_STATUS_LABELS/);
+  assert.match(comicsSrc, /<ProgressBar/);
+  assert.match(comicsSrc, /buildComicProgressModel/);
+  assert.match(comicsSrc, /CommunityReviewsPanel/);
+  assert.match(comicsSrc, /mediaKey=\{`comic:\$\{selectedComic\.id\}`\}/);
+});
