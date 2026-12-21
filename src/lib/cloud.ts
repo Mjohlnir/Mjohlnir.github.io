@@ -1883,7 +1883,11 @@ export async function exportFullAccountBackup(userId: string): Promise<Record<st
     library_entries: lib,
     watch_events: watch,
     critical_ratings: ratings,
-    user_preferences: prefs,
+    user_preferences: prefs.filter(
+      (row) =>
+        String((row as { preference_key?: string }).preference_key || '') !==
+        '__atlas_community_reviews_v1__',
+    ),
   };
 }
 

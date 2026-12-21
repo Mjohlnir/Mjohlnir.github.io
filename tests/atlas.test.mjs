@@ -6217,21 +6217,27 @@ test('persistência SHARE/REVIEW (migration + fallback 23514 + user_preferences)
   const fs = await import('node:fs');
   const catalogMod = loadTsModule('src/lib/reviewCatalog.ts');
 
-  // 1) Migration must expand atlas_media_cache.media_type CHECK constraint
+  // 1) Migration must create atlas_media_cache if missing and allow MANGA/ANIME/SHARE/REVIEW
   const migrationSql = fs.readFileSync(
     'supabase/migrations/20261221100000_allow_share_review_cache_types.sql',
     'utf8',
   );
+  assert.match(migrationSql, /create table if not exists public\.atlas_media_cache/i);
   assert.match(migrationSql, /'MANGA'/);
   assert.match(migrationSql, /'ANIME'/);
   assert.match(migrationSql, /'SHARE'/);
   assert.match(migrationSql, /'REVIEW'/);
   assert.match(migrationSql, /atlas_media_cache_media_type_check/);
+  assert.match(migrationSql, /grant all on table public\.atlas_media_cache to service_role/i);
 
-  // 2) atlas-sync checks errors, handles 23514 constraint fallback, and falls back to user_preferences
+  // 2) atlas-sync checks errors, handles 23514 + missing table fallback to user_preferences
   const syncSrc = fs.readFileSync('supabase/functions/atlas-sync/index.ts', 'utf8');
   assert.match(syncSrc, /23514/);
   assert.match(syncSrc, /share_profile_settings/);
+  assert.match(syncSrc, /__atlas_community_reviews_v1__/);
+  assert.match(syncSrc, /readCommunityReviewsResilient/);
+  assert.match(syncSrc, /writeCommunityReviewsResilient/);
+  assert.match(syncSrc, /isMissingTableError/);
   assert.match(syncSrc, /readReviewsIndex/);
   assert.match(syncSrc, /writeReviewsIndex/);
 
@@ -6289,7 +6295,7 @@ test('persistência SHARE/REVIEW (migration + fallback 23514 + user_preferences)
   assert.match(reviewsHubSrc, /loadError/);
   assert.match(reviewsHubSrc, /Na biblioteca/);
 
-  // 5) ComicsWorkspace is standardized with clickable dossier, ProgressBar, publication status, and reviews panel
+  // 5) ComicsWorkspace is standardized with clickable dossier, ProgressBar, publication status, and single unified reviews panel
   const comicsSrc = fs.readFileSync('src/components/ComicsWorkspace.tsx', 'utf8');
   assert.match(comicsSrc, /Voltar para Quadrinhos/);
   assert.match(comicsSrc, /PUB_STATUS_LABELS/);
@@ -6297,4 +6303,5 @@ test('persistência SHARE/REVIEW (migration + fallback 23514 + user_preferences)
   assert.match(comicsSrc, /buildComicProgressModel/);
   assert.match(comicsSrc, /CommunityReviewsPanel/);
   assert.match(comicsSrc, /mediaKey=\{`comic:\$\{selectedComic\.id\}`\}/);
+  assert.doesNotMatch(comicsSrc, /Nota pessoal e anotações/);
 });

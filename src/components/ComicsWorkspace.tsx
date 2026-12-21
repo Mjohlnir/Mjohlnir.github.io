@@ -2,7 +2,6 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeft,
   BookMarked,
-  Check,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
@@ -170,11 +169,6 @@ export const ComicsWorkspace: React.FC<ComicsWorkspaceProps> = ({
   const [notes, setNotes] = useState('');
   const [saving, setSaving] = useState(false);
 
-  // Dossier notes state
-  const [dossierNotes, setDossierNotes] = useState('');
-  const [dossierRatingInput, setDossierRatingInput] = useState('');
-  const [dossierSavedFlash, setDossierSavedFlash] = useState(false);
-
   useEffect(() => {
     if (readOnly) return;
     checkComicsApiStatusCloud()
@@ -189,10 +183,7 @@ export const ComicsWorkspace: React.FC<ComicsWorkspaceProps> = ({
 
   useEffect(() => {
     if (selectedComic) {
-      setDossierNotes(selectedComic.notes || '');
-      setDossierRatingInput(selectedComic.rating !== null ? String(selectedComic.rating) : '');
       setConfirmDeleteId(null);
-      setDossierSavedFlash(false);
     }
   }, [selectedComic?.id]);
 
@@ -621,9 +612,6 @@ export const ComicsWorkspace: React.FC<ComicsWorkspaceProps> = ({
               <div className="rounded-xl border border-white/10 bg-[#0b1018]/85 p-4">
                 <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs">
                   <span className="font-semibold text-white">Progresso de leitura</span>
-                  <span className="tabular-nums text-slate-300">
-                    {formatComicProgressCaption(selectedComic)}
-                  </span>
                 </div>
                 <ProgressBar
                   model={progressModel}
@@ -670,11 +658,18 @@ export const ComicsWorkspace: React.FC<ComicsWorkspaceProps> = ({
 
                     <select
                       value={selectedComic.status}
-                      onChange={(e) =>
-                        updateComic(selectedComic.id, {
-                          status: e.target.value as ComicStatus,
-                        })
-                      }
+                      onChange={(e) => {
+                        const nextStatus = e.target.value as ComicStatus;
+                        const patch: Partial<ComicEntry> = { status: nextStatus };
+                        if (
+                          nextStatus === 'COMPLETED' &&
+                          selectedComic.totalIssues &&
+                          selectedComic.issuesRead < selectedComic.totalIssues
+                        ) {
+                          patch.issuesRead = selectedComic.totalIssues;
+                        }
+                        void updateComic(selectedComic.id, patch);
+                      }}
                       className="rounded-xl border border-white/12 bg-[#121824] px-3 py-2 text-xs font-semibold text-white outline-none"
                       aria-label="Status de leitura"
                     >
@@ -768,69 +763,6 @@ export const ComicsWorkspace: React.FC<ComicsWorkspaceProps> = ({
             </div>
           </div>
         </section>
-
-        {/* Personal Notes & Rating */}
-        {!readOnly && (
-          <section className="rounded-2xl border border-white/[0.07] bg-[#111824] p-6">
-            <h2 className="font-display text-lg font-semibold text-white">
-              Nota pessoal e anotações
-            </h2>
-            <div className="mt-4 grid gap-4 md:grid-cols-[160px_1fr]">
-              <div>
-                <label className="mb-1.5 block text-xs font-medium text-slate-400">
-                  Nota pessoal (0–100)
-                </label>
-                <input
-                  type="number"
-                  min={0}
-                  max={100}
-                  value={dossierRatingInput}
-                  onChange={(e) => setDossierRatingInput(e.target.value)}
-                  placeholder="Ex: 90"
-                  className="w-full rounded-xl border border-white/12 bg-[#0a0d12] px-3.5 py-2.5 text-sm font-bold text-white outline-none focus:border-amber-400/50"
-                />
-              </div>
-              <div>
-                <label className="mb-1.5 block text-xs font-medium text-slate-400">
-                  Observações pessoais
-                </label>
-                <textarea
-                  rows={2}
-                  value={dossierNotes}
-                  onChange={(e) => setDossierNotes(e.target.value)}
-                  placeholder="Edição brasileira, ordem de leitura, destaques..."
-                  className="w-full rounded-xl border border-white/12 bg-[#0a0d12] px-3.5 py-2 text-sm text-white outline-none focus:border-amber-400/50"
-                />
-              </div>
-            </div>
-            <div className="mt-3 flex items-center justify-end gap-3">
-              {dossierSavedFlash && (
-                <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-300">
-                  <Check className="h-3.5 w-3.5" /> Salvo!
-                </span>
-              )}
-              <button
-                type="button"
-                onClick={async () => {
-                  const trimmed = dossierRatingInput.trim();
-                  const parsed = trimmed ? Number(trimmed) : null;
-                  await updateComic(selectedComic.id, {
-                    rating:
-                      parsed !== null && Number.isFinite(parsed)
-                        ? Math.max(0, Math.min(100, Math.round(parsed)))
-                        : null,
-                    notes: dossierNotes.trim() || null,
-                  });
-                  setDossierSavedFlash(true);
-                  window.setTimeout(() => setDossierSavedFlash(false), 2000);
-                }}
-                className="rounded-xl bg-[#eab56b] px-4 py-2 text-xs font-bold text-[#140e06] transition hover:brightness-105"
-              >
-                Salvar alterações
-              </button>
-            </div>
-          </section>
-        )}
 
         {/* Community Reviews Panel */}
         <CommunityReviewsPanel

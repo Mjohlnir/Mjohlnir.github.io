@@ -1052,6 +1052,124 @@ function isMissingTableError(err: { code?: string; message?: string } | null | u
   );
 }
 
+const COMMUNITY_REVIEWS_PREF_KEY = '__atlas_community_reviews_v1__';
+
+async function resolveCommunityAnchorUserId(
+  // deno-lint-ignore no-explicit-any
+  admin: any,
+  fallbackUserId?: string,
+): Promise<string | null> {
+  const { data: ownerRow } = await admin
+    .from('atlas_profiles')
+    .select('user_id')
+    .eq('email', ADMIN_OWNER_EMAIL)
+    .maybeSingle();
+  if (ownerRow?.user_id) return String(ownerRow.user_id);
+
+  const { data: adminRow } = await admin
+    .from('atlas_profiles')
+    .select('user_id')
+    .eq('role', 'admin')
+    .limit(1)
+    .maybeSingle();
+  if (adminRow?.user_id) return String(adminRow.user_id);
+
+  return fallbackUserId || null;
+}
+
+async function readCommunityReviewsResilient(
+  // deno-lint-ignore no-explicit-any
+  admin: any,
+  fallbackUserId?: string,
+): Promise<Array<Record<string, unknown>>> {
+  const { data, error } = await admin
+    .from('atlas_media_cache')
+    .select('payload')
+    .eq('cache_key', 'reviews:index:v1')
+    .maybeSingle();
+
+  if (!error) {
+    const arr = (data?.payload as { reviews?: unknown[] } | null)?.reviews;
+    if (Array.isArray(arr) && arr.length > 0) {
+      return arr as Array<Record<string, unknown>>;
+    }
+  } else if (!isMissingTableError(error)) {
+    throw new Error(`Não foi possível carregar o índice de críticas: ${error.message}`);
+  }
+
+  // Fallback to user_preferences when atlas_media_cache is absent or empty
+  const anchorId = await resolveCommunityAnchorUserId(admin, fallbackUserId);
+  let prefQuery = admin
+    .from('user_preferences')
+    .select('value')
+    .eq('preference_key', COMMUNITY_REVIEWS_PREF_KEY);
+  if (anchorId) {
+    prefQuery = prefQuery.eq('user_id', anchorId);
+  }
+  const { data: prefData, error: prefErr } = await prefQuery
+    .order('updated_at', { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  if (prefErr) {
+    throw new Error(`Não foi possível carregar o índice de críticas: ${prefErr.message}`);
+  }
+  const prefArr = (prefData?.value as { reviews?: unknown[] } | null)?.reviews;
+  return Array.isArray(prefArr) ? (prefArr as Array<Record<string, unknown>>) : [];
+}
+
+async function writeCommunityReviewsResilient(
+  // deno-lint-ignore no-explicit-any
+  admin: any,
+  reviews: Array<Record<string, unknown>>,
+  fallbackUserId?: string,
+): Promise<void> {
+  const nowIso = new Date().toISOString();
+  const capped = reviews.slice(0, 2500);
+  const attempt = async (mediaTypeLabel: string) =>
+    admin.from('atlas_media_cache').upsert(
+      {
+        cache_key: 'reviews:index:v1',
+        media_type: mediaTypeLabel,
+        anilist_id: 0,
+        payload: { reviews: capped },
+        expires_at: '2099-12-31T23:59:59.000Z',
+        updated_at: nowIso,
+      },
+      { onConflict: 'cache_key' },
+    );
+
+  let { error } = await attempt('REVIEW');
+  if (error && (error.code === '23514' || /media_type.*check/i.test(error.message || ''))) {
+    const retry = await attempt('ANIME');
+    error = retry.error;
+  }
+
+  if (!error) return;
+
+  if (!isMissingTableError(error)) {
+    throw new Error(`Não foi possível salvar a crítica no banco de dados: ${error.message}`);
+  }
+
+  const anchorId = await resolveCommunityAnchorUserId(admin, fallbackUserId);
+  if (!anchorId) {
+    throw new Error(
+      'Não foi possível salvar a crítica: tabela atlas_media_cache ausente e nenhuma conta âncora encontrada.',
+    );
+  }
+  const { error: prefErr } = await admin.from('user_preferences').upsert(
+    {
+      user_id: anchorId,
+      preference_key: COMMUNITY_REVIEWS_PREF_KEY,
+      value: { reviews: capped },
+      updated_at: nowIso,
+    },
+    { onConflict: 'user_id,preference_key' },
+  );
+  if (prefErr) {
+    throw new Error(`Não foi possível salvar a crítica no banco de dados: ${prefErr.message}`);
+  }
+}
+
 function extractErrorMessage(err: unknown, fallback = 'Sync failed'): string {
   const formatMsg = (msg: string, code: string) => {
     if (code === '42501' || /permission denied|row-level security/i.test(msg)) {
@@ -2532,8 +2650,8 @@ Deno.serve(async (req: Request) => {
           ? fetchRows('critical_ratings', 'media_type, anilist_id, dimensions', null, 5000)
           : Promise.resolve([]),
         allowedSet.has('criticas')
-          ? admin.from('atlas_media_cache').select('payload').eq('cache_key', 'reviews:index:v1').maybeSingle()
-          : Promise.resolve({ data: null }),
+          ? readCommunityReviewsResilient(admin, ownerId).catch(() => [])
+          : Promise.resolve([]),
       ]);
 
     const prefMap: Record<string, unknown> = {};
@@ -2636,8 +2754,8 @@ Deno.serve(async (req: Request) => {
       if (s.media_type === 'ANIME') lastSync.anime = s.last_success ?? null;
     }
 
-    const allReviews = Array.isArray((revIdxRes?.data as { payload?: { reviews?: unknown[] } } | null)?.payload?.reviews)
-      ? ((revIdxRes!.data as { payload: { reviews: Array<{ authorUserId?: string }> } }).payload.reviews)
+    const allReviews = Array.isArray(revIdxRes)
+      ? (revIdxRes as Array<{ authorUserId?: string }>)
       : [];
     const ownerReviews = allowedSet.has('criticas')
       ? allReviews.filter((r) => String(r.authorUserId || '') === ownerId)
@@ -3605,13 +3723,31 @@ Deno.serve(async (req: Request) => {
         );
       }
 
-      // Check slug collision with other users
-      const { data: existingSlug } = await admin
+      // Check slug collision with other users (atlas_media_cache + user_preferences fallback)
+      let existingOwner: string | undefined;
+      const { data: existingSlug, error: existingSlugErr } = await admin
         .from('atlas_media_cache')
         .select('payload')
         .eq('cache_key', `share_slug:${rawSlug}`)
         .maybeSingle();
-      const existingOwner = (existingSlug?.payload as { userId?: string } | null)?.userId;
+      if (!existingSlugErr) {
+        existingOwner = (existingSlug?.payload as { userId?: string } | null)?.userId;
+      }
+      if (!existingOwner) {
+        const { data: prefCandidates } = await admin
+          .from('user_preferences')
+          .select('user_id, value')
+          .eq('preference_key', 'share_profile_settings')
+          .limit(500);
+        const collided = (prefCandidates || []).find((row) => {
+          const val = (row as { user_id?: string; value?: { slug?: string } }).value;
+          return (
+            String(val?.slug || '').trim().toLowerCase() === rawSlug &&
+            String((row as { user_id?: string }).user_id || '') !== user.id
+          );
+        }) as { user_id?: string } | undefined;
+        if (collided?.user_id) existingOwner = String(collided.user_id);
+      }
       if (existingOwner && existingOwner !== user.id) {
         return Response.json(
           { error: 'Este identificador de link já está em uso por outro usuário.' },
@@ -3661,11 +3797,10 @@ Deno.serve(async (req: Request) => {
 
       let { error: slugErr } = await upsertShareRow('SHARE');
       if (slugErr && (slugErr.code === '23514' || /media_type.*check/i.test(slugErr.message || ''))) {
-        // Legacy DB constraint only allows MANGA/ANIME; retry cleanly until SQL migration runs
         const retry = await upsertShareRow('ANIME');
         slugErr = retry.error;
       }
-      if (slugErr) {
+      if (slugErr && !isMissingTableError(slugErr)) {
         throw new Error(`Não foi possível registrar o link público no banco: ${slugErr.message}`);
       }
 
@@ -3698,44 +3833,11 @@ Deno.serve(async (req: Request) => {
       return Response.json({ ok: true, members }, { headers });
     }
 
-    const readReviewsIndex = async (): Promise<Array<Record<string, unknown>>> => {
-      const { data, error } = await admin
-        .from('atlas_media_cache')
-        .select('payload')
-        .eq('cache_key', 'reviews:index:v1')
-        .maybeSingle();
-      if (error) {
-        throw new Error(`Não foi possível carregar o índice de críticas: ${error.message}`);
-      }
-      const arr = (data?.payload as { reviews?: unknown[] } | null)?.reviews;
-      return Array.isArray(arr) ? (arr as Array<Record<string, unknown>>) : [];
-    };
+    const readReviewsIndex = async (): Promise<Array<Record<string, unknown>>> =>
+      readCommunityReviewsResilient(admin, user.id);
 
-    const writeReviewsIndex = async (reviews: Array<Record<string, unknown>>) => {
-      const nowIso = new Date().toISOString();
-      const attempt = async (mediaTypeLabel: string) =>
-        admin.from('atlas_media_cache').upsert(
-          {
-            cache_key: 'reviews:index:v1',
-            media_type: mediaTypeLabel,
-            anilist_id: 0,
-            payload: { reviews: reviews.slice(0, 2500) },
-            expires_at: '2099-12-31T23:59:59.000Z',
-            updated_at: nowIso,
-          },
-          { onConflict: 'cache_key' },
-        );
-
-      let { error } = await attempt('REVIEW');
-      if (error && (error.code === '23514' || /media_type.*check/i.test(error.message || ''))) {
-        // Legacy DB constraint only allows MANGA/ANIME; retry cleanly until SQL migration runs
-        const retry = await attempt('ANIME');
-        error = retry.error;
-      }
-      if (error) {
-        throw new Error(`Não foi possível salvar a crítica no banco de dados: ${error.message}`);
-      }
-    };
+    const writeReviewsIndex = async (reviews: Array<Record<string, unknown>>) =>
+      writeCommunityReviewsResilient(admin, reviews, user.id);
 
     const resolveCallerIdentity = async () => {
       const access = await resolveUserAccess(admin, user);
