@@ -18,6 +18,7 @@ import type {
   ReviewCategory,
 } from '@/src/types/atlas';
 import {
+  doesReviewMatchMedia,
   getScoreBandMeta,
   REVIEW_CATEGORY_LABELS,
   summarizeReviews,
@@ -80,6 +81,7 @@ interface ReviewCardProps {
   readOnly?: boolean;
   showMediaHeader?: boolean;
   onEdit?: (review: AtlasReview) => void;
+  onOpenMedia?: (review: AtlasReview) => void;
   onUpdated: (updated: AtlasReview) => void;
   onDeleted: (reviewId: string) => void;
   onNotify?: (text: string, tone?: 'info' | 'error' | 'success') => void;
@@ -93,6 +95,7 @@ export const CommunityReviewCard: React.FC<ReviewCardProps> = ({
   readOnly = false,
   showMediaHeader = false,
   onEdit,
+  onOpenMedia,
   onUpdated,
   onDeleted,
   onNotify,
@@ -209,38 +212,85 @@ export const CommunityReviewCard: React.FC<ReviewCardProps> = ({
     <article className="rounded-2xl border border-white/10 bg-[#10141c] p-5 transition hover:border-white/15">
       {showMediaHeader && (
         <div className="mb-4 flex items-center gap-3 border-b border-white/8 pb-3">
-          {review.mediaCoverUrl && isSafeHttpUrl(review.mediaCoverUrl) ? (
-            <img
-              src={review.mediaCoverUrl}
-              alt={review.mediaTitle}
-              className="h-14 w-10 rounded-lg border border-white/10 object-cover"
-              loading="lazy"
-            />
+          {onOpenMedia ? (
+            <button
+              type="button"
+              onClick={() => onOpenMedia(review)}
+              className="group flex min-w-0 flex-1 items-center gap-3 text-left transition hover:opacity-95"
+              title="Abrir dossiê desta obra"
+            >
+              {review.mediaCoverUrl && isSafeHttpUrl(review.mediaCoverUrl) ? (
+                <img
+                  src={review.mediaCoverUrl}
+                  alt={review.mediaTitle}
+                  className="h-14 w-10 shrink-0 rounded-lg border border-white/10 object-cover transition group-hover:border-amber-400/50"
+                  loading="lazy"
+                />
+              ) : (
+                <div className="flex h-14 w-10 shrink-0 items-center justify-center rounded-lg border border-white/10 bg-white/5 text-xs font-bold text-slate-400 transition group-hover:border-amber-400/50">
+                  {REVIEW_CATEGORY_LABELS[review.category].slice(0, 2).toUpperCase()}
+                </div>
+              )}
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="truncate text-base font-semibold text-white group-hover:text-amber-200 group-hover:underline">
+                    {review.mediaTitle}
+                  </span>
+                  {review.mediaYear && (
+                    <span className="text-xs text-slate-400">({review.mediaYear})</span>
+                  )}
+                </div>
+                <div className="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-slate-400">
+                  <span className="rounded border border-white/12 bg-white/5 px-1.5 py-0.5 text-[11px] font-medium text-slate-200">
+                    {REVIEW_CATEGORY_LABELS[review.category]}
+                  </span>
+                  {review.source === 'letterboxd' && (
+                    <span className="rounded border border-emerald-400/25 bg-emerald-500/10 px-1.5 py-0.5 text-[11px] font-medium text-emerald-300">
+                      Migrado do Letterboxd
+                    </span>
+                  )}
+                  <span className="text-[11px] font-medium text-amber-300/80 group-hover:text-amber-200">
+                    Abrir dossiê →
+                  </span>
+                </div>
+              </div>
+            </button>
           ) : (
-            <div className="flex h-14 w-10 items-center justify-center rounded-lg border border-white/10 bg-white/5 text-xs font-bold text-slate-400">
-              {REVIEW_CATEGORY_LABELS[review.category].slice(0, 2).toUpperCase()}
-            </div>
+            <>
+              {review.mediaCoverUrl && isSafeHttpUrl(review.mediaCoverUrl) ? (
+                <img
+                  src={review.mediaCoverUrl}
+                  alt={review.mediaTitle}
+                  className="h-14 w-10 shrink-0 rounded-lg border border-white/10 object-cover"
+                  loading="lazy"
+                />
+              ) : (
+                <div className="flex h-14 w-10 shrink-0 items-center justify-center rounded-lg border border-white/10 bg-white/5 text-xs font-bold text-slate-400">
+                  {REVIEW_CATEGORY_LABELS[review.category].slice(0, 2).toUpperCase()}
+                </div>
+              )}
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="truncate text-base font-semibold text-white">
+                    {review.mediaTitle}
+                  </span>
+                  {review.mediaYear && (
+                    <span className="text-xs text-slate-400">({review.mediaYear})</span>
+                  )}
+                </div>
+                <div className="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-slate-400">
+                  <span className="rounded border border-white/12 bg-white/5 px-1.5 py-0.5 text-[11px] font-medium text-slate-200">
+                    {REVIEW_CATEGORY_LABELS[review.category]}
+                  </span>
+                  {review.source === 'letterboxd' && (
+                    <span className="rounded border border-emerald-400/25 bg-emerald-500/10 px-1.5 py-0.5 text-[11px] font-medium text-emerald-300">
+                      Migrado do Letterboxd
+                    </span>
+                  )}
+                </div>
+              </div>
+            </>
           )}
-          <div className="min-w-0 flex-1">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="truncate text-base font-semibold text-white">
-                {review.mediaTitle}
-              </span>
-              {review.mediaYear && (
-                <span className="text-xs text-slate-400">({review.mediaYear})</span>
-              )}
-            </div>
-            <div className="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-slate-400">
-              <span className="rounded border border-white/12 bg-white/5 px-1.5 py-0.5 text-[11px] font-medium text-slate-200">
-                {REVIEW_CATEGORY_LABELS[review.category]}
-              </span>
-              {review.source === 'letterboxd' && (
-                <span className="rounded border border-emerald-400/25 bg-emerald-500/10 px-1.5 py-0.5 text-[11px] font-medium text-emerald-300">
-                  Migrado do Letterboxd
-                </span>
-              )}
-            </div>
-          </div>
         </div>
       )}
 
@@ -311,7 +361,7 @@ export const CommunityReviewCard: React.FC<ReviewCardProps> = ({
       </div>
 
       <div className="mt-4">
-        {review.ratingOnly ? (
+        {review.ratingOnly && !(review.body && review.body.trim().length > 0) ? (
           <div className="inline-flex items-center gap-2 rounded-xl border border-white/10 bg-[#0b0e14] px-3.5 py-2.5 text-sm text-slate-300">
             <Star className="h-4 w-4 text-emerald-400" />
             <span>
@@ -519,6 +569,7 @@ interface CommunityReviewsPanelProps {
   allowPreferredTitleEdit?: boolean;
   initialPreferredTitle?: string;
   onSavePreferredTitle?: (nextTitle: string) => Promise<void>;
+  matchTitles?: Array<string | null | undefined>;
   openEditorSignal?: number;
   currentUserId?: string;
   currentUserRole?: AtlasUserRole;
@@ -539,6 +590,7 @@ export const CommunityReviewsPanel: React.FC<CommunityReviewsPanelProps> = ({
   allowPreferredTitleEdit = false,
   initialPreferredTitle,
   onSavePreferredTitle,
+  matchTitles,
   openEditorSignal = 0,
   currentUserId,
   currentUserRole,
@@ -546,8 +598,19 @@ export const CommunityReviewsPanel: React.FC<CommunityReviewsPanelProps> = ({
   preloadedReviews,
   onNotify,
 }) => {
+  const matchTargetKey = (matchTitles || []).filter(Boolean).join('|');
   const [reviews, setReviews] = useState<AtlasReview[]>(() =>
-    preloadedReviews ? preloadedReviews.filter((r) => r.mediaKey === mediaKey) : [],
+    preloadedReviews
+      ? preloadedReviews.filter((r) =>
+          doesReviewMatchMedia(r, {
+            mediaKey,
+            category,
+            title: mediaTitle,
+            altTitles: matchTitles,
+            year: mediaYear,
+          }),
+        )
+      : [],
   );
   const [members, setMembers] = useState<AtlasCommunityMember[]>([]);
   const [loading, setLoading] = useState(!readOnly);
@@ -563,20 +626,35 @@ export const CommunityReviewsPanel: React.FC<CommunityReviewsPanelProps> = ({
   }, [openEditorSignal, readOnly]);
 
   useEffect(() => {
+    const matchTarget = {
+      mediaKey,
+      category,
+      title: mediaTitle,
+      altTitles: matchTitles,
+      year: mediaYear,
+    };
     if (readOnly) {
-      setReviews(preloadedReviews ? preloadedReviews.filter((r) => r.mediaKey === mediaKey) : []);
+      setReviews(
+        preloadedReviews
+          ? preloadedReviews.filter((r) => doesReviewMatchMedia(r, matchTarget))
+          : [],
+      );
       setLoading(false);
       return;
     }
     let active = true;
     setLoading(true);
+    const hasTitleAliases = Boolean(matchTargetKey);
     Promise.all([
-      listReviewsCloud({ mediaKey }),
+      hasTitleAliases ? listReviewsCloud() : listReviewsCloud({ mediaKey }),
       listCommunityMembers().catch(() => [] as AtlasCommunityMember[]),
     ])
       .then(([revRows, memberRows]) => {
         if (!active) return;
-        setReviews(revRows);
+        const matched = hasTitleAliases
+          ? revRows.filter((r) => doesReviewMatchMedia(r, matchTarget))
+          : revRows;
+        setReviews(matched);
         setMembers(memberRows);
       })
       .catch(() => {
@@ -588,7 +666,7 @@ export const CommunityReviewsPanel: React.FC<CommunityReviewsPanelProps> = ({
     return () => {
       active = false;
     };
-  }, [mediaKey, readOnly, preloadedReviews]);
+  }, [mediaKey, category, mediaTitle, mediaYear, matchTargetKey, readOnly, preloadedReviews]);
 
   const summary = useMemo(() => summarizeReviews(reviews), [reviews]);
   const averageBand = summary.mean !== null ? getScoreBandMeta(summary.mean) : null;

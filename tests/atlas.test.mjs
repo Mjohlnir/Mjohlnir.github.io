@@ -4150,7 +4150,7 @@ test('MobLand não rotula título PT-BR como original, convite aceito exibe nome
   const tmdbHelpers = loadTsModule('src/lib/tmdb.ts');
 
   assert.equal(tmdbHelpers.TMDB_DOSSIER_CACHE_KEY, 'atlas-tmdb-dossiers-v3');
-  assert.equal(tmdbHelpers.TMDB_MATCHER_VERSION, 4);
+  assert.ok(tmdbHelpers.TMDB_MATCHER_VERSION >= 5);
 
   // 1) MobLand dossier must NOT display "Título original: Terra da Máfia"
   const moblandHtml = renderToStaticMarkup(
@@ -6348,4 +6348,263 @@ test('filmes da Disney/Pixar não entram no histórico de animes; ComicDossier m
   assert.equal(comicsMod.translateComicRole('colorist'), 'Colorista');
   assert.equal(comicsMod.translateComicRole('letterer'), 'Letrista');
   assert.equal(comicsMod.inferComicPublicationStatus('2018-10-31'), 'FINISHED');
+});
+
+test('Letterboxd full CSV + texto da crítica, linkagem no dossiê, deduplicação multi-provedor, Prime Video e capas TMDB', async () => {
+  const fs = await import('node:fs');
+  const {
+    parseLetterboxdCsvFiles,
+    convertLetterboxdRecordsToWatchRows,
+    convertLetterboxdRecordsToReviews,
+  } = loadTsModule('src/lib/letterboxd.ts');
+  const {
+    groupWatchEventsBySeries,
+    classifyWatchGroupKind,
+    canonicalizeMovieDedupKey,
+    buildWatchGroupExternalLinks,
+  } = loadTsModule('src/lib/mediaHelpers.ts');
+  const { parseStreamingHistoryFile } = loadTsModule('src/lib/streamingImport.ts');
+  const { buildLocalReviewCatalog } = loadTsModule('src/lib/reviewCatalog.ts');
+  const { doesReviewMatchMedia } = loadTsModule('src/lib/reviews.ts');
+  const {
+    extractTmdbSearchQueries,
+    findBestTmdbCandidate,
+    TMDB_MATCHER_VERSION,
+  } = loadTsModule('src/lib/tmdb.ts');
+
+  assert.ok(TMDB_MATCHER_VERSION >= 5);
+
+  // 1) Full Letterboxd ZIP CSV set preserves HTML review text and ignores auxiliary files
+  const lbPreview = parseLetterboxdCsvFiles([
+    { name: 'profile.csv', content: 'Date Joined,Username\n2026-12-21,rodrigo' },
+    { name: 'watchlist.csv', content: 'Date,Name,Year,Letterboxd URI\n2026-12-21,Inception,2010,https://boxd.it/inception' },
+    { name: 'likes/reviews.csv', content: 'Date,Name,Year,Letterboxd URI\n2026-12-21,Interstellar,2014,https://boxd.it/inter' },
+    { name: 'comments.csv', content: 'Date,Comment\n2026-12-21,Legal' },
+    {
+      name: 'watched.csv',
+      content: 'Date,Name,Year,Letterboxd URI\n2026-12-21,The Lord of the Rings: The Fellowship of the Ring,2001,https://boxd.it/2b56',
+    },
+    {
+      name: 'ratings.csv',
+      content: 'Date,Name,Year,Letterboxd URI,Rating\n2026-12-21,The Lord of the Rings: The Fellowship of the Ring,2001,https://boxd.it/2b56,5',
+    },
+    {
+      name: 'diary.csv',
+      content: 'Date,Name,Year,Letterboxd URI,Rating,Rewatch,Tags,Watched Date\n2026-12-21,The Lord of the Rings: The Fellowship of the Ring,2001,https://boxd.it/2b56,5,No,"fantasia",2026-12-21',
+    },
+    {
+      name: 'reviews.csv',
+      content: 'Date,Name,Year,Letterboxd URI,Rating,Rewatch,Review,Tags,Watched Date\n2026-12-21,The Lord of the Rings: The Fellowship of the Ring,2001,https://boxd.it/2b56,5,No,"<p>Filmaço</p>","fantasia",2026-12-21',
+    },
+  ]);
+
+  assert.equal(lbPreview.watchedCount, 1);
+  assert.equal(lbPreview.reviewTextCount, 1);
+  assert.equal(lbPreview.records[0].reviewBody, 'Filmaço');
+
+  const lbReviews = convertLetterboxdRecordsToReviews(lbPreview.records);
+  assert.equal(lbReviews.length, 1);
+  assert.equal(lbReviews[0].body, 'Filmaço');
+  assert.equal(lbReviews[0].ratingOnly, false);
+  assert.equal(lbReviews[0].mediaYear, 2001);
+
+  const lbRows = convertLetterboxdRecordsToWatchRows(lbPreview.records);
+
+  // 2) Cross-provider movie deduplication merges Jellyfin + Prime Video Extended Edition + Letterboxd
+  assert.equal(
+    canonicalizeMovieDedupKey('The Lord of the Rings 1: The Fellowship of the Ring (2001)'),
+    canonicalizeMovieDedupKey('Lord of the Rings: The Fellowship of the Ring - Extended Edition'),
+  );
+
+  const dedupedGroups = groupWatchEventsBySeries([
+    {
+      id: 1,
+      date: '2026-08-10',
+      series_id: 'jf-movie:lotr-1',
+      series: 'The Lord of the Rings 1: The Fellowship of the Ring',
+      title: 'Filme',
+      season: 1,
+      episode: 1,
+      episode_id: 'jf-1',
+      completed: true,
+      provider: 'jellyfin',
+      media_kind: 'movie',
+      production_year: 2001,
+    },
+    {
+      id: 2,
+      date: '2026-09-01',
+      series_id: 'pv-movie:lotr-ext',
+      series: 'Lord of the Rings: The Fellowship of the Ring - Extended Edition',
+      title: 'Filme',
+      season: 1,
+      episode: 1,
+      episode_id: 'pv-1',
+      completed: true,
+      provider: 'primevideo',
+      media_kind: 'movie',
+    },
+    {
+      id: 3,
+      date: '2026-09-05',
+      series_id: 'pv-movie:lotr-2',
+      series: 'Lord of the Rings: The Two Towers',
+      title: 'Filme',
+      season: 1,
+      episode: 1,
+      episode_id: 'pv-2',
+      completed: true,
+      provider: 'primevideo',
+      media_kind: 'movie',
+      production_year: 2002,
+    },
+    ...lbRows,
+  ]);
+
+  // Must keep LotR 1 (merged into 1 group) and LotR 2 separate, never collapsing into a "Lord of the Rings" TV series
+  assert.equal(dedupedGroups.length, 2);
+  const lotr1 = dedupedGroups.find((g) => g.id === 'jf-movie:lotr-1');
+  assert.ok(lotr1);
+  assert.equal(lotr1.rows.length, 3);
+  assert.equal(classifyWatchGroupKind(lotr1, [], {}, {}, {}), 'movie');
+
+  // Letterboxd link only shown when includeLetterboxd: true (inside MediaDossier), not on library cards
+  const cardLinks = buildWatchGroupExternalLinks({ group: lotr1, resolvedTitle: lotr1.title });
+  assert.equal(cardLinks.some((l) => l.provider === 'letterboxd'), false);
+  const dossierLinks = buildWatchGroupExternalLinks({
+    group: lotr1,
+    resolvedTitle: lotr1.title,
+    includeLetterboxd: true,
+  });
+  assert.ok(dossierLinks.some((l) => l.provider === 'letterboxd' && l.url === 'https://boxd.it/2b56'));
+
+  // 3) Review catalog links migrated Letterboxd review directly to existing Jellyfin movie dossier
+  const reviewCatalog = buildLocalReviewCatalog({
+    movieGroups: [lotr1],
+    tmdbCoverCache: {
+      'jf-movie:lotr-1': {
+        id: 120,
+        mediaType: 'movie',
+        url: 'https://image.tmdb.org/t/p/w500/lotr1.jpg',
+        title: 'The Lord of the Rings: The Fellowship of the Ring',
+        year: 2001,
+      },
+    },
+  });
+  const linkedItem = reviewCatalog.find((item) =>
+    doesReviewMatchMedia(
+      {
+        mediaTitle: lbReviews[0].mediaTitle,
+        mediaYear: lbReviews[0].mediaYear,
+        category: 'movie',
+        mediaKey: lbReviews[0].mediaKey,
+      },
+      {
+        mediaKey: item.mediaKey,
+        category: item.category,
+        title: item.title,
+        altTitles: item.alternateTitles,
+        year: item.year,
+      },
+    ),
+  );
+  assert.ok(linkedItem);
+  assert.equal(linkedItem.groupId, 'jf-movie:lotr-1');
+  assert.equal(linkedItem.mediaKey, 'movie:tmdb:120');
+  assert.equal(linkedItem.year, 2001);
+
+  // 4) Prime Video episode with Season N classifies as TV series, both on import and runtime grouping
+  const pvCsv = [
+    'Date,Title',
+    '2026-10-12,"The Fellowship of the Baby-My Wife and Kids Season 5"',
+    '2026-10-13,"Lord of the Rings: The Fellowship of the Ring - Extended Edition"',
+    '2026-10-14,"Lord of the Rings: The Two Towers"',
+  ].join('\n');
+  const pvParsed = parseStreamingHistoryFile('prime-history.csv', pvCsv, 'primevideo');
+  const wifeEp = pvParsed.records.find((r) => r.seriesTitle === 'My Wife and Kids');
+  assert.ok(wifeEp);
+  assert.equal(wifeEp.kind, 'series');
+  assert.equal(wifeEp.season, 5);
+  assert.equal(wifeEp.episodeTitle, 'The Fellowship of the Baby');
+
+  const pvMovies = pvParsed.records.filter((r) => r.kind === 'movie');
+  assert.equal(pvMovies.length, 2);
+
+  // Runtime safeguard also rescues previously misclassified Prime Video Season rows
+  const runtimeGrouped = groupWatchEventsBySeries([
+    {
+      id: 99,
+      date: '2026-10-12',
+      series_id: 'pv-movie:legacy-wife',
+      series: 'The Fellowship of the Baby-My Wife and Kids Season 5',
+      title: 'Filme',
+      season: 1,
+      episode: 1,
+      episode_id: 'pv-99',
+      completed: true,
+      provider: 'primevideo',
+      media_kind: 'movie',
+    },
+  ]);
+  assert.equal(runtimeGrouped[0].title, 'My Wife and Kids');
+  assert.equal(classifyWatchGroupKind(runtimeGrouped[0], [], {}, {}, {}), 'series');
+
+  // 5) TMDB matcher handles noisy movie titles, englishTitle, and missing articles
+  const queries = extractTmdbSearchQueries('Lord of the Rings: The Fellowship of the Ring - Extended Edition', 2001);
+  assert.equal(queries[0].query, 'Lord of the Rings: The Fellowship of the Ring');
+  assert.ok(queries.some((q) => q.year === null));
+
+  const lotrMatch = findBestTmdbCandidate(
+    'Lord of the Rings: The Fellowship of the Ring - Extended Edition',
+    2001,
+    'movie',
+    [
+      {
+        id: 120,
+        mediaType: 'movie',
+        title: 'O Senhor dos Anéis: A Sociedade do Anel',
+        originalTitle: 'The Lord of the Rings: The Fellowship of the Ring',
+        englishTitle: 'The Lord of the Rings: The Fellowship of the Ring',
+        posterUrl: 'https://image.tmdb.org/t/p/w500/lotr.jpg',
+        year: 2001,
+        voteCount: 25000,
+      },
+    ],
+  );
+  assert.equal(lotrMatch?.id, 120);
+
+  const spiritedMatch = findBestTmdbCandidate('Spirited Away', 2001, 'movie', [
+    {
+      id: 129,
+      mediaType: 'movie',
+      title: 'A Viagem de Chihiro',
+      originalTitle: '千と千尋の神隠し',
+      englishTitle: 'Spirited Away',
+      posterUrl: 'https://image.tmdb.org/t/p/w500/spirited.jpg',
+      year: 2001,
+      voteCount: 16000,
+    },
+  ]);
+  assert.equal(spiritedMatch?.id, 129);
+
+  const matrixMatch = findBestTmdbCandidate('Matrix', 1999, 'movie', [
+    {
+      id: 603,
+      mediaType: 'movie',
+      title: 'Matrix',
+      originalTitle: 'The Matrix',
+      englishTitle: 'The Matrix',
+      posterUrl: 'https://image.tmdb.org/t/p/w500/matrix.jpg',
+      year: 1999,
+      voteCount: 26000,
+    },
+  ]);
+  assert.equal(matrixMatch?.id, 603);
+
+  // 6) Warner / HBO Max OneTrust guide & atlas-sync review upgrade guard
+  const importSrc = fs.readFileSync('src/components/ImportView.tsx', 'utf8');
+  assert.match(importSrc, /privacyportal\.onetrust\.com\/webform\/1b21e05d-c206-4e0b-970e-2d73a23e42e8/);
+  assert.match(importSrc, /Não sou um robô/);
+  const syncSrc = fs.readFileSync('supabase/functions/atlas-sync/index.ts', 'utf8');
+  assert.match(syncSrc, /reviewByTitle/);
 });

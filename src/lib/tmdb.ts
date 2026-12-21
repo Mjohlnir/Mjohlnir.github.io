@@ -2,6 +2,7 @@ import { invokeAtlasSyncEdge } from '@/src/lib/cloud';
 import {
   inferGroupSingleSeason,
   resolveMediaTitle,
+  stripMovieEditionNoise,
   translateGenre,
 } from '@/src/lib/mediaHelpers';
 import { countUniqueCompletedEpisodes, normalizeSearchText } from '@/src/lib/progress';
@@ -18,7 +19,7 @@ import type {
 
 export const TMDB_COVER_CACHE_KEY = 'atlas-tmdb-covers-v1';
 export const TMDB_DOSSIER_CACHE_KEY = 'atlas-tmdb-dossiers-v3';
-export const TMDB_MATCHER_VERSION = 4;
+export const TMDB_MATCHER_VERSION = 5;
 const TMDB_DOSSIER_TTL_MS = 24 * 60 * 60 * 1000;
 
 const LATIN_TITLE_RE = /^[\x20-\x7E\u00C0-\u024F\u2010-\u2027]+$/;
@@ -73,8 +74,7 @@ export function resolvePreferredTmdbTitle(info?: {
 
 function stripTitleNoise(raw: string): { clean: string; year: number | null } {
   let text = String(raw || '')
-    .replace(/\s*\((?:dublado|legendado|dual|4k|uhd|hdr|bluray|bdrip|web-dl)\)\s*/gi, ' ')
-    .replace(/\s*\[(?:[^\]]{1,24})\]\s*/g, ' ')
+    .replace(/\s*\[(?:[^\]]{1,32})\]\s*/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
   let year: number | null = null;
@@ -86,7 +86,19 @@ function stripTitleNoise(raw: string): { clean: string; year: number | null } {
       text = text.slice(0, yearMatch.index).trim();
     }
   }
-  return { clean: text, year };
+  const clean = stripMovieEditionNoise(text);
+  return { clean: clean || text, year };
+}
+
+function normalizeTmdbComparisonText(raw: string): string {
+  return normalizeSearchText(stripTitleNoise(raw).clean.replace(/['’‘`]/g, ''))
+    .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function stripLeadingTitleArticle(norm: string): string {
+  return norm.replace(/^(?:the|a|an|o|os|as)\s+/i, '').trim();
 }
 
 export function extractTmdbSearchQueries(
@@ -105,6 +117,11 @@ export function extractTmdbSearchQueries(
   };
 
   push(clean, year);
+  // Secondary fallback for numbered franchise entries like "Lord of the Rings 2: The Two Towers" -> "Lord of the Rings: The Two Towers"
+  const unnumberedColon = clean.replace(/^(.{4,}?)\s+[2-9]\s*:\s+([a-z\p{L}].{3,})$/iu, '$1: $2').trim();
+  if (unnumberedColon && unnumberedColon !== clean) {
+    push(unnumberedColon, year);
+  }
   const splitParts = clean.split(/\s+[–—-]\s+/).map((p) => p.trim()).filter((p) => p.length >= 3);
   if (splitParts.length >= 2) {
     push(splitParts[0], year);
@@ -116,6 +133,9 @@ export function extractTmdbSearchQueries(
   }
   if (year !== null) {
     push(clean, null);
+    if (unnumberedColon && unnumberedColon !== clean) {
+      push(unnumberedColon, null);
+    }
   }
   return out;
 }
@@ -129,34 +149,44 @@ export function findBestTmdbCandidate(
   if (!candidates.length) return null;
   const queries = extractTmdbSearchQueries(title, expectedYear);
   const baseQuery = queries[0]?.query || title;
-  const baseNorm = normalizeSearchText(baseQuery);
+  const baseNorm = normalizeTmdbComparisonText(baseQuery);
+  const baseNoArticle = stripLeadingTitleArticle(baseNorm);
+  const baseVariants = [baseNorm, baseNoArticle].filter((v, idx, arr) => v && arr.indexOf(v) === idx);
   const targetYear = expectedYear ?? queries[0]?.year ?? null;
-  const baseTokens = baseNorm.split(/\s+/).filter((t) => t.length >= 2);
+  const baseTokens = (baseNoArticle || baseNorm).split(/\s+/).filter((t) => t.length >= 2);
 
   let best: TmdbSummaryItem | null = null;
   let bestScore = 0;
 
   for (const cand of candidates) {
-    const candTitles = [cand.title, cand.originalTitle]
-      .filter((t): t is string => Boolean(t))
-      .map((t) => normalizeSearchText(stripTitleNoise(t).clean))
-      .filter(Boolean);
-    if (!candTitles.length) continue;
+    const rawTitles = [cand.title, cand.originalTitle, cand.englishTitle].filter((t): t is string =>
+      Boolean(t),
+    );
+    const candVariants: string[] = [];
+    for (const rt of rawTitles) {
+      const n = normalizeTmdbComparisonText(rt);
+      if (n && !candVariants.includes(n)) candVariants.push(n);
+      const na = stripLeadingTitleArticle(n);
+      if (na && !candVariants.includes(na)) candVariants.push(na);
+    }
+    if (!candVariants.length) continue;
 
     let score = 0;
-    for (const ct of candTitles) {
-      if (ct === baseNorm) {
-        score = Math.max(score, 100);
-      } else if (baseNorm.length >= 5 && (ct.startsWith(`${baseNorm}:`) || ct.startsWith(`${baseNorm} -`))) {
-        score = Math.max(score, 88);
-      } else if (ct.length >= 5 && (baseNorm.startsWith(`${ct}:`) || baseNorm.startsWith(`${ct} -`))) {
-        score = Math.max(score, 84);
-      } else if (baseTokens.length >= 2) {
-        const candTokens = new Set(ct.split(/\s+/).filter((t) => t.length >= 2));
-        const shared = baseTokens.filter((t) => candTokens.has(t)).length;
-        const ratio = shared / Math.max(baseTokens.length, candTokens.size);
-        if (ratio >= 0.75) {
-          score = Math.max(score, Math.round(62 + ratio * 25));
+    for (const bv of baseVariants) {
+      for (const ct of candVariants) {
+        if (ct === bv) {
+          score = Math.max(score, 100);
+        } else if (bv.length >= 5 && ct.startsWith(`${bv} `)) {
+          score = Math.max(score, 88);
+        } else if (ct.length >= 5 && bv.startsWith(`${ct} `)) {
+          score = Math.max(score, 84);
+        } else if (baseTokens.length >= 2) {
+          const candTokens = new Set(ct.split(/\s+/).filter((t) => t.length >= 2));
+          const shared = baseTokens.filter((t) => candTokens.has(t)).length;
+          const ratio = shared / Math.max(baseTokens.length, candTokens.size);
+          if (ratio >= 0.72) {
+            score = Math.max(score, Math.round(64 + ratio * 25));
+          }
         }
       }
     }
@@ -176,6 +206,7 @@ export function findBestTmdbCandidate(
       else if (diff >= 3) score -= 18;
     }
 
+    if (cand.posterUrl) score += 6;
     if ((cand.voteCount ?? 0) >= 200) score += 4;
     if ((cand.popularity ?? 0) >= 15) score += 3;
 

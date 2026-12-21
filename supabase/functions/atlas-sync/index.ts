@@ -1811,6 +1811,7 @@ function resolveTmdbTitleForServer(opts: {
 function normalizeTmdbSummary(
   item: Record<string, unknown>,
   fallbackType?: 'movie' | 'tv',
+  englishTitle?: string | null,
 ): Record<string, unknown> | null {
   const rawType = item.media_type === 'movie' || item.media_type === 'tv' ? item.media_type : fallbackType;
   if (rawType !== 'movie' && rawType !== 'tv') return null;
@@ -1838,6 +1839,7 @@ function normalizeTmdbSummary(
   ).trim();
   const originalTitle =
     String(item.original_title || item.original_name || '').trim() || null;
+  const cleanEnglish = englishTitle && englishTitle.trim() ? englishTitle.trim() : null;
 
   return {
     id,
@@ -1845,10 +1847,12 @@ function normalizeTmdbSummary(
     title: resolveTmdbTitleForServer({
       ptTitle,
       originalTitle,
+      englishTitle: cleanEnglish,
       originalLanguage,
       originCountries,
     }),
     originalTitle,
+    englishTitle: cleanEnglish,
     originalLanguage,
     originCountries,
     overview: typeof item.overview === 'string' && item.overview.trim() ? item.overview.trim() : null,
@@ -1880,41 +1884,61 @@ async function searchTmdbCatalog(
         ? '/search/tv'
         : '/search/multi';
 
-  const baseParams: Record<string, string | number | boolean | undefined> = {
-    query: cleanQuery,
-    language: 'pt-BR',
-    include_adult: false,
-    page: 1,
-  };
-  if (year && Number.isInteger(year) && year >= 1900 && year <= 2100) {
-    if (mediaType === 'movie') baseParams.primary_release_year = year;
-    else if (mediaType === 'tv') baseParams.first_air_date_year = year;
-  }
-
-  let data = await tmdbFetch<{ results?: Array<Record<string, unknown>> }>(path, baseParams);
-  let results = Array.isArray(data.results) ? data.results : [];
-
-  if (!results.length && (baseParams.primary_release_year || baseParams.first_air_date_year)) {
-    delete baseParams.primary_release_year;
-    delete baseParams.first_air_date_year;
-    data = await tmdbFetch<{ results?: Array<Record<string, unknown>> }>(path, baseParams);
-    results = Array.isArray(data.results) ? data.results : [];
-  }
-
-  if (!results.length) {
-    const enParams: Record<string, string | number | boolean | undefined> = {
-      ...baseParams,
-      language: 'en-US',
+  const makeParams = (language: string, includeYear: boolean): Record<string, string | number | boolean | undefined> => {
+    const p: Record<string, string | number | boolean | undefined> = {
+      query: cleanQuery,
+      language,
+      include_adult: false,
+      page: 1,
     };
-    data = await tmdbFetch<{ results?: Array<Record<string, unknown>> }>(path, enParams);
-    results = Array.isArray(data.results) ? data.results : [];
+    if (includeYear && year && Number.isInteger(year) && year >= 1900 && year <= 2100) {
+      if (mediaType === 'movie') p.primary_release_year = year;
+      else if (mediaType === 'tv') p.first_air_date_year = year;
+    }
+    return p;
+  };
+
+  const hasYearFilter = Boolean(year && Number.isInteger(year) && year >= 1900 && year <= 2100 && mediaType !== 'multi');
+  let [ptData, enData] = await Promise.all([
+    tmdbFetch<{ results?: Array<Record<string, unknown>> }>(path, makeParams('pt-BR', hasYearFilter)),
+    tmdbFetch<{ results?: Array<Record<string, unknown>> }>(path, makeParams('en-US', hasYearFilter)),
+  ]);
+  let ptResults = Array.isArray(ptData.results) ? ptData.results : [];
+  let enResults = Array.isArray(enData.results) ? enData.results : [];
+
+  if (!ptResults.length && !enResults.length && hasYearFilter) {
+    [ptData, enData] = await Promise.all([
+      tmdbFetch<{ results?: Array<Record<string, unknown>> }>(path, makeParams('pt-BR', false)),
+      tmdbFetch<{ results?: Array<Record<string, unknown>> }>(path, makeParams('en-US', false)),
+    ]);
+    ptResults = Array.isArray(ptData.results) ? ptData.results : [];
+    enResults = Array.isArray(enData.results) ? enData.results : [];
   }
 
   const fallbackType = mediaType === 'multi' ? undefined : mediaType;
-  return results
-    .map((r) => normalizeTmdbSummary(r, fallbackType))
-    .filter((x): x is Record<string, unknown> => x !== null)
-    .slice(0, 12);
+  const enTitleByKey = new Map<string, string>();
+  for (const r of enResults) {
+    const t = r.media_type === 'movie' || r.media_type === 'tv' ? r.media_type : fallbackType;
+    const id = Number(r.id);
+    if (!t || !Number.isSafeInteger(id) || id <= 0) continue;
+    const enTitle = String(r.title || r.name || '').trim();
+    if (enTitle) enTitleByKey.set(`${t}:${id}`, enTitle);
+  }
+
+  const merged: Array<Record<string, unknown>> = [];
+  const seenKeys = new Set<string>();
+  for (const r of [...ptResults, ...enResults]) {
+    const t = r.media_type === 'movie' || r.media_type === 'tv' ? r.media_type : fallbackType;
+    const id = Number(r.id);
+    if (!t || !Number.isSafeInteger(id) || id <= 0) continue;
+    const k = `${t}:${id}`;
+    if (seenKeys.has(k)) continue;
+    seenKeys.add(k);
+    const normalized = normalizeTmdbSummary(r, fallbackType, enTitleByKey.get(k) || null);
+    if (normalized) merged.push(normalized);
+  }
+
+  return merged.slice(0, 15);
 }
 
 const CREW_PRIORITY_ORDER: Record<string, number> = {
@@ -3974,13 +3998,38 @@ Deno.serve(async (req: Request) => {
       const { role, displayName } = await resolveCallerIdentity();
       const validCats = new Set(['anime', 'manga', 'series', 'movie', 'comic']);
       const all = await readReviewsIndex();
-      const indexByKey = new Map<string, number>();
-      all.forEach((r, i) => {
-        indexByKey.set(`${String(r.authorUserId || '')}::${String(r.mediaKey || '')}`, i);
-      });
+      const normTitleForImport = (raw: string) =>
+        String(raw || '')
+          .replace(/\s*\(\d{4}\)\s*$/, '')
+          .replace(/^(.{4,}?)\s+1\s*[:\-–—]\s+(.+)$/, '$1: $2')
+          .normalize('NFD')
+          .replace(/[\u0300-\u036f]/g, '')
+          .toLowerCase()
+          .replace(/['’‘]/g, '')
+          .replace(/[^\p{L}\p{N}]+/gu, ' ')
+          .replace(/^(?:the|a|an|o|os|as)\s+/i, '')
+          .replace(/\s+/g, ' ')
+          .trim();
+
+      const reviewByKey = new Map<string, Record<string, unknown>>();
+      const reviewByTitle = new Map<string, Record<string, unknown>>();
+      for (const r of all) {
+        const uid = String(r.authorUserId || '');
+        reviewByKey.set(`${uid}::${String(r.mediaKey || '')}`, r);
+        const cat = String(r.category || 'movie');
+        const tNorm = normTitleForImport(String(r.mediaTitle || ''));
+        if (tNorm.length >= 3) {
+          const yPart = r.mediaYear != null && Number.isInteger(Number(r.mediaYear)) ? String(r.mediaYear) : 'na';
+          reviewByTitle.set(`${uid}::${cat}::${tNorm}::${yPart}`, r);
+          if (!reviewByTitle.has(`${uid}::${cat}::${tNorm}::any`)) {
+            reviewByTitle.set(`${uid}::${cat}::${tNorm}::any`, r);
+          }
+        }
+      }
 
       let imported = 0;
       const nowIso = new Date().toISOString();
+      const newEntries: Record<string, unknown>[] = [];
       for (const rawItem of incoming) {
         const item = (rawItem || {}) as Record<string, unknown>;
         const mediaKey = String(item.mediaKey || '').trim().slice(0, 140);
@@ -3989,7 +4038,8 @@ Deno.serve(async (req: Request) => {
         if (!mediaKey || !mediaTitle) continue;
         const score = Math.max(0, Math.min(100, Math.round(Number(item.score) || 0)));
         const bodyText = String(item.body || '').trim().slice(0, 4000);
-        const ratingOnly = Boolean(item.ratingOnly) || !bodyText;
+        const hasBody = bodyText.length > 0;
+        const ratingOnly = hasBody ? false : true;
         const title = ratingOnly ? '' : String(item.title || '').trim().slice(0, 140);
         const containsSpoilers = Boolean(item.containsSpoilers);
         const sourceUrl = sanitizeSafeUrl(item.sourceUrl);
@@ -4001,19 +4051,24 @@ Deno.serve(async (req: Request) => {
             : nowIso;
 
         const lookupKey = `${user.id}::${mediaKey}`;
-        const existingIdx = indexByKey.get(lookupKey);
-        if (existingIdx !== undefined) {
-          const prev = all[existingIdx];
-          all[existingIdx] = {
-            ...prev,
-            score,
-            title: title || prev.title || '',
-            body: bodyText.length >= String(prev.body || '').length ? bodyText : prev.body,
-            ratingOnly: bodyText ? false : Boolean(prev.ratingOnly),
-            containsSpoilers: Boolean(prev.containsSpoilers) || containsSpoilers,
-            sourceUrl: sourceUrl ?? prev.sourceUrl ?? null,
-            updatedAt: nowIso,
-          };
+        const tNorm = normTitleForImport(mediaTitle);
+        const prev =
+          reviewByKey.get(lookupKey) ||
+          (tNorm.length >= 3
+            ? reviewByTitle.get(`${user.id}::${category}::${tNorm}::${mediaYear ?? 'na'}`) ||
+              (mediaYear == null ? reviewByTitle.get(`${user.id}::${category}::${tNorm}::any`) : undefined)
+            : undefined);
+        if (prev) {
+          const prevBody = String(prev.body || '').trim();
+          const mergedBody = bodyText.length >= prevBody.length ? bodyText : prevBody;
+          prev.score = score;
+          prev.title = title || prev.title || '';
+          prev.body = mergedBody;
+          prev.ratingOnly = mergedBody.length === 0;
+          prev.containsSpoilers = Boolean(prev.containsSpoilers) || containsSpoilers;
+          prev.sourceUrl = sourceUrl ?? prev.sourceUrl ?? null;
+          prev.updatedAt = nowIso;
+          imported++;
         } else {
           const entry: Record<string, unknown> = {
             id: crypto.randomUUID(),
@@ -4038,10 +4093,17 @@ Deno.serve(async (req: Request) => {
             dislikes: [],
             comments: [],
           };
-          all.unshift(entry);
-          indexByKey.set(lookupKey, 0);
+          newEntries.push(entry);
+          reviewByKey.set(lookupKey, entry);
+          if (tNorm.length >= 3) {
+            reviewByTitle.set(`${user.id}::${category}::${tNorm}::${mediaYear ?? 'na'}`, entry);
+            reviewByTitle.set(`${user.id}::${category}::${tNorm}::any`, entry);
+          }
           imported++;
         }
+      }
+      if (newEntries.length > 0) {
+        all.unshift(...newEntries);
       }
       await writeReviewsIndex(all);
       return Response.json({ ok: true, imported }, { headers });

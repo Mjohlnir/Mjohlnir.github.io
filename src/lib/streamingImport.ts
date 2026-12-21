@@ -407,6 +407,24 @@ const SXXEXX_RE = /\bS(\d{1,2})\s*E(\d{1,3})\b(?:\s*[-:.]\s*(.+))?/i;
 const SEQUEL_MOVIE_SUFFIX_RE =
   /^(?:part|parte|vol\.?|volume|chapter|cap[ií]tulo|book|livro|act|ato|film|filme|movie|episode\s+[ivx]+|epis[oó]dio\s+[ivx]+)\b|^(?:ii|iii|iv|v|vi|\d+)$|^(?:reloaded|revolutions|resurrections|returns|forever|begins|rises|strikes back|revenge|redemption|origins|endgame|infinity war)$/i;
 
+const FRANCHISE_MOVIE_PREFIX_RE =
+  /^(?:the\s+)?(?:lord of the rings|senhor dos an[eé]is|hobbit|harry potter|fantastic beasts|animais fant[aá]sticos|star wars|guerra nas estrelas|indiana jones|pirates of the caribbean|piratas do caribe|avengers|vingadores|captain america|capit[aã]o am[eé]rica|iron man|homem de ferro|thor|guardians of the galaxy|guardi[oõ]es da gal[aá]xia|spider[\s-]?man|homem[\s-]?aranha|batman|dark knight|cavaleiro das trevas|justice league|liga da justi[cç]a|x[\s-]?men|deadpool|john wick|matrix|mission[\s:]*impossible|miss[aã]o[\s:]*imposs[ií]vel|fast(?:\s*&|\s+and)?\s*furious|velozes e furiosos|jurassic\s+(?:park|world)|terminator|exterminador do futuro|alien|predator|predador|back to the future|de volta para o futuro|godfather|poderoso chef[aã]o|toy story|shrek|kung fu panda|how to train your dragon|como treinar o seu drag[aã]o|despicable me|meu malvado favorito|ice age|era do gelo|madagascar|dune|duna|mad max|james bond|007|hunger games|jogos vorazes|twilight|crep[uú]sculo|conjuring|invoca[cç][aã]o do mal|insidious|sobrenatural|saw|jogos mortais|scream|p[aâ]nico|rocky|creed|rambo|die hard|duro de matar|planet of the apes|planeta dos macacos|transformers|ghostbusters|ca[cç]a[\s-]?fantasmas|men in black|homens de preto|bourne|taken|busca implac[aá]vel|kill bill|chronicles of narnia|cr[oô]nicas de n[aá]rnia|maze runner|divergent|divergente|sonic the hedgehog|super mario|frozen|cars|carros|finding nemo|procurando nemo|monsters,?\s*inc\.?|monstros s\.?a\.?|incredibles|incr[ií]veis)(?:\s+\d+)?$/i;
+
+const MOVIE_EDITION_NOISE_RE =
+  /(?:extended\s+(?:edition|cut|version)|theatrical\s+(?:edition|cut|version)|director'?s\s+cut|special\s+edition|ultimate\s+(?:edition|cut)|collector'?s\s+edition|anniversary\s+edition|unrated|vers[aã]o\s+estendida|edi[cç][aã]o\s+estendida|4k\s+uhd)/i;
+
+function isKnownFranchisePrefix(prefix: string): boolean {
+  const clean = prefix
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/['’‘`]/g, '')
+    .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return clean.length >= 3 && FRANCHISE_MOVIE_PREFIX_RE.test(clean);
+}
+
 function collapseDuplicatedColonParts(parts: string[]): string[] {
   const out: string[] = [];
   for (const part of parts) {
@@ -416,6 +434,18 @@ function collapseDuplicatedColonParts(parts: string[]): string[] {
   }
   return out;
 }
+
+const SHOW_DASH_SEASON_RE =
+  /^(.{2,}?)\s*[-–—]+\s*(?:season|temporada|temp\.?)\s*(\d{1,2})(?:\s*[-–—:]\s*(.+))?$/i;
+
+const PRIME_SPACED_EPISODE_SEASON_RE =
+  /^(.+?)\s+[-–—]\s+(.+?)\s+(?:season|temporada)\s*(\d{1,2})(?:\s*[-–—:]\s*(.+))?$/i;
+
+const PRIME_EPISODE_SEASON_RE =
+  /^(.+?)\s*[-–—]\s*([^-–—:]+?)\s+(?:season|temporada)\s*(\d{1,2})(?:\s*[-–—:]\s*(.+))?$/i;
+
+const SHOW_PLAIN_SEASON_RE =
+  /^(.{2,}?)\s+(?:season|temporada)\s*(\d{1,2})(?:\s*[-–—:]\s*(.+))?$/i;
 
 function splitNetflixCompoundTitle(rawTitle: string): {
   seriesTitle: string;
@@ -435,6 +465,88 @@ function splitNetflixCompoundTitle(rawTitle: string): {
       hasSeasonMarker: false,
       twoPartPrefix: null,
     };
+  }
+
+  // Handle "<Show> - Season <N> (- Episode)"
+  const dashSeason = title.match(SHOW_DASH_SEASON_RE);
+  if (dashSeason) {
+    const showPart = cleanText(dashSeason[1], 180);
+    const seasonNum = Number(dashSeason[2]);
+    if (showPart.length >= 2 && Number.isInteger(seasonNum) && seasonNum >= 1 && seasonNum <= 60) {
+      return {
+        seriesTitle: showPart,
+        season: seasonNum,
+        episode: null,
+        episodeTitle: cleanText(dashSeason[3] || 'Episódio'),
+        hasSeasonMarker: true,
+        twoPartPrefix: null,
+      };
+    }
+  }
+
+  // Handle "<Episode> - <Show-With-Hyphens> Season <N>"
+  const spacedPv = title.match(PRIME_SPACED_EPISODE_SEASON_RE);
+  if (spacedPv) {
+    const epPart = cleanText(spacedPv[1], 180);
+    const showPart = cleanText(spacedPv[2], 180);
+    const seasonNum = Number(spacedPv[3]);
+    if (showPart.length >= 2 && epPart.length >= 2 && Number.isInteger(seasonNum) && seasonNum >= 1 && seasonNum <= 60) {
+      const isReverse = /^(?:complete|full|all)/i.test(showPart);
+      return {
+        seriesTitle: isReverse ? epPart : showPart,
+        season: seasonNum,
+        episode: null,
+        episodeTitle: cleanText(spacedPv[4] || (isReverse ? 'Episódio' : epPart)),
+        hasSeasonMarker: true,
+        twoPartPrefix: null,
+      };
+    }
+  }
+
+  // Handle Prime Video episode strings like "The Fellowship of the Baby-My Wife and Kids Season 5"
+  const pvEp = title.match(PRIME_EPISODE_SEASON_RE);
+  if (pvEp) {
+    const epPart = cleanText(pvEp[1], 180);
+    const showPart = cleanText(pvEp[2], 180);
+    const seasonNum = Number(pvEp[3]);
+    if (showPart.length >= 2 && epPart.length >= 2 && Number.isInteger(seasonNum) && seasonNum >= 1 && seasonNum <= 60) {
+      // If left side actually ends with nothing episode-like and matches "<Show> - Season <N>"
+      if (/^(?:complete|full|all)/i.test(showPart)) {
+        return {
+          seriesTitle: epPart,
+          season: seasonNum,
+          episode: null,
+          episodeTitle: cleanText(pvEp[4] || 'Episódio'),
+          hasSeasonMarker: true,
+          twoPartPrefix: null,
+        };
+      }
+      return {
+        seriesTitle: showPart,
+        season: seasonNum,
+        episode: null,
+        episodeTitle: cleanText(pvEp[4] || epPart),
+        hasSeasonMarker: true,
+        twoPartPrefix: null,
+      };
+    }
+  }
+
+  // Handle "<Show> Season <N>" without dash separator
+  const plainSeason = title.match(SHOW_PLAIN_SEASON_RE);
+  if (plainSeason) {
+    const showPart = cleanText(plainSeason[1], 180);
+    const seasonNum = Number(plainSeason[2]);
+    if (showPart.length >= 2 && Number.isInteger(seasonNum) && seasonNum >= 1 && seasonNum <= 60) {
+      return {
+        seriesTitle: showPart,
+        season: seasonNum,
+        episode: null,
+        episodeTitle: cleanText(plainSeason[3] || 'Episódio'),
+        hasSeasonMarker: true,
+        twoPartPrefix: null,
+      };
+    }
   }
 
   // Handle explicit S01E02 anywhere in title
@@ -545,7 +657,13 @@ function splitNetflixCompoundTitle(rawTitle: string): {
       episode: null,
       episodeTitle: 'Filme',
       hasSeasonMarker: false,
-      twoPartPrefix: SEQUEL_MOVIE_SUFFIX_RE.test(lastPart) ? null : candidatePrefix,
+      twoPartPrefix:
+        SEQUEL_MOVIE_SUFFIX_RE.test(lastPart) ||
+        MOVIE_EDITION_NOISE_RE.test(normalizedJoined) ||
+        isKnownFranchisePrefix(parts[0]) ||
+        isKnownFranchisePrefix(candidatePrefix)
+          ? null
+          : candidatePrefix,
     };
   }
 
@@ -568,7 +686,12 @@ function splitNetflixCompoundTitle(rawTitle: string): {
       episode: null,
       episodeTitle: 'Filme',
       hasSeasonMarker: false,
-      twoPartPrefix: SEQUEL_MOVIE_SUFFIX_RE.test(parts[1]) ? null : parts[0],
+      twoPartPrefix:
+        SEQUEL_MOVIE_SUFFIX_RE.test(parts[1]) ||
+        MOVIE_EDITION_NOISE_RE.test(normalizedJoined) ||
+        isKnownFranchisePrefix(parts[0])
+          ? null
+          : parts[0],
     };
   }
 

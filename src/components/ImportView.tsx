@@ -154,11 +154,15 @@ const STREAMING_EXPORT_GUIDES: Record<
     title: 'Como exportar seu histórico da Max / HBO',
     format: 'CSV ou JSON (solicitação de dados)',
     steps: [
-      'Tente abrir o Portal de Privacidade da Warner Bros. Discovery / Max e selecionar "Solicitar meus dados".',
-      'Se aparecer "Not Available in Your Region" no Brasil, envie um e-mail para wbdprivacy@wbd.com solicitando cópia dos seus dados com base na LGPD (Lei nº 13.709/2018), informando nome completo, e-mail da conta, país (Brasil) e serviço (HBO Max / Max).',
-      'Quando receber o arquivo de exportação, extraia o .zip (se houver) e selecione o arquivo .csv ou .json de histórico no campo abaixo.',
+      'Abra o Portal de Direitos Individuais (OneTrust) da Warner Bros. Discovery / Max abaixo.',
+      'Selecione "Acesso", preencha nome, sobrenome, e-mail da conta e país (Brasil), marque "Não sou um robô", envie o formulário e confirme o link enviado no seu e-mail para iniciar a solicitação.',
+      'Se precisar acionar por outro meio, envie um e-mail para wbdprivacy@wbd.com citando a LGPD (Lei nº 13.709/2018). Quando o arquivo chegar, extraia o .zip e envie o CSV ou JSON aqui.',
     ],
     links: [
+      {
+        label: 'Solicitar acesso (OneTrust WBD)',
+        url: 'https://privacyportal.onetrust.com/webform/1b21e05d-c206-4e0b-970e-2d73a23e42e8/992b47a7-70c3-47f0-81b1-99bd5802be76',
+      },
       {
         label: 'Portal de Privacidade Max',
         url: 'https://www.max.com/privacy',
@@ -1912,6 +1916,26 @@ export function ImportView({
                   {letterboxdPreview.filesProcessed.length}
                 </p>
               </div>
+            </div>
+          )}
+
+          {letterboxdPreview && letterboxdPreview.reviewTextCount > 0 && (
+            <div className="rounded-xl border border-emerald-400/20 bg-[#0b1019] px-3.5 py-2.5 text-xs text-[#cbd5e1]">
+              <p className="font-semibold text-emerald-300">
+                Prévia de críticas com texto ({letterboxdPreview.reviewTextCount}):
+              </p>
+              <ul className="mt-1.5 space-y-1">
+                {letterboxdPreview.records
+                  .filter((r) => r.reviewBody.length > 0)
+                  .slice(0, 3)
+                  .map((r, i) => (
+                    <li key={`${r.title}-${i}`} className="truncate text-[#9eb0c7]">
+                      <strong className="text-white">{r.title}</strong>
+                      {r.year ? ` (${r.year})` : ''}: “{r.reviewBody.slice(0, 120)}
+                      {r.reviewBody.length > 120 ? '…' : ''}”
+                    </li>
+                  ))}
+              </ul>
             </div>
           )}
 

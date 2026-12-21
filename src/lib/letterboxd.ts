@@ -29,6 +29,7 @@ export interface LetterboxdImportPreview {
 
 function slugify(raw: string): string {
   return String(raw || '')
+    .replace(/['’‘]/g, '')
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase()
@@ -63,8 +64,59 @@ function sanitizeLetterboxdUri(raw: unknown): string | null {
   }
 }
 
+function detectCsvDelimiter(text: string): ',' | ';' | '\t' {
+  const firstLine = text.replace(/^\uFEFF/, '').split(/\r?\n/, 1)[0] || '';
+  let inQuotes = false;
+  let commas = 0;
+  let semicolons = 0;
+  let tabs = 0;
+  for (let i = 0; i < firstLine.length; i++) {
+    const ch = firstLine[i];
+    if (ch === '"') {
+      if (inQuotes && firstLine[i + 1] === '"') i++;
+      else inQuotes = !inQuotes;
+      continue;
+    }
+    if (inQuotes) continue;
+    if (ch === ',') commas++;
+    else if (ch === ';') semicolons++;
+    else if (ch === '\t') tabs++;
+  }
+  if (tabs > commas && tabs > semicolons) return '\t';
+  if (semicolons > commas) return ';';
+  return ',';
+}
+
+function findHeaderIndex(headers: string[], candidates: string[]): number {
+  for (const name of candidates) {
+    const idx = headers.indexOf(name);
+    if (idx !== -1) return idx;
+  }
+  return -1;
+}
+
+function cleanReviewText(raw: string): string {
+  return String(raw || '')
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/p>\s*<p[^>]*>/gi, '\n\n')
+    .replace(/<\/?(?:p|div)[^>]*>/gi, '\n')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+    .slice(0, 4000);
+}
+
 function parseCsvMatrix(text: string): string[][] {
   const clean = text.replace(/^\uFEFF/, '');
+  const delimiter = detectCsvDelimiter(clean);
   const rows: string[][] = [];
   let row: string[] = [];
   let field = '';
@@ -87,7 +139,7 @@ function parseCsvMatrix(text: string): string[][] {
     }
     if (ch === '"') {
       inQuotes = true;
-    } else if (ch === ',') {
+    } else if (ch === delimiter) {
       row.push(field);
       field = '';
     } else if (ch === '\r') {
@@ -139,14 +191,64 @@ export function inferLetterboxdKind(tags: string[], title: string): 'movie' | 's
   return 'movie';
 }
 
+function isIgnoredLetterboxdAuxFile(fileName: string, headers: string[]): boolean {
+  const n = String(fileName || '').replace(/\\/g, '/').toLowerCase();
+  if (
+    /(?:^|\/)(?:watchlist|profile|comments)(?:\.csv)?$/.test(n) ||
+    /(?:^|\/)(?:likes|lists|deleted|orphaned)\//.test(n) ||
+    /\b(?:watchlist|profile)\b/.test(n)
+  ) {
+    return true;
+  }
+  const hSet = new Set(headers);
+  // Skip curated list CSVs (`Position,Name,Year,URL,Description`) and profile/comments metadata files
+  if (hSet.has('position') && (hSet.has('description') || hSet.has('url')) && !hSet.has('rating') && !hSet.has('review')) {
+    return true;
+  }
+  if (hSet.has('date_joined') || hSet.has('favorite_films')) {
+    return true;
+  }
+  if ((hSet.has('comment') || hSet.has('comments')) && hSet.has('content') && !hSet.has('name')) {
+    return true;
+  }
+  return false;
+}
+
 export function parseLetterboxdCsvFiles(
   files: Array<{ name: string; content: string }>,
 ): LetterboxdImportPreview {
   const byKey = new Map<string, LetterboxdRecord>();
+  const keyByUri = new Map<string, string>();
+  const keyBySlug = new Map<string, string>();
   const warnings: string[] = [];
   const filesProcessed: string[] = [];
+  let sawReviewColumn = false;
+  let skippedAuxCount = 0;
 
-  for (const file of files) {
+  // Sort so files with reviews/diary/ratings merge deterministically
+  const orderedFiles = [...files].sort((a, b) => {
+    const rank = (name: string) => {
+      const n = name.toLowerCase();
+      if (n.includes('watched')) return 0;
+      if (n.includes('rating')) return 1;
+      if (n.includes('diary')) return 2;
+      if (n.includes('review')) return 3;
+      return 4;
+    };
+    return rank(a.name) - rank(b.name);
+  });
+
+  for (const file of orderedFiles) {
+    const rawName = String(file.name || '').replace(/\\/g, '/').toLowerCase();
+    if (
+      /(?:^|\/)(?:watchlist|profile|comments)(?:\.csv)?$/.test(rawName) ||
+      /(?:^|\/)(?:likes|lists|deleted|orphaned)\//.test(rawName) ||
+      /\b(?:watchlist|profile)\b/.test(rawName)
+    ) {
+      skippedAuxCount++;
+      continue;
+    }
+
     const matrix = parseCsvMatrix(file.content || '');
     if (matrix.length < 2) {
       warnings.push(`Arquivo "${file.name}" vazio ou sem linhas de dados.`);
@@ -154,20 +256,37 @@ export function parseLetterboxdCsvFiles(
     }
 
     const headers = matrix[0].map(normalizeHeader);
-    const idxName = headers.indexOf('name');
-    const idxYear = headers.indexOf('year');
-    const idxDate = headers.indexOf('date');
-    const idxWatchedDate = headers.indexOf('watched_date');
-    const idxUri = headers.indexOf('letterboxd_uri');
-    const idxRating = headers.indexOf('rating');
-    const idxRewatch = headers.indexOf('rewatch');
-    const idxTags = headers.indexOf('tags');
-    const idxReview = headers.indexOf('review');
+    if (isIgnoredLetterboxdAuxFile(file.name, headers)) {
+      skippedAuxCount++;
+      continue;
+    }
+
+    const idxName = findHeaderIndex(headers, ['name', 'title', 'titulo', 'film', 'filme']);
+    const idxYear = findHeaderIndex(headers, ['year', 'ano', 'release_year']);
+    const idxDate = findHeaderIndex(headers, ['date', 'data', 'review_date', 'rated_date']);
+    const idxWatchedDate = findHeaderIndex(headers, ['watched_date', 'watch_date', 'data_assistido']);
+    const idxUri = findHeaderIndex(headers, ['letterboxd_uri', 'uri', 'url', 'link']);
+    const idxRating = findHeaderIndex(headers, ['rating', 'nota', 'score']);
+    const idxRewatch = findHeaderIndex(headers, ['rewatch', 'revisto']);
+    const idxTags = findHeaderIndex(headers, ['tags', 'tag']);
+    const idxReview = findHeaderIndex(headers, [
+      'review',
+      'review_text',
+      'reviews',
+      'comment',
+      'comments',
+      'body',
+      'text',
+      'critica',
+      'resenha',
+      'analise',
+    ]);
 
     if (idxName === -1) {
       warnings.push(`Arquivo "${file.name}" não possui a coluna "Name" esperada do Letterboxd.`);
       continue;
     }
+    if (idxReview !== -1) sawReviewColumn = true;
 
     filesProcessed.push(file.name);
     for (let i = 1; i < matrix.length; i++) {
@@ -175,9 +294,10 @@ export function parseLetterboxdCsvFiles(
       const title = String(cols[idxName] || '').trim().slice(0, 220);
       if (!title) continue;
 
-      const yearRaw = idxYear !== -1 ? Number(cols[idxYear]) : NaN;
+      const yearParsed = idxYear !== -1 ? Number(String(cols[idxYear] || '').trim()) : NaN;
+      const yearNum = Number.isFinite(yearParsed) ? Math.trunc(yearParsed) : NaN;
       const year =
-        Number.isInteger(yearRaw) && yearRaw >= 1888 && yearRaw <= 2100 ? yearRaw : null;
+        Number.isInteger(yearNum) && yearNum >= 1888 && yearNum <= 2100 ? yearNum : null;
 
       const dateRaw =
         (idxWatchedDate !== -1 && cols[idxWatchedDate]) ||
@@ -185,7 +305,8 @@ export function parseLetterboxdCsvFiles(
         '';
       const watchedDate = toIsoDate(dateRaw);
 
-      const ratingRaw = idxRating !== -1 ? Number(String(cols[idxRating] || '').replace(',', '.')) : NaN;
+      const ratingRaw =
+        idxRating !== -1 ? Number(String(cols[idxRating] || '').replace(',', '.').trim()) : NaN;
       const ratingHalfStars =
         Number.isFinite(ratingRaw) && ratingRaw >= 0.5 && ratingRaw <= 5
           ? Math.round(ratingRaw * 2) / 2
@@ -202,17 +323,31 @@ export function parseLetterboxdCsvFiles(
         .filter(Boolean)
         .slice(0, 20);
 
-      const rawReview = idxReview !== -1 ? String(cols[idxReview] || '').trim() : '';
+      const reviewBody = idxReview !== -1 ? cleanReviewText(cols[idxReview] || '') : '';
       const containsSpoilers =
-        tags.some((t) => /spoiler/i.test(t)) || /\[spoiler\]/i.test(rawReview);
-      const reviewBody = rawReview.slice(0, 4000);
+        tags.some((t) => /spoiler/i.test(t)) || /\[spoiler\]/i.test(reviewBody);
       const letterboxdUri = idxUri !== -1 ? sanitizeLetterboxdUri(cols[idxUri]) : null;
       const kind = inferLetterboxdKind(tags, title);
 
-      const key = `${slugify(title)}:${year ?? 'na'}`;
-      const existing = byKey.get(key);
+      const titleSlug = slugify(title);
+      const exactKey = `${titleSlug}:${year ?? 'na'}`;
+      const uriMatchKey = letterboxdUri ? keyByUri.get(letterboxdUri.toLowerCase()) : undefined;
+      const slugFallbackKey = keyBySlug.get(titleSlug);
+      let resolvedKey = exactKey;
+      if (byKey.has(exactKey)) {
+        resolvedKey = exactKey;
+      } else if (uriMatchKey && byKey.has(uriMatchKey)) {
+        resolvedKey = uriMatchKey;
+      } else if (slugFallbackKey && byKey.has(slugFallbackKey)) {
+        const cand = byKey.get(slugFallbackKey)!;
+        if (cand.year === null || year === null || Math.abs(cand.year - year) <= 1) {
+          resolvedKey = slugFallbackKey;
+        }
+      }
+
+      const existing = byKey.get(resolvedKey);
       if (!existing) {
-        byKey.set(key, {
+        byKey.set(resolvedKey, {
           title,
           year,
           watchedDate,
@@ -227,10 +362,20 @@ export function parseLetterboxdCsvFiles(
           kind,
           sourceFile: file.name,
         });
+        if (letterboxdUri) keyByUri.set(letterboxdUri.toLowerCase(), resolvedKey);
+        if (titleSlug) keyBySlug.set(titleSlug, resolvedKey);
       } else {
         // Merge richest data across watched.csv, ratings.csv, diary.csv, reviews.csv
-        byKey.set(key, {
+        const mergedUri =
+          // Prefer review/film specific URI over generic short link if existing lacks one
+          (existing.reviewBody && existing.letterboxdUri) || !letterboxdUri
+            ? existing.letterboxdUri || letterboxdUri
+            : reviewBody.length > existing.reviewBody.length
+              ? letterboxdUri
+              : existing.letterboxdUri;
+        byKey.set(resolvedKey, {
           ...existing,
+          year: existing.year ?? year,
           watchedDate:
             watchedDate && (!existing.watchedDate || watchedDate > existing.watchedDate)
               ? watchedDate
@@ -241,9 +386,12 @@ export function parseLetterboxdCsvFiles(
           containsSpoilers: existing.containsSpoilers || containsSpoilers,
           rewatch: existing.rewatch || rewatch,
           tags: [...new Set([...existing.tags, ...tags])].slice(0, 20),
-          letterboxdUri: existing.letterboxdUri || letterboxdUri,
+          letterboxdUri: mergedUri,
           kind: existing.kind === 'series' || kind === 'series' ? 'series' : 'movie',
+          sourceFile: reviewBody.length > existing.reviewBody.length ? file.name : existing.sourceFile,
         });
+        if (mergedUri) keyByUri.set(mergedUri.toLowerCase(), resolvedKey);
+        if (titleSlug && !keyBySlug.has(titleSlug)) keyBySlug.set(titleSlug, resolvedKey);
       }
     }
   }
@@ -251,13 +399,24 @@ export function parseLetterboxdCsvFiles(
   const records = [...byKey.values()].sort((a, b) =>
     String(b.watchedDate || '').localeCompare(String(a.watchedDate || '')),
   );
+  const reviewTextCount = records.filter((r) => r.reviewBody.length > 0).length;
+
+  if (filesProcessed.length > 0 && !sawReviewColumn) {
+    warnings.push(
+      'Nenhum arquivo com a coluna "Review" foi encontrado. Para importar os textos das críticas, inclua também o arquivo reviews.csv do pacote exportado pelo Letterboxd.',
+    );
+  } else if (filesProcessed.length === 0 && skippedAuxCount > 0) {
+    warnings.push(
+      'Apenas arquivos auxiliares (watchlist, profile, comments, lists ou likes) foram enviados; inclua watched.csv, ratings.csv, diary.csv ou reviews.csv para migrar filmes e críticas.',
+    );
+  }
 
   return {
     filesProcessed,
     records,
     watchedCount: records.length,
     ratedCount: records.filter((r) => r.score100 !== null).length,
-    reviewTextCount: records.filter((r) => r.reviewBody.length > 0).length,
+    reviewTextCount,
     seriesCount: records.filter((r) => r.kind === 'series').length,
     movieCount: records.filter((r) => r.kind === 'movie').length,
     warnings,

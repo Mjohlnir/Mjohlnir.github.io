@@ -1651,6 +1651,9 @@ const RUNTIME_EPISODE_PREFIX_RE =
 const RUNTIME_SEQUEL_MOVIE_SUFFIX_RE =
   /^(?:part|parte|vol\.?|volume|chapter|cap[ií]tulo|book|livro|act|ato|film|filme|movie|episode\s+[ivx]+|epis[oó]dio\s+[ivx]+)\b|^(?:ii|iii|iv|v|vi|\d+)$|^(?:reloaded|revolutions|resurrections|returns|forever|begins|rises|strikes back|revenge|redemption|origins|endgame|infinity war)$/i;
 
+const FRANCHISE_MOVIE_PREFIX_RE =
+  /^(?:the\s+)?(?:lord of the rings|senhor dos an[eé]is|hobbit|harry potter|fantastic beasts|animais fant[aá]sticos|star wars|guerra nas estrelas|indiana jones|pirates of the caribbean|piratas do caribe|avengers|vingadores|captain america|capit[aã]o am[eé]rica|iron man|homem de ferro|thor|guardians of the galaxy|guardi[oõ]es da gal[aá]xia|spider[\s-]?man|homem[\s-]?aranha|batman|dark knight|cavaleiro das trevas|justice league|liga da justi[cç]a|x[\s-]?men|deadpool|john wick|matrix|mission[\s:]*impossible|miss[aã]o[\s:]*imposs[ií]vel|fast(?:\s*&|\s+and)?\s*furious|velozes e furiosos|jurassic\s+(?:park|world)|terminator|exterminador do futuro|alien|predator|predador|back to the future|de volta para o futuro|godfather|poderoso chef[aã]o|toy story|shrek|kung fu panda|how to train your dragon|como treinar o seu drag[aã]o|despicable me|meu malvado favorito|ice age|era do gelo|madagascar|dune|duna|mad max|james bond|007|hunger games|jogos vorazes|twilight|crep[uú]sculo|conjuring|invoca[cç][aã]o do mal|insidious|sobrenatural|saw|jogos mortais|scream|p[aâ]nico|rocky|creed|rambo|die hard|duro de matar|planet of the apes|planeta dos macacos|transformers|ghostbusters|ca[cç]a[\s-]?fantasmas|men in black|homens de preto|bourne|taken|busca implac[aá]vel|kill bill|chronicles of narnia|cr[oô]nicas de n[aá]rnia|maze runner|divergent|divergente|sonic the hedgehog|super mario|frozen|cars|carros|finding nemo|procurando nemo|monsters,?\s*inc\.?|monstros s\.?a\.?|incredibles|incr[ií]veis)(?:\s+\d+)?$/i;
+
 const NON_ANIME_LIVE_ACTION_RE = /\b(?:a s[eé]rie|live[\s-]?action|the live[\s-]?action)\b/i;
 
 function collapseDuplicatedShowParts(parts: string[]): string[] {
@@ -1661,6 +1664,15 @@ function collapseDuplicatedShowParts(parts: string[]): string[] {
     out.push(part);
   }
   return out;
+}
+
+function isKnownFranchiseMoviePrefix(prefix: string): boolean {
+  const clean = normalizeSearchText(String(prefix || '').replace(/['’‘`]/g, ''))
+    .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!clean) return false;
+  return FRANCHISE_MOVIE_PREFIX_RE.test(clean);
 }
 
 function parseStreamingCompoundShow(rawSeries: string): {
@@ -1756,15 +1768,19 @@ function parseStreamingCompoundShow(rawSeries: string): {
       };
     }
     const lastPart = parts[parts.length - 1];
+    const candidatePrefix = parts.slice(0, -1).join(': ');
     return {
       seriesTitle: joined,
       season: null,
       episode: null,
       episodeTitle: null,
       explicitSeries: false,
-      prefixCandidate: RUNTIME_SEQUEL_MOVIE_SUFFIX_RE.test(lastPart)
-        ? null
-        : parts.slice(0, -1).join(': '),
+      prefixCandidate:
+        RUNTIME_SEQUEL_MOVIE_SUFFIX_RE.test(lastPart) ||
+        isKnownFranchiseMoviePrefix(parts[0]) ||
+        isKnownFranchiseMoviePrefix(candidatePrefix)
+          ? null
+          : candidatePrefix,
     };
   }
 
@@ -1786,7 +1802,10 @@ function parseStreamingCompoundShow(rawSeries: string): {
       episode: null,
       episodeTitle: null,
       explicitSeries: false,
-      prefixCandidate: RUNTIME_SEQUEL_MOVIE_SUFFIX_RE.test(parts[1]) ? null : parts[0],
+      prefixCandidate:
+        RUNTIME_SEQUEL_MOVIE_SUFFIX_RE.test(parts[1]) || isKnownFranchiseMoviePrefix(parts[0])
+          ? null
+          : parts[0],
     };
   }
 
@@ -1798,6 +1817,124 @@ function parseStreamingCompoundShow(rawSeries: string): {
     explicitSeries: false,
     prefixCandidate: null,
   };
+}
+
+const MOVIE_EDITION_PAREN_RE =
+  /\s*\((?:(?:extended|theatrical|special|ultimate|collector'?s|anniversary|complete|deluxe|limited|bonus|diamond|platinum|signature|unrated|imax|remastered|restored|uncut|final)\s*(?:edition|cut|version|re-?release)?|director'?s\s+cut|vers[aã]o\s+(?:estendida|do\s+diretor)|edi[cç][aã]o\s+(?:estendida|especial|definitiva)|sem\s+cortes|dublado|legendado|dual(?:\s+audio)?|4k(?:\s+uhd)?|uhd|hdr\d*\+?|dolby\s+vision|3d|full\s*hd|1080p|bluray|blu-ray|bdrip|web-dl|pt-?br|br|original|bonus)\)\s*/gi;
+
+const MOVIE_EDITION_SUFFIX_RE =
+  /(?:\s*[-–—:,]\s*|\s+\(|\s+)(?:extended\s+(?:edition|cut|version)|theatrical\s+(?:edition|cut|version)|director'?s\s+cut|special\s+edition|ultimate\s+(?:edition|cut)|collector'?s\s+edition|anniversary\s+edition|complete\s+edition|deluxe\s+edition|limited\s+edition|bonus\s+edition|diamond\s+edition|platinum\s+edition|signature\s+edition|unrated(?:\s+edition|\s+cut)?|uncut|remastered|restored|final\s+cut|redux|imax(?:\s+edition)?|4k(?:\s+uhd|\s+remaster(?:ed)?)?|uhd|hdr\d*\+?|dolby\s+vision|3d|full\s*hd|1080p|hd|bdrip|web-dl|bluray|blu-ray|dublado|legendado|dual\s+audio|vers[aã]o\s+estendida|edi[cç][aã]o\s+estendida|vers[aã]o\s+do\s+diretor|edi[cç][aã]o\s+especial|edi[cç][aã]o\s+definitiva|sem\s+cortes|bonus\s+feature)(?:\))?\s*$/gi;
+
+export function stripMovieEditionNoise(rawTitle: string): string {
+  let text = String(rawTitle || '').replace(/\s+/g, ' ').trim();
+  // Strip trailing year e.g. "(2001)"
+  text = text.replace(/\s*\(\d{4}\)\s*$/, '').trim();
+  // Strip parenthetical / bracketed quality, edition and language tags
+  text = text
+    .replace(MOVIE_EDITION_PAREN_RE, ' ')
+    .replace(/\s*\[[^\]]{1,32}\]\s*/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  // Iteratively strip trailing edition/cut suffixes
+  for (let i = 0; i < 4; i++) {
+    const next = text.replace(MOVIE_EDITION_SUFFIX_RE, '').trim();
+    if (next === text) break;
+    text = next;
+  }
+  // Remove trailing punctuation leftover after stripping
+  text = text.replace(/[\s\-–—:,]+$/, '').trim();
+  // Collapse franchise index "1:" before subtitle (e.g. "The Lord of the Rings 1: The Fellowship of the Ring")
+  text = text.replace(/^(.{4,}?)\s+1\s*[:\-–—]\s+(.+)$/, '$1: $2').trim();
+  return text;
+}
+
+export function canonicalizeMovieDedupKey(rawTitle: string): string {
+  const cleaned = stripMovieEditionNoise(rawTitle).replace(/['’‘`]/g, '');
+  const norm = collapseNormalizedKey(normalizeSearchText(cleaned))
+    .replace(/\bzero\b/g, '0')
+    .replace(/^(?:the|a|an|o|os|as)\s+/i, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return norm;
+}
+
+const RUNTIME_SHOW_DASH_SEASON_RE =
+  /^(.{2,}?)\s*[-–—]+\s*(?:season|temporada|temp\.?)\s*(\d{1,2})(?:\s*[-–—:]\s*(.+))?$/i;
+
+const RUNTIME_PRIME_SPACED_EPISODE_SEASON_RE =
+  /^(.+?)\s+[-–—]\s+(.+?)\s+(?:season|temporada)\s*(\d{1,2})(?:\s*[-–—:]\s*(.+))?$/i;
+
+const RUNTIME_PRIME_EPISODE_SEASON_RE =
+  /^(.+?)\s*[-–—]\s*([^-–—:]+?)\s+(?:season|temporada)\s*(\d{1,2})(?:\s*[-–—:]\s*(.+))?$/i;
+
+const RUNTIME_SHOW_SEASON_RE =
+  /^(.{2,}?)\s+(?:season|temporada)\s*(\d{1,2})(?:\s*[-–—:]\s*(.+))?$/i;
+
+function parsePrimeOrSeasonTitle(rawSeries: string): {
+  seriesTitle: string;
+  season: number;
+  episodeTitle: string;
+} | null {
+  const raw = String(rawSeries || '').replace(/\s+/g, ' ').trim();
+  if (!raw) return null;
+
+  const directDashSeason = raw.match(RUNTIME_SHOW_DASH_SEASON_RE);
+  if (directDashSeason) {
+    const showPart = directDashSeason[1].trim();
+    const seasonNum = Number(directDashSeason[2]);
+    if (showPart.length >= 2 && Number.isInteger(seasonNum) && seasonNum >= 1 && seasonNum <= 60) {
+      return {
+        seriesTitle: showPart,
+        season: seasonNum,
+        episodeTitle: (directDashSeason[3] || 'Episódio').trim(),
+      };
+    }
+  }
+
+  const spacedPv = raw.match(RUNTIME_PRIME_SPACED_EPISODE_SEASON_RE);
+  if (spacedPv) {
+    const epPart = spacedPv[1].trim();
+    const showPart = spacedPv[2].trim();
+    const seasonNum = Number(spacedPv[3]);
+    if (showPart.length >= 2 && epPart.length >= 2 && Number.isInteger(seasonNum) && seasonNum >= 1 && seasonNum <= 60) {
+      const isReverse = /^(?:complete|full|all)/i.test(showPart);
+      return {
+        seriesTitle: isReverse ? epPart : showPart,
+        season: seasonNum,
+        episodeTitle: (spacedPv[4] || (isReverse ? 'Episódio' : epPart)).trim(),
+      };
+    }
+  }
+
+  const pvEp = raw.match(RUNTIME_PRIME_EPISODE_SEASON_RE);
+  if (pvEp) {
+    const epPart = pvEp[1].trim();
+    const showPart = pvEp[2].trim();
+    const seasonNum = Number(pvEp[3]);
+    if (showPart.length >= 2 && epPart.length >= 2 && Number.isInteger(seasonNum) && seasonNum >= 1 && seasonNum <= 60) {
+      const isReverse = /^(?:complete|full|all)/i.test(showPart);
+      return {
+        seriesTitle: isReverse ? epPart : showPart,
+        season: seasonNum,
+        episodeTitle: (pvEp[4] || (isReverse ? 'Episódio' : epPart)).trim(),
+      };
+    }
+  }
+
+  const plainSeason = raw.match(RUNTIME_SHOW_SEASON_RE);
+  if (plainSeason) {
+    const showPart = plainSeason[1].trim();
+    const seasonNum = Number(plainSeason[2]);
+    if (showPart.length >= 2 && Number.isInteger(seasonNum) && seasonNum >= 1 && seasonNum <= 60) {
+      return {
+        seriesTitle: showPart,
+        season: seasonNum,
+        episodeTitle: (plainSeason[3] || 'Episódio').trim(),
+      };
+    }
+  }
+
+  return null;
 }
 
 function normalizeCrossPlatformTitleKey(title: string): string {
@@ -1816,19 +1953,50 @@ function providerPriorityRank(provider?: string | null): number {
   if (p === 'primevideo') return 4;
   if (p === 'disneyplus') return 5;
   if (p === 'max') return 6;
+  if (p === 'letterboxd') return 7;
   return 9;
 }
 
 export function groupWatchEventsBySeries(events: WatchEvent[]): AnimeSeriesGroup[] {
-  // Pass 1: Normalize already-imported compound streaming titles (e.g. legacy Netflix rows in DB:
+  // Pass 1: Normalize already-imported compound streaming titles (e.g. legacy Netflix/Prime rows in DB:
   // "Dungeon Meshi: Episódio 1: ...", "Mushi-Shi: Mushi-Shi: Next Passage: ...",
-  // "Cyberpunk: Mercenários: <ep>", "ONE PIECE: A Série: Temporada 1: <ep>")
+  // "Cyberpunk: Mercenários: <ep>", "ONE PIECE: A Série: Temporada 1: <ep>",
+  // "The Fellowship of the Baby-My Wife and Kids Season 5")
   const parsedByIdx = events.map((r) => {
     const provider = (r.provider || 'crunchyroll').trim().toLowerCase();
-    if (!STREAMING_DEDUP_PROVIDERS.has(provider) || !r.series || !r.series.includes(': ')) {
+    if (!STREAMING_DEDUP_PROVIDERS.has(provider) || !r.series) {
       return null;
     }
-    return { provider, parsed: parseStreamingCompoundShow(r.series) };
+    const pvSeason = parsePrimeOrSeasonTitle(r.series);
+    if (pvSeason) {
+      return {
+        provider,
+        parsed: {
+          seriesTitle: pvSeason.seriesTitle,
+          season: pvSeason.season,
+          episode: null,
+          episodeTitle: pvSeason.episodeTitle,
+          explicitSeries: true,
+          prefixCandidate: null,
+        },
+      };
+    }
+    if (!r.series.includes(': ')) {
+      return null;
+    }
+    const parsed = parseStreamingCompoundShow(r.series);
+    const hasEditionNoise = stripMovieEditionNoise(r.series) !== r.series.trim();
+    if (
+      !parsed.explicitSeries &&
+      parsed.prefixCandidate &&
+      (hasEditionNoise || isKnownFranchiseMoviePrefix(parsed.prefixCandidate))
+    ) {
+      return {
+        provider,
+        parsed: { ...parsed, prefixCandidate: null },
+      };
+    }
+    return { provider, parsed };
   });
 
   // Count repeated prefix candidates per streaming provider (require >= 2 distinct full titles)
@@ -1926,9 +2094,11 @@ export function groupWatchEventsBySeries(events: WatchEvent[]): AnimeSeriesGroup
 
   for (const g of rawGroups) {
     if (isUnidentifiedWatchTitle(g.title)) continue;
-    const normKey = normalizeCrossPlatformTitleKey(g.title);
-    if (!normKey || normKey.length < 3) continue;
     const isMovie = isMovieWatchGroup(g);
+    const normKey = isMovie
+      ? canonicalizeMovieDedupKey(g.title)
+      : normalizeCrossPlatformTitleKey(g.title);
+    if (!normKey || normKey.length < 3) continue;
     const bucketKey = `${isMovie ? 'movie' : 'series'}::${normKey}`;
     const list = mergedByTitle.get(bucketKey) || [];
     list.push(g);
@@ -1940,8 +2110,10 @@ export function groupWatchEventsBySeries(events: WatchEvent[]): AnimeSeriesGroup
 
   for (const g of rawGroups) {
     if (consumedIds.has(g.id)) continue;
-    const normKey = normalizeCrossPlatformTitleKey(g.title);
     const isMovie = isMovieWatchGroup(g);
+    const normKey = isMovie
+      ? canonicalizeMovieDedupKey(g.title)
+      : normalizeCrossPlatformTitleKey(g.title);
     const bucketKey = `${isMovie ? 'movie' : 'series'}::${normKey}`;
     const peers = normKey && normKey.length >= 3 ? mergedByTitle.get(bucketKey) || [] : [];
 
@@ -1952,7 +2124,8 @@ export function groupWatchEventsBySeries(events: WatchEvent[]): AnimeSeriesGroup
       continue;
     }
 
-    // Collect peers that do NOT overlap on the same provider (keep distinct same-provider titles apart)
+    // Collect peers that do NOT overlap on the same provider (for series, keep distinct same-provider titles apart;
+    // for movies, also merge exact-title duplicate editions like "Extended Edition" on the same streaming service).
     const sortedPeers = [...peers].sort((a, b) => {
       const pa = Math.min(...a.rows.map((r) => providerPriorityRank(r.provider)));
       const pb = Math.min(...b.rows.map((r) => providerPriorityRank(r.provider)));
@@ -1976,7 +2149,15 @@ export function groupWatchEventsBySeries(events: WatchEvent[]): AnimeSeriesGroup
       if (consumedIds.has(peer.id)) continue;
       const peerProviders = new Set(peer.rows.map((r) => (r.provider || 'crunchyroll').trim().toLowerCase()));
       const overlapsProvider = [...peerProviders].some((p) => usedProviders.has(p));
-      if (overlapsProvider) continue;
+      if (overlapsProvider && !isMovie) continue;
+      // Avoid collapsing distinct Crunchyroll/anime entries even if classified as movie
+      if (
+        overlapsProvider &&
+        isMovie &&
+        [...peerProviders].some((p) => p === 'crunchyroll' || p === 'jellyfin' || p === 'plex')
+      ) {
+        continue;
+      }
 
       // Guard against merging distinct movie/remake editions with far-apart production years
       const pYears = primary.rows.map((r) => r.production_year).filter((y): y is number => typeof y === 'number' && y > 1900);
@@ -2833,6 +3014,7 @@ const WATCH_PROVIDER_LABELS: Record<string, string> = {
   disneyplus: 'Disney+',
   max: 'Max',
   hbo: 'Max',
+  letterboxd: 'Letterboxd',
 };
 
 export function formatWatchProviderLabel(provider?: string | null): string {
@@ -2855,7 +3037,7 @@ export function isKnownWesternAnimationTitle(rawTitle?: string | null): boolean 
 export function isMovieWatchGroup(group: AnimeSeriesGroup): boolean {
   if (group.rows.some((r) => r.media_kind === 'movie')) return true;
   if (
-    /^(jf-movie:|jf-csv-movie:|px-movie:|px-csv-movie:|nf-movie:|pv-movie:|dp-movie:|max-movie:)/.test(group.id)
+    /^(jf-movie:|jf-csv-movie:|px-movie:|px-csv-movie:|nf-movie:|pv-movie:|dp-movie:|max-movie:|lb-movie:)/.test(group.id)
   ) {
     return true;
   }
@@ -3094,7 +3276,8 @@ export type WatchLinkProvider =
   | 'netflix'
   | 'primevideo'
   | 'disneyplus'
-  | 'max';
+  | 'max'
+  | 'letterboxd';
 
 export interface WatchLinkItem {
   provider: WatchLinkProvider;
@@ -3107,13 +3290,14 @@ export function buildStreamingProviderSearchUrl(
   provider: WatchLinkProvider,
   query?: string | null,
 ): string | null {
-  const clean = stripAnimeEditionSuffix(String(query || '')).trim();
+  const clean = stripMovieEditionNoise(stripAnimeEditionSuffix(String(query || ''))).trim();
   if (!clean || isUnidentifiedWatchTitle(clean)) {
     if (provider === 'netflix') return 'https://www.netflix.com/browse';
     if (provider === 'primevideo') return 'https://www.primevideo.com/';
     if (provider === 'disneyplus') return 'https://www.disneyplus.com/home';
     if (provider === 'max') return 'https://play.max.com/';
     if (provider === 'plex') return 'https://app.plex.tv/desktop/#!/';
+    if (provider === 'letterboxd') return 'https://letterboxd.com/';
     return buildCrunchyrollSearchUrl(query);
   }
   const q = encodeURIComponent(clean);
@@ -3122,6 +3306,7 @@ export function buildStreamingProviderSearchUrl(
   if (provider === 'disneyplus') return `https://www.disneyplus.com/search/${q}`;
   if (provider === 'max') return `https://play.max.com/search?q=${q}`;
   if (provider === 'plex') return buildPlexSearchUrl(null, clean);
+  if (provider === 'letterboxd') return `https://letterboxd.com/search/${q}/`;
   return buildCrunchyrollSearchUrl(clean);
 }
 
@@ -3133,6 +3318,7 @@ const STREAMING_ACTION_LABEL: Record<WatchLinkProvider, string> = {
   primevideo: 'Assistir no Prime Video',
   disneyplus: 'Assistir no Disney+',
   max: 'Assistir na Max',
+  letterboxd: 'Ver no Letterboxd',
 };
 
 const EXTERNAL_STREAMING_PROVIDERS: WatchLinkProvider[] = [
@@ -3273,6 +3459,7 @@ export function buildWatchGroupExternalLinks(params: {
   plexServerUrl?: string | null;
   includeJellyfinSearchFallback?: boolean;
   includePlexSearchFallback?: boolean;
+  includeLetterboxd?: boolean;
 }): WatchLinkItem[] {
   const {
     group,
@@ -3281,6 +3468,7 @@ export function buildWatchGroupExternalLinks(params: {
     plexServerUrl,
     includeJellyfinSearchFallback,
     includePlexSearchFallback,
+    includeLetterboxd = false,
   } = params;
   const title = !isUnidentifiedWatchTitle(resolvedTitle)
     ? resolvedTitle!
@@ -3380,6 +3568,22 @@ export function buildWatchGroupExternalLinks(params: {
         url,
         direct: Boolean(explicit),
       });
+    }
+  }
+
+  if (includeLetterboxd) {
+    const lbRows = group.rows.filter((r) => r.provider === 'letterboxd');
+    if (lbRows.length > 0) {
+      const explicit = lbRows.find((r) => isSafeHttpUrl(r.series_url))?.series_url;
+      const url = explicit || buildStreamingProviderSearchUrl('letterboxd', title);
+      if (url && isSafeHttpUrl(url)) {
+        links.push({
+          provider: 'letterboxd',
+          label: STREAMING_ACTION_LABEL.letterboxd,
+          url,
+          direct: Boolean(explicit),
+        });
+      }
     }
   }
 

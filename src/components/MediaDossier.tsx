@@ -1171,6 +1171,7 @@ export function MediaDossier({
         resolvedTitle: pageTitle,
         jellyfinServerUrl,
         plexServerUrl,
+        includeLetterboxd: true,
       });
     }
     if (target.kind === 'anilist' && target.mediaType === 'ANIME') {
@@ -1815,7 +1816,9 @@ export function MediaDossier({
                           ? 'bg-indigo-400 text-[#0d0c28]'
                           : wLink.provider === 'max'
                             ? 'bg-purple-400 text-[#190a2b]'
-                            : 'bg-violet-400 text-[#120b24]';
+                            : wLink.provider === 'letterboxd'
+                              ? 'bg-[#00e054] text-[#052010]'
+                              : 'bg-violet-400 text-[#120b24]';
                 return (
                   <a
                     key={`${wLink.provider}:${wLink.url}`}
@@ -2324,7 +2327,9 @@ export function MediaDossier({
                         ? 'border-[#f47521]/40 bg-[#f47521]/10 text-[#ffb074] hover:bg-[#f47521]/20'
                         : wl.provider === 'plex'
                           ? 'border-[#e5a00d]/40 bg-[#e5a00d]/10 text-[#f7c95c] hover:bg-[#e5a00d]/20'
-                          : 'border-violet-400/40 bg-violet-400/10 text-violet-200 hover:bg-violet-400/20'
+                          : wl.provider === 'letterboxd'
+                            ? 'border-[#00e054]/40 bg-[#00e054]/10 text-[#72f5a1] hover:bg-[#00e054]/20'
+                            : 'border-violet-400/40 bg-violet-400/10 text-violet-200 hover:bg-violet-400/20'
                     }`}
                   >
                     {wl.label} <ExternalLink className="h-3 w-3" aria-hidden="true" />
@@ -3302,11 +3307,15 @@ export function MediaDossier({
           target.kind === 'anilist'
             ? target.entry.media.startDate?.year ?? null
             : target.kind === 'tmdb'
-              ? Number((tmdbDossier?.releaseDate || '').slice(0, 4)) || null
+              ? tmdbDossier?.year ?? (Number((tmdbDossier?.releaseDate || '').slice(0, 4)) || null)
               : primaryMedia?.startDate?.year ??
-                (Number((tmdbDossier?.releaseDate || '').slice(0, 4)) || null);
+                tmdbDossier?.year ??
+                (Number((tmdbDossier?.releaseDate || '').slice(0, 4)) || null) ??
+                cachedTmdbCover?.year ??
+                watchMeta?.year ??
+                null;
         const reviewCoverUrl = isTmdbMode
-          ? tmdbDossier?.posterUrl || null
+          ? tmdbDossier?.posterUrl || cachedTmdbCover?.url || null
           : resolveCoverUrl(primaryMedia) || null;
         const anilistTargetId =
           target.kind === 'anilist'
@@ -3335,6 +3344,22 @@ export function MediaDossier({
               .trim()
               .slice(0, 420)
           : null;
+        const reviewMatchTitles = [
+          pageTitle,
+          target.kind === 'crunchyroll' ? target.group.title : null,
+          ...(target.kind === 'crunchyroll' ? target.group.rows.map((r) => r.series) : []),
+          tmdbDossier?.title,
+          tmdbDossier?.originalTitle,
+          tmdbDossier?.englishTitle,
+          cachedTmdbCover?.title,
+          cachedTmdbCover?.originalTitle,
+          cachedTmdbCover?.englishTitle,
+          primaryMedia?.title?.english,
+          primaryMedia?.title?.romaji,
+          primaryMedia?.title?.native,
+          primaryMedia?.id ? aliases[String(primaryMedia.id)] : null,
+          ...(primaryMedia?.synonyms || []),
+        ].filter((t): t is string => Boolean(t && String(t).trim()));
         return (
           <CommunityReviewsPanel
             mediaKey={reviewMediaKey}
@@ -3342,6 +3367,7 @@ export function MediaDossier({
             mediaTitle={pageTitle}
             mediaCoverUrl={reviewCoverUrl}
             mediaYear={reviewYear}
+            matchTitles={reviewMatchTitles}
             mediaPreview={{
               coverUrl: reviewCoverUrl,
               year: reviewYear,

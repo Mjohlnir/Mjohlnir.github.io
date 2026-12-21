@@ -23,7 +23,7 @@ import type {
   ReviewCategory,
   TmdbCoverCacheItem,
 } from '@/src/types/atlas';
-import { getScoreBandMeta, REVIEW_CATEGORY_LABELS } from '@/src/lib/reviews';
+import { doesReviewMatchMedia, getScoreBandMeta, REVIEW_CATEGORY_LABELS } from '@/src/lib/reviews';
 import {
   buildLocalReviewCatalog,
   searchLocalReviewCatalog,
@@ -71,6 +71,7 @@ interface ReviewsHubViewProps {
     anilistId: number,
     dimensions: Record<string, number>,
   ) => Promise<void>;
+  onOpenCatalogItem?: (item: LocalReviewCatalogItem) => void;
   onNotify?: (text: string, tone?: 'info' | 'error' | 'success') => void;
 }
 
@@ -114,6 +115,7 @@ export const ReviewsHubView: React.FC<ReviewsHubViewProps> = ({
   mangaRatings = {},
   animeRatings = {},
   onSaveDimensions,
+  onOpenCatalogItem,
   onNotify,
 }) => {
   const [reviews, setReviews] = useState<AtlasReview[]>(preloadedReviews || []);
@@ -693,25 +695,49 @@ export const ReviewsHubView: React.FC<ReviewsHubViewProps> = ({
           </div>
         ) : (
           <div className="space-y-4">
-            {filtered.map((review) => (
-              <CommunityReviewCard
-                key={review.id}
-                review={review}
-                currentUserId={currentUserId}
-                currentUserRole={currentUserRole}
-                members={members}
-                readOnly={readOnly}
-                showMediaHeader
-                onEdit={openEditModal}
-                onUpdated={(updated) =>
-                  setReviews((prev) => prev.map((r) => (r.id === updated.id ? updated : r)))
-                }
-                onDeleted={(reviewId) =>
-                  setReviews((prev) => prev.filter((r) => r.id !== reviewId))
-                }
-                onNotify={onNotify}
-              />
-            ))}
+            {filtered.map((review) => {
+              const catalogMatches = localCatalog.filter((item) =>
+                doesReviewMatchMedia(review, {
+                  mediaKey: item.mediaKey,
+                  category: item.category,
+                  title: item.title,
+                  altTitles: item.alternateTitles,
+                  year: item.year,
+                }),
+              );
+              const matchedItem =
+                catalogMatches.find((i) => i.mediaKey === review.mediaKey) ||
+                catalogMatches.find((i) => Boolean(i.coverUrl)) ||
+                catalogMatches[0];
+              const enrichedReview =
+                !review.mediaCoverUrl && matchedItem?.coverUrl
+                  ? { ...review, mediaCoverUrl: matchedItem.coverUrl }
+                  : review;
+              return (
+                <CommunityReviewCard
+                  key={review.id}
+                  review={enrichedReview}
+                  currentUserId={currentUserId}
+                  currentUserRole={currentUserRole}
+                  members={members}
+                  readOnly={readOnly}
+                  showMediaHeader
+                  onEdit={openEditModal}
+                  onOpenMedia={
+                    matchedItem && onOpenCatalogItem
+                      ? () => onOpenCatalogItem(matchedItem)
+                      : undefined
+                  }
+                  onUpdated={(updated) =>
+                    setReviews((prev) => prev.map((r) => (r.id === updated.id ? updated : r)))
+                  }
+                  onDeleted={(reviewId) =>
+                    setReviews((prev) => prev.filter((r) => r.id !== reviewId))
+                  }
+                  onNotify={onNotify}
+                />
+              );
+            })}
           </div>
         )}
       </div>

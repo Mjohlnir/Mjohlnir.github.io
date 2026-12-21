@@ -8,6 +8,7 @@ import type {
   TmdbCoverCacheItem,
 } from '@/src/types/atlas';
 import {
+  aggregateWatchGroupMeta,
   isSafeHttpUrl,
   resolveCoverUrl,
   resolveMediaTitle,
@@ -25,6 +26,7 @@ export interface LocalReviewCatalogItem {
   synopsis: string | null;
   anilistId?: number | null;
   anilistMediaType?: 'MANGA' | 'ANIME' | null;
+  groupId?: string | null;
   inLibrary?: boolean;
   episodeCount?: number | null;
 }
@@ -158,54 +160,64 @@ export function buildLocalReviewCatalog(
   const pushWatchGroups = (groups: AnimeSeriesGroup[], cat: 'anime' | 'series' | 'movie') => {
     for (const g of groups) {
       const meta = metaMap[g.id];
+      const animeCache = animeCovers[g.id] || animeCovers[g.title.toLowerCase()];
+      const tmdbCache =
+        tmdbCovers[g.id] ||
+        (meta?.tmdbId ? tmdbCovers[`${cat === 'movie' ? 'movie' : 'tv'}:${meta.tmdbId}`] : undefined) ||
+        tmdbCovers[g.title.toLowerCase()];
+      const validTmdb = tmdbCache && !tmdbCache.unmatched ? tmdbCache : undefined;
+      const resolvedTmdbId = meta?.tmdbId || validTmdb?.id || null;
       const mediaKey =
         cat === 'anime' && meta?.anilistId
           ? `anime:al:${meta.anilistId}`
-          : meta?.tmdbId
-            ? `${cat}:tmdb:${meta.tmdbId}`
+          : resolvedTmdbId
+            ? `${cat}:tmdb:${resolvedTmdbId}`
             : `${cat}:watch:${g.id}`;
       if (seenKeys.has(mediaKey)) continue;
 
-      const animeCache = animeCovers[g.title.toLowerCase()] || animeCovers[g.id];
-      const tmdbCache =
-        (meta?.tmdbId ? tmdbCovers[`${cat === 'movie' ? 'movie' : 'tv'}:${meta.tmdbId}`] : undefined) ||
-        tmdbCovers[g.title.toLowerCase()] ||
-        tmdbCovers[g.id];
-      const yearFromSet = [...g.years]
-        .map((y) => Number(String(y).slice(0, 4)))
-        .filter((y) => Number.isFinite(y) && y > 1900)
-        .sort()[0];
+      const groupMeta = aggregateWatchGroupMeta(g);
       const displayTitle =
         meta?.customTitle ||
-        (cat === 'anime' ? animeCache?.title : tmdbCache?.title) ||
+        (cat === 'anime' ? animeCache?.title : validTmdb?.title) ||
         g.title;
       // Avoid creating duplicate shadow entry for an anime already in AniList library
       if (cat === 'anime' && !meta?.anilistId && existingAnimeTitleSet.has(normalizeSearchText(displayTitle))) {
         continue;
       }
 
-      const alts = [g.title, meta?.customTitle, animeCache?.title, tmdbCache?.title, tmdbCache?.originalTitle, tmdbCache?.englishTitle]
-        .filter((t): t is string => Boolean(t && t.trim()));
+      const alts = [
+        g.title,
+        meta?.customTitle,
+        animeCache?.title,
+        validTmdb?.title,
+        validTmdb?.originalTitle,
+        validTmdb?.englishTitle,
+        ...(Array.isArray(g.rows) ? g.rows.map((r) => r.series) : []),
+      ].filter((t): t is string => Boolean(t && t.trim()));
       const sourceLabel = meta?.sourceLabel || g.rows?.[0]?.provider || null;
+      const thumbFallback = Array.isArray(g.rows)
+        ? g.rows.map((r) => r.thumbnail).find((u) => safeCover(u))
+        : null;
       pushUnique({
         mediaKey,
         category: cat,
         title: displayTitle,
         alternateTitles: [...new Set(alts)],
-        year: tmdbCache?.year || animeCache?.seasonYear || yearFromSet || null,
-        coverUrl: safeCover(tmdbCache?.url || animeCache?.url),
+        year: validTmdb?.year || animeCache?.seasonYear || groupMeta.year || null,
+        coverUrl: safeCover(validTmdb?.url || animeCache?.url || thumbFallback),
         creator: sourceLabel ? `Streaming: ${sourceLabel}` : null,
         subtitle:
           cat === 'movie'
-            ? tmdbCache?.genres?.slice(0, 2).join(' · ') || 'Filme'
+            ? (validTmdb?.genres?.length ? validTmdb.genres : groupMeta.genres).slice(0, 2).join(' · ') || 'Filme'
             : g.uniqueEpisodeCount > 0
               ? `${g.uniqueEpisodeCount} ep. registrados`
               : cat === 'series'
                 ? 'Série'
                 : 'Anime',
-        synopsis: cleanSynopsis(tmdbCache?.overview || null),
+        synopsis: cleanSynopsis(validTmdb?.overview || groupMeta.overview || null),
         anilistId: cat === 'anime' && meta?.anilistId ? meta.anilistId : null,
         anilistMediaType: cat === 'anime' && meta?.anilistId ? 'ANIME' : null,
+        groupId: g.id,
         inLibrary: true,
         episodeCount: g.uniqueEpisodeCount || null,
       });

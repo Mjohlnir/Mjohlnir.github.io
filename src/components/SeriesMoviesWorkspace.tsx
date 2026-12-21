@@ -366,7 +366,7 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
         if (isUnidentifiedWatchTitle(g.title) && !savedMeta?.tmdbId && !cached?.id) return false;
 
         const needsArtworkUpgrade = Boolean(
-          cached && !cached.unmatched && cached.id && (cached.matcherVersion ?? 1) < TMDB_MATCHER_VERSION,
+          cached && !cached.unmatched && cached.id && (cached.matcherVersion ?? 1) < 4,
         );
         if (needsArtworkUpgrade) return true;
 
@@ -404,11 +404,11 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
         const savedMeta = animeMetadata[g.id];
         const cached = tmdbCoverCache?.[g.id];
         const needsArtworkUpgrade = Boolean(
-          cached && !cached.unmatched && cached.id && (cached.matcherVersion ?? 1) < TMDB_MATCHER_VERSION,
+          cached && !cached.unmatched && cached.id && (cached.matcherVersion ?? 1) < 4,
         );
         let targetId = savedMeta?.tmdbId ?? (!cached?.unmatched ? cached?.id : undefined);
 
-        if (targetId && !needsArtworkUpgrade) {
+        if (targetId && !needsArtworkUpgrade && isSafeHttpUrl(cached?.url)) {
           const local = readCachedTmdbDossier(targetMediaType, targetId);
           if (local) {
             onUpdateTmdbRef.current?.({ [g.id]: buildTmdbCoverCacheItem(local) });
@@ -423,22 +423,19 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
             const first = queries[0];
             if (!first || first.query.length < 2) continue;
 
-            const searchRes = await searchTmdbCloud(first.query, targetMediaType, first.year);
-            if (cancelled) break;
-            if (!searchRes.configured) {
-              tmdbUnavailableRef.current = true;
-              break;
-            }
-            let best = findBestTmdbCandidate(g.title, first.year, targetMediaType, searchRes.results);
-            if (!best && queries[1]) {
-              const secondRes = await searchTmdbCloud(queries[1].query, targetMediaType, queries[1].year);
+            let best = null;
+            for (const q of queries.slice(0, 3)) {
+              const searchRes = await searchTmdbCloud(q.query, targetMediaType, q.year);
               if (cancelled) break;
-              if (!secondRes.configured) {
+              if (!searchRes.configured) {
                 tmdbUnavailableRef.current = true;
                 break;
               }
-              best = findBestTmdbCandidate(g.title, first.year, targetMediaType, secondRes.results);
+              best = findBestTmdbCandidate(g.title, q.year, targetMediaType, searchRes.results);
+              if (best) break;
             }
+            if (cancelled || tmdbUnavailableRef.current) break;
+
             if (!best) {
               onUpdateTmdbRef.current?.({
                 [g.id]: {
@@ -453,7 +450,7 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
           }
 
           const dossierRes = await fetchTmdbDossierCloud(targetId, targetMediaType, {
-            skipCache: needsArtworkUpgrade,
+            skipCache: needsArtworkUpgrade || !isSafeHttpUrl(cached?.url),
           });
           if (cancelled) break;
           if (!dossierRes.configured) {
@@ -828,8 +825,15 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
             const durationText = formatDurationMinutes(meta.totalDurationMs);
             const genresText = meta.genres.slice(0, 2).map(translateGenre).join(' · ');
 
+            const nonLetterboxdProviders = g.rows.filter(
+              (r) => (r.provider || '').trim().toLowerCase() !== 'letterboxd',
+            );
             const providerLabel = [
-              ...new Set(g.rows.map((r) => formatWatchProviderLabel(r.provider))),
+              ...new Set(
+                (nonLetterboxdProviders.length > 0 ? nonLetterboxdProviders : g.rows).map((r) =>
+                  formatWatchProviderLabel(r.provider),
+                ),
+              ),
             ].join(' & ');
             const externalLinks = buildWatchGroupExternalLinks({
               group: g,

@@ -189,3 +189,61 @@ export function sanitizeHandle(raw: string): string {
     .slice(0, 28);
   return base || 'membro';
 }
+
+const REVIEW_EDITION_NOISE_RE =
+  /(?:\s*[-–—:,]\s*|\s+\(|\s+)(?:extended\s+(?:edition|cut|version)|theatrical\s+(?:edition|cut|version)|director'?s\s+cut|special\s+edition|ultimate\s+(?:edition|cut)|collector'?s\s+edition|anniversary\s+edition|complete\s+edition|unrated(?:\s+edition|\s+cut)?|uncut|remastered|restored|final\s+cut|redux|imax(?:\s+edition)?|4k|uhd|hdr\d*\+?|dublado|legendado|vers[aã]o\s+estendida|edi[cç][aã]o\s+estendida|vers[aã]o\s+do\s+diretor)(?:\))?\s*$/gi;
+
+export function normalizeReviewTitleKey(raw: string): string {
+  let text = String(raw || '').replace(/\s+/g, ' ').trim();
+  text = text.replace(/\s*\(\d{4}\)\s*$/, '').trim();
+  for (let i = 0; i < 3; i++) {
+    const next = text.replace(REVIEW_EDITION_NOISE_RE, '').trim();
+    if (next === text) break;
+    text = next;
+  }
+  text = text.replace(/[\s\-–—:,]+$/, '').trim();
+  text = text.replace(/^(.{4,}?)\s+1\s*[:\-–—]\s+(.+)$/, '$1: $2').trim();
+  return text
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/['’‘]/g, '')
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .replace(/\bzero\b/g, '0')
+    .replace(/^(?:the|a|an|o|os|as)\s+/i, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function doesReviewMatchMedia(
+  review: Pick<AtlasReview, 'mediaKey' | 'category' | 'mediaTitle' | 'mediaYear'>,
+  target: {
+    mediaKey?: string | null;
+    category: ReviewCategory;
+    title: string;
+    altTitles?: Array<string | null | undefined>;
+    year?: number | null;
+  },
+): boolean {
+  if (target.mediaKey && review.mediaKey === target.mediaKey) return true;
+  if (review.category !== target.category) return false;
+  const revKey = normalizeReviewTitleKey(review.mediaTitle);
+  if (!revKey || revKey.length < 3) return false;
+
+  const candidates = [target.title, ...(target.altTitles || [])]
+    .filter((t): t is string => Boolean(t && String(t).trim()))
+    .map((t) => normalizeReviewTitleKey(t))
+    .filter((k) => k.length >= 3);
+
+  if (!candidates.includes(revKey)) return false;
+
+  if (
+    review.mediaYear != null &&
+    target.year != null &&
+    Number.isInteger(review.mediaYear) &&
+    Number.isInteger(target.year)
+  ) {
+    return Math.abs(review.mediaYear - target.year) <= 2;
+  }
+  return true;
+}

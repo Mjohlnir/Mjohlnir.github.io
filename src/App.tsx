@@ -2128,6 +2128,33 @@ export default function App() {
                   readOnly
                   preloadedReviews={spReviews}
                   ownerDisplayName={spOwnerName}
+                  mangaEntries={spMangas}
+                  animeEntries={spAnimes}
+                  animeGroups={sharedClassification.animeOnlyGroups}
+                  seriesGroups={sharedClassification.seriesGroups}
+                  movieGroups={sharedClassification.movieGroups}
+                  comics={spComics}
+                  animeMetadata={spMeta}
+                  animeCoverCache={spAnimeCache}
+                  tmdbCoverCache={spTmdbCache}
+                  aliases={spAliases}
+                  onOpenCatalogItem={(item) => {
+                    if (item.category === 'manga' && item.anilistId) {
+                      openSharedManga(item.anilistId);
+                    } else if (item.category === 'anime' && item.anilistId) {
+                      openSharedAnimeAniList(item.anilistId);
+                    } else if (item.groupId) {
+                      const allG = [
+                        ...sharedClassification.animeOnlyGroups,
+                        ...sharedClassification.seriesGroups,
+                        ...sharedClassification.movieGroups,
+                      ];
+                      const found = allG.find((g) => g.id === item.groupId);
+                      if (found) openSharedWatchGroup(found.id);
+                    } else if (item.category === 'comic') {
+                      setSharedSection('quadrinhos');
+                    }
+                  }}
                 />
               ) : effectiveSection === 'ranking' ? (
                 <RatingsRankingView
@@ -2558,6 +2585,31 @@ export default function App() {
                   setMangaRatings((prev) => ({ ...prev, [String(id)]: dimensions }));
                 }
                 pushToast('Avaliação crítica salva.', 'success');
+              }}
+              onOpenCatalogItem={(item) => {
+                if (item.category === 'manga' && item.anilistId) {
+                  const entry = mangaEntries.find((e) => e.anilist_id === item.anilistId);
+                  if (entry) {
+                    setDossierTarget({ kind: 'anilist', mediaType: 'MANGA', entry });
+                  }
+                } else if (item.category === 'anime' && item.anilistId) {
+                  const entry = animeEntries.find((e) => e.anilist_id === item.anilistId);
+                  if (entry) {
+                    setDossierTarget({ kind: 'anilist', mediaType: 'ANIME', entry });
+                  }
+                } else if (item.groupId) {
+                  const allGroups = [
+                    ...watchGroupClassification.animeOnlyGroups,
+                    ...watchGroupClassification.seriesGroups,
+                    ...watchGroupClassification.movieGroups,
+                  ];
+                  const found = allGroups.find((g) => g.id === item.groupId);
+                  if (found) {
+                    setDossierTarget({ kind: 'crunchyroll', group: found });
+                  }
+                } else if (item.category === 'comic') {
+                  setSection('quadrinhos');
+                }
               }}
               onNotify={pushToast}
             />
