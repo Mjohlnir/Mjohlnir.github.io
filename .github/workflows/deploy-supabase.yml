@@ -32,10 +32,14 @@ jobs:
             exit 1
           fi
           if [ -n "$TMDB_READ_TOKEN" ]; then
-            supabase secrets set --remote=wxvbhgjjhxvunhagwliy --yes "TMDB_READ_TOKEN=${TMDB_READ_TOKEN}"
+            if ! supabase secrets set --remote=wxvbhgjjhxvunhagwliy --yes "TMDB_READ_TOKEN=${TMDB_READ_TOKEN}"; then
+              echo "::warning::Não foi possível sincronizar TMDB_READ_TOKEN (verifique a permissão edge_functions_secrets_write no SUPABASE_ACCESS_TOKEN). Prosseguindo com o deploy das funções."
+            fi
           fi
           if [ -n "$TMDB_API_KEY" ]; then
-            supabase secrets set --remote=wxvbhgjjhxvunhagwliy --yes "TMDB_API_KEY=${TMDB_API_KEY}"
+            if ! supabase secrets set --remote=wxvbhgjjhxvunhagwliy --yes "TMDB_API_KEY=${TMDB_API_KEY}"; then
+              echo "::warning::Não foi possível sincronizar TMDB_API_KEY (verifique a permissão edge_functions_secrets_write no SUPABASE_ACCESS_TOKEN). Prosseguindo com o deploy das funções."
+            fi
           fi
       - name: Deploy Edge Functions
         if: github.event_name != 'schedule'
