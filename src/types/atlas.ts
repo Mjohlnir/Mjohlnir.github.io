@@ -174,6 +174,11 @@ export interface AniListMedia {
   averageScore?: number | null;
   popularity?: number | null;
   siteUrl?: string | null;
+  externalLinks?: Array<{
+    url?: string | null;
+    site?: string | null;
+    type?: string | null;
+  }> | null;
   studios?: { nodes?: Array<{ name: string; isAnimationStudio?: boolean }> } | null;
   staff?: {
     pageInfo?: { hasNextPage?: boolean; total?: number } | null;

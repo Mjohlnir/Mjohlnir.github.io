@@ -470,6 +470,7 @@ const ANIME_LIST_FIELDS = `
   episodes duration nextAiringEpisode{episode airingAt}
   genres tags{name rank}
   averageScore popularity siteUrl
+  externalLinks{url site type}
   studios(isMain:true){nodes{name isAnimationStudio}}
   staff(perPage:10){edges{role node{id name{full}}}}
 `;
@@ -824,6 +825,7 @@ export async function fetchMediaDossierDetails(id: number, type: MediaType): Pro
     `query($id:Int,$type:MediaType){
       Media(id:$id,type:$type){
         id type format status episodes nextAiringEpisode{episode airingAt} duration chapters volumes seasonYear averageScore popularity siteUrl bannerImage countryOfOrigin
+        externalLinks{url site type}
         startDate{year month day} endDate{year month day}
         title{english romaji native}
         synonyms
@@ -840,9 +842,28 @@ export async function fetchMediaDossierDetails(id: number, type: MediaType): Pro
       }
     }`,
     { id, type },
-    { persistKey: `dossier:${type}:${id}`, ttlMs: ANILIST_DAILY_TTL_MS },
+    { persistKey: `dossier:v2:${type}:${id}`, ttlMs: ANILIST_DAILY_TTL_MS },
   );
   return data.Media ?? null;
+}
+
+export async function fetchAniListTagDescriptions(): Promise<Record<string, string>> {
+  const data = await anilistQuery<{
+    MediaTagCollection?: Array<{ name?: string | null; description?: string | null } | null>;
+  }>(
+    `query{MediaTagCollection{name description}}`,
+    {},
+    { persistKey: 'anilist-tag-descriptions:v1', ttlMs: 7 * ANILIST_DAILY_TTL_MS },
+  );
+  const out: Record<string, string> = {};
+  for (const tag of data.MediaTagCollection || []) {
+    const name = tag?.name?.trim();
+    const desc = tag?.description?.trim();
+    if (name && desc) {
+      out[name.toLowerCase()] = desc;
+    }
+  }
+  return out;
 }
 
 export interface FranchiseRelationEntry {
@@ -1237,13 +1258,13 @@ export async function batchLookupAnimeCovers(
   const q = `query { ${searchTerms
     .map(
       (term, idx) =>
-        `a${idx}: Page(perPage:5){media(search:${JSON.stringify(term)},type:ANIME){id title{english romaji native} synonyms coverImage{extraLarge large} siteUrl averageScore bannerImage genres format seasonYear status episodes nextAiringEpisode{episode} popularity}}`,
+        `a${idx}: Page(perPage:8){media(search:${JSON.stringify(term)},type:ANIME){id title{english romaji native} synonyms coverImage{extraLarge large} siteUrl averageScore bannerImage genres format seasonYear status episodes nextAiringEpisode{episode} popularity externalLinks{url site type}}}`,
     )
     .join(' ')} }`;
 
   const sig = searchTerms.map((t) => t.trim().toLowerCase()).join('|');
   const data = await anilistQuery<Record<string, { media?: AniListMedia[] }>>(q, {}, {
-    persistKey: `anime-covers:${sig}`,
+    persistKey: `anime-covers:v2:${sig}`,
     ttlMs: ANILIST_DAILY_TTL_MS,
   });
   const out: Record<string, AniListMedia[]> = {};

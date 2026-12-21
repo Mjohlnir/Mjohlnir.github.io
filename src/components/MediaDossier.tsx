@@ -37,6 +37,7 @@ import {
   getCriticalMean,
   getGroupLatestThumbnail,
   inferGroupSingleSeason,
+  isCompatibleCachedAnimeMatch,
   isSafeHttpUrl,
   isUnidentifiedWatchTitle,
   MANGA_STATUS_LABELS,
@@ -310,7 +311,11 @@ export function MediaDossier({
     target.kind === 'crunchyroll' && !isNonAnimeWatch
       ? animeMetadata[target.group.id]?.anilistId ??
         matchedLocalEntry?.anilist_id ??
-        (!cachedCrunchyCover?.unmatched ? cachedCrunchyCover?.id : undefined) ??
+        (!cachedCrunchyCover?.unmatched &&
+        ((cachedCrunchyCover?.matcherVersion ?? 1) >= ANIME_MATCHER_VERSION ||
+          isCompatibleCachedAnimeMatch(initialWatchTitle, cachedCrunchyCover?.title))
+          ? cachedCrunchyCover?.id
+          : undefined) ??
         autoMatchedMedia?.id
       : undefined;
 
@@ -1074,20 +1079,19 @@ export function MediaDossier({
         resolvedTitle: pageTitle,
         jellyfinServerUrl,
         plexServerUrl,
-        includeJellyfinSearchFallback: !isNonAnimeWatch && Boolean(jellyfinServerUrl),
-        includePlexSearchFallback: !isNonAnimeWatch && Boolean(plexServerUrl),
       });
     }
     if (target.kind === 'anilist' && target.mediaType === 'ANIME') {
       return buildAniListAnimeExternalLinks({
         title: pageTitle,
         matchedGroups: matchedAnimeWatchGroups,
+        externalLinks: details?.externalLinks || target.entry.media.externalLinks,
         jellyfinServerUrl,
         plexServerUrl,
       });
     }
     return [];
-  }, [target, pageTitle, jellyfinServerUrl, plexServerUrl, isNonAnimeWatch, matchedAnimeWatchGroups]);
+  }, [target, pageTitle, jellyfinServerUrl, plexServerUrl, details?.externalLinks, matchedAnimeWatchGroups]);
 
   const seasonWatchLinks = useMemo(() => {
     if (target.kind === 'crunchyroll' && !isNonAnimeWatch) {
@@ -2663,8 +2667,16 @@ export function MediaDossier({
                     ? node.siteUrl!
                     : `https://anilist.co/anime/${node.id}`;
                   const itemTitle = resolveMediaTitle(node, aliases);
+                  const matchedNodeGroups = animeGroups.filter((g) => {
+                    const gMeta = animeMetadata[g.id];
+                    const gCached = coverCache[g.id];
+                    if (gMeta?.anilistId === node.id) return true;
+                    if (gCached && !gCached.unmatched && gCached.id === node.id) return true;
+                    return false;
+                  });
                   const watchItemLinks = buildAniListAnimeExternalLinks({
                     title: itemTitle,
+                    matchedGroups: matchedNodeGroups,
                     jellyfinServerUrl,
                     plexServerUrl,
                   });

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { ArrowLeft, BookOpen, Clapperboard, ExternalLink, Film, Tag, Tv } from 'lucide-react';
 import { MediaImage } from '@/src/components/MediaImage';
+import { fetchAniListTagDescriptions } from '@/src/lib/anilist';
 import {
   formatMediaFormatLabel,
   formatWatchProviderLabel,
@@ -25,6 +26,69 @@ import type {
   LibraryEntry,
   TmdbCoverCacheItem,
 } from '@/src/types/atlas';
+
+const TAG_DESC_CACHE_KEY = 'atlas-dynamic-tag-desc-v1';
+
+function readCachedTagDesc(key: string): { description: string; wikiUrl?: string } | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = JSON.parse(localStorage.getItem(TAG_DESC_CACHE_KEY) || '{}');
+    const hit = raw && typeof raw === 'object' ? raw[key] : null;
+    if (hit && typeof hit.description === 'string' && hit.description.trim()) {
+      return {
+        description: hit.description.trim(),
+        wikiUrl: typeof hit.wikiUrl === 'string' && isSafeHttpUrl(hit.wikiUrl) ? hit.wikiUrl : undefined,
+      };
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
+
+function writeCachedTagDesc(key: string, value: { description: string; wikiUrl?: string }): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const raw = JSON.parse(localStorage.getItem(TAG_DESC_CACHE_KEY) || '{}');
+    const store = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+    store[key] = value;
+    localStorage.setItem(TAG_DESC_CACHE_KEY, JSON.stringify(store));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+async function fetchWikipediaSummary(
+  lang: 'pt' | 'en',
+  title: string,
+): Promise<{ description: string; wikiUrl: string } | null> {
+  const clean = title.trim();
+  if (!clean) return null;
+  try {
+    const res = await fetch(
+      `https://${lang}.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(clean.replace(/\s+/g, '_'))}`,
+      { headers: { Accept: 'application/json' } },
+    );
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      type?: string;
+      extract?: string;
+      content_urls?: { desktop?: { page?: string } };
+    };
+    if (data.type === 'disambiguation' || !data.extract) return null;
+    const extract = data.extract.trim();
+    if (extract.length < 40) return null;
+    const wikiUrl = data.content_urls?.desktop?.page || '';
+    return {
+      description: extract.length > 420 ? `${extract.slice(0, 417).trim()}...` : extract,
+      wikiUrl: isSafeHttpUrl(wikiUrl)
+        ? wikiUrl
+        : `https://${lang}.wikipedia.org/wiki/${encodeURIComponent(clean.replace(/\s+/g, '_'))}`,
+    };
+  } catch {
+    return null;
+  }
+}
 
 interface GlobalTagResultsViewProps {
   tagName: string;
@@ -96,6 +160,10 @@ export function GlobalTagResultsView({
   onOpenAnimeSeries,
 }: GlobalTagResultsViewProps) {
   const [activeCategory, setActiveCategory] = useState<TagCategoryFilter>('all');
+  const [dynamicTagInfo, setDynamicTagInfo] = useState<{
+    description: string;
+    wikiUrl?: string;
+  } | null>(null);
 
   useEffect(() => {
     setActiveCategory('all');
@@ -105,8 +173,57 @@ export function GlobalTagResultsView({
   const displayTag =
     translatedLabel && translatedLabel !== tagName ? translatedLabel : translateGenre(tagName);
 
-  const tagInfo = useMemo(() => getTagDescription(tagName), [tagName]);
-  const wikiUrl = useMemo(() => getTagWikipediaUrl(tagName), [tagName]);
+  const curatedTagInfo = useMemo(() => getTagDescription(tagName), [tagName]);
+  const baseWikiUrl = useMemo(() => getTagWikipediaUrl(tagName), [tagName]);
+
+  useEffect(() => {
+    if (curatedTagInfo?.description) {
+      setDynamicTagInfo(null);
+      return;
+    }
+    const cacheKey = tagName.trim().toLowerCase();
+    const cached = readCachedTagDesc(cacheKey);
+    if (cached) {
+      setDynamicTagInfo(cached);
+      return;
+    }
+
+    let cancelled = false;
+    setDynamicTagInfo(null);
+
+    (async () => {
+      // 1) Try AniList official tag description first (accurate for anime/manga taxonomy)
+      const aniMap = await fetchAniListTagDescriptions().catch(() => ({} as Record<string, string>));
+      const aniDesc = aniMap[cacheKey];
+      // 2) Try Wikipedia PT summary for localized explanation
+      const wikiPt = await fetchWikipediaSummary('pt', displayTag);
+      if (cancelled) return;
+      if (wikiPt) {
+        writeCachedTagDesc(cacheKey, wikiPt);
+        setDynamicTagInfo(wikiPt);
+        return;
+      }
+      if (aniDesc) {
+        const result = { description: aniDesc };
+        writeCachedTagDesc(cacheKey, result);
+        setDynamicTagInfo(result);
+        return;
+      }
+      const wikiEn = await fetchWikipediaSummary('en', tagName);
+      if (cancelled) return;
+      if (wikiEn) {
+        writeCachedTagDesc(cacheKey, wikiEn);
+        setDynamicTagInfo(wikiEn);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [tagName, displayTag, curatedTagInfo]);
+
+  const tagInfo = curatedTagInfo || dynamicTagInfo;
+  const wikiUrl = (tagInfo?.wikiUrl && isSafeHttpUrl(tagInfo.wikiUrl) ? tagInfo.wikiUrl : '') || baseWikiUrl;
 
   const grouped = useMemo(() => {
     const needleRaw = normalizeSearchText(tagName);
@@ -307,18 +424,15 @@ export function GlobalTagResultsView({
 
         {(tagInfo?.description || isSafeHttpUrl(wikiUrl)) && (
           <div className="rounded-xl border border-white/[0.06] bg-[#0b1019]/80 px-4 py-3 text-xs leading-relaxed text-[#cbd5e1]">
-            <p>
-              {tagInfo?.description ||
-                `Obras classificadas com "${displayTag}" na sua biblioteca do Atlas.`}
-            </p>
+            {tagInfo?.description && <p>{tagInfo.description}</p>}
             {isSafeHttpUrl(wikiUrl) && (
               <a
                 href={wikiUrl}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="mt-1.5 inline-flex items-center gap-1 text-[11px] font-semibold text-[#43c9bf] hover:underline"
+                className={`${tagInfo?.description ? 'mt-1.5 ' : ''}inline-flex items-center gap-1 text-[11px] font-semibold text-[#43c9bf] hover:underline`}
               >
-                Saiba mais na Wikipédia
+                Saiba mais sobre "{displayTag}" na Wikipédia
                 <ExternalLink className="h-3 w-3" aria-hidden="true" />
               </a>
             )}

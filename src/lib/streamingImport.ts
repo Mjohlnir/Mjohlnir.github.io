@@ -404,6 +404,19 @@ const EPISODE_PREFIX_RE =
 
 const SXXEXX_RE = /\bS(\d{1,2})\s*E(\d{1,3})\b(?:\s*[-:.]\s*(.+))?/i;
 
+const SEQUEL_MOVIE_SUFFIX_RE =
+  /^(?:part|parte|vol\.?|volume|chapter|cap[ií]tulo|book|livro|act|ato|film|filme|movie|episode\s+[ivx]+|epis[oó]dio\s+[ivx]+)\b|^(?:ii|iii|iv|v|vi|\d+)$|^(?:reloaded|revolutions|resurrections|returns|forever|begins|rises|strikes back|revenge|redemption|origins|endgame|infinity war)$/i;
+
+function collapseDuplicatedColonParts(parts: string[]): string[] {
+  const out: string[] = [];
+  for (const part of parts) {
+    const prev = out[out.length - 1];
+    if (prev && prev.toLowerCase() === part.toLowerCase()) continue;
+    out.push(part);
+  }
+  return out;
+}
+
 function splitNetflixCompoundTitle(rawTitle: string): {
   seriesTitle: string;
   season: number | null;
@@ -440,7 +453,34 @@ function splitNetflixCompoundTitle(rawTitle: string): {
     }
   }
 
-  const parts = title.split(/:\s+/).map((p) => p.trim()).filter(Boolean);
+  const parts = collapseDuplicatedColonParts(
+    title.split(/:\s+/).map((p) => p.trim()).filter(Boolean),
+  );
+  const normalizedJoined = parts.join(': ');
+
+  if (parts.length >= 4) {
+    // Handle live-action/subtitle + season marker: "ONE PIECE: A Série: Temporada 1: O amanhecer"
+    const seasonInThird = parts[2].match(SEASON_PART_RE);
+    const embeddedInThird = parts[2].match(/(?:season|temporada|temp\.?)\s*(\d+)/i);
+    if (seasonInThird || embeddedInThird) {
+      const seasonNum = seasonInThird?.[1]
+        ? Number(seasonInThird[1])
+        : embeddedInThird?.[1]
+          ? Number(embeddedInThird[1])
+          : 1;
+      const epRaw = parts.slice(3).join(': ');
+      const epMatch = epRaw.match(EPISODE_PREFIX_RE);
+      return {
+        seriesTitle: `${parts[0]}: ${parts[1]}`,
+        season: seasonNum,
+        episode: epMatch ? Number(epMatch[1]) : null,
+        episodeTitle: epMatch ? cleanText(epMatch[2] || epRaw) : epRaw,
+        hasSeasonMarker: true,
+        twoPartPrefix: null,
+      };
+    }
+  }
+
   if (parts.length >= 3) {
     const maybeSeason = parts[1];
     const seasonMatch = maybeSeason.match(SEASON_PART_RE);
@@ -453,6 +493,19 @@ function splitNetflixCompoundTitle(rawTitle: string): {
         season: seasonNum,
         episode: epMatch ? Number(epMatch[1]) : null,
         episodeTitle: epMatch ? cleanText(epMatch[2] || epRaw) : epRaw,
+        hasSeasonMarker: true,
+        twoPartPrefix: null,
+      };
+    }
+    // Handle "Dungeon Meshi: Episódio 1: Caldeirada/Torta"
+    const secondEpMatch = maybeSeason.match(EPISODE_PREFIX_RE);
+    if (secondEpMatch) {
+      const epRest = parts.slice(2).join(': ');
+      return {
+        seriesTitle: parts[0],
+        season: 1,
+        episode: Number(secondEpMatch[1]),
+        episodeTitle: cleanText(secondEpMatch[2] || epRest || maybeSeason),
         hasSeasonMarker: true,
         twoPartPrefix: null,
       };
@@ -483,6 +536,17 @@ function splitNetflixCompoundTitle(rawTitle: string): {
         twoPartPrefix: null,
       };
     }
+    // Candidate multi-part prefix for repeated episode promotion (e.g. "Cyberpunk: Mercenários: <ep>", "Mushi-Shi: Next Passage: <ep>")
+    const candidatePrefix = parts.slice(0, -1).join(': ');
+    const lastPart = parts[parts.length - 1];
+    return {
+      seriesTitle: normalizedJoined,
+      season: null,
+      episode: null,
+      episodeTitle: 'Filme',
+      hasSeasonMarker: false,
+      twoPartPrefix: SEQUEL_MOVIE_SUFFIX_RE.test(lastPart) ? null : candidatePrefix,
+    };
   }
 
   if (parts.length === 2) {
@@ -499,17 +563,17 @@ function splitNetflixCompoundTitle(rawTitle: string): {
     }
     // Could be either a movie with subtitle ("Dune: Part Two") or a single-season show ("Black Mirror: Nosedive")
     return {
-      seriesTitle: title,
+      seriesTitle: normalizedJoined,
       season: null,
       episode: null,
       episodeTitle: 'Filme',
       hasSeasonMarker: false,
-      twoPartPrefix: parts[0],
+      twoPartPrefix: SEQUEL_MOVIE_SUFFIX_RE.test(parts[1]) ? null : parts[0],
     };
   }
 
   return {
-    seriesTitle: title,
+    seriesTitle: normalizedJoined || title,
     season: null,
     episode: null,
     episodeTitle: 'Filme',
@@ -877,8 +941,9 @@ export function parseStreamingHistoryFile(
     throw new Error('Nenhum filme ou episódio válido foi encontrado após filtrar trailers e linhas vazias.');
   }
 
-  // Promote repeated two-part "Show: Episode Title" entries to series automatically
-  // (e.g., Netflix single-season shows exported without "Season 1" in the string)
+  // Promote repeated multi-part "Show: Episode Title" or "Show: Subtitle: Episode Title" entries
+  // (e.g., Netflix single-season shows exported without "Season 1" in the string, such as
+  // "Cyberpunk: Mercenários: <ep>" or "Mushi-Shi: Next Passage: <ep>")
   const prefixCounts = new Map<string, Set<string>>();
   for (const entry of mappedEntries) {
     if (!entry.twoPartPrefix) continue;

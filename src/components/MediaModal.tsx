@@ -151,8 +151,6 @@ export function MediaModal({
       resolvedTitle,
       jellyfinServerUrl,
       plexServerUrl,
-      includeJellyfinSearchFallback: !isNonAnime && Boolean(jellyfinServerUrl),
-      includePlexSearchFallback: !isNonAnime && Boolean(plexServerUrl),
     });
     const seasonWatchLinks = !isNonAnime
       ? buildAnimeSeasonWatchLinks({
@@ -566,6 +564,7 @@ export function MediaModal({
             {mediaType === 'ANIME' &&
               buildAniListAnimeExternalLinks({
                 title,
+                externalLinks: m.externalLinks,
                 jellyfinServerUrl,
                 plexServerUrl,
               }).map((wl) => (
@@ -579,7 +578,15 @@ export function MediaModal({
                       ? 'bg-[#f47521] text-[#1a0b02]'
                       : wl.provider === 'plex'
                         ? 'bg-[#e5a00d] text-[#1a1202]'
-                        : 'bg-violet-400 text-[#120b24]'
+                        : wl.provider === 'netflix'
+                          ? 'bg-[#e50914] text-white'
+                          : wl.provider === 'primevideo'
+                            ? 'bg-[#00a8e1] text-[#02121a]'
+                            : wl.provider === 'disneyplus'
+                              ? 'bg-[#1f4ed8] text-white'
+                              : wl.provider === 'max'
+                                ? 'bg-[#6d28d9] text-white'
+                                : 'bg-violet-400 text-[#120b24]'
                   }`}
                 >
                   {wl.label} <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />

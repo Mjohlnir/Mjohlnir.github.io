@@ -31,6 +31,7 @@ import {
   formatWatchProviderLabel,
   getGroupLatestThumbnail,
   inferGroupSingleSeason,
+  isCompatibleCachedAnimeMatch,
   isSafeHttpUrl,
   isUnidentifiedWatchTitle,
   PUBLICATION_FILTER_OPTIONS,
@@ -211,12 +212,19 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
     const missing = animeGroups
       .filter((g) => {
         const candidateTitle = animeMetadata[g.id]?.customTitle?.trim() || g.title;
-        return (
-          !isUnidentifiedWatchTitle(candidateTitle) &&
-          !coverCache[g.id] &&
-          !matchedEntryByGroupId.get(g.id) &&
-          !attemptedGroupLookupRef.current.has(g.id)
-        );
+        if (isUnidentifiedWatchTitle(candidateTitle)) return false;
+        if (matchedEntryByGroupId.get(g.id)) return false;
+        if (attemptedGroupLookupRef.current.has(g.id)) return false;
+        const cached = coverCache[g.id];
+        if (!cached) return true;
+        if (
+          !cached.unmatched &&
+          (cached.matcherVersion ?? 1) < ANIME_MATCHER_VERSION &&
+          !isCompatibleCachedAnimeMatch(candidateTitle, cached.title)
+        ) {
+          return true;
+        }
+        return false;
       })
       .slice(0, 4);
     if (!missing.length) return;
@@ -1062,6 +1070,7 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
               const watchLinks = buildAniListAnimeExternalLinks({
                 title: name,
                 matchedGroups: streamingInfo?.groups || [],
+                externalLinks: m.externalLinks,
                 jellyfinServerUrl,
                 plexServerUrl,
               });
@@ -1415,7 +1424,14 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
               null,
             );
             const matchedMedia = matchedEntryByGroupId.get(g.id)?.media;
-            const cached = coverCache[g.id];
+            const rawCached = coverCache[g.id];
+            const cached =
+              rawCached &&
+              !rawCached.unmatched &&
+              (rawCached.matcherVersion ?? 1) < ANIME_MATCHER_VERSION &&
+              !isCompatibleCachedAnimeMatch(animeMetadata[g.id]?.customTitle?.trim() || g.title, rawCached.title)
+                ? undefined
+                : rawCached;
             const displayTitle = resolveWatchGroupTitle(
               g,
               animeMetadata[g.id],
@@ -1441,8 +1457,6 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
               resolvedTitle: displayTitle,
               jellyfinServerUrl,
               plexServerUrl,
-              includeJellyfinSearchFallback: Boolean(jellyfinServerUrl),
-              includePlexSearchFallback: Boolean(plexServerUrl),
             });
             const seasonWatchLinks = buildAnimeSeasonWatchLinks({
               group: g,

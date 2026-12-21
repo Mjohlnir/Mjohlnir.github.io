@@ -1683,11 +1683,11 @@ test('mergeAnimeCoverCaches prioriza correspondências válidas e versões mais 
     {
       'cr-1': { url: 'https://cdn/old.jpg', id: 10, averageScore: 80, matcherVersion: 1 },
       'cr-2': { url: null, averageScore: null, unmatched: true, matcherVersion: 1 },
-      'cr-3': { url: null, averageScore: null, unmatched: true, matcherVersion: 2 },
+      'cr-3': { url: null, averageScore: null, unmatched: true, matcherVersion: mediaHelpers.ANIME_MATCHER_VERSION },
     },
     {
-      'cr-1': { url: 'https://cdn/new.jpg', id: 10, averageScore: 82, matcherVersion: 2 },
-      'cr-2': { url: 'https://cdn/found.jpg', id: 20, averageScore: 85, matcherVersion: 2 },
+      'cr-1': { url: 'https://cdn/new.jpg', id: 10, averageScore: 82, matcherVersion: mediaHelpers.ANIME_MATCHER_VERSION },
+      'cr-2': { url: 'https://cdn/found.jpg', id: 20, averageScore: 85, matcherVersion: mediaHelpers.ANIME_MATCHER_VERSION },
       'cr-4': { url: null, averageScore: null, unmatched: true, matcherVersion: 1 },
     },
   );
@@ -5549,6 +5549,316 @@ test('Plex: links externos, ImportView e filtro dinâmico em SeriesMoviesWorkspa
   );
   assert.match(wsHtml, /Plex \(1\)/);
   assert.match(wsHtml, /app\.plex\.tv/);
+});
+
+test('getTagDescription explica Masmorra/Dungeon em PT-BR e GlobalTagResultsView não exibe fallback tautológico', async () => {
+  const React = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { GlobalTagResultsView } = loadTsModule('src/components/GlobalTagResultsView.tsx');
+
+  const byEn = mediaHelpers.getTagDescription('Dungeon');
+  const byPt = mediaHelpers.getTagDescription('Masmorra');
+  assert.ok(byEn?.description && byEn.description.includes('masmorras'));
+  assert.equal(byEn?.description, byPt?.description);
+  assert.ok(!/Obras classificadas com/i.test(byEn.description));
+
+  const unknownHtml = renderToStaticMarkup(
+    React.createElement(GlobalTagResultsView, {
+      tagName: 'TagTotalmenteDesconhecidaXYZ',
+      animeEntries: [],
+      mangaEntries: [],
+      animeGroups: [],
+      seriesGroups: [],
+      movieGroups: [],
+      animeMetadata: {},
+      aliases: {},
+      onClear: () => {},
+      onOpenManga: () => {},
+      onOpenAnimeAniList: () => {},
+      onOpenAnimeSeries: () => {},
+    }),
+  );
+  assert.ok(!/Obras classificadas com/i.test(unknownHtml));
+});
+
+test('buildAniListAnimeExternalLinks e buildAniListEpisodeLinks não exibem links falsos de Crunchyroll/Jellyfin/Plex', () => {
+  const grimgarLinks = mediaHelpers.buildAniListAnimeExternalLinks({
+    title: 'Grimgar of Fantasy and Ash',
+    matchedGroups: [],
+    externalLinks: [],
+    jellyfinServerUrl: 'https://jf.example.com',
+    plexServerUrl: 'https://plex.example.com',
+  });
+  assert.deepEqual(grimgarLinks, []);
+
+  const cyberGroup = {
+    id: 'nf-series:cyberpunk-merc',
+    title: 'Cyberpunk: Edgerunners',
+    rows: [
+      {
+        id: 'nf:cyber:1',
+        series_id: 'nf-series:cyberpunk-merc',
+        series: 'Cyberpunk: Mercenários',
+        season: 1,
+        episode: 1,
+        title: 'Deixe-me decepcionar',
+        completed: true,
+        metadata: true,
+        date: '2026-12-01',
+        provider: 'netflix',
+      },
+    ],
+    completeCount: 1,
+    uniqueEpisodeCount: 1,
+    years: new Set(['2026']),
+    latestDate: '2026-12-01',
+  };
+  const cyberLinks = mediaHelpers.buildAniListAnimeExternalLinks({
+    title: 'Cyberpunk: Edgerunners',
+    matchedGroups: [cyberGroup],
+    externalLinks: [
+      { url: 'https://www.netflix.com/title/81054853', site: 'Netflix', type: 'STREAMING' },
+      { url: 'https://anilist.co/anime/120377', site: 'AniList', type: 'INFO' },
+    ],
+    jellyfinServerUrl: 'https://jf.example.com',
+    plexServerUrl: 'https://plex.example.com',
+  });
+  assert.deepEqual(
+    cyberLinks.map((l) => l.provider),
+    ['netflix'],
+  );
+
+  const epLinks = mediaHelpers.buildAniListEpisodeLinks({
+    title: 'Grimgar of Fantasy and Ash',
+    episodeNumber: 1,
+    matchedRows: [],
+    jellyfinServerUrl: 'https://jf.example.com',
+    plexServerUrl: 'https://plex.example.com',
+  });
+  assert.deepEqual(epLinks, []);
+});
+
+test('groupWatchEventsBySeries e parseStreamingHistoryFile deduplicam Netflix composto e mesclam plataformas', () => {
+  const { parseStreamingHistoryFile, convertStreamingRecordsToWatchRows } = loadTsModule(
+    'src/lib/streamingImport.ts',
+  );
+
+  const legacyRows = [
+    ...['Chamando atenção', 'Conhecendo a gangue', 'Decepção', 'Força feminina', 'Morte e fogueira', 'Sorte?'].map(
+      (ep, i) => ({
+        id: `nf-cyber-${i}`,
+        series_id: `nf-movie:cyber-${i}`,
+        series: `Cyberpunk: Mercenários: ${ep}`,
+        season: 1,
+        episode: 1,
+        title: 'Filme',
+        completed: true,
+        metadata: true,
+        date: `2026-12-0${i + 1}`,
+        provider: 'netflix',
+        media_kind: 'movie',
+      }),
+    ),
+    ...[1, 2, 3, 4, 5].map((ep) => ({
+      id: `nf-dm-${ep}`,
+      series_id: `nf-movie:dm-${ep}`,
+      series: `Dungeon Meshi: Episódio ${ep}: Prato ${ep}`,
+      season: 1,
+      episode: 1,
+      title: 'Filme',
+      completed: true,
+      metadata: true,
+      date: `2026-12-1${ep}`,
+      provider: 'netflix',
+      media_kind: 'movie',
+    })),
+    ...['A mão que acaricia a noite', 'Banquete no fim da floresta', 'Chuva em céu claro'].map((ep, i) => ({
+      id: `nf-mushi-${i}`,
+      series_id: `nf-movie:mushi-${i}`,
+      series: `Mushi-Shi: Mushi-Shi: Next Passage: ${ep}`,
+      season: 1,
+      episode: 1,
+      title: 'Filme',
+      completed: true,
+      metadata: true,
+      date: `2026-12-0${i + 1}`,
+      provider: 'netflix',
+      media_kind: 'movie',
+    })),
+    {
+      id: 'nf-op-la-1',
+      series_id: 'nf-movie:op-la-1',
+      series: 'ONE PIECE: A Série: Temporada 1: O amanhecer de uma aventura',
+      season: 1,
+      episode: 1,
+      title: 'Filme',
+      completed: true,
+      metadata: true,
+      date: '2026-11-01',
+      provider: 'netflix',
+      media_kind: 'movie',
+    },
+    {
+      id: 'nf-op-la-2',
+      series_id: 'nf-movie:op-la-2',
+      series: 'ONE PIECE: A Série: Temporada 1: O mais procurado do East Blue',
+      season: 1,
+      episode: 1,
+      title: 'Filme',
+      completed: true,
+      metadata: true,
+      date: '2026-11-02',
+      provider: 'netflix',
+      media_kind: 'movie',
+    },
+    {
+      id: 'cr-op-1',
+      series_id: 'GRMG8ZQZR',
+      series: 'One Piece',
+      season: 1,
+      episode: 1,
+      title: 'Ep 1',
+      completed: true,
+      metadata: true,
+      date: '2026-10-01',
+      provider: 'crunchyroll',
+    },
+    {
+      id: 'nf-op-1',
+      series_id: 'nf-series:one-piece',
+      series: 'One Piece',
+      season: 1,
+      episode: 2,
+      title: 'Ep 2',
+      completed: true,
+      metadata: true,
+      date: '2026-10-02',
+      provider: 'netflix',
+    },
+    {
+      id: 'cr-gin-1',
+      series_id: 'GYQ4MW246',
+      series: 'Gintama',
+      season: 1,
+      episode: 1,
+      title: 'Ep 1',
+      completed: true,
+      metadata: true,
+      date: '2026-10-01',
+      provider: 'crunchyroll',
+    },
+    {
+      id: 'jf-gin-1',
+      series_id: 'jf-series:gintama',
+      series: 'Gintama',
+      season: 1,
+      episode: 2,
+      title: 'Ep 2',
+      completed: true,
+      metadata: true,
+      date: '2026-10-02',
+      provider: 'jellyfin',
+    },
+  ];
+
+  const groups = mediaHelpers.groupWatchEventsBySeries(legacyRows);
+  const cyber = groups.filter((g) => /Cyberpunk/i.test(g.title));
+  const dm = groups.filter((g) => /Dungeon Meshi/i.test(g.title));
+  const mushi = groups.filter((g) => /Mushi-Shi/i.test(g.title));
+  const opLive = groups.filter((g) => /A Série/i.test(g.title));
+  const opAnime = groups.filter((g) => /^One Piece$/i.test(g.title));
+  const gintama = groups.filter((g) => /^Gintama$/i.test(g.title));
+
+  assert.equal(cyber.length, 1);
+  assert.equal(cyber[0].rows.length, 6);
+  assert.equal(dm.length, 1);
+  assert.equal(dm[0].rows.length, 5);
+  assert.equal(mushi.length, 1);
+  assert.equal(mushi[0].title, 'Mushi-Shi: Next Passage');
+  assert.equal(mushi[0].rows.length, 3);
+  assert.equal(opLive.length, 1);
+  assert.equal(opLive[0].rows.length, 2);
+  assert.equal(opAnime.length, 1);
+  assert.equal(opAnime[0].id, 'GRMG8ZQZR');
+  assert.equal(opAnime[0].rows.length, 2);
+  assert.equal(gintama.length, 1);
+  assert.equal(gintama[0].id, 'GYQ4MW246');
+  assert.equal(gintama[0].rows.length, 2);
+
+  const onePieceAnimeEntry = {
+    media_type: 'ANIME',
+    anilist_id: 21,
+    status: 'CURRENT',
+    progress: 1000,
+    score: 9,
+    media: { id: 21, type: 'ANIME', format: 'TV', title: { english: 'One Piece', romaji: 'ONE PIECE' } },
+  };
+  assert.equal(
+    mediaHelpers.classifyWatchGroupKind(opLive[0], [onePieceAnimeEntry], {}, {}, {}),
+    'series',
+  );
+
+  const csv = [
+    'Title,Date',
+    'Dungeon Meshi: Episódio 1: Caldeirada/Torta,01/12/2026',
+    'Dungeon Meshi: Episódio 2: Assado de Basilisco,02/12/2026',
+    'Mushi-Shi: Mushi-Shi: Next Passage: A mão que acaricia a noite,03/12/2026',
+    'Mushi-Shi: Mushi-Shi: Next Passage: Banquete no fim da floresta,04/12/2026',
+    'Cyberpunk: Mercenários: Chamando atenção,05/12/2026',
+    'Cyberpunk: Mercenários: Sorte?,06/12/2026',
+  ].join('\n');
+  const preview = parseStreamingHistoryFile('NetflixViewingHistory.csv', csv);
+  assert.equal(preview.uniqueSeriesCount, 3);
+  assert.equal(preview.movieCount, 0);
+  const rows = convertStreamingRecordsToWatchRows(preview.records, 'netflix');
+  assert.equal(rows.length, 6);
+});
+
+test('Matching AniList diferencia Berserk/Memorial Edition, JUJUTSU KAISEN/ZERO e rejeita falso positivo Monster Hunter -> Monster', () => {
+  const animeEntries = [
+    {
+      media_type: 'ANIME',
+      anilist_id: 19,
+      status: 'COMPLETED',
+      progress: 74,
+      score: 9,
+      media: { id: 19, type: 'ANIME', format: 'TV', episodes: 74, title: { english: 'Monster', romaji: 'MONSTER' } },
+    },
+    {
+      media_type: 'ANIME',
+      anilist_id: 33,
+      status: 'COMPLETED',
+      progress: 25,
+      score: 9,
+      media: { id: 33, type: 'ANIME', format: 'TV', episodes: 25, title: { english: 'Berserk', romaji: 'Kenpuu Denki Berserk' } },
+    },
+    {
+      media_type: 'ANIME',
+      anilist_id: 113415,
+      status: 'COMPLETED',
+      progress: 24,
+      score: 9,
+      media: { id: 113415, type: 'ANIME', format: 'TV', episodes: 24, title: { english: 'JUJUTSU KAISEN', romaji: 'Jujutsu Kaisen' } },
+    },
+  ];
+
+  assert.equal(mediaHelpers.findBestAnimeEntryForSeries('Monster Hunter: Legends of the Guild', animeEntries), null);
+  assert.equal(mediaHelpers.findBestAnimeEntryForSeries('Berserk: The Golden Age Arc - Memorial Edition', animeEntries), null);
+  assert.equal(mediaHelpers.findBestAnimeEntryForSeries('JUJUTSU KAISEN ZERO', animeEntries), null);
+
+  const jjkZeroCandidate = mediaHelpers.findBestAniListCandidate('JUJUTSU KAISEN ZERO', [
+    { id: 113415, type: 'ANIME', format: 'TV', episodes: 24, title: { english: 'JUJUTSU KAISEN' } },
+    { id: 131573, type: 'ANIME', format: 'MOVIE', episodes: 1, title: { english: 'JUJUTSU KAISEN 0' } },
+  ]);
+  assert.equal(jjkZeroCandidate?.id, 131573);
+
+  const berserkQueries = mediaHelpers.extractAnimeSearchQueries('Berserk: The Golden Age Arc - Memorial Edition');
+  assert.equal(berserkQueries[0], 'Berserk: The Golden Age Arc - Memorial Edition');
+
+  assert.equal(mediaHelpers.isCompatibleCachedAnimeMatch('JUJUTSU KAISEN ZERO', 'JUJUTSU KAISEN'), false);
+  assert.equal(mediaHelpers.isCompatibleCachedAnimeMatch('Berserk: The Golden Age Arc - Memorial Edition', 'Berserk'), false);
+  assert.equal(mediaHelpers.isCompatibleCachedAnimeMatch('Monster Hunter: Legends of the Guild', 'Monster'), false);
+  assert.equal(mediaHelpers.isCompatibleCachedAnimeMatch('ONE PIECE: A Série', 'One Piece'), false);
 });
 
 
