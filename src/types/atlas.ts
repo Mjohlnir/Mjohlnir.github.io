@@ -28,6 +28,17 @@ export interface AtlasUserPermissions {
   canAccessAudit: boolean;
 }
 
+export interface AtlasUserImportSummary {
+  mangaCount: number;
+  animeCount: number;
+  watchEventCount: number;
+  streamingProviders: string[];
+  streamingCounts: Record<string, number>;
+  hasAniList: boolean;
+  hasStreaming: boolean;
+  anilistUsername: string | null;
+}
+
 export interface AtlasUserRecord {
   user_id: string;
   email: string;
@@ -39,6 +50,30 @@ export interface AtlasUserRecord {
   created_at: string | null;
   updated_at: string | null;
   last_sign_in_at: string | null;
+  importSummary?: AtlasUserImportSummary;
+}
+
+export interface AtlasAdminUserLibraryResponse {
+  user: {
+    user_id: string;
+    email: string;
+    display_name: string | null;
+    role: AtlasUserRole;
+    status: AtlasUserStatus;
+    anilistUsername: string | null;
+  };
+  summary: AtlasUserImportSummary;
+  mangas: LibraryEntry[];
+  animes: LibraryEntry[];
+  watchEvents: WatchEvent[];
+  truncated: {
+    library: boolean;
+    watchEvents: boolean;
+  };
+  lastSync: {
+    manga: string | null;
+    anime: string | null;
+  };
 }
 
 export interface AtlasInviteRecord {

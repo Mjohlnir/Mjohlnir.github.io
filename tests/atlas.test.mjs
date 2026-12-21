@@ -5173,3 +5173,187 @@ test('classifyWatchGroupKind permanece instantâneo com centenas de filmes/séri
   assert.ok(elapsedMs < 500, `classifyWatchGroupKind lento demais: ${elapsedMs.toFixed(1)}ms`);
 });
 
+test('buildSafeAniListProfileUrl valida nomes de usuário e bloqueia URLs inseguras', () => {
+  assert.equal(cloud.sanitizeAniListUsername('rodrigo_sl-1'), 'rodrigo_sl-1');
+  assert.equal(cloud.sanitizeAniListUsername({ name: 'AtlasUser' }), 'AtlasUser');
+  assert.equal(
+    cloud.buildSafeAniListProfileUrl('AtlasUser'),
+    'https://anilist.co/user/AtlasUser',
+  );
+  assert.equal(cloud.buildSafeAniListProfileUrl('javascript:alert(1)'), null);
+  assert.equal(cloud.buildSafeAniListProfileUrl('../admin'), null);
+  assert.equal(cloud.buildSafeAniListProfileUrl('a'), null);
+  assert.equal(cloud.buildSafeAniListProfileUrl('user name with spaces'), null);
+});
+
+test('AdminUsersView exibe status de importação (AniList e streamings), filtros e link seguro para ver biblioteca', () => {
+  const React = require('react');
+  const { renderToStaticMarkup } = require('react-dom/server');
+  const { AdminUsersView } = loadTsModule('src/components/AdminUsersView.tsx');
+
+  const basePerms = {
+    canAccessDiscover: true,
+    canImportExternal: true,
+    canSyncLists: true,
+    canManageInvites: false,
+    canAccessAudit: false,
+  };
+
+  const uidImported = '11111111-1111-4111-8111-111111111111';
+  const uidEmpty = '22222222-2222-4222-8222-222222222222';
+  const uidBad = 'not-a-valid-uuid';
+
+  const html = renderToStaticMarkup(
+    React.createElement(AdminUsersView, {
+      initialUsers: [
+        {
+          user_id: uidImported,
+          email: 'reader@example.com',
+          display_name: 'Ana Leitora',
+          role: 'member',
+          status: 'active',
+          permissions: basePerms,
+          isOwner: false,
+          created_at: '2026-10-01T12:00:00Z',
+          updated_at: '2026-12-01T12:00:00Z',
+          last_sign_in_at: '2026-12-10T12:00:00Z',
+          importSummary: {
+            mangaCount: 18,
+            animeCount: 7,
+            watchEventCount: 16,
+            streamingProviders: ['jellyfin', 'netflix'],
+            streamingCounts: { jellyfin: 4, netflix: 12 },
+            hasAniList: true,
+            hasStreaming: true,
+            anilistUsername: 'ana_atlas',
+          },
+        },
+        {
+          user_id: uidEmpty,
+          email: 'novo@example.com',
+          display_name: 'Novo Usuário',
+          role: 'member',
+          status: 'active',
+          permissions: basePerms,
+          isOwner: false,
+          created_at: '2026-12-15T12:00:00Z',
+          updated_at: '2026-12-15T12:00:00Z',
+          last_sign_in_at: null,
+          importSummary: {
+            mangaCount: 0,
+            animeCount: 0,
+            watchEventCount: 0,
+            streamingProviders: [],
+            streamingCounts: {},
+            hasAniList: false,
+            hasStreaming: false,
+            anilistUsername: 'javascript:alert(1)',
+          },
+        },
+        {
+          user_id: uidBad,
+          email: 'invalid@example.com',
+          display_name: 'ID Inválido',
+          role: 'member',
+          status: 'active',
+          permissions: basePerms,
+          isOwner: false,
+          created_at: null,
+          updated_at: null,
+          last_sign_in_at: null,
+        },
+      ],
+    }),
+  );
+
+  assert.match(html, /18 mangás · 7 animes/);
+  assert.match(html, /Netflix \(12\)/);
+  assert.match(html, /Jellyfin \(4\)/);
+  assert.match(html, /https:\/\/anilist\.co\/user\/ana_atlas/);
+  assert.match(html, /\?section=usuarios&amp;viewUser=11111111-1111-4111-8111-111111111111/);
+  assert.match(html, /Não importado/);
+  assert.doesNotMatch(html, /javascript:alert/);
+  assert.doesNotMatch(html, /viewUser=not-a-valid-uuid/);
+});
+
+test('AdminUsersView exibe biblioteca do usuário em modo somente leitura quando selecionada', () => {
+  const React = require('react');
+  const { renderToStaticMarkup } = require('react-dom/server');
+  const { AdminUsersView } = loadTsModule('src/components/AdminUsersView.tsx');
+
+  const uid = '33333333-3333-4333-8333-333333333333';
+  const html = renderToStaticMarkup(
+    React.createElement(AdminUsersView, {
+      initialUsers: [],
+      initialViewingUserId: uid,
+      initialLibraryData: {
+        user: {
+          user_id: uid,
+          email: 'ana@example.com',
+          display_name: 'Ana Leitora',
+          role: 'member',
+          status: 'active',
+          anilistUsername: 'ana_atlas',
+        },
+        summary: {
+          mangaCount: 1,
+          animeCount: 0,
+          watchEventCount: 1,
+          streamingProviders: ['netflix'],
+          streamingCounts: { netflix: 1 },
+          hasAniList: true,
+          hasStreaming: true,
+          anilistUsername: 'ana_atlas',
+        },
+        mangas: [
+          {
+            media_type: 'MANGA',
+            anilist_id: 99,
+            status: 'COMPLETED',
+            progress: 120,
+            score: 9.5,
+            media: {
+              id: 99,
+              title: { english: 'Monster' },
+              chapters: 162,
+            },
+          },
+        ],
+        animes: [],
+        watchEvents: [
+          {
+            id: 'nf-1',
+            episode_id: null,
+            series_total_episodes: null,
+            series_id: 'nf-series:dark',
+            series: 'Dark',
+            season: 1,
+            episode: 1,
+            title: 'Secrets',
+            date: '2026-12-01',
+            playhead: null,
+            duration_ms: null,
+            completed: true,
+            thumbnail: null,
+            metadata: true,
+            provider: 'netflix',
+            media_kind: 'series',
+          },
+        ],
+        truncated: { library: false, watchEvents: false },
+        lastSync: { manga: '2026-12-10T10:00:00Z', anime: null },
+      },
+    }),
+  );
+
+  assert.match(html, /Biblioteca de Ana Leitora/);
+  assert.match(html, /Somente leitura/);
+  assert.match(html, /Monster/);
+  assert.match(html, /120\/162 cap\./);
+  assert.match(html, /9\.5/);
+  assert.match(html, /Mangás \(1\)/);
+  assert.match(html, /Streamings \(1\)/);
+});
+
+
+

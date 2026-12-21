@@ -1020,6 +1020,14 @@ export default function App() {
       }));
       setUserRole(access.role);
       setUserPermissions(access.permissions);
+      if (access.role === 'admin' && typeof window !== 'undefined') {
+        const urlParams = new URLSearchParams(window.location.search);
+        const viewUser = urlParams.get('viewUser')?.trim() || '';
+        const sectionParam = urlParams.get('section')?.trim() || '';
+        if (/^[0-9a-f-]{36}$/i.test(viewUser) || sectionParam === 'usuarios') {
+          setSection('usuarios');
+        }
+      }
     };
 
     db.auth

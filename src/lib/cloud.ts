@@ -18,6 +18,7 @@ import type {
   AniListMedia,
   AnimeCoverCacheItem,
   AnimeSeriesMetadata,
+  AtlasAdminUserLibraryResponse,
   AtlasInviteRecord,
   AtlasUserPermissions,
   AtlasUserRecord,
@@ -498,7 +499,8 @@ export async function invokeAtlasSyncEdge<T = Record<string, unknown>>(
     | 'admin_create_invite'
     | 'admin_revoke_invite'
     | 'admin_list_users'
-    | 'admin_update_user',
+    | 'admin_update_user'
+    | 'admin_get_user_library',
   payload: Record<string, unknown>,
 ): Promise<{ supported: true; data: T } | { supported: false; status?: number; error?: string }> {
   try {
@@ -1548,6 +1550,112 @@ export async function updateAdminUser(payload: {
   }
 
   throw new Error((!res.supported ? res.error : undefined) || USERS_MIGRATION_HINT);
+}
+
+export function sanitizeAniListUsername(raw: unknown): string | null {
+  const candidate =
+    typeof raw === 'string'
+      ? raw.trim()
+      : raw && typeof raw === 'object' && typeof (raw as { name?: unknown }).name === 'string'
+        ? String((raw as { name: string }).name).trim()
+        : '';
+  return /^[\w-]{2,50}$/.test(candidate) ? candidate : null;
+}
+
+export function buildSafeAniListProfileUrl(raw: unknown): string | null {
+  const clean = sanitizeAniListUsername(raw);
+  return clean ? `https://anilist.co/user/${encodeURIComponent(clean)}` : null;
+}
+
+export async function fetchAdminUserLibrary(userId: string): Promise<AtlasAdminUserLibraryResponse> {
+  const targetId = String(userId || '').trim();
+  if (!/^[0-9a-f-]{36}$/i.test(targetId)) {
+    throw new Error('Identificador de usuário inválido.');
+  }
+
+  const res = await invokeAtlasSyncEdge<{
+    ok?: boolean;
+    error?: string;
+    user?: AtlasAdminUserLibraryResponse['user'];
+    summary?: AtlasAdminUserLibraryResponse['summary'];
+    libraryEntries?: RawDbLibraryRow[];
+    watchEvents?: RawDbWatchRow[];
+    truncated?: { library?: boolean; watchEvents?: boolean };
+    lastSync?: { manga?: string | null; anime?: string | null };
+  }>('admin_get_user_library', { userId: targetId });
+
+  if (!res.supported) {
+    if (res.status === 403) {
+      throw new Error(res.error || 'Acesso restrito ao administrador.');
+    }
+    throw new Error(
+      res.error ||
+        'Para visualizar a biblioteca de outros usuários, faça o deploy da função atlas-sync atualizada no Supabase.',
+    );
+  }
+
+  if (!res.data.user || !res.data.summary) {
+    throw new Error(res.data.error || 'Resposta incompleta ao carregar a biblioteca do usuário.');
+  }
+
+  const mangas: LibraryEntry[] = [];
+  const animes: LibraryEntry[] = [];
+  for (const r of res.data.libraryEntries || []) {
+    const p = (r.payload || {}) as Partial<RawAniListListEntry>;
+    const entry: LibraryEntry = {
+      media_type: r.media_type === 'ANIME' ? 'ANIME' : 'MANGA',
+      anilist_id: Number(r.anilist_id),
+      status: r.status ?? p.status ?? null,
+      progress: Number(r.progress ?? p.progress ?? 0) || 0,
+      progressVolumes: p.progressVolumes ?? 0,
+      score: Number(r.personal_score ?? p.score ?? 0) || 0,
+      updatedAt: p.updatedAt ?? null,
+      notes: p.notes ?? null,
+      startedAt: p.startedAt ?? null,
+      completedAt: p.completedAt ?? null,
+      media: p.media || { id: Number(r.anilist_id) },
+    };
+    if (entry.media_type === 'ANIME') animes.push(entry);
+    else mangas.push(entry);
+  }
+
+  const watchEvents: WatchEvent[] = (res.data.watchEvents || [])
+    .map((w) => {
+      const p = (w.payload || {}) as Record<string, unknown>;
+      return normalizeWatchRecord({
+        ...p,
+        id: p.id || w.source_event_id,
+        series_id: p.series_id || w.crunchyroll_series_id,
+        date: p.date || w.watched_at,
+        completed: p.completed ?? w.completed,
+        playhead: p.playhead ?? w.playhead_seconds,
+        duration_ms: p.duration_ms ?? w.duration_ms,
+        provider: p.provider || w.source,
+      });
+    })
+    .sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')));
+
+  return {
+    user: {
+      ...res.data.user,
+      anilistUsername: sanitizeAniListUsername(res.data.user.anilistUsername),
+    },
+    summary: {
+      ...res.data.summary,
+      anilistUsername: sanitizeAniListUsername(res.data.summary.anilistUsername),
+    },
+    mangas,
+    animes,
+    watchEvents,
+    truncated: {
+      library: Boolean(res.data.truncated?.library),
+      watchEvents: Boolean(res.data.truncated?.watchEvents),
+    },
+    lastSync: {
+      manga: res.data.lastSync?.manga ?? null,
+      anime: res.data.lastSync?.anime ?? null,
+    },
+  };
 }
 
 export async function createAdminInvite(input: {

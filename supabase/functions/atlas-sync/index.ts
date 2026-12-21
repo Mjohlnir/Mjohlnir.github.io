@@ -2560,6 +2560,111 @@ Deno.serve(async (req: Request) => {
         // non-fatal enrichment fallback
       }
 
+      const sanitizeAniListUsername = (raw: unknown): string | null => {
+        const candidate =
+          typeof raw === 'string'
+            ? raw.trim()
+            : raw && typeof raw === 'object' && typeof (raw as { name?: unknown }).name === 'string'
+              ? String((raw as { name: string }).name).trim()
+              : '';
+        return /^[\w-]{2,50}$/.test(candidate) ? candidate : null;
+      };
+
+      const inferSummaryProvider = (source: unknown, eventId: unknown): string => {
+        const src = String(source || '').trim().toLowerCase();
+        if (src === 'hbo') return 'max';
+        if (src && src !== 'crunchyroll') return src;
+        const idStr = String(eventId || '').trim().toLowerCase();
+        if (idStr.startsWith('jf-') || idStr.startsWith('jellyfin:')) return 'jellyfin';
+        if (idStr.startsWith('nf-') || idStr.startsWith('netflix:')) return 'netflix';
+        if (idStr.startsWith('pv-') || idStr.startsWith('primevideo:')) return 'primevideo';
+        if (idStr.startsWith('dp-') || idStr.startsWith('disneyplus:')) return 'disneyplus';
+        if (idStr.startsWith('max-') || idStr.startsWith('max:') || idStr.startsWith('hbo:')) return 'max';
+        return src || 'crunchyroll';
+      };
+
+      const fetchSummaryPages = async (
+        table: string,
+        columns: string,
+        maxRows: number,
+        filter?: (q: any) => any,
+      ): Promise<Array<Record<string, unknown>>> => {
+        const out: Array<Record<string, unknown>> = [];
+        const pageSize = 1000;
+        for (let from = 0; from < maxRows; from += pageSize) {
+          let query = admin.from(table).select(columns).range(from, from + pageSize - 1);
+          if (filter) query = filter(query);
+          const { data, error } = await query;
+          if (error) {
+            if (isMissingTableError(error)) return out;
+            throw error;
+          }
+          const batch = (data || []) as Array<Record<string, unknown>>;
+          out.push(...batch);
+          if (batch.length < pageSize) break;
+        }
+        return out;
+      };
+
+      const summaryMap = new Map<
+        string,
+        {
+          mangaCount: number;
+          animeCount: number;
+          watchEventCount: number;
+          streamingCounts: Record<string, number>;
+          anilistUsername: string | null;
+        }
+      >();
+      const ensureSummary = (uid: string) => {
+        let entry = summaryMap.get(uid);
+        if (!entry) {
+          entry = {
+            mangaCount: 0,
+            animeCount: 0,
+            watchEventCount: 0,
+            streamingCounts: {},
+            anilistUsername: null,
+          };
+          summaryMap.set(uid, entry);
+        }
+        return entry;
+      };
+
+      let importSummaryReady = true;
+      try {
+        const [libRows, watchRows, prefRows] = await Promise.all([
+          fetchSummaryPages('library_entries', 'user_id, media_type', 50000),
+          fetchSummaryPages('watch_events', 'user_id, source, source_event_id', 50000),
+          fetchSummaryPages('user_preferences', 'user_id, value', 5000, (q) =>
+            q.eq('preference_key', 'anilist_username'),
+          ),
+        ]);
+        for (const row of libRows) {
+          const uid = String(row.user_id || '');
+          if (!uid) continue;
+          const s = ensureSummary(uid);
+          if (String(row.media_type || '').toUpperCase() === 'ANIME') s.animeCount += 1;
+          else s.mangaCount += 1;
+        }
+        for (const row of watchRows) {
+          const uid = String(row.user_id || '');
+          if (!uid) continue;
+          const s = ensureSummary(uid);
+          s.watchEventCount += 1;
+          const provider = inferSummaryProvider(row.source, row.source_event_id);
+          s.streamingCounts[provider] = (s.streamingCounts[provider] || 0) + 1;
+        }
+        for (const row of prefRows) {
+          const uid = String(row.user_id || '');
+          if (!uid) continue;
+          const name = sanitizeAniListUsername(row.value);
+          if (name) ensureSummary(uid).anilistUsername = name;
+        }
+      } catch {
+        importSummaryReady = false;
+      }
+
       const users = rows
         .map((r) => {
           const uid = String(r.user_id || '');
@@ -2569,6 +2674,19 @@ Deno.serve(async (req: Request) => {
           const role: 'admin' | 'member' = isOwner || r.role === 'admin' ? 'admin' : 'member';
           const status: 'active' | 'suspended' =
             isOwner ? 'active' : r.status === 'suspended' ? 'suspended' : 'active';
+          const agg = importSummaryReady ? ensureSummary(uid) : null;
+          const importSummary = agg
+            ? {
+                mangaCount: agg.mangaCount,
+                animeCount: agg.animeCount,
+                watchEventCount: agg.watchEventCount,
+                streamingProviders: Object.keys(agg.streamingCounts).sort((a, b) => a.localeCompare(b)),
+                streamingCounts: agg.streamingCounts,
+                hasAniList: agg.mangaCount > 0 || agg.animeCount > 0,
+                hasStreaming: agg.watchEventCount > 0,
+                anilistUsername: agg.anilistUsername,
+              }
+            : undefined;
           return {
             user_id: uid,
             email,
@@ -2583,6 +2701,7 @@ Deno.serve(async (req: Request) => {
             created_at: (r.created_at as string | null) ?? null,
             updated_at: (r.updated_at as string | null) ?? null,
             last_sign_in_at: authMeta?.last_sign_in_at ?? null,
+            ...(importSummary ? { importSummary } : {}),
           };
         })
         .sort((a, b) => {
@@ -2592,6 +2711,194 @@ Deno.serve(async (req: Request) => {
         });
 
       return Response.json({ ok: true, tablesReady: true, migrationReady, users }, { headers });
+    }
+
+    if (action === 'admin_get_user_library') {
+      const access = await resolveUserAccess(admin, user);
+      if (access.role !== 'admin') {
+        return Response.json({ error: 'Acesso restrito ao administrador.' }, { status: 403, headers });
+      }
+      const targetUserId = String(body.userId || '').trim();
+      if (!/^[0-9a-f-]{36}$/i.test(targetUserId)) {
+        return Response.json({ error: 'Identificador de usuário inválido.' }, { status: 400, headers });
+      }
+
+      const { data: targetRow, error: targetErr } = await admin
+        .from('atlas_profiles')
+        .select('user_id, email, display_name, role, status')
+        .eq('user_id', targetUserId)
+        .maybeSingle();
+
+      if (isMissingTableError(targetErr)) {
+        return Response.json(
+          { error: 'Tabela de perfis não encontrada no Supabase.' },
+          { status: 400, headers },
+        );
+      }
+      if (!targetRow) {
+        return Response.json({ error: 'Usuário não encontrado.' }, { status: 404, headers });
+      }
+
+      const sanitizeAniListUsername = (raw: unknown): string | null => {
+        const candidate =
+          typeof raw === 'string'
+            ? raw.trim()
+            : raw && typeof raw === 'object' && typeof (raw as { name?: unknown }).name === 'string'
+              ? String((raw as { name: string }).name).trim()
+              : '';
+        return /^[\w-]{2,50}$/.test(candidate) ? candidate : null;
+      };
+
+      const fetchUserRows = async (
+        table: string,
+        columns: string,
+        orderCol: string | null,
+        maxRows: number,
+      ): Promise<{ rows: Array<Record<string, unknown>>; truncated: boolean }> => {
+        const out: Array<Record<string, unknown>> = [];
+        const pageSize = 1000;
+        let truncated = false;
+        for (let from = 0; from < maxRows; from += pageSize) {
+          let query = admin
+            .from(table)
+            .select(columns)
+            .eq('user_id', targetUserId);
+          if (orderCol) query = query.order(orderCol, { ascending: false });
+          query = query.range(from, from + pageSize - 1);
+          const { data, error } = await query;
+          if (error) {
+            if (isMissingTableError(error)) return { rows: out, truncated: false };
+            throw error;
+          }
+          const batch = (data || []) as Array<Record<string, unknown>>;
+          out.push(...batch);
+          if (batch.length < pageSize) break;
+          if (from + pageSize >= maxRows) truncated = true;
+        }
+        return { rows: out, truncated };
+      };
+
+      const MAX_LIBRARY_ROWS = 5000;
+      const MAX_WATCH_ROWS = 5000;
+
+      const [libRes, watchRes, prefsRes, syncRes] = await Promise.all([
+        fetchUserRows(
+          'library_entries',
+          'media_type, anilist_id, status, progress, personal_score, payload',
+          'updated_at',
+          MAX_LIBRARY_ROWS,
+        ),
+        fetchUserRows(
+          'watch_events',
+          'source, source_event_id, crunchyroll_series_id, watched_at, completed, playhead_seconds, duration_ms, payload',
+          'watched_at',
+          MAX_WATCH_ROWS,
+        ),
+        admin
+          .from('user_preferences')
+          .select('preference_key, value')
+          .eq('user_id', targetUserId)
+          .in('preference_key', ['anilist_username', 'hidden_library_ids']),
+        admin
+          .from('sync_state')
+          .select('media_type, last_success')
+          .eq('user_id', targetUserId),
+      ]);
+
+      let anilistUsername: string | null = null;
+      const hiddenManga = new Set<number>();
+      const hiddenAnime = new Set<number>();
+      if (!prefsRes.error && Array.isArray(prefsRes.data)) {
+        for (const pref of prefsRes.data as Array<{ preference_key?: string; value?: unknown }>) {
+          if (pref.preference_key === 'anilist_username') {
+            anilistUsername = sanitizeAniListUsername(pref.value);
+          } else if (pref.preference_key === 'hidden_library_ids' && pref.value && typeof pref.value === 'object') {
+            const map = pref.value as { MANGA?: unknown[]; ANIME?: unknown[] };
+            for (const id of Array.isArray(map.MANGA) ? map.MANGA : []) {
+              const n = Number(id);
+              if (Number.isFinite(n)) hiddenManga.add(n);
+            }
+            for (const id of Array.isArray(map.ANIME) ? map.ANIME : []) {
+              const n = Number(id);
+              if (Number.isFinite(n)) hiddenAnime.add(n);
+            }
+          }
+        }
+      }
+
+      const visibleLibrary = libRes.rows.filter((row) => {
+        const id = Number(row.anilist_id);
+        if (String(row.media_type || '').toUpperCase() === 'ANIME') {
+          return !hiddenAnime.has(id);
+        }
+        return !hiddenManga.has(id);
+      });
+
+      let mangaCount = 0;
+      let animeCount = 0;
+      for (const row of visibleLibrary) {
+        if (String(row.media_type || '').toUpperCase() === 'ANIME') animeCount += 1;
+        else mangaCount += 1;
+      }
+
+      const streamingCounts: Record<string, number> = {};
+      for (const row of watchRes.rows) {
+        const payloadObj =
+          row.payload && typeof row.payload === 'object' ? (row.payload as Record<string, unknown>) : {};
+        const rawProv = String(payloadObj.provider || row.source || 'crunchyroll').trim().toLowerCase();
+        const provider = rawProv === 'hbo' ? 'max' : rawProv || 'crunchyroll';
+        streamingCounts[provider] = (streamingCounts[provider] || 0) + 1;
+      }
+
+      const lastSync = { manga: null as string | null, anime: null as string | null };
+      if (!syncRes.error && Array.isArray(syncRes.data)) {
+        for (const s of syncRes.data as Array<{ media_type?: string; last_success?: string | null }>) {
+          if (s.media_type === 'MANGA') lastSync.manga = s.last_success ?? null;
+          if (s.media_type === 'ANIME') lastSync.anime = s.last_success ?? null;
+        }
+      }
+
+      const targetEmail = String(targetRow.email || '').trim().toLowerCase();
+      const targetRole: 'admin' | 'member' =
+        targetEmail === ADMIN_OWNER_EMAIL || targetRow.role === 'admin' ? 'admin' : 'member';
+      const targetStatus: 'active' | 'suspended' =
+        targetEmail === ADMIN_OWNER_EMAIL
+          ? 'active'
+          : targetRow.status === 'suspended'
+            ? 'suspended'
+            : 'active';
+
+      return Response.json(
+        {
+          ok: true,
+          user: {
+            user_id: String(targetRow.user_id),
+            email: targetEmail,
+            display_name: (targetRow.display_name as string | null) ?? null,
+            role: targetRole,
+            status: targetStatus,
+            anilistUsername,
+          },
+          summary: {
+            mangaCount,
+            animeCount,
+            watchEventCount: watchRes.rows.length,
+            streamingProviders: Object.keys(streamingCounts).sort((a, b) => a.localeCompare(b)),
+            streamingCounts,
+            hasAniList: mangaCount > 0 || animeCount > 0,
+            hasStreaming: watchRes.rows.length > 0,
+            anilistUsername,
+          },
+          libraryEntries: visibleLibrary,
+          watchEvents: watchRes.rows,
+          truncated: {
+            library: libRes.truncated,
+            watchEvents: watchRes.truncated,
+          },
+          lastSync,
+        },
+        { headers },
+      );
     }
 
     if (action === 'admin_update_user') {

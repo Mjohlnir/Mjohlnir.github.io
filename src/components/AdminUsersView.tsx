@@ -1,28 +1,41 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  BookOpen,
   Check,
   Crown,
+  ExternalLink,
+  Library,
   RefreshCw,
   Search,
   Shield,
+  Tv,
   UserCheck,
   Users,
   UserX,
 } from 'lucide-react';
+import { AdminUserLibraryPanel } from '@/src/components/AdminUserLibraryPanel';
 import {
+  buildSafeAniListProfileUrl,
   DEFAULT_ADMIN_PERMISSIONS,
+  fetchAdminUserLibrary,
   listAdminUsers,
   updateAdminUser,
 } from '@/src/lib/cloud';
+import { formatWatchProviderLabel } from '@/src/lib/mediaHelpers';
 import type {
+  AtlasAdminUserLibraryResponse,
   AtlasUserPermissions,
   AtlasUserRecord,
   AtlasUserRole,
   AtlasUserStatus,
 } from '@/src/types/atlas';
 
+type UserFilter = 'all' | 'admin' | 'member' | 'suspended' | 'imported' | 'anilist' | 'streaming' | 'empty';
+
 interface AdminUsersViewProps {
   initialUsers?: AtlasUserRecord[];
+  initialLibraryData?: AtlasAdminUserLibraryResponse | null;
+  initialViewingUserId?: string | null;
   onNotify?: (text: string, tone?: 'info' | 'error' | 'success') => void;
 }
 
@@ -75,7 +88,32 @@ function getDraftKey(u: AtlasUserRecord): string {
   return u.user_id || u.email;
 }
 
-export function AdminUsersView({ initialUsers, onNotify }: AdminUsersViewProps) {
+const UUID_RE = /^[0-9a-f-]{36}$/i;
+
+function readViewUserParam(): string | null {
+  if (typeof window === 'undefined') return null;
+  const raw = new URLSearchParams(window.location.search).get('viewUser')?.trim() || '';
+  return UUID_RE.test(raw) ? raw : null;
+}
+
+function writeViewUserParam(userId: string | null) {
+  if (typeof window === 'undefined') return;
+  const url = new URL(window.location.href);
+  if (userId && UUID_RE.test(userId)) {
+    url.searchParams.set('section', 'usuarios');
+    url.searchParams.set('viewUser', userId);
+  } else {
+    url.searchParams.delete('viewUser');
+  }
+  window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`);
+}
+
+export function AdminUsersView({
+  initialUsers,
+  initialLibraryData = null,
+  initialViewingUserId = null,
+  onNotify,
+}: AdminUsersViewProps) {
   const [users, setUsers] = useState<AtlasUserRecord[]>(initialUsers || []);
   const [drafts, setDrafts] = useState<
     Record<string, { role: AtlasUserRole; status: AtlasUserStatus; permissions: AtlasUserPermissions }>
@@ -92,9 +130,48 @@ export function AdminUsersView({ initialUsers, onNotify }: AdminUsersViewProps) 
   const [migrationReady, setMigrationReady] = useState(true);
   const [errorMsg, setErrorMsg] = useState('');
   const [search, setSearch] = useState('');
-  const [filter, setFilter] = useState<'all' | 'admin' | 'member' | 'suspended'>('all');
+  const [filter, setFilter] = useState<UserFilter>('all');
   const [savingId, setSavingId] = useState<string | null>(null);
   const [savedId, setSavedId] = useState<string | null>(null);
+
+  const [viewingUserId, setViewingUserId] = useState<string | null>(
+    initialViewingUserId && UUID_RE.test(initialViewingUserId)
+      ? initialViewingUserId
+      : initialLibraryData?.user.user_id || null,
+  );
+  const [libraryData, setLibraryData] = useState<AtlasAdminUserLibraryResponse | null>(
+    initialLibraryData,
+  );
+  const [libraryLoading, setLibraryLoading] = useState(false);
+  const [libraryError, setLibraryError] = useState('');
+
+  const openUserLibrary = useCallback(async (userId: string) => {
+    const cleanId = userId.trim();
+    if (!UUID_RE.test(cleanId)) return;
+    setViewingUserId(cleanId);
+    setLibraryData(null);
+    setLibraryError('');
+    setLibraryLoading(true);
+    writeViewUserParam(cleanId);
+    try {
+      const data = await fetchAdminUserLibrary(cleanId);
+      setLibraryData(data);
+    } catch (err) {
+      setLibraryError(
+        err instanceof Error ? err.message : 'Não foi possível carregar a biblioteca deste usuário.',
+      );
+    } finally {
+      setLibraryLoading(false);
+    }
+  }, []);
+
+  const closeUserLibrary = useCallback(() => {
+    setViewingUserId(null);
+    setLibraryData(null);
+    setLibraryError('');
+    setLibraryLoading(false);
+    writeViewUserParam(null);
+  }, []);
 
   const loadUsers = useCallback(async () => {
     setLoading(true);
@@ -126,12 +203,33 @@ export function AdminUsersView({ initialUsers, onNotify }: AdminUsersViewProps) 
     void loadUsers();
   }, [initialUsers, loadUsers]);
 
+  useEffect(() => {
+    if (initialLibraryData || initialViewingUserId) return;
+    const fromUrl = readViewUserParam();
+    if (fromUrl) {
+      void openUserLibrary(fromUrl);
+    }
+  }, [initialLibraryData, initialViewingUserId, openUserLibrary]);
+
+  const hasImportSummaries = useMemo(
+    () => users.length === 0 || users.some((u) => Boolean(u.importSummary)),
+    [users],
+  );
+
   const counts = useMemo(
     () => ({
       total: users.length,
       admins: users.filter((u) => u.role === 'admin').length,
       members: users.filter((u) => u.role === 'member').length,
       suspended: users.filter((u) => u.status === 'suspended').length,
+      imported: users.filter(
+        (u) => Boolean(u.importSummary?.hasAniList || u.importSummary?.hasStreaming),
+      ).length,
+      anilist: users.filter((u) => Boolean(u.importSummary?.hasAniList)).length,
+      streaming: users.filter((u) => Boolean(u.importSummary?.hasStreaming)).length,
+      empty: users.filter(
+        (u) => u.importSummary && !u.importSummary.hasAniList && !u.importSummary.hasStreaming,
+      ).length,
     }),
     [users],
   );
@@ -142,10 +240,22 @@ export function AdminUsersView({ initialUsers, onNotify }: AdminUsersViewProps) 
       if (filter === 'admin' && u.role !== 'admin') return false;
       if (filter === 'member' && u.role !== 'member') return false;
       if (filter === 'suspended' && u.status !== 'suspended') return false;
+      if (filter === 'imported' && !(u.importSummary?.hasAniList || u.importSummary?.hasStreaming)) {
+        return false;
+      }
+      if (filter === 'anilist' && !u.importSummary?.hasAniList) return false;
+      if (filter === 'streaming' && !u.importSummary?.hasStreaming) return false;
+      if (
+        filter === 'empty' &&
+        (!u.importSummary || u.importSummary.hasAniList || u.importSummary.hasStreaming)
+      ) {
+        return false;
+      }
       if (!q) return true;
       return (
         u.email.toLowerCase().includes(q) ||
-        (u.display_name || '').toLowerCase().includes(q)
+        (u.display_name || '').toLowerCase().includes(q) ||
+        (u.importSummary?.anilistUsername || '').toLowerCase().includes(q)
       );
     });
   }, [users, search, filter]);
@@ -224,6 +334,20 @@ export function AdminUsersView({ initialUsers, onNotify }: AdminUsersViewProps) 
     }
   }
 
+  if (viewingUserId) {
+    const matchedUser = users.find((u) => u.user_id === viewingUserId);
+    return (
+      <AdminUserLibraryPanel
+        data={libraryData}
+        loading={libraryLoading}
+        errorMsg={libraryError}
+        targetLabel={matchedUser?.display_name || matchedUser?.email}
+        onBack={closeUserLibrary}
+        onRetry={() => void openUserLibrary(viewingUserId)}
+      />
+    );
+  }
+
   return (
     <div className="space-y-6">
       {/* Header */}
@@ -237,7 +361,7 @@ export function AdminUsersView({ initialUsers, onNotify }: AdminUsersViewProps) 
               Gestão de usuários e permissões
             </h2>
             <p className="mt-0.5 text-xs text-[#9eb0c7]">
-              Área restrita ao administrador para definir perfis, status da conta e acessos individuais.
+              Área restrita ao administrador para acompanhar importações, acessar bibliotecas e gerenciar permissões.
             </p>
           </div>
         </div>
@@ -267,6 +391,13 @@ export function AdminUsersView({ initialUsers, onNotify }: AdminUsersViewProps) 
         </p>
       )}
 
+      {tablesReady && migrationReady && !loading && users.length > 0 && !hasImportSummaries && (
+        <p className="rounded-xl border border-sky-500/30 bg-sky-500/10 px-4 py-3 text-xs text-sky-200">
+          Para exibir o status de importação (AniList e streamings) e abrir a biblioteca de cada usuário, faça o deploy da função{' '}
+          <code className="font-mono text-sky-100">atlas-sync</code> atualizada no Supabase.
+        </p>
+      )}
+
       {errorMsg && (
         <p
           role="alert"
@@ -277,7 +408,7 @@ export function AdminUsersView({ initialUsers, onNotify }: AdminUsersViewProps) 
       )}
 
       {/* KPIs */}
-      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
         <div className="rounded-xl border border-white/10 bg-[#111824] p-4">
           <p className="tabular-nums text-2xl font-bold text-white">{counts.total}</p>
           <p className="mt-0.5 text-xs text-[#8d9fb6]">Total de usuários</p>
@@ -286,13 +417,27 @@ export function AdminUsersView({ initialUsers, onNotify }: AdminUsersViewProps) 
           <p className="tabular-nums text-2xl font-bold text-[#eab56b]">{counts.admins}</p>
           <p className="mt-0.5 text-xs text-[#8d9fb6]">Administradores</p>
         </div>
-        <div className="rounded-xl border border-[#43c9bf]/30 bg-[#111824] p-4">
-          <p className="tabular-nums text-2xl font-bold text-[#43c9bf]">{counts.members}</p>
+        <div className="rounded-xl border border-white/10 bg-[#111824] p-4">
+          <p className="tabular-nums text-2xl font-bold text-white">{counts.members}</p>
           <p className="mt-0.5 text-xs text-[#8d9fb6]">Usuários comuns</p>
         </div>
-        <div className="rounded-xl border border-rose-500/25 bg-[#111824] p-4">
-          <p className="tabular-nums text-2xl font-bold text-rose-300">{counts.suspended}</p>
-          <p className="mt-0.5 text-xs text-[#8d9fb6]">Suspensos</p>
+        <div className="rounded-xl border border-emerald-500/25 bg-[#111824] p-4">
+          <p className="tabular-nums text-2xl font-bold text-emerald-300">
+            {hasImportSummaries ? counts.imported : '—'}
+          </p>
+          <p className="mt-0.5 text-xs text-[#8d9fb6]">Com biblioteca</p>
+        </div>
+        <div className="rounded-xl border border-[#3db4f2]/30 bg-[#111824] p-4">
+          <p className="tabular-nums text-2xl font-bold text-[#70c4ff]">
+            {hasImportSummaries ? counts.anilist : '—'}
+          </p>
+          <p className="mt-0.5 text-xs text-[#8d9fb6]">Com AniList</p>
+        </div>
+        <div className="rounded-xl border border-[#43c9bf]/30 bg-[#111824] p-4">
+          <p className="tabular-nums text-2xl font-bold text-[#43c9bf]">
+            {hasImportSummaries ? counts.streaming : '—'}
+          </p>
+          <p className="mt-0.5 text-xs text-[#8d9fb6]">Com streaming</p>
         </div>
       </div>
 
@@ -307,18 +452,22 @@ export function AdminUsersView({ initialUsers, onNotify }: AdminUsersViewProps) 
             type="text"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="Buscar por nome ou e-mail…"
+            placeholder="Buscar por nome, e-mail ou usuário AniList…"
             className="w-full rounded-lg border border-white/10 bg-[#090d14] py-2 pl-9 pr-3 text-xs text-white placeholder:text-[#64748b]"
           />
         </div>
 
         <select
-          aria-label="Filtrar usuários por perfil"
+          aria-label="Filtrar usuários"
           value={filter}
-          onChange={(e) => setFilter(e.target.value as 'all' | 'admin' | 'member' | 'suspended')}
+          onChange={(e) => setFilter(e.target.value as UserFilter)}
           className="rounded-lg border border-white/10 bg-[#090d14] px-3 py-2 text-xs text-white"
         >
           <option value="all">Todos ({counts.total})</option>
+          <option value="imported">Com biblioteca importada ({counts.imported})</option>
+          <option value="anilist">Com AniList ({counts.anilist})</option>
+          <option value="streaming">Com streaming ({counts.streaming})</option>
+          <option value="empty">Sem importações ({counts.empty})</option>
           <option value="admin">Admins ({counts.admins})</option>
           <option value="member">Usuários comuns ({counts.members})</option>
           <option value="suspended">Suspensos ({counts.suspended})</option>
@@ -438,6 +587,100 @@ export function AdminUsersView({ initialUsers, onNotify }: AdminUsersViewProps) 
                     )}
                   </div>
                 </div>
+
+                {/* Import status & library links */}
+                {(() => {
+                  const summary = u.importSummary;
+                  const anilistUrl = buildSafeAniListProfileUrl(summary?.anilistUsername);
+                  const hasAnyImport = Boolean(summary?.hasAniList || summary?.hasStreaming);
+                  const canViewLibrary = UUID_RE.test(u.user_id);
+                  const libraryHref = canViewLibrary
+                    ? `?section=usuarios&viewUser=${encodeURIComponent(u.user_id)}`
+                    : null;
+
+                  return (
+                    <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/[0.06] bg-[#0b1019] px-3.5 py-3">
+                      <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2.5 text-xs">
+                        {/* AniList status */}
+                        <div className="inline-flex flex-wrap items-center gap-1.5">
+                          <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#9eb0c7]">
+                            <BookOpen className="h-3.5 w-3.5 text-[#70c4ff]" aria-hidden="true" />
+                            AniList:
+                          </span>
+                          {!summary ? (
+                            <span className="text-[11px] text-[#64748b]">Indisponível</span>
+                          ) : summary.hasAniList ? (
+                            <span className="rounded bg-[#3db4f2]/15 px-2 py-0.5 text-[11px] font-semibold tabular-nums text-[#70c4ff] ring-1 ring-[#3db4f2]/30">
+                              {summary.mangaCount} mangás · {summary.animeCount} animes
+                            </span>
+                          ) : (
+                            <span className="rounded bg-white/[0.04] px-2 py-0.5 text-[11px] text-[#7c8da5]">
+                              Não importado
+                            </span>
+                          )}
+                          {anilistUrl && summary?.anilistUsername && (
+                            <a
+                              href={anilistUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 rounded border border-[#3db4f2]/30 bg-[#3db4f2]/10 px-2 py-0.5 text-[10px] font-semibold text-[#70c4ff] hover:bg-[#3db4f2]/20"
+                            >
+                              @{summary.anilistUsername}
+                              <ExternalLink className="h-2.5 w-2.5" aria-hidden="true" />
+                            </a>
+                          )}
+                        </div>
+
+                        <span className="hidden h-4 w-px bg-white/10 sm:inline-block" aria-hidden="true" />
+
+                        {/* Streamings status */}
+                        <div className="inline-flex flex-wrap items-center gap-1.5">
+                          <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#9eb0c7]">
+                            <Tv className="h-3.5 w-3.5 text-[#43c9bf]" aria-hidden="true" />
+                            Streamings:
+                          </span>
+                          {!summary ? (
+                            <span className="text-[11px] text-[#64748b]">Indisponível</span>
+                          ) : summary.hasStreaming ? (
+                            summary.streamingProviders.map((prov) => (
+                              <span
+                                key={prov}
+                                className="rounded bg-[#43c9bf]/15 px-2 py-0.5 text-[11px] font-semibold tabular-nums text-[#43c9bf] ring-1 ring-[#43c9bf]/30"
+                              >
+                                {formatWatchProviderLabel(prov)} ({summary.streamingCounts[prov] || 0})
+                              </span>
+                            ))
+                          ) : (
+                            <span className="rounded bg-white/[0.04] px-2 py-0.5 text-[11px] text-[#7c8da5]">
+                              Não importado
+                            </span>
+                          )}
+                        </div>
+                      </div>
+
+                      {libraryHref && (
+                        <a
+                          href={libraryHref}
+                          onClick={(e) => {
+                            if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
+                              return;
+                            }
+                            e.preventDefault();
+                            void openUserLibrary(u.user_id);
+                          }}
+                          className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition ${
+                            hasAnyImport
+                              ? 'border-[#43c9bf]/45 bg-[#43c9bf]/15 text-[#43c9bf] hover:bg-[#43c9bf]/25'
+                              : 'border-white/10 bg-[#111824] text-[#9eb0c7] hover:border-white/25 hover:text-white'
+                          }`}
+                        >
+                          <Library className="h-3.5 w-3.5" aria-hidden="true" />
+                          Ver biblioteca
+                        </a>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 {/* Granular permissions */}
                 <div className="grid grid-cols-1 gap-2.5 border-t border-white/[0.06] pt-4 sm:grid-cols-2 lg:grid-cols-3">
