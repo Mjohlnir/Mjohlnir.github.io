@@ -306,15 +306,17 @@ export function normalizeWatchRecord(raw: Record<string, unknown>): WatchEvent {
         ? raw.source.trim().toLowerCase()
         : idStr.startsWith('jf:') || idStr.startsWith('jf-csv:')
           ? 'jellyfin'
-          : idStr.startsWith('nf:')
-            ? 'netflix'
-            : idStr.startsWith('pv:')
-              ? 'primevideo'
-              : idStr.startsWith('dp:')
-                ? 'disneyplus'
-                : idStr.startsWith('max:')
-                  ? 'max'
-                  : 'crunchyroll';
+          : idStr.startsWith('px:') || idStr.startsWith('px-csv:') || idStr.startsWith('px-file:')
+            ? 'plex'
+            : idStr.startsWith('nf:')
+              ? 'netflix'
+              : idStr.startsWith('pv:')
+                ? 'primevideo'
+                : idStr.startsWith('dp:')
+                  ? 'disneyplus'
+                  : idStr.startsWith('max:')
+                    ? 'max'
+                    : 'crunchyroll';
 
   const rawKind = raw.media_kind;
   const mediaKind =
@@ -950,6 +952,14 @@ export async function importJellyfinRowsToCloud(
   onStatus?: (text: string) => void,
 ): Promise<number> {
   return importWatchRowsForSource(userId, 'jellyfin', rows, onStatus);
+}
+
+export async function importPlexRowsToCloud(
+  userId: string,
+  rows: Record<string, unknown>[],
+  onStatus?: (text: string) => void,
+): Promise<number> {
+  return importWatchRowsForSource(userId, 'plex', rows, onStatus);
 }
 
 export async function importStreamingRowsToCloud(

@@ -36,6 +36,18 @@ import {
   type JellyfinLibraryView,
   type JellyfinSession,
 } from '@/src/lib/jellyfin';
+import {
+  authenticatePlex,
+  clearPlexSession,
+  fetchPlexLibraries,
+  fetchPlexPlayedItems,
+  loadSavedPlexSession,
+  mapPlexItemToWatchRow,
+  parsePlexFileToWatchRows,
+  PlexNetworkError,
+  type PlexLibraryView,
+  type PlexSession,
+} from '@/src/lib/plex';
 import { isSafeHttpUrl } from '@/src/lib/mediaHelpers';
 import {
   convertStreamingRecordsToWatchRows,
@@ -53,6 +65,7 @@ interface ImportViewProps {
   googleProviderToken?: string | null;
   existingCrunchyrollCount?: number;
   existingJellyfinCount?: number;
+  existingPlexCount?: number;
   existingStreamingCounts?: Partial<Record<StreamingPlatformId, number>>;
   onSyncAniList: (username: string, mediaType: MediaType) => Promise<void>;
   onSyncMyAnimeList?: (username: string, mediaType: MediaType) => Promise<void>;
@@ -60,6 +73,7 @@ interface ImportViewProps {
   onImportCrunchyrollFile: (file: File) => Promise<void>;
   onImportCrunchyrollRows: (rows: Record<string, unknown>[]) => Promise<number>;
   onImportJellyfinRows?: (rows: Record<string, unknown>[]) => Promise<number>;
+  onImportPlexRows?: (rows: Record<string, unknown>[]) => Promise<number>;
   onImportStreamingRows?: (
     platform: StreamingPlatformId,
     rows: Record<string, unknown>[],
@@ -156,6 +170,7 @@ export function ImportView({
   googleProviderToken = null,
   existingCrunchyrollCount = 0,
   existingJellyfinCount = 0,
+  existingPlexCount = 0,
   existingStreamingCounts = {},
   onSyncAniList,
   onSyncMyAnimeList,
@@ -163,6 +178,7 @@ export function ImportView({
   onImportCrunchyrollFile,
   onImportCrunchyrollRows,
   onImportJellyfinRows,
+  onImportPlexRows,
   onImportStreamingRows,
   onExportFullBackup,
   onGetFullBackupData,
@@ -205,6 +221,18 @@ export function ImportView({
   const [jellyStatus, setJellyStatus] = useState<{ text: string; tone: 'info' | 'error' | 'success' } | null>(null);
   const [jellyCsvFile, setJellyCsvFile] = useState<File | null>(null);
   const [showJellyCsv, setShowJellyCsv] = useState(false);
+
+  // Plex direct sync + CSV/JSON/XML state
+  const [plexSession, setPlexSession] = useState<PlexSession | null>(() => loadSavedPlexSession());
+  const [plexServerUrl, setPlexServerUrl] = useState<string>(
+    () => loadSavedPlexSession()?.serverUrl || '',
+  );
+  const [plexToken, setPlexToken] = useState('');
+  const [plexLibraries, setPlexLibraries] = useState<PlexLibraryView[]>([]);
+  const [plexSelectedLibIds, setPlexSelectedLibIds] = useState<string[]>([]);
+  const [plexStatus, setPlexStatus] = useState<{ text: string; tone: 'info' | 'error' | 'success' } | null>(null);
+  const [plexFile, setPlexFile] = useState<File | null>(null);
+  const [showPlexFile, setShowPlexFile] = useState(false);
 
   // Generic streaming CSV/JSON importer (Netflix, Prime Video, Disney+, Max/HBO)
   const streamingFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -264,6 +292,27 @@ export function ImportView({
       cancelled = true;
     };
   }, [jellySession]);
+
+  // Preload Plex libraries automatically if user already has a saved session token
+  useEffect(() => {
+    if (!plexSession) return;
+    let cancelled = false;
+    void fetchPlexLibraries(plexSession)
+      .then((libs) => {
+        if (cancelled) return;
+        setPlexLibraries(libs);
+        setPlexSelectedLibIds((prev) => {
+          if (prev.length) return prev;
+          return libs.filter((l) => /anime/i.test(l.name)).map((l) => l.id);
+        });
+      })
+      .catch(() => {
+        // Ignore silent background check until user triggers action
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [plexSession]);
 
   useEffect(() => {
     const onMessage = async (event: MessageEvent) => {
@@ -526,6 +575,122 @@ export function ImportView({
 
   function toggleJellyLibrary(libId: string) {
     setJellySelectedLibIds((prev) =>
+      prev.includes(libId) ? prev.filter((id) => id !== libId) : [...prev, libId],
+    );
+  }
+
+  const importPlexRows = onImportPlexRows ?? onImportCrunchyrollRows;
+
+  async function handleConnectPlex() {
+    setBusy('plex-connect');
+    setPlexStatus(null);
+    try {
+      const session = await authenticatePlex(plexServerUrl, plexToken);
+      setPlexToken('');
+      setPlexSession(session);
+      const libs = await fetchPlexLibraries(session).catch(() => []);
+      setPlexLibraries(libs);
+      const animeLibs = libs.filter((l) => /anime/i.test(l.name)).map((l) => l.id);
+      setPlexSelectedLibIds(animeLibs);
+      setPlexStatus({
+        text: animeLibs.length
+          ? `Conectado a ${session.serverName}! Biblioteca de animes pré-selecionada.`
+          : `Conectado a ${session.serverName}! Pronto para sincronizar seu histórico.`,
+        tone: 'success',
+      });
+    } catch (err) {
+      if (err instanceof PlexNetworkError) {
+        setShowPlexFile(true);
+      }
+      setPlexStatus({
+        text: err instanceof Error ? err.message : 'Não foi possível conectar ao Plex.',
+        tone: 'error',
+      });
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleSyncPlex() {
+    if (!plexSession) return;
+    setBusy('plex-sync');
+    setPlexStatus({ text: 'Consultando episódios e filmes assistidos no Plex…', tone: 'info' });
+    try {
+      const libs = plexLibraries.length
+        ? plexLibraries
+        : await fetchPlexLibraries(plexSession).catch(() => []);
+      if (!plexLibraries.length && libs.length) setPlexLibraries(libs);
+      const items = await fetchPlexPlayedItems(plexSession, plexSelectedLibIds, libs);
+      if (!items.length) {
+        setPlexStatus({
+          text: 'Nenhum episódio ou filme marcado como assistido foi encontrado nas bibliotecas selecionadas.',
+          tone: 'info',
+        });
+        return;
+      }
+      const rows = items.map((item) =>
+        mapPlexItemToWatchRow(item, plexSession.serverUrl, null, plexSession.machineIdentifier),
+      );
+      const saved = await importPlexRows(rows);
+      setPlexStatus({
+        text: `${saved} reproduções do Plex salvas (animes, séries e filmes são separados automaticamente; duplicados são mesclados).`,
+        tone: 'success',
+      });
+    } catch (err) {
+      if (err instanceof PlexNetworkError) {
+        setShowPlexFile(true);
+      } else if (err instanceof Error && /expirad|inválid/i.test(err.message)) {
+        clearPlexSession();
+        setPlexSession(null);
+      }
+      setPlexStatus({
+        text: err instanceof Error ? err.message : 'Falha ao sincronizar histórico Plex.',
+        tone: 'error',
+      });
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleImportPlexFile() {
+    if (!plexFile) return;
+    setBusy('plex-file');
+    setPlexStatus(null);
+    try {
+      if (plexFile.size > 30 * 1024 * 1024) {
+        throw new Error('Arquivo acima do limite de 30 MB.');
+      }
+      const rows = parsePlexFileToWatchRows(
+        await plexFile.text(),
+        plexSession?.serverUrl || plexServerUrl,
+        plexSession?.machineIdentifier,
+      );
+      const saved = await importPlexRows(rows);
+      setPlexStatus({
+        text: `${saved} registros importados do arquivo do Plex.`,
+        tone: 'success',
+      });
+      setPlexFile(null);
+    } catch (err) {
+      setPlexStatus({
+        text: err instanceof Error ? err.message : 'Falha ao ler arquivo do Plex.',
+        tone: 'error',
+      });
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  function handleDisconnectPlex() {
+    clearPlexSession();
+    setPlexSession(null);
+    setPlexLibraries([]);
+    setPlexSelectedLibIds([]);
+    setPlexStatus({ text: 'Conexão Plex desconectada deste navegador.', tone: 'info' });
+  }
+
+  function togglePlexLibrary(libId: string) {
+    setPlexSelectedLibIds((prev) =>
       prev.includes(libId) ? prev.filter((id) => id !== libId) : [...prev, libId],
     );
   }
@@ -1086,6 +1251,201 @@ export function ImportView({
               >
                 <Upload className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>{busy === 'jelly-csv' ? 'Importando CSV…' : 'Importar CSV Jellyfin'}</span>
+              </button>
+            </div>
+          </div>
+        )}
+      </section>
+
+      {/* Plex Direct Sync + CSV/JSON/XML Card */}
+      <section className="space-y-4 rounded-2xl border border-[#e5a00d]/25 bg-[#111824] p-6">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2">
+              <Server className="h-4 w-4 text-[#f0b429]" aria-hidden="true" />
+              <h2 className="font-display text-lg font-semibold text-white">
+                Sincronizar com o Plex
+              </h2>
+            </div>
+            <p className="mt-1 text-xs leading-relaxed text-[#9eb0c7]">
+              Conecte-se ao seu servidor Plex usando a URL e o <code className="font-mono text-[#e2e8f0]">X-Plex-Token</code> para buscar animes, séries e filmes já assistidos — cada categoria vai automaticamente para sua seção no Atlas. Seu token fica salvo apenas neste navegador e nunca é gravado em links ou no banco de dados.
+            </p>
+            {existingPlexCount > 0 && (
+              <p className="mt-1 tabular-nums text-[11px] font-medium text-[#f0b429]">
+                Já salvos no Atlas: {existingPlexCount.toLocaleString('pt-BR')} reproduções do Plex.
+              </p>
+            )}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setShowPlexFile((v) => !v)}
+            className="text-xs font-medium text-[#f0b429] hover:underline"
+          >
+            {showPlexFile ? 'Ocultar importação via arquivo' : 'Prefere importar arquivo .csv, .json ou .xml?'}
+          </button>
+        </div>
+
+        {plexStatus && (
+          <p
+            role="status"
+            className={`rounded-xl border px-3.5 py-2.5 text-xs ${
+              plexStatus.tone === 'error'
+                ? 'border-rose-500/30 bg-rose-500/10 text-rose-200'
+                : plexStatus.tone === 'success'
+                  ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-200'
+                  : 'border-[#e5a00d]/25 bg-[#e5a00d]/10 text-[#f7c95c]'
+            }`}
+          >
+            {plexStatus.text}
+          </p>
+        )}
+
+        {plexSession ? (
+          <div className="space-y-4 rounded-xl border border-white/[0.08] bg-[#0c121c] p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs">
+                <p className="font-semibold text-white">
+                  Conectado a <span className="text-[#f0b429]">{plexSession.serverName}</span>
+                  {plexSession.username && plexSession.username !== plexSession.serverName
+                    ? ` (${plexSession.username})`
+                    : ''}
+                </p>
+                <p className="text-[11px] text-[#8d9fb6]">{plexSession.serverUrl}</p>
+              </div>
+              <button
+                type="button"
+                onClick={handleDisconnectPlex}
+                className="rounded-lg border border-white/10 px-2.5 py-1.5 text-[11px] font-medium text-[#cbd5e1] hover:border-rose-400/40 hover:text-rose-200"
+              >
+                Desconectar
+              </button>
+            </div>
+
+            {plexLibraries.length > 0 && (
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center justify-start gap-3">
+                  <p className="text-[11px] font-semibold uppercase tracking-wider text-[#8d9fb6]">
+                    Bibliotecas para importar
+                    {plexSelectedLibIds.length > 0
+                      ? ` (${plexSelectedLibIds.length}/${plexLibraries.length})`
+                      : ' (todas se nenhuma marcada)'}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setPlexSelectedLibIds(
+                        plexSelectedLibIds.length === plexLibraries.length
+                          ? []
+                          : plexLibraries.map((lib) => lib.id),
+                      )
+                    }
+                    className="rounded-md border border-[#e5a00d]/35 bg-[#e5a00d]/10 px-2 py-0.5 text-[11px] font-semibold text-[#f7c95c] transition hover:bg-[#e5a00d]/20"
+                  >
+                    {plexSelectedLibIds.length === plexLibraries.length
+                      ? 'Limpar seleção'
+                      : 'Selecionar todas'}
+                  </button>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {plexLibraries.map((lib) => {
+                    const active = plexSelectedLibIds.includes(lib.id);
+                    return (
+                      <button
+                        key={lib.id}
+                        type="button"
+                        onClick={() => togglePlexLibrary(lib.id)}
+                        className={`rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
+                          active
+                            ? 'bg-[#e5a00d] font-semibold text-[#1a1202]'
+                            : 'border border-white/10 bg-[#121a2a] text-[#cbd5e1] hover:border-[#e5a00d]/40'
+                        }`}
+                      >
+                        {lib.name}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                disabled={busy !== null}
+                onClick={handleSyncPlex}
+                className="inline-flex items-center gap-2 rounded-xl bg-[#e5a00d] px-4 py-2.5 text-xs font-bold text-[#1a1202] transition hover:brightness-105 disabled:opacity-50"
+              >
+                <RefreshCw
+                  className={`h-3.5 w-3.5 ${busy === 'plex-sync' ? 'animate-spin' : ''}`}
+                  aria-hidden="true"
+                />
+                <span>{busy === 'plex-sync' ? 'Sincronizando Plex…' : 'Sincronizar histórico Plex'}</span>
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <label className="block text-xs font-semibold text-[#cbd5e1]">
+              URL do servidor Plex
+              <input
+                type="url"
+                value={plexServerUrl}
+                onChange={(e) => setPlexServerUrl(e.target.value)}
+                placeholder="https://plex.seudominio.com"
+                className="mt-1.5 w-full rounded-xl border border-white/15 bg-[#090d14] px-3 py-2 text-xs text-white outline-none focus:border-[#e5a00d]"
+              />
+            </label>
+            <label className="block text-xs font-semibold text-[#cbd5e1]">
+              X-Plex-Token
+              <input
+                type="password"
+                value={plexToken}
+                onChange={(e) => setPlexToken(e.target.value)}
+                placeholder="Cole seu X-Plex-Token"
+                className="mt-1.5 w-full rounded-xl border border-white/15 bg-[#090d14] px-3 py-2 text-xs text-white outline-none focus:border-[#e5a00d]"
+              />
+            </label>
+            <p className="text-[11px] text-[#8d9fb6] sm:col-span-2">
+              Para encontrar o token no Plex Web: abra um filme ou episódio → menu <strong>⋯ → Obter informações → Ver XML</strong> e copie o valor de <code className="font-mono text-[#cbd5e1]">X-Plex-Token=…</code> na barra de endereço.
+            </p>
+            <div className="sm:col-span-2">
+              <button
+                type="button"
+                disabled={busy !== null || !plexServerUrl.trim() || !plexToken.trim()}
+                onClick={handleConnectPlex}
+                className="inline-flex items-center gap-2 rounded-xl bg-[#e5a00d] px-4 py-2.5 text-xs font-bold text-[#1a1202] transition hover:brightness-105 disabled:opacity-50"
+              >
+                <Server className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{busy === 'plex-connect' ? 'Conectando…' : 'Conectar ao Plex'}</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {showPlexFile && (
+          <div className="space-y-2 rounded-xl border border-white/[0.08] bg-[#0b1019] p-4">
+            <label className="block text-xs font-semibold text-[#cbd5e1]">
+              Importar arquivo exportado do Plex ou Tautulli (CSV, JSON ou XML)
+            </label>
+            <p className="text-[11px] text-[#8d9fb6]">
+              Aceita CSV do Tautulli, CSV simples (<code className="font-mono">Serie, Episodio, Data</code>), JSON da API do Plex ou XML salvo via <em>Ver XML</em>.
+            </p>
+            <div className="flex flex-col gap-2 pt-1 sm:flex-row">
+              <input
+                type="file"
+                accept=".csv,.json,.xml,text/csv,application/json,text/xml,application/xml"
+                onChange={(e) => setPlexFile(e.target.files?.[0] ?? null)}
+                className="flex-1 rounded-xl border border-white/10 bg-[#090d14] px-3 py-2 text-xs text-[#cbd5e1] file:mr-3 file:rounded-md file:border-0 file:bg-white/10 file:px-3 file:py-1 file:text-xs file:text-white"
+              />
+              <button
+                type="button"
+                disabled={busy !== null || !plexFile}
+                onClick={handleImportPlexFile}
+                className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-[#e5a00d]/40 bg-[#e5a00d]/15 px-4 py-2 text-xs font-semibold text-[#f7c95c] disabled:opacity-40"
+              >
+                <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{busy === 'plex-file' ? 'Importando…' : 'Importar arquivo Plex'}</span>
               </button>
             </div>
           </div>

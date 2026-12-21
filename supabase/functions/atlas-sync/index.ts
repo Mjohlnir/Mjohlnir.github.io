@@ -2576,6 +2576,7 @@ Deno.serve(async (req: Request) => {
         if (src && src !== 'crunchyroll') return src;
         const idStr = String(eventId || '').trim().toLowerCase();
         if (idStr.startsWith('jf-') || idStr.startsWith('jellyfin:')) return 'jellyfin';
+        if (idStr.startsWith('px-') || idStr.startsWith('px:') || idStr.startsWith('plex:')) return 'plex';
         if (idStr.startsWith('nf-') || idStr.startsWith('netflix:')) return 'netflix';
         if (idStr.startsWith('pv-') || idStr.startsWith('primevideo:')) return 'primevideo';
         if (idStr.startsWith('dp-') || idStr.startsWith('disneyplus:')) return 'disneyplus';

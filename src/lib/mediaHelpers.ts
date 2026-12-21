@@ -1866,6 +1866,7 @@ export function resolveEffectiveAnimeMetadata(
 const WATCH_PROVIDER_LABELS: Record<string, string> = {
   crunchyroll: 'Crunchyroll',
   jellyfin: 'Jellyfin',
+  plex: 'Plex',
   netflix: 'Netflix',
   primevideo: 'Prime Video',
   disneyplus: 'Disney+',
@@ -1881,7 +1882,7 @@ export function formatWatchProviderLabel(provider?: string | null): string {
 export function isMovieWatchGroup(group: AnimeSeriesGroup): boolean {
   if (group.rows.some((r) => r.media_kind === 'movie')) return true;
   if (
-    /^(jf-movie:|jf-csv-movie:|nf-movie:|pv-movie:|dp-movie:|max-movie:)/.test(group.id)
+    /^(jf-movie:|jf-csv-movie:|px-movie:|px-csv-movie:|nf-movie:|pv-movie:|dp-movie:|max-movie:)/.test(group.id)
   ) {
     return true;
   }
@@ -2056,9 +2057,46 @@ export function buildJellyfinSearchUrl(baseUrl: string, query?: string | null): 
   return isSafeHttpUrl(url) ? url : null;
 }
 
+export function buildPlexSearchUrl(baseUrl?: string | null, query?: string | null): string | null {
+  const cleanBase =
+    baseUrl && isSafeHttpUrl(baseUrl) ? baseUrl.replace(/\/+$/, '') : '';
+  const clean = stripAnimeEditionSuffix(String(query || '')).trim();
+  const root = cleanBase ? `${cleanBase}/web/index.html#!` : 'https://app.plex.tv/desktop/#!';
+  if (!clean || isUnidentifiedWatchTitle(clean)) {
+    return `${root}/`;
+  }
+  const url = `${root}/search?query=${encodeURIComponent(clean)}`;
+  return isSafeHttpUrl(url) ? url : null;
+}
+
+export function buildPlexItemUrl(
+  baseUrl?: string | null,
+  machineIdentifier?: string | null,
+  rawItemId?: string | null,
+): string | null {
+  if (!rawItemId) return null;
+  const cleanId = rawItemId
+    .replace(/^px-(?:series|movie):/, '')
+    .replace(/^px:/, '')
+    .trim();
+  if (!cleanId || !/^\d+$/.test(cleanId)) return null;
+  const metaPath = `/library/metadata/${cleanId}`;
+  const machine = String(machineIdentifier || '').trim();
+  if (machine && /^[\w-]{6,100}$/.test(machine)) {
+    const url = `https://app.plex.tv/desktop/#!/server/${encodeURIComponent(machine)}/details?key=${encodeURIComponent(metaPath)}`;
+    return isSafeHttpUrl(url) ? url : null;
+  }
+  if (baseUrl && isSafeHttpUrl(baseUrl)) {
+    const url = `${baseUrl.replace(/\/+$/, '')}/web/index.html#!/details?key=${encodeURIComponent(metaPath)}`;
+    return isSafeHttpUrl(url) ? url : null;
+  }
+  return null;
+}
+
 export type WatchLinkProvider =
   | 'crunchyroll'
   | 'jellyfin'
+  | 'plex'
   | 'netflix'
   | 'primevideo'
   | 'disneyplus'
@@ -2081,6 +2119,7 @@ export function buildStreamingProviderSearchUrl(
     if (provider === 'primevideo') return 'https://www.primevideo.com/';
     if (provider === 'disneyplus') return 'https://www.disneyplus.com/home';
     if (provider === 'max') return 'https://play.max.com/';
+    if (provider === 'plex') return 'https://app.plex.tv/desktop/#!/';
     return buildCrunchyrollSearchUrl(query);
   }
   const q = encodeURIComponent(clean);
@@ -2088,12 +2127,14 @@ export function buildStreamingProviderSearchUrl(
   if (provider === 'primevideo') return `https://www.primevideo.com/search?phrase=${q}`;
   if (provider === 'disneyplus') return `https://www.disneyplus.com/search/${q}`;
   if (provider === 'max') return `https://play.max.com/search?q=${q}`;
+  if (provider === 'plex') return buildPlexSearchUrl(null, clean);
   return buildCrunchyrollSearchUrl(clean);
 }
 
 const STREAMING_ACTION_LABEL: Record<WatchLinkProvider, string> = {
   crunchyroll: 'Assistir na Crunchyroll',
   jellyfin: 'Assistir no Jellyfin',
+  plex: 'Assistir no Plex',
   netflix: 'Assistir na Netflix',
   primevideo: 'Assistir no Prime Video',
   disneyplus: 'Assistir no Disney+',
@@ -2115,10 +2156,12 @@ export function buildWatchEpisodeLinks(
   row: WatchEvent,
   seriesTitle?: string | null,
   jellyfinServerUrl?: string | null,
+  plexServerUrl?: string | null,
 ): WatchLinkItem[] {
   const links: WatchLinkItem[] = [];
   const rawProvider = String(row.provider || 'crunchyroll');
   const isJf = rawProvider === 'jellyfin';
+  const isPx = rawProvider === 'plex';
 
   if (
     rawProvider === 'netflix' ||
@@ -2142,6 +2185,28 @@ export function buildWatchEpisodeLinks(
   }
 
   const rawEpId = row.episode_id != null ? String(row.episode_id) : null;
+
+  if (isPx) {
+    const explicit = isSafeHttpUrl(row.episode_url) ? row.episode_url! : null;
+    const directUrl = explicit || buildPlexItemUrl(plexServerUrl, null, rawEpId || row.id);
+    const searchQ = [
+      !isUnidentifiedWatchTitle(seriesTitle) ? seriesTitle : row.series,
+      row.season != null && row.episode != null ? `S${row.season}E${row.episode}` : row.title,
+    ]
+      .filter((x) => x && !isUnidentifiedWatchTitle(x))
+      .join(' ');
+    const fallbackUrl = buildPlexSearchUrl(plexServerUrl, searchQ || row.title || seriesTitle);
+    const finalUrl = directUrl || fallbackUrl;
+    if (finalUrl && isSafeHttpUrl(finalUrl)) {
+      links.push({
+        provider: 'plex',
+        label: directUrl ? 'Assistir no Plex' : 'Buscar no Plex',
+        url: finalUrl,
+        direct: Boolean(directUrl),
+      });
+    }
+    return links;
+  }
 
   if (isJf) {
     const base = extractJellyfinBaseUrl([row], jellyfinServerUrl);
@@ -2211,9 +2276,18 @@ export function buildWatchGroupExternalLinks(params: {
   group: AnimeSeriesGroup;
   resolvedTitle?: string | null;
   jellyfinServerUrl?: string | null;
+  plexServerUrl?: string | null;
   includeJellyfinSearchFallback?: boolean;
+  includePlexSearchFallback?: boolean;
 }): WatchLinkItem[] {
-  const { group, resolvedTitle, jellyfinServerUrl, includeJellyfinSearchFallback } = params;
+  const {
+    group,
+    resolvedTitle,
+    jellyfinServerUrl,
+    plexServerUrl,
+    includeJellyfinSearchFallback,
+    includePlexSearchFallback,
+  } = params;
   const title = !isUnidentifiedWatchTitle(resolvedTitle)
     ? resolvedTitle!
     : !isUnidentifiedWatchTitle(group.title)
@@ -2221,6 +2295,7 @@ export function buildWatchGroupExternalLinks(params: {
       : '';
   const hasCr = group.rows.some(isCrunchyrollRow);
   const hasJf = group.rows.some((r) => r.provider === 'jellyfin');
+  const hasPx = group.rows.some((r) => r.provider === 'plex');
   const links: WatchLinkItem[] = [];
 
   if (hasCr) {
@@ -2272,6 +2347,33 @@ export function buildWatchGroupExternalLinks(params: {
     }
   }
 
+  if (hasPx) {
+    const explicit = group.rows.find((r) => r.provider === 'plex' && isSafeHttpUrl(r.series_url))
+      ?.series_url;
+    const pxRow = group.rows.find((r) => r.provider === 'plex');
+    const rawTarget = pxRow?.series_id || group.id;
+    const directUrl = explicit || buildPlexItemUrl(plexServerUrl, null, rawTarget);
+    const url = directUrl || buildPlexSearchUrl(plexServerUrl, title);
+    if (url && isSafeHttpUrl(url)) {
+      links.push({
+        provider: 'plex',
+        label: directUrl ? 'Assistir no Plex' : 'Buscar no Plex',
+        url,
+        direct: Boolean(directUrl),
+      });
+    }
+  } else if (!hasPx && includePlexSearchFallback && plexServerUrl && title) {
+    const url = buildPlexSearchUrl(plexServerUrl, title);
+    if (url && isSafeHttpUrl(url)) {
+      links.push({
+        provider: 'plex',
+        label: 'Buscar no Plex',
+        url,
+        direct: false,
+      });
+    }
+  }
+
   for (const sp of EXTERNAL_STREAMING_PROVIDERS) {
     const spRows = group.rows.filter((r) => r.provider === sp);
     if (!spRows.length) continue;
@@ -2294,8 +2396,9 @@ export function buildAnimeSeasonWatchLinks(params: {
   group: AnimeSeriesGroup;
   resolvedTitle?: string | null;
   jellyfinServerUrl?: string | null;
+  plexServerUrl?: string | null;
 }): Array<{ season: number; links: WatchLinkItem[] }> {
-  const { group, resolvedTitle, jellyfinServerUrl } = params;
+  const { group, resolvedTitle, jellyfinServerUrl, plexServerUrl } = params;
   const title = !isUnidentifiedWatchTitle(resolvedTitle)
     ? resolvedTitle!
     : !isUnidentifiedWatchTitle(group.title)
@@ -2358,6 +2461,27 @@ export function buildAnimeSeasonWatchLinks(params: {
       }
     }
 
+    if (sRows.some((r) => r.provider === 'plex')) {
+      const pxRow = sRows.find((r) => r.provider === 'plex');
+      const explicit = sRows.find((r) => r.provider === 'plex' && isSafeHttpUrl(r.series_url))?.series_url;
+      const seasonId = pxRow?.season_id;
+      const seriesId = pxRow?.series_id || group.id;
+      const directUrl =
+        buildPlexItemUrl(plexServerUrl, null, seasonId) ||
+        explicit ||
+        buildPlexItemUrl(plexServerUrl, null, seriesId);
+      const searchQ = title ? `${title} S${seasonNum}` : '';
+      const url = directUrl || buildPlexSearchUrl(plexServerUrl, searchQ || title);
+      if (url && isSafeHttpUrl(url)) {
+        links.push({
+          provider: 'plex',
+          label: directUrl ? `Assistir T${seasonNum} (Plex)` : `Buscar T${seasonNum} (Plex)`,
+          url,
+          direct: Boolean(directUrl),
+        });
+      }
+    }
+
     for (const sp of EXTERNAL_STREAMING_PROVIDERS) {
       if (!sRows.some((r) => r.provider === sp)) continue;
       const url = buildStreamingProviderSearchUrl(sp, title);
@@ -2379,8 +2503,9 @@ export function buildAniListAnimeExternalLinks(params: {
   title: string;
   matchedGroups?: AnimeSeriesGroup[];
   jellyfinServerUrl?: string | null;
+  plexServerUrl?: string | null;
 }): WatchLinkItem[] {
-  const { title, matchedGroups = [], jellyfinServerUrl } = params;
+  const { title, matchedGroups = [], jellyfinServerUrl, plexServerUrl } = params;
   const links: WatchLinkItem[] = [];
 
   if (matchedGroups.length > 0) {
@@ -2389,6 +2514,7 @@ export function buildAniListAnimeExternalLinks(params: {
         group: g,
         resolvedTitle: title,
         jellyfinServerUrl,
+        plexServerUrl,
       });
       for (const item of groupLinks) {
         if (!links.some((existing) => existing.provider === item.provider)) {
@@ -2422,6 +2548,18 @@ export function buildAniListAnimeExternalLinks(params: {
     }
   }
 
+  if (!links.some((l) => l.provider === 'plex') && plexServerUrl) {
+    const pxUrl = buildPlexSearchUrl(plexServerUrl, title);
+    if (pxUrl && isSafeHttpUrl(pxUrl)) {
+      links.push({
+        provider: 'plex',
+        label: 'Buscar no Plex',
+        url: pxUrl,
+        direct: false,
+      });
+    }
+  }
+
   return links;
 }
 
@@ -2430,13 +2568,14 @@ export function buildAniListEpisodeLinks(params: {
   episodeNumber: number;
   matchedRows?: WatchEvent[];
   jellyfinServerUrl?: string | null;
+  plexServerUrl?: string | null;
 }): WatchLinkItem[] {
-  const { title, episodeNumber, matchedRows = [], jellyfinServerUrl } = params;
+  const { title, episodeNumber, matchedRows = [], jellyfinServerUrl, plexServerUrl } = params;
   const links: WatchLinkItem[] = [];
   const epMatches = matchedRows.filter((r) => Number(r.episode) === episodeNumber);
 
   for (const r of epMatches) {
-    for (const item of buildWatchEpisodeLinks(r, title, jellyfinServerUrl)) {
+    for (const item of buildWatchEpisodeLinks(r, title, jellyfinServerUrl, plexServerUrl)) {
       if (!links.some((x) => x.provider === item.provider)) {
         links.push(item);
       }
@@ -2468,6 +2607,23 @@ export function buildAniListEpisodeLinks(params: {
         label: 'Jellyfin',
         url: jfUrl,
         direct: Boolean(seriesDirect),
+      });
+    }
+  }
+
+  const hasPxGroup = matchedRows.some((r) => r.provider === 'plex');
+  if (!links.some((x) => x.provider === 'plex') && (hasPxGroup || plexServerUrl)) {
+    const pxRow = matchedRows.find((r) => r.provider === 'plex');
+    const pxSeriesDirect =
+      (pxRow?.series_url && isSafeHttpUrl(pxRow.series_url) ? pxRow.series_url : null) ||
+      buildPlexItemUrl(plexServerUrl, null, pxRow?.series_id);
+    const pxUrl = pxSeriesDirect || buildPlexSearchUrl(plexServerUrl, `${title} E${episodeNumber}`);
+    if (pxUrl && isSafeHttpUrl(pxUrl)) {
+      links.push({
+        provider: 'plex',
+        label: 'Plex',
+        url: pxUrl,
+        direct: Boolean(pxSeriesDirect),
       });
     }
   }

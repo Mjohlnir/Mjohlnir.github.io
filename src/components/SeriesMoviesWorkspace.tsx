@@ -15,6 +15,7 @@ import { BannerHeader, type BannerOption } from '@/src/components/BannerHeader';
 import { MediaImage } from '@/src/components/MediaImage';
 import { ProgressBar } from '@/src/components/ProgressBar';
 import { loadSavedJellyfinSession } from '@/src/lib/jellyfin';
+import { loadSavedPlexSession } from '@/src/lib/plex';
 import {
   aggregateWatchGroupMeta,
   buildWatchGroupExternalLinks,
@@ -112,6 +113,7 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
   const [visibleLimit, setVisibleLimit] = useState(48);
   const [expandedSeries, setExpandedSeries] = useState<string | null>(null);
   const jellyfinServerUrl = useMemo(() => loadSavedJellyfinSession()?.serverUrl || null, []);
+  const plexServerUrl = useMemo(() => loadSavedPlexSession()?.serverUrl || null, []);
 
   useEffect(() => {
     try {
@@ -333,7 +335,7 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
         counts.set(key, (counts.get(key) || 0) + 1);
       }
     }
-    const order = ['netflix', 'primevideo', 'disneyplus', 'max', 'jellyfin', 'crunchyroll'];
+    const order = ['netflix', 'primevideo', 'disneyplus', 'max', 'jellyfin', 'plex', 'crunchyroll'];
     return [...counts.entries()]
       .sort((a, b) => {
         const ia = order.indexOf(a[0]);
@@ -805,19 +807,22 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
               group: g,
               resolvedTitle: displayTitle,
               jellyfinServerUrl,
+              plexServerUrl,
             });
             const providerPillClass = (provider: string) =>
               provider === 'crunchyroll'
                 ? 'text-[#ffb074]'
-                : provider === 'netflix'
-                  ? 'text-rose-300'
-                  : provider === 'primevideo'
-                    ? 'text-sky-300'
-                    : provider === 'disneyplus'
-                      ? 'text-indigo-300'
-                      : provider === 'max'
-                        ? 'text-purple-300'
-                        : 'text-violet-300';
+                : provider === 'plex'
+                  ? 'text-[#f0b429]'
+                  : provider === 'netflix'
+                    ? 'text-rose-300'
+                    : provider === 'primevideo'
+                      ? 'text-sky-300'
+                      : provider === 'disneyplus'
+                        ? 'text-indigo-300'
+                        : provider === 'max'
+                          ? 'text-purple-300'
+                          : 'text-violet-300';
 
             if (layout === 'list') {
               return (

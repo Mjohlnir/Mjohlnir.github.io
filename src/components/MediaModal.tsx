@@ -3,6 +3,7 @@ import { ExternalLink, X } from 'lucide-react';
 import { MediaImage } from '@/src/components/MediaImage';
 import { ProgressBar } from '@/src/components/ProgressBar';
 import { loadSavedJellyfinSession } from '@/src/lib/jellyfin';
+import { loadSavedPlexSession } from '@/src/lib/plex';
 import {
   ANIME_STATUS_LABELS,
   buildAniListAnimeExternalLinks,
@@ -83,6 +84,7 @@ export function MediaModal({
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState('');
   const jellyfinServerUrl = useMemo(() => loadSavedJellyfinSession()?.serverUrl || null, []);
+  const plexServerUrl = useMemo(() => loadSavedPlexSession()?.serverUrl || null, []);
 
   useEffect(() => {
     setFeedback('');
@@ -148,13 +150,16 @@ export function MediaModal({
       group,
       resolvedTitle,
       jellyfinServerUrl,
+      plexServerUrl,
       includeJellyfinSearchFallback: !isNonAnime && Boolean(jellyfinServerUrl),
+      includePlexSearchFallback: !isNonAnime && Boolean(plexServerUrl),
     });
     const seasonWatchLinks = !isNonAnime
       ? buildAnimeSeasonWatchLinks({
           group,
           resolvedTitle,
           jellyfinServerUrl,
+          plexServerUrl,
         })
       : [];
 
@@ -209,7 +214,9 @@ export function MediaModal({
                 className={`inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-xs font-bold transition hover:brightness-105 ${
                   wl.provider === 'crunchyroll'
                     ? 'bg-[#f47521] text-[#1a0b02]'
-                    : 'bg-violet-400 text-[#120b24]'
+                    : wl.provider === 'plex'
+                      ? 'bg-[#e5a00d] text-[#1a1202]'
+                      : 'bg-violet-400 text-[#120b24]'
                 }`}
               >
                 {wl.label} <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
@@ -276,7 +283,7 @@ export function MediaModal({
               .slice()
               .sort(compareWatchEventsByDayAndEpisode)
               .map((r) => {
-                const epLinks = buildWatchEpisodeLinks(r, resolvedTitle, jellyfinServerUrl);
+                const epLinks = buildWatchEpisodeLinks(r, resolvedTitle, jellyfinServerUrl, plexServerUrl);
                 return (
                   <div
                     key={r.id}
@@ -560,6 +567,7 @@ export function MediaModal({
               buildAniListAnimeExternalLinks({
                 title,
                 jellyfinServerUrl,
+                plexServerUrl,
               }).map((wl) => (
                 <a
                   key={`modal-al-${wl.provider}`}
@@ -569,7 +577,9 @@ export function MediaModal({
                   className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-bold transition hover:brightness-105 ${
                     wl.provider === 'crunchyroll'
                       ? 'bg-[#f47521] text-[#1a0b02]'
-                      : 'bg-violet-400 text-[#120b24]'
+                      : wl.provider === 'plex'
+                        ? 'bg-[#e5a00d] text-[#1a1202]'
+                        : 'bg-violet-400 text-[#120b24]'
                   }`}
                 >
                   {wl.label} <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />

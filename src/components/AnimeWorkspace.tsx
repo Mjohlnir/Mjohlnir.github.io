@@ -15,6 +15,7 @@ import { MediaImage } from '@/src/components/MediaImage';
 import { ProgressBar } from '@/src/components/ProgressBar';
 import { batchLookupAnimeCovers, fetchMainlineSeriesEpisodes } from '@/src/lib/anilist';
 import { loadSavedJellyfinSession } from '@/src/lib/jellyfin';
+import { loadSavedPlexSession } from '@/src/lib/plex';
 import {
   ANIME_MATCHER_VERSION,
   ANIME_STATUS_LABELS,
@@ -129,6 +130,7 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
   const attemptedSeriesTotalRef = useRef<Set<string>>(new Set());
   const [seriesTotalTick, setSeriesTotalTick] = useState(0);
   const jellyfinServerUrl = useMemo(() => loadSavedJellyfinSession()?.serverUrl || null, []);
+  const plexServerUrl = useMemo(() => loadSavedPlexSession()?.serverUrl || null, []);
 
   const matchedEntryByGroupId = useMemo(() => {
     const map = new Map<string, LibraryEntry | null>();
@@ -158,7 +160,7 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
         counts.set(key, (counts.get(key) || 0) + 1);
       }
     }
-    const order = ['crunchyroll', 'jellyfin', 'netflix', 'primevideo', 'disneyplus', 'max'];
+    const order = ['crunchyroll', 'jellyfin', 'plex', 'netflix', 'primevideo', 'disneyplus', 'max'];
     return [...counts.entries()]
       .sort((a, b) => {
         const ia = order.indexOf(a[0]);
@@ -1061,6 +1063,7 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
                 title: name,
                 matchedGroups: streamingInfo?.groups || [],
                 jellyfinServerUrl,
+                plexServerUrl,
               });
 
               if (layout === 'list') {
@@ -1111,15 +1114,17 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
                           const pillClass =
                             wl.provider === 'crunchyroll'
                               ? 'border-[#f47521]/40 bg-[#f47521]/10 text-[#ffb074] hover:bg-[#f47521]/20'
-                              : wl.provider === 'netflix'
-                                ? 'border-rose-500/40 bg-rose-500/10 text-rose-200 hover:bg-rose-500/20'
-                                : wl.provider === 'primevideo'
-                                  ? 'border-sky-400/40 bg-sky-400/10 text-sky-200 hover:bg-sky-400/20'
-                                  : wl.provider === 'disneyplus'
-                                    ? 'border-indigo-400/40 bg-indigo-400/10 text-indigo-200 hover:bg-indigo-400/20'
-                                    : wl.provider === 'max'
-                                      ? 'border-purple-400/40 bg-purple-400/10 text-purple-200 hover:bg-purple-400/20'
-                                      : 'border-violet-400/40 bg-violet-400/10 text-violet-200 hover:bg-violet-400/20';
+                              : wl.provider === 'plex'
+                                ? 'border-[#e5a00d]/40 bg-[#e5a00d]/10 text-[#f7c95c] hover:bg-[#e5a00d]/20'
+                                : wl.provider === 'netflix'
+                                  ? 'border-rose-500/40 bg-rose-500/10 text-rose-200 hover:bg-rose-500/20'
+                                  : wl.provider === 'primevideo'
+                                    ? 'border-sky-400/40 bg-sky-400/10 text-sky-200 hover:bg-sky-400/20'
+                                    : wl.provider === 'disneyplus'
+                                      ? 'border-indigo-400/40 bg-indigo-400/10 text-indigo-200 hover:bg-indigo-400/20'
+                                      : wl.provider === 'max'
+                                        ? 'border-purple-400/40 bg-purple-400/10 text-purple-200 hover:bg-purple-400/20'
+                                        : 'border-violet-400/40 bg-violet-400/10 text-violet-200 hover:bg-violet-400/20';
                           const shortLabel =
                             wl.provider === 'crunchyroll' ? 'CR' : formatWatchProviderLabel(wl.provider);
                           return (
@@ -1216,15 +1221,17 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
                           const textClass =
                             wl.provider === 'crunchyroll'
                               ? 'text-[#ffb074]'
-                              : wl.provider === 'netflix'
-                                ? 'text-rose-300'
-                                : wl.provider === 'primevideo'
-                                  ? 'text-sky-300'
-                                  : wl.provider === 'disneyplus'
-                                    ? 'text-indigo-300'
-                                    : wl.provider === 'max'
-                                      ? 'text-purple-300'
-                                      : 'text-violet-300';
+                              : wl.provider === 'plex'
+                                ? 'text-[#f0b429]'
+                                : wl.provider === 'netflix'
+                                  ? 'text-rose-300'
+                                  : wl.provider === 'primevideo'
+                                    ? 'text-sky-300'
+                                    : wl.provider === 'disneyplus'
+                                      ? 'text-indigo-300'
+                                      : wl.provider === 'max'
+                                        ? 'text-purple-300'
+                                        : 'text-violet-300';
                           return (
                             <a
                               key={`${e.anilist_id}-${wl.provider}`}
@@ -1305,6 +1312,7 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
                       group: g,
                       resolvedTitle: displayTitle,
                       jellyfinServerUrl,
+                      plexServerUrl,
                     });
                     return (
                       <article
@@ -1341,15 +1349,17 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
                               const textClass =
                                 wl.provider === 'crunchyroll'
                                   ? 'text-[#ffb074]'
-                                  : wl.provider === 'netflix'
-                                    ? 'text-rose-300'
-                                    : wl.provider === 'primevideo'
-                                      ? 'text-sky-300'
-                                      : wl.provider === 'disneyplus'
-                                        ? 'text-indigo-300'
-                                        : wl.provider === 'max'
-                                          ? 'text-purple-300'
-                                          : 'text-violet-300';
+                                  : wl.provider === 'plex'
+                                    ? 'text-[#f0b429]'
+                                    : wl.provider === 'netflix'
+                                      ? 'text-rose-300'
+                                      : wl.provider === 'primevideo'
+                                        ? 'text-sky-300'
+                                        : wl.provider === 'disneyplus'
+                                          ? 'text-indigo-300'
+                                          : wl.provider === 'max'
+                                            ? 'text-purple-300'
+                                            : 'text-violet-300';
                               return (
                                 <a
                                   key={`${g.id}-${wl.provider}`}
@@ -1430,12 +1440,15 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
               group: g,
               resolvedTitle: displayTitle,
               jellyfinServerUrl,
+              plexServerUrl,
               includeJellyfinSearchFallback: Boolean(jellyfinServerUrl),
+              includePlexSearchFallback: Boolean(plexServerUrl),
             });
             const seasonWatchLinks = buildAnimeSeasonWatchLinks({
               group: g,
               resolvedTitle: displayTitle,
               jellyfinServerUrl,
+              plexServerUrl,
             });
 
             return (
@@ -1538,15 +1551,17 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
                           const pillClass =
                             wl.provider === 'crunchyroll'
                               ? 'border-[#f47521]/40 bg-[#f47521]/10 text-[#ffb074] hover:bg-[#f47521]/20'
-                              : wl.provider === 'netflix'
-                                ? 'border-rose-500/40 bg-rose-500/10 text-rose-200 hover:bg-rose-500/20'
-                                : wl.provider === 'primevideo'
-                                  ? 'border-sky-400/40 bg-sky-400/10 text-sky-200 hover:bg-sky-400/20'
-                                  : wl.provider === 'disneyplus'
-                                    ? 'border-indigo-400/40 bg-indigo-400/10 text-indigo-200 hover:bg-indigo-400/20'
-                                    : wl.provider === 'max'
-                                      ? 'border-purple-400/40 bg-purple-400/10 text-purple-200 hover:bg-purple-400/20'
-                                      : 'border-violet-400/40 bg-violet-400/10 text-violet-200 hover:bg-violet-400/20';
+                              : wl.provider === 'plex'
+                                ? 'border-[#e5a00d]/40 bg-[#e5a00d]/10 text-[#f7c95c] hover:bg-[#e5a00d]/20'
+                                : wl.provider === 'netflix'
+                                  ? 'border-rose-500/40 bg-rose-500/10 text-rose-200 hover:bg-rose-500/20'
+                                  : wl.provider === 'primevideo'
+                                    ? 'border-sky-400/40 bg-sky-400/10 text-sky-200 hover:bg-sky-400/20'
+                                    : wl.provider === 'disneyplus'
+                                      ? 'border-indigo-400/40 bg-indigo-400/10 text-indigo-200 hover:bg-indigo-400/20'
+                                      : wl.provider === 'max'
+                                        ? 'border-purple-400/40 bg-purple-400/10 text-purple-200 hover:bg-purple-400/20'
+                                        : 'border-violet-400/40 bg-violet-400/10 text-violet-200 hover:bg-violet-400/20';
                           return (
                             <a
                               key={`srv-${wl.provider}-${wl.url}`}
@@ -1593,7 +1608,7 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
                       .sort(compareWatchEventsByDayAndEpisode)
                       .map((r) => {
                         const w = computeWatchStatus(r);
-                        const epLinks = buildWatchEpisodeLinks(r, displayTitle, jellyfinServerUrl);
+                        const epLinks = buildWatchEpisodeLinks(r, displayTitle, jellyfinServerUrl, plexServerUrl);
                         return (
                           <div key={r.id} className="flex items-center gap-3 py-2 text-xs">
                             <div className="aspect-video w-20 shrink-0 overflow-hidden rounded border border-white/10 bg-[#121a28]">

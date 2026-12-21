@@ -15,6 +15,7 @@ import {
   fetchMediaDossierCloudFirst,
 } from '@/src/lib/cloud';
 import { loadSavedJellyfinSession } from '@/src/lib/jellyfin';
+import { loadSavedPlexSession } from '@/src/lib/plex';
 import {
   aggregateWatchGroupMeta,
   ANIME_MATCHER_VERSION,
@@ -222,6 +223,7 @@ export function MediaDossier({
   const [autoMatchedMedia, setAutoMatchedMedia] = useState<AniListMedia | null>(null);
 
   const jellyfinServerUrl = useMemo(() => loadSavedJellyfinSession()?.serverUrl || null, []);
+  const plexServerUrl = useMemo(() => loadSavedPlexSession()?.serverUrl || null, []);
 
   const targetIdentity =
     target.kind === 'anilist'
@@ -1071,7 +1073,9 @@ export function MediaDossier({
         group: target.group,
         resolvedTitle: pageTitle,
         jellyfinServerUrl,
+        plexServerUrl,
         includeJellyfinSearchFallback: !isNonAnimeWatch && Boolean(jellyfinServerUrl),
+        includePlexSearchFallback: !isNonAnimeWatch && Boolean(plexServerUrl),
       });
     }
     if (target.kind === 'anilist' && target.mediaType === 'ANIME') {
@@ -1079,10 +1083,11 @@ export function MediaDossier({
         title: pageTitle,
         matchedGroups: matchedAnimeWatchGroups,
         jellyfinServerUrl,
+        plexServerUrl,
       });
     }
     return [];
-  }, [target, pageTitle, jellyfinServerUrl, isNonAnimeWatch, matchedAnimeWatchGroups]);
+  }, [target, pageTitle, jellyfinServerUrl, plexServerUrl, isNonAnimeWatch, matchedAnimeWatchGroups]);
 
   const seasonWatchLinks = useMemo(() => {
     if (target.kind === 'crunchyroll' && !isNonAnimeWatch) {
@@ -1090,10 +1095,11 @@ export function MediaDossier({
         group: target.group,
         resolvedTitle: pageTitle,
         jellyfinServerUrl,
+        plexServerUrl,
       });
     }
     return [];
-  }, [target, isNonAnimeWatch, pageTitle, jellyfinServerUrl]);
+  }, [target, isNonAnimeWatch, pageTitle, jellyfinServerUrl, plexServerUrl]);
 
   const franchiseRoot = details || (primaryMedia?.relations?.edges?.length ? primaryMedia : null);
   const franchiseTimeline = useMemo(() => {
@@ -1472,7 +1478,7 @@ export function MediaDossier({
                     ·{' '}
                     {watchMeta.providers
                       .map((p) =>
-                        p === 'jellyfin' && watchMeta.libraryName
+                        (p === 'jellyfin' || p === 'plex') && watchMeta.libraryName
                           ? watchMeta.libraryName
                           : formatWatchProviderLabel(p),
                       )
@@ -1508,10 +1514,12 @@ export function MediaDossier({
                   <span className="block text-[10px] text-[#7c8da5]">
                     {watchMeta.providers.includes('jellyfin')
                       ? 'Avaliação Jellyfin'
-                      : 'Nota comunidade AniList'}
+                      : watchMeta.providers.includes('plex')
+                        ? 'Avaliação Plex'
+                        : 'Nota comunidade AniList'}
                   </span>
                   <strong className="tabular-nums text-[#eab56b]">
-                    {watchMeta.providers.includes('jellyfin')
+                    {watchMeta.providers.includes('jellyfin') || watchMeta.providers.includes('plex')
                       ? watchMeta.communityRating != null
                         ? `★ ${watchMeta.communityRating.toFixed(1)} / 10`
                         : '—'
@@ -2186,7 +2194,9 @@ export function MediaDossier({
                     className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-[11px] font-semibold transition ${
                       wl.provider === 'crunchyroll'
                         ? 'border-[#f47521]/40 bg-[#f47521]/10 text-[#ffb074] hover:bg-[#f47521]/20'
-                        : 'border-violet-400/40 bg-violet-400/10 text-violet-200 hover:bg-violet-400/20'
+                        : wl.provider === 'plex'
+                          ? 'border-[#e5a00d]/40 bg-[#e5a00d]/10 text-[#f7c95c] hover:bg-[#e5a00d]/20'
+                          : 'border-violet-400/40 bg-violet-400/10 text-violet-200 hover:bg-violet-400/20'
                     }`}
                   >
                     {wl.label} <ExternalLink className="h-3 w-3" aria-hidden="true" />
@@ -2200,7 +2210,7 @@ export function MediaDossier({
               .slice()
               .sort(compareWatchEventsByDayAndEpisode)
               .map((r) => {
-                const epLinks = buildWatchEpisodeLinks(r, pageTitle, jellyfinServerUrl);
+                const epLinks = buildWatchEpisodeLinks(r, pageTitle, jellyfinServerUrl, plexServerUrl);
                 return (
                   <div
                     key={r.id}
@@ -2255,7 +2265,7 @@ export function MediaDossier({
               .slice()
               .sort(compareWatchEventsByDayAndEpisode)
               .map((r) => {
-                const epLinks = buildWatchEpisodeLinks(r, pageTitle, jellyfinServerUrl);
+                const epLinks = buildWatchEpisodeLinks(r, pageTitle, jellyfinServerUrl, plexServerUrl);
                 return (
                   <div
                     key={r.id}
@@ -2656,6 +2666,7 @@ export function MediaDossier({
                   const watchItemLinks = buildAniListAnimeExternalLinks({
                     title: itemTitle,
                     jellyfinServerUrl,
+                    plexServerUrl,
                   });
                   return (
                     <div
@@ -2713,10 +2724,18 @@ export function MediaDossier({
                               rel="noopener noreferrer"
                               title={wl.label}
                               className={`text-[10px] font-semibold hover:underline ${
-                                wl.provider === 'crunchyroll' ? 'text-[#ffb074]' : 'text-violet-300'
+                                wl.provider === 'crunchyroll'
+                                  ? 'text-[#ffb074]'
+                                  : wl.provider === 'plex'
+                                    ? 'text-[#f0b429]'
+                                    : 'text-violet-300'
                               }`}
                             >
-                              {wl.provider === 'crunchyroll' ? 'CR' : 'JF'}
+                              {wl.provider === 'crunchyroll'
+                                ? 'CR'
+                                : wl.provider === 'plex'
+                                  ? 'PX'
+                                  : 'JF'}
                             </a>
                           ))}
                           <a
@@ -3061,6 +3080,7 @@ export function MediaDossier({
                     episodeNumber: epNum,
                     matchedRows: matchedAnimeWatchRows,
                     jellyfinServerUrl,
+                    plexServerUrl,
                   });
                   return (
                     <div

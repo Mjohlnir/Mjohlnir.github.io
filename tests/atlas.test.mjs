@@ -33,6 +33,7 @@ const backup = loadTsModule('src/lib/backup.ts');
 const cloud = loadTsModule('src/lib/cloud.ts');
 const chapterLookup = loadTsModule('src/lib/chapterLookup.ts');
 const jellyfin = loadTsModule('src/lib/jellyfin.ts');
+const plex = loadTsModule('src/lib/plex.ts');
 const anilist = loadTsModule('src/lib/anilist.ts');
 const tmdb = loadTsModule('src/lib/tmdb.ts');
 
@@ -5354,6 +5355,203 @@ test('AdminUsersView exibe biblioteca do usuário em modo somente leitura quando
   assert.match(html, /Mangás \(1\)/);
   assert.match(html, /Streamings \(1\)/);
 });
+
+test('Plex: mapPlexItemToWatchRow separa anime/série/filme e gera links seguros sem vazar token', () => {
+  const animeEp = plex.mapPlexItemToWatchRow(
+    {
+      ratingKey: '1042',
+      type: 'episode',
+      grandparentTitle: 'Frieren',
+      grandparentRatingKey: '900',
+      parentRatingKey: '901',
+      parentIndex: 1,
+      index: 3,
+      title: 'Killing Magic',
+      lastViewedAt: 1700000000,
+      duration: 1440000,
+      audienceRating: 9.2,
+      _libraryName: 'Animes',
+      _collectionType: 'tvshows',
+      Genre: [{ tag: 'Fantasy' }],
+    },
+    'https://plex.example.com',
+    null,
+    'abc123machine',
+  );
+  assert.equal(animeEp.provider, 'plex');
+  assert.equal(animeEp.id, 'px:1042');
+  assert.equal(animeEp.series_id, 'px-series:900');
+  assert.equal(animeEp.media_kind, 'anime');
+  assert.equal(animeEp.thumbnail, null);
+  assert.equal(animeEp.community_rating, 9.2);
+  assert.match(animeEp.episode_url, /^https:\/\/app\.plex\.tv\/desktop\/#!\/server\/abc123machine\/details/);
+  assert.doesNotMatch(JSON.stringify(animeEp), /X-Plex-Token/i);
+
+  const movie = plex.mapPlexItemToWatchRow(
+    {
+      ratingKey: '2055',
+      type: 'movie',
+      title: 'Dune',
+      year: 2021,
+      lastViewedAt: '2026-11-10T20:00:00Z',
+      duration: 9300000,
+      _libraryName: 'Filmes',
+      _collectionType: 'movies',
+    },
+    'https://plex.example.com',
+    null,
+    'abc123machine',
+  );
+  assert.equal(movie.provider, 'plex');
+  assert.equal(movie.series_id, 'px-movie:2055');
+  assert.equal(movie.series, 'Dune (2021)');
+  assert.equal(movie.media_kind, 'movie');
+  assert.equal(
+    mediaHelpers.isMovieWatchGroup({
+      id: movie.series_id,
+      title: movie.series,
+      rows: [movie],
+      completeCount: 1,
+      uniqueEpisodeCount: 1,
+      years: new Set(['2021']),
+      latestDate: movie.date,
+    }),
+    true,
+  );
+});
+
+test('Plex: parsePlexFileToWatchRows reconhece JSON, XML, CSV Tautulli e CSV simples', () => {
+  const fromJson = plex.parsePlexFileToWatchRows(
+    JSON.stringify({
+      MediaContainer: {
+        Metadata: [
+          {
+            ratingKey: '301',
+            type: 'episode',
+            grandparentTitle: 'Severance',
+            grandparentRatingKey: '300',
+            parentIndex: 1,
+            index: 1,
+            title: 'Good News About Hell',
+            lastViewedAt: 1710000000,
+          },
+        ],
+      },
+    }),
+    'https://plex.example.com',
+  );
+  assert.equal(fromJson.length, 1);
+  assert.equal(fromJson[0].series, 'Severance');
+  assert.equal(fromJson[0].provider, 'plex');
+
+  const fromXml = plex.parsePlexFileToWatchRows(
+    `<MediaContainer size="1">
+      <Video ratingKey="401" type="episode" grandparentTitle="Witch Hat Atelier" grandparentRatingKey="400" parentIndex="1" index="2" title="Aula" viewCount="1" lastViewedAt="1715000000">
+        <Genre tag="Anime" />
+      </Video>
+    </MediaContainer>`,
+  );
+  assert.equal(fromXml.length, 1);
+  assert.equal(fromXml[0].media_kind, 'anime');
+  assert.equal(fromXml[0].id, 'px:401');
+
+  const fromTautulli = plex.parsePlexFileToWatchRows(
+    'rating_key,media_type,grandparent_title,title,parent_media_index,media_index,last_viewed_at,year\n' +
+      '501,episode,The Bear,System,1,1,2026-06-01,2022\n' +
+      '502,movie,,Interstellar,,,2026-06-02,2014\n',
+  );
+  assert.equal(fromTautulli.length, 2);
+  assert.equal(fromTautulli[0].media_kind, 'series');
+  assert.equal(fromTautulli[1].media_kind, 'movie');
+  assert.equal(fromTautulli[1].series, 'Interstellar (2014)');
+
+  const fromSimple = plex.parsePlexFileToWatchRows(
+    'Serie,Episodio,Data\nAndor,S01E01 - Kassa,2026-05-10\nArrival,Filme,2026-05-12\n',
+  );
+  assert.equal(fromSimple.length, 2);
+  assert.equal(fromSimple[0].id, 'px-csv:andor:s1e1');
+  assert.equal(fromSimple[1].series_id, 'px-csv-movie:arrival');
+  assert.equal(cloud.normalizeWatchRecord({ id: 'px:999', series: 'Teste' }).provider, 'plex');
+  assert.equal(cloud.normalizeWatchRecord({ id: 'px-csv:teste:movie', series: 'Teste' }).provider, 'plex');
+});
+
+test('Plex: links externos, ImportView e filtro dinâmico em SeriesMoviesWorkspace', () => {
+  const React = require('react');
+  const { renderToStaticMarkup } = require('react-dom/server');
+  const { ImportView } = loadTsModule('src/components/ImportView.tsx');
+  const { SeriesMoviesWorkspace } = loadTsModule('src/components/SeriesMoviesWorkspace.tsx');
+
+  const group = {
+    id: 'px-series:777',
+    title: 'Breaking Bad',
+    rows: [
+      {
+        id: 'px:778',
+        episode_id: 'px:778',
+        series_id: 'px-series:777',
+        series: 'Breaking Bad',
+        season: 1,
+        episode: 1,
+        title: 'Pilot',
+        date: '2026-12-01',
+        playhead: null,
+        duration_ms: 3400000,
+        completed: true,
+        thumbnail: null,
+        metadata: true,
+        provider: 'plex',
+        media_kind: 'series',
+        series_url: 'https://app.plex.tv/desktop/#!/server/myserver1/details?key=%2Flibrary%2Fmetadata%2F777',
+      },
+    ],
+    latestDate: '2026-12-01',
+    completeCount: 1,
+    uniqueEpisodeCount: 1,
+    years: new Set(['2026']),
+  };
+
+  const links = mediaHelpers.buildWatchGroupExternalLinks({
+    group,
+    resolvedTitle: 'Breaking Bad',
+    plexServerUrl: 'https://plex.example.com',
+  });
+  assert.equal(links[0].provider, 'plex');
+  assert.equal(links[0].label, 'Assistir no Plex');
+  assert.equal(links[0].direct, true);
+  assert.equal(mediaHelpers.formatWatchProviderLabel('plex'), 'Plex');
+
+  const importHtml = renderToStaticMarkup(
+    React.createElement(ImportView, {
+      savedUsername: '',
+      existingPlexCount: 42,
+      onSyncAniList: async () => {},
+      onImportAniListFile: async () => {},
+      onImportCrunchyrollFile: async () => {},
+      onImportCrunchyrollRows: async () => 0,
+      onExportFullBackup: async () => {},
+      onRestoreBackup: async () => ({ library: 0, watch: 0, ratings: 0, preferences: 0 }),
+    }),
+  );
+  assert.match(importHtml, /Sincronizar com o Plex/);
+  assert.match(importHtml, /X-Plex-Token/);
+  assert.match(importHtml, /42 reproduções do Plex/);
+
+  const wsHtml = renderToStaticMarkup(
+    React.createElement(SeriesMoviesWorkspace, {
+      kind: 'series',
+      groups: [group],
+      animeMetadata: {},
+      bannerPref: { mode: 'auto' },
+      onSaveBanner: async () => {},
+      onUploadBanner: async () => {},
+      onOpenGroup: () => {},
+    }),
+  );
+  assert.match(wsHtml, /Plex \(1\)/);
+  assert.match(wsHtml, /app\.plex\.tv/);
+});
+
+
 
 
 

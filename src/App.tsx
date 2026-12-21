@@ -45,6 +45,7 @@ import {
   importCrunchyrollFileToCloud,
   importCrunchyrollRowsToCloud,
   importJellyfinRowsToCloud,
+  importPlexRowsToCloud,
   importStreamingRowsToCloud,
   loadAllAnimeSeriesMetadata,
   loadCriticalRatings,
@@ -139,15 +140,15 @@ const SECTION_META: Record<MainSection, { title: string; subtitle: string }> = {
   },
   animes: {
     title: 'Animes',
-    subtitle: 'Coleção AniList, Crunchyroll e Jellyfin integrados',
+    subtitle: 'Coleção AniList, Crunchyroll, Jellyfin e Plex integrados',
   },
   series: {
     title: 'Séries',
-    subtitle: 'Séries e minisséries sincronizadas do Jellyfin',
+    subtitle: 'Séries e minisséries sincronizadas dos seus streamings',
   },
   filmes: {
     title: 'Filmes',
-    subtitle: 'Filmes e especiais (não-anime) sincronizados do Jellyfin',
+    subtitle: 'Filmes e especiais (não-anime) sincronizados dos seus streamings',
   },
   ranking: {
     title: 'Avaliações e Ranking',
@@ -167,7 +168,7 @@ const SECTION_META: Record<MainSection, { title: string; subtitle: string }> = {
   },
   importar: {
     title: 'Importar e Backup',
-    subtitle: 'Sincronização AniList, Crunchyroll, Jellyfin e restauração validada',
+    subtitle: 'Sincronização AniList, Crunchyroll, Jellyfin, Plex e restauração validada',
   },
   auditoria: {
     title: 'Auditoria de Dados',
@@ -526,6 +527,7 @@ export default function App() {
   const providerCounts = useMemo(() => {
     let crunchyroll = 0;
     let jellyfin = 0;
+    let plex = 0;
     let netflix = 0;
     let primevideo = 0;
     let disneyplus = 0;
@@ -534,6 +536,7 @@ export default function App() {
       const p = w.provider || 'crunchyroll';
       if (p === 'crunchyroll') crunchyroll++;
       else if (p === 'jellyfin') jellyfin++;
+      else if (p === 'plex') plex++;
       else if (p === 'netflix') netflix++;
       else if (p === 'primevideo') primevideo++;
       else if (p === 'disneyplus') disneyplus++;
@@ -542,11 +545,13 @@ export default function App() {
     return {
       crunchyroll,
       jellyfin,
+      plex,
       streaming: { netflix, primevideo, disneyplus, max },
     };
   }, [watchEvents]);
   const existingCrunchyrollCount = providerCounts.crunchyroll;
   const existingJellyfinCount = providerCounts.jellyfin;
+  const existingPlexCount = providerCounts.plex;
   const existingStreamingCounts = providerCounts.streaming;
 
   const ongoingPendingCount = useMemo(() => {
@@ -2048,6 +2053,7 @@ export default function App() {
               googleProviderToken={googleProviderToken}
               existingCrunchyrollCount={existingCrunchyrollCount}
               existingJellyfinCount={existingJellyfinCount}
+              existingPlexCount={existingPlexCount}
               existingStreamingCounts={existingStreamingCounts}
               onSyncAniList={async (name, mediaType) => {
                 await handleSyncAniList(name, mediaType);
@@ -2134,6 +2140,24 @@ export default function App() {
                     : alreadySaved > 0
                       ? `${count} reproduções Jellyfin (${newlyAdded} novas, ${alreadySaved} já salvas).`
                       : `${count} novas reproduções do Jellyfin sincronizadas.`,
+                  'success',
+                );
+                return count;
+              }}
+              onImportPlexRows={async (rows) => {
+                const prevIds = new Set(watchEventIdsRef.current);
+                const count = await importPlexRowsToCloud(user.id, rows);
+                const watch = await loadWatchEvents(user.id);
+                watchEventIdsRef.current = new Set(watch.map((w) => w.id));
+                setWatchEvents(watch);
+                const newlyAdded = watch.filter((w) => !prevIds.has(w.id)).length;
+                const alreadySaved = Math.max(0, count - newlyAdded);
+                pushToast(
+                  newlyAdded === 0
+                    ? `Todas as ${count} reproduções do Plex já estavam salvas.`
+                    : alreadySaved > 0
+                      ? `${count} reproduções Plex (${newlyAdded} novas, ${alreadySaved} já salvas).`
+                      : `${count} novas reproduções do Plex sincronizadas.`,
                   'success',
                 );
                 return count;
