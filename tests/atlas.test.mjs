@@ -3379,10 +3379,7 @@ test('Animes multitemporada (Shokugeki), títulos não identificados (Link Click
   );
   assert.match(aniListDossierHtml, /Assistir na Crunchyroll|Buscar na Crunchyroll/);
   assert.match(aniListDossierHtml, /Assistir no Jellyfin|Buscar no Jellyfin/);
-  assert.match(aniListDossierHtml, /Assistir episódios \(Crunchyroll \/ Jellyfin\)/);
-  assert.match(aniListDossierHtml, /Episódio 1/);
-  assert.match(aniListDossierHtml, /Episódio 2/);
-  assert.match(aniListDossierHtml, /Episódio 3/);
+  assert.doesNotMatch(aniListDossierHtml, /Assistir episódios \(Crunchyroll \/ Jellyfin\)/);
 
   const modalHtml = renderToStaticMarkup(
     React.createElement(MediaModal, {
@@ -3518,16 +3515,15 @@ test('Dossiê Completo: embute trailer seguro (YouTube/Dailymotion), posiciona h
   assert.doesNotMatch(dossierHtml, />Astronomy \(97%\)</);
   assert.doesNotMatch(dossierHtml, />Ensemble Cast \(91%\)</);
 
-  // Watch history & embedded trailer appear right after Synopsis and BEFORE episode links / lower sections; tags appear below cover (before synopsis)
+  // Watch history & embedded trailer appear right after Synopsis; redundant episode search section is removed; tags appear below cover (before synopsis)
   const tagsIdx = dossierHtml.indexOf('Astronomia (97%)');
   const synopsisIdx = dossierHtml.indexOf('Polônia do século XV e a busca pelo heliocentrismo.');
   const historyIdx = dossierHtml.indexOf('Histórico de episódios');
   const trailerIdx = dossierHtml.indexOf('Trailer oficial');
-  const watchLinksIdx = dossierHtml.indexOf('Assistir episódios (Crunchyroll / Jellyfin)');
   assert.ok(tagsIdx > 0 && synopsisIdx > tagsIdx, 'Tags devem aparecer abaixo da capa, antes da sinopse');
   assert.ok(synopsisIdx > 0 && historyIdx > synopsisIdx);
   assert.ok(trailerIdx > synopsisIdx);
-  assert.ok(watchLinksIdx > historyIdx && watchLinksIdx > trailerIdx);
+  assert.equal(dossierHtml.indexOf('Assistir episódios (Crunchyroll / Jellyfin)'), -1);
 });
 
 test('Descobrir Obras: colapsa múltiplas temporadas/filmes da mesma franquia em 1 card e preserva Spin-offs distintos', async () => {
@@ -4074,7 +4070,7 @@ test('episódios do mesmo dia em ordem, textos sem auditoria e matching indexado
   assert.match(importHtml, /Enviar cópia por e-mail/);
   assert.match(importHtml, /Importar do Google Drive/);
 
-  // 3) resolvePreferredTmdbTitle: English unless Brazilian or Japanese
+  // 3) resolvePreferredTmdbTitle: Standardized in English across all origins (synopses stay PT-BR)
   const tmdbHelpers = loadTsModule('src/lib/tmdb.ts');
   assert.equal(
     tmdbHelpers.resolvePreferredTmdbTitle({
@@ -4093,7 +4089,7 @@ test('episódios do mesmo dia em ordem, textos sem auditoria e matching indexado
       originalLanguage: 'pt',
       originCountries: ['BR'],
     }),
-    'Cidade de Deus',
+    'City of God',
   );
   assert.equal(
     tmdbHelpers.resolvePreferredTmdbTitle({
@@ -4103,7 +4099,7 @@ test('episódios do mesmo dia em ordem, textos sem auditoria e matching indexado
       originalLanguage: 'ja',
       originCountries: ['JP'],
     }),
-    '将軍',
+    'Shōgun',
   );
   assert.equal(
     tmdbHelpers.resolvePreferredTmdbTitle({
@@ -4149,8 +4145,8 @@ test('MobLand não rotula título PT-BR como original, convite aceito exibe nome
   const { SidebarNav } = loadTsModule('src/components/SidebarNav.tsx');
   const tmdbHelpers = loadTsModule('src/lib/tmdb.ts');
 
-  assert.equal(tmdbHelpers.TMDB_DOSSIER_CACHE_KEY, 'atlas-tmdb-dossiers-v3');
-  assert.ok(tmdbHelpers.TMDB_MATCHER_VERSION >= 5);
+  assert.equal(tmdbHelpers.TMDB_DOSSIER_CACHE_KEY, 'atlas-tmdb-dossiers-v4');
+  assert.ok(tmdbHelpers.TMDB_MATCHER_VERSION >= 6);
 
   // 1) MobLand dossier must NOT display "Título original: Terra da Máfia"
   const moblandHtml = renderToStaticMarkup(
@@ -6608,3 +6604,150 @@ test('Letterboxd full CSV + texto da crítica, linkagem no dossiê, deduplicaç�
   const syncSrc = fs.readFileSync('supabase/functions/atlas-sync/index.ts', 'utf8');
   assert.match(syncSrc, /reviewByTitle/);
 });
+
+test('ComicDossier padronizado, remove Assistir episódios, eyebrow FILME, Rings of Power vira série, TMDB inglês + sinopse PT + cache no banco', async () => {
+  const fs = await import('node:fs');
+  const React = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { ComicDossier } = loadTsModule('src/components/ComicDossier.tsx');
+  const { MediaDossier } = loadTsModule('src/components/MediaDossier.tsx');
+  const { groupWatchEventsBySeries, classifyWatchGroupKind } = loadTsModule('src/lib/mediaHelpers.ts');
+  const { parseStreamingHistoryFile } = loadTsModule('src/lib/streamingImport.ts');
+  const { TMDB_DOSSIER_CACHE_KEY, TMDB_MATCHER_VERSION } = loadTsModule('src/lib/tmdb.ts');
+
+  // 1) ComicDossier places tags below cover (before title/synopsis), unboxed eyebrow, embedded trailer iframe
+  const comicHtml = renderToStaticMarkup(
+    React.createElement(ComicDossier, {
+      comic: {
+        id: 'cv-1',
+        source: 'comicvine',
+        externalId: 4050,
+        title: 'Saga',
+        publisher: 'Image Comics',
+        year: 2012,
+        releaseDate: '2012-03-14',
+        lastIssueDate: '2024-06-01',
+        totalIssues: 66,
+        issuesRead: 12,
+        status: 'CURRENT',
+        publicationStatus: 'RELEASING',
+        coverUrl: 'https://comicvine.gamespot.com/saga.jpg',
+        description: 'Uma épica ópera espacial.',
+        writers: ['Brian K. Vaughan'],
+        artists: ['Fiona Staples'],
+        concepts: ['Sci-Fi', 'Space Opera'],
+        genres: ['Sci-Fi'],
+        characters: ['Alana', 'Marko'],
+        locations: ['Landfall'],
+        staffCredits: [{ name: 'Brian K. Vaughan', role: 'writer', roleLabel: 'Roteirista' }],
+        trailerUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+      },
+      onBack: () => {},
+      onUpdate: async () => {},
+      onAdjustIssues: async () => {},
+      onDelete: async () => {},
+    }),
+  );
+  assert.match(comicHtml, /QUADRINHO · Lendo/);
+  assert.match(comicHtml, /aria-label="Tags da obra"/);
+  const tagsIdx = comicHtml.indexOf('aria-label="Tags da obra"');
+  const h1Idx = comicHtml.indexOf('<h1');
+  assert.ok(tagsIdx > 0 && h1Idx > tagsIdx, 'Tags devem ficar abaixo da capa, antes do título/sinopse');
+  assert.match(comicHtml, /youtube-nocookie\.com\/embed\/dQw4w9WgXcQ/);
+  assert.match(comicHtml, /Ficha técnica completa/);
+  assert.match(comicHtml, /Equipe técnica e criação/);
+  assert.match(comicHtml, /Personagens principais/);
+
+  // 2) MediaDossier eyebrow shows FILME · Concluído instead of MOVIE · Concluído and removes Assistir episódios
+  const movieDossierHtml = renderToStaticMarkup(
+    React.createElement(MediaDossier, {
+      target: {
+        kind: 'anilist',
+        mediaType: 'ANIME',
+        entry: {
+          media_type: 'ANIME',
+          anilist_id: 47,
+          status: 'COMPLETED',
+          progress: 1,
+          score: 9,
+          media: {
+            id: 47,
+            format: 'MOVIE',
+            status: 'FINISHED',
+            title: { english: 'Akira', romaji: 'Akira' },
+            episodes: 1,
+          },
+        },
+      },
+      allMangaEntries: [],
+      allAnimeEntries: [],
+      aliases: {},
+      chapterRefs: {},
+      chapterSources: {},
+      animeMetadata: {},
+      mangaRatings: {},
+      animeRatings: {},
+      onBack: () => {},
+      onEditModal: () => {},
+      onSaveCrunchyMetadata: async () => {},
+      onOpenManga: () => {},
+      onOpenAnimeAniList: () => {},
+    }),
+  );
+  assert.match(movieDossierHtml, /FILME · Concluído/);
+  assert.doesNotMatch(movieDossierHtml, /MOVIE · Concluído/);
+  assert.doesNotMatch(movieDossierHtml, /Assistir episódios \(Crunchyroll \/ Jellyfin\)/);
+
+  // 3) Rings of Power previews filtered on import and rescued from MOVIES -> SERIES at runtime
+  const pvImport = parseStreamingHistoryFile(
+    'primevideo.csv',
+    'Title,Date\nPreview of Ep4 – The Rings of Power,2026-12-20\nRings,2026-12-19',
+    'primevideo',
+  );
+  assert.equal(pvImport.skippedExtrasCount, 1);
+  assert.equal(pvImport.records.length, 1);
+  assert.equal(pvImport.records[0].seriesTitle, 'Rings');
+
+  const rescuedGroups = groupWatchEventsBySeries([
+    {
+      id: 'pv:rop:4',
+      series_id: 'pv:movie:preview-of-ep4',
+      series: 'Preview of Ep4 – The Rings of Power',
+      title: 'Filme',
+      date: '2026-12-20',
+      provider: 'primevideo',
+      media_kind: 'movie',
+      completed: true,
+      metadata: true,
+    },
+    {
+      id: 'pv:rop:5',
+      series_id: 'pv:movie:preview-of-ep5',
+      series: 'Preview of Ep5 – The Rings of Power',
+      title: 'Filme',
+      date: '2026-12-21',
+      provider: 'primevideo',
+      media_kind: 'movie',
+      completed: true,
+      metadata: true,
+    },
+  ]);
+  assert.equal(rescuedGroups.length, 1);
+  assert.equal(rescuedGroups[0].title, 'The Rings of Power');
+  assert.equal(classifyWatchGroupKind(rescuedGroups[0], [], {}, {}, {}), 'series');
+
+  // 4) TMDB English artwork + PT-BR synopsis + server DB search cache + 429 retry
+  assert.equal(TMDB_DOSSIER_CACHE_KEY, 'atlas-tmdb-dossiers-v4');
+  assert.ok(TMDB_MATCHER_VERSION >= 6);
+  const syncSrc = fs.readFileSync('supabase/functions/atlas-sync/index.ts', 'utf8');
+  assert.match(syncSrc, /tmdb:search:v4:/);
+  assert.match(syncSrc, /tmdb:v4:/);
+  assert.match(syncSrc, /res\.status === 429/);
+  assert.match(syncSrc, /language: 'pt-PT'/);
+  assert.match(syncSrc, /const preferredPosterPath = englishPosterPath \|\| raw\.poster_path/);
+  const wsSrc = fs.readFileSync('src/components/SeriesMoviesWorkspace.tsx', 'utf8');
+  assert.match(wsSrc, /transientRetriesRef/);
+  assert.match(wsSrc, /if \(searchRes\.error\)/);
+  assert.match(wsSrc, /if \(dossierRes\.error\)/);
+});
+

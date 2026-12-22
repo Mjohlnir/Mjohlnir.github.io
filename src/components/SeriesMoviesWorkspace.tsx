@@ -86,6 +86,7 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
   const isSeries = mode === 'series';
   const storageKey = isSeries ? 'atlas-series-layout' : 'atlas-filmes-layout';
   const attemptedTmdbRef = useRef<Set<string>>(new Set());
+  const transientRetriesRef = useRef<Map<string, number>>(new Map());
   const tmdbUnavailableRef = useRef(false);
   const onUpdateTmdbRef = useRef(onUpdateTmdbCoverCache);
   onUpdateTmdbRef.current = onUpdateTmdbCoverCache;
@@ -142,11 +143,16 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
       const tmdbCached = tmdbCoverCache?.[g.id];
       const hasTmdbMatch = Boolean(tmdbCached && !tmdbCached.unmatched);
 
+      const tmdbId = savedMeta?.tmdbId ?? (hasTmdbMatch ? tmdbCached?.id : undefined);
+      const localDossier =
+        isSeries && tmdbId && !hasTmdbSeriesEpisodeMeta(tmdbCached)
+          ? readCachedTmdbDossier('tv', tmdbId)
+          : null;
       const meta = hasTmdbMatch
         ? {
             ...baseMeta,
             genres: tmdbCached?.genres?.length ? tmdbCached.genres : baseMeta.genres,
-            overview: tmdbCached?.overview || baseMeta.overview,
+            overview: localDossier?.overview || tmdbCached?.overview || baseMeta.overview,
             year: tmdbCached?.year ?? baseMeta.year,
             communityRating: baseMeta.communityRating ?? tmdbCached?.voteAverage ?? null,
           }
@@ -164,11 +170,6 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
         ? g.rows.slice().sort(compareWatchEventsByDayAndEpisode)[0] ?? null
         : null;
 
-      const tmdbId = savedMeta?.tmdbId ?? (hasTmdbMatch ? tmdbCached?.id : undefined);
-      const localDossier =
-        isSeries && tmdbId && !hasTmdbSeriesEpisodeMeta(tmdbCached)
-          ? readCachedTmdbDossier('tv', tmdbId)
-          : null;
       const effectiveSeriesMeta = isSeries
         ? resolveEffectiveSeriesMetadata(g.rows, savedMeta, localDossier, tmdbCached)
         : savedMeta;
@@ -366,7 +367,7 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
         if (isUnidentifiedWatchTitle(g.title) && !savedMeta?.tmdbId && !cached?.id) return false;
 
         const needsArtworkUpgrade = Boolean(
-          cached && !cached.unmatched && cached.id && (cached.matcherVersion ?? 1) < 4,
+          cached && !cached.unmatched && cached.id && (cached.matcherVersion ?? 1) < TMDB_MATCHER_VERSION,
         );
         if (needsArtworkUpgrade) return true;
 
@@ -388,7 +389,7 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
         return String(b.latestDate || '').localeCompare(String(a.latestDate || ''));
       });
 
-    const batch = allCandidates.slice(0, 8);
+    const batch = allCandidates.slice(0, 6);
     if (!batch.length) return;
     const hasMore = allCandidates.length > batch.length;
 
@@ -397,6 +398,7 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
 
     const run = async () => {
       const targetMediaType = isSeries ? 'tv' : 'movie';
+      let sawTransientError = false;
       for (const g of batch) {
         if (cancelled || tmdbUnavailableRef.current) break;
         attemptedTmdbRef.current.add(g.id);
@@ -404,7 +406,7 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
         const savedMeta = animeMetadata[g.id];
         const cached = tmdbCoverCache?.[g.id];
         const needsArtworkUpgrade = Boolean(
-          cached && !cached.unmatched && cached.id && (cached.matcherVersion ?? 1) < 4,
+          cached && !cached.unmatched && cached.id && (cached.matcherVersion ?? 1) < TMDB_MATCHER_VERSION,
         );
         let targetId = savedMeta?.tmdbId ?? (!cached?.unmatched ? cached?.id : undefined);
 
@@ -424,6 +426,7 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
             if (!first || first.query.length < 2) continue;
 
             let best = null;
+            let searchFailed = false;
             for (const q of queries.slice(0, 3)) {
               const searchRes = await searchTmdbCloud(q.query, targetMediaType, q.year);
               if (cancelled) break;
@@ -431,10 +434,24 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
                 tmdbUnavailableRef.current = true;
                 break;
               }
+              if (searchRes.error) {
+                searchFailed = true;
+                sawTransientError = true;
+                break;
+              }
               best = findBestTmdbCandidate(g.title, q.year, targetMediaType, searchRes.results);
               if (best) break;
             }
             if (cancelled || tmdbUnavailableRef.current) break;
+
+            if (searchFailed) {
+              const tries = (transientRetriesRef.current.get(g.id) ?? 0) + 1;
+              transientRetriesRef.current.set(g.id, tries);
+              if (tries < 2) {
+                attemptedTmdbRef.current.delete(g.id);
+              }
+              continue;
+            }
 
             if (!best) {
               onUpdateTmdbRef.current?.({
@@ -457,22 +474,36 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
             tmdbUnavailableRef.current = true;
             break;
           }
+          if (dossierRes.error) {
+            sawTransientError = true;
+            const tries = (transientRetriesRef.current.get(g.id) ?? 0) + 1;
+            transientRetriesRef.current.set(g.id, tries);
+            if (tries < 2) {
+              attemptedTmdbRef.current.delete(g.id);
+            }
+            continue;
+          }
           if (dossierRes.dossier) {
             onUpdateTmdbRef.current?.({
               [g.id]: buildTmdbCoverCacheItem(dossierRes.dossier),
             });
           }
         } catch {
-          // ignore transient network error; user can retry on next visit or in dossier
+          sawTransientError = true;
+          const tries = (transientRetriesRef.current.get(g.id) ?? 0) + 1;
+          transientRetriesRef.current.set(g.id, tries);
+          if (tries < 2) {
+            attemptedTmdbRef.current.delete(g.id);
+          }
         }
 
         if (!cancelled) {
-          await new Promise((r) => setTimeout(r, 180));
+          await new Promise((r) => setTimeout(r, sawTransientError ? 600 : 260));
         }
       }
 
       if (!cancelled && hasMore && !tmdbUnavailableRef.current) {
-        timerId = window.setTimeout(() => setTmdbTick((t) => t + 1), 350);
+        timerId = window.setTimeout(() => setTmdbTick((t) => t + 1), sawTransientError ? 1400 : 450);
       }
     };
 

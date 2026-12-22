@@ -23,7 +23,6 @@ import {
   ANIME_MATCHER_VERSION,
   ANIME_STATUS_LABELS,
   buildAniListAnimeExternalLinks,
-  buildAniListEpisodeLinks,
   buildAnimeSeasonWatchLinks,
   buildFranchiseStreamingLinksMap,
   buildWatchEpisodeLinks,
@@ -37,6 +36,7 @@ import {
   findJellyfinCatalogMatch,
   formatFuzzyDate,
   formatIsoDate,
+  formatMediaFormatLabel,
   formatWatchProviderLabel,
   getCriticalMean,
   getGroupLatestThumbnail,
@@ -239,7 +239,6 @@ export function MediaDossier({
   const [aniListQueryInput, setAniListQueryInput] = useState('');
   const [customTitleInput, setCustomTitleInput] = useState('');
   const [savingCustomTitle, setSavingCustomTitle] = useState(false);
-  const [epPage, setEpPage] = useState(0);
   const [confirmSeason, setConfirmSeason] = useState('1');
   const [statusMsg, setStatusMsg] = useState('');
   const [confirmRemove, setConfirmRemove] = useState(false);
@@ -405,7 +404,6 @@ export function MediaDossier({
             (!isUnidentifiedWatchTitle(target.group.title) ? target.group.title : '')
         : '',
     );
-    setEpPage(0);
     setError('');
     setCandidates([]);
     setStatusMsg('');
@@ -996,7 +994,7 @@ export function MediaDossier({
 
   const synopsis =
     isTmdbMode
-      ? tmdbDossier?.overview || tmdbPreview?.overview || watchMeta?.overview || ''
+      ? tmdbDossier?.overview || cachedTmdbCover?.overview || tmdbPreview?.overview || watchMeta?.overview || ''
       : stripHtml(primaryMedia?.description).slice(0, 2400) || (watchMeta?.overview || '');
 
   const trailer = details?.trailer || primaryMedia?.trailer;
@@ -1364,7 +1362,7 @@ export function MediaDossier({
                         : `ANIME · ${[...new Set(target.group.rows.map((r) => formatWatchProviderLabel(r.provider)))]
                             .join(' & ')
                             .toUpperCase()}`
-                    : `${primaryMedia?.format || target.mediaType} · ${
+                    : `${formatMediaFormatLabel(primaryMedia?.format || target.mediaType).toUpperCase()} · ${
                         (target.mediaType === 'MANGA'
                           ? MANGA_STATUS_LABELS[target.entry.status || '']
                           : ANIME_STATUS_LABELS[target.entry.status || '']) || target.entry.status
@@ -1526,7 +1524,9 @@ export function MediaDossier({
                           primaryMedia.chapters ? ` · ${primaryMedia.chapters} cap.` : ''
                         }`
                       : (() => {
-                          const fmt = primaryMedia.format || 'Anime';
+                          const fmt = primaryMedia.format
+                            ? formatMediaFormatLabel(primaryMedia.format)
+                            : 'Anime';
                           const totalEps =
                             (target.kind === 'crunchyroll'
                               ? animeMetadata[target.group.id]?.seriesEpisodes ??
@@ -3160,122 +3160,6 @@ export function MediaDossier({
           </section>
         </div>
       )}
-
-      {/* Episode watch links for AniList anime entries */}
-      {target.kind === 'anilist' &&
-        target.mediaType === 'ANIME' &&
-        (() => {
-          const maxEpInHistory = matchedAnimeWatchRows.reduce(
-            (mx, r) => (r.episode != null && Number(r.episode) > mx ? Number(r.episode) : mx),
-            0,
-          );
-          const episodeTotal = Math.min(
-            2000,
-            Math.max(
-              1,
-              publishedAnimeCount(primaryMedia) ||
-                primaryMedia?.episodes ||
-                maxEpInHistory ||
-                1,
-            ),
-          );
-          const pageSize = 48;
-          const totalPages = Math.max(1, Math.ceil(episodeTotal / pageSize));
-          const safePage = Math.min(epPage, totalPages - 1);
-          const startEp = safePage * pageSize + 1;
-          const endEp = Math.min(episodeTotal, startEp + pageSize - 1);
-          const epNumbers = Array.from(
-            { length: Math.max(0, endEp - startEp + 1) },
-            (_, i) => startEp + i,
-          );
-
-          return (
-            <section className="rounded-2xl border border-white/[0.07] bg-[#111824] p-6">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <h2 className="font-display text-lg font-semibold text-white">
-                    Assistir episódios (Crunchyroll / Jellyfin)
-                  </h2>
-                  <p className="mt-1 text-xs text-[#8d9fb6]">
-                    Links diretos e busca por episódio para esta temporada ({episodeTotal} ep.).
-                  </p>
-                </div>
-                {totalPages > 1 && (
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {Array.from({ length: totalPages }, (_, p) => {
-                      const pStart = p * pageSize + 1;
-                      const pEnd = Math.min(episodeTotal, pStart + pageSize - 1);
-                      return (
-                        <button
-                          key={p}
-                          type="button"
-                          onClick={() => setEpPage(p)}
-                          className={`rounded-md px-2.5 py-1 text-[11px] font-semibold transition ${
-                            safePage === p
-                              ? 'bg-[#43c9bf] text-[#081314]'
-                              : 'border border-white/10 bg-[#0b1019] text-[#9eb0c7] hover:text-white'
-                          }`}
-                        >
-                          {pStart}–{pEnd}
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-
-              <div className="mt-4 divide-y divide-white/[0.06] rounded-xl border border-white/[0.06] bg-[#0b1019] px-4">
-                {epNumbers.map((epNum) => {
-                  const historyMatch = matchedAnimeWatchRows.find(
-                    (r) => Number(r.episode) === epNum,
-                  );
-                  const epLinks = buildAniListEpisodeLinks({
-                    title: pageTitle,
-                    episodeNumber: epNum,
-                    matchedRows: matchedAnimeWatchRows,
-                    jellyfinServerUrl,
-                    plexServerUrl,
-                  });
-                  return (
-                    <div
-                      key={epNum}
-                      className="flex flex-wrap items-center justify-between gap-3 py-2.5 text-xs"
-                    >
-                      <div className="min-w-0 flex-1">
-                        <span className="font-semibold text-white">Episódio {epNum}</span>
-                        {historyMatch?.title ? (
-                          <span className="text-[#9eb0c7]"> — {historyMatch.title}</span>
-                        ) : null}
-                        {historyMatch?.date ? (
-                          <span className="ml-2 tabular-nums text-[11px] text-[#7c8da5]">
-                            ({formatIsoDate(historyMatch.date)})
-                          </span>
-                        ) : null}
-                      </div>
-                      <div className="flex flex-wrap items-center gap-2">
-                        {epLinks.map((lnk) => (
-                          <a
-                            key={`${epNum}-${lnk.provider}-${lnk.url}`}
-                            href={lnk.url}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-[11px] font-semibold transition ${
-                              lnk.provider === 'crunchyroll'
-                                ? 'border-[#f47521]/40 bg-[#f47521]/10 text-[#ffb074] hover:bg-[#f47521]/20'
-                                : 'border-violet-400/40 bg-violet-400/10 text-violet-200 hover:bg-violet-400/20'
-                            }`}
-                          >
-                            {lnk.label} <ExternalLink className="h-3 w-3" aria-hidden="true" />
-                          </a>
-                        ))}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </section>
-          );
-        })()}
 
       {/* Community Reviews & Comments (Cobra Critic style) */}
       {(() => {

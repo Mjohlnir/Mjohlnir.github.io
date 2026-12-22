@@ -18,8 +18,8 @@ import type {
 } from '@/src/types/atlas';
 
 export const TMDB_COVER_CACHE_KEY = 'atlas-tmdb-covers-v1';
-export const TMDB_DOSSIER_CACHE_KEY = 'atlas-tmdb-dossiers-v3';
-export const TMDB_MATCHER_VERSION = 5;
+export const TMDB_DOSSIER_CACHE_KEY = 'atlas-tmdb-dossiers-v4';
+export const TMDB_MATCHER_VERSION = 6;
 const TMDB_DOSSIER_TTL_MS = 24 * 60 * 60 * 1000;
 
 const LATIN_TITLE_RE = /^[\x20-\x7E\u00C0-\u024F\u2010-\u2027]+$/;
@@ -47,22 +47,11 @@ export function resolvePreferredTmdbTitle(info?: {
 } | null): string {
   if (!info) return '';
   const lang = String(info.originalLanguage || '').trim().toLowerCase();
-  const countries = Array.isArray(info.originCountries)
-    ? info.originCountries.map((c) => String(c || '').trim().toUpperCase())
-    : [];
-  const isBrazilian = lang === 'pt' || countries.includes('BR');
-  const isJapanese = lang === 'ja' || countries.includes('JP');
-
   const title = String(info.title || '').trim();
   const original = String(info.originalTitle || '').trim();
   const english = String(info.englishTitle || '').trim();
 
-  if (isBrazilian) {
-    return title || original || english;
-  }
-  if (isJapanese) {
-    return original || title || english;
-  }
+  // Standardize titles in English across the app (all synopses stay in Portuguese)
   if (english) {
     return english;
   }
@@ -793,9 +782,17 @@ export async function searchTmdbCloud(
   if (res.data.configured === false || res.data.code === 'TMDB_NOT_CONFIGURED') {
     return { configured: false, results: [], error: res.data.error };
   }
+  if (res.data.ok === false && res.data.error) {
+    return {
+      configured: true,
+      results: [],
+      error: res.data.error,
+    };
+  }
   return {
     configured: true,
     results: Array.isArray(res.data.results) ? res.data.results : [],
+    ...(res.data.error ? { error: res.data.error } : {}),
   };
 }
 
@@ -834,11 +831,19 @@ export async function fetchTmdbDossierCloud(
   if (res.data.configured === false || res.data.code === 'TMDB_NOT_CONFIGURED') {
     return { configured: false, dossier: null, error: res.data.error };
   }
+  if (res.data.ok === false && res.data.error) {
+    return {
+      configured: true,
+      dossier: null,
+      error: res.data.error,
+    };
+  }
   if (res.data.dossier) {
     writeCachedTmdbDossier(res.data.dossier);
   }
   return {
     configured: true,
     dossier: res.data.dossier ?? null,
+    ...(res.data.error ? { error: res.data.error } : {}),
   };
 }

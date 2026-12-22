@@ -382,7 +382,10 @@ function detectPlatformFromContext(
   return 'generic';
 }
 
-function isExtraOrTrailer(supplemental: string, contentType: string): boolean {
+const TITLE_EXTRA_OR_TRAILER_RE =
+  /^(?:(?:official\s+)?(?:trailer|teaser|preview|recap|promo|sneak\s+peek|featurette|bonus(?:\s+clip|\s+content|\s+feature)?|clip|behind\s+the\s+scenes)\s+(?:of\b|for\b|[-–—:])|(?:ep(?:isode|\.)?\s*\d+\s+)?(?:preview|trailer|teaser|recap)\s*[-–—:])/i;
+
+function isExtraOrTrailer(supplemental: string, contentType: string, rawTitle = ''): boolean {
   const s = supplemental.trim().toUpperCase();
   if (s && s !== 'NONE' && s !== 'EPISODE' && s !== 'MOVIE' && s !== 'FILM') {
     if (/TRAILER|TEASER|HOOK|RECAP|PREVIEW|PROMO|BONUS|CLIP|EXTRA|FEATURETTE|INTRO/.test(s)) {
@@ -391,6 +394,10 @@ function isExtraOrTrailer(supplemental: string, contentType: string): boolean {
   }
   const c = contentType.trim().toLowerCase();
   if (/^(trailer|teaser|promo|preview|clip|extra|bonus|featurette|recap|hook)$/.test(c)) {
+    return true;
+  }
+  const t = rawTitle.trim();
+  if (t && TITLE_EXTRA_OR_TRAILER_RE.test(t)) {
     return true;
   }
   return false;
@@ -447,6 +454,9 @@ const PRIME_EPISODE_SEASON_RE =
 const SHOW_PLAIN_SEASON_RE =
   /^(.{2,}?)\s+(?:season|temporada)\s*(\d{1,2})(?:\s*[-–—:]\s*(.+))?$/i;
 
+const EP_DASH_SHOW_RE =
+  /^(?:ep(?:isode|is[oó]dio|\.)?)\s*(\d{1,3})\s*[-–—:]\s*(.{2,})$/i;
+
 function splitNetflixCompoundTitle(rawTitle: string): {
   seriesTitle: string;
   season: number | null;
@@ -465,6 +475,23 @@ function splitNetflixCompoundTitle(rawTitle: string): {
       hasSeasonMarker: false,
       twoPartPrefix: null,
     };
+  }
+
+  // Handle "Ep4 – The Rings of Power" / "Episode 2 - Show"
+  const epDash = title.match(EP_DASH_SHOW_RE);
+  if (epDash) {
+    const epNum = Number(epDash[1]);
+    const showPart = cleanText(epDash[2], 180);
+    if (showPart.length >= 2 && Number.isInteger(epNum) && epNum >= 1 && epNum <= 2000) {
+      return {
+        seriesTitle: showPart,
+        season: 1,
+        episode: epNum,
+        episodeTitle: `Episódio ${epNum}`,
+        hasSeasonMarker: true,
+        twoPartPrefix: null,
+      };
+    }
   }
 
   // Handle "<Show> - Season <N> (- Episode)"
@@ -825,14 +852,13 @@ function mapRawStreamingRow(
     60,
   );
 
-  if (isExtraOrTrailer(supplemental, contentType)) {
-    return 'extra';
-  }
-
   const rawTitle = cleanText(
     getField(row, ['title', 'titulo', 'name', 'nome', 'content_title', 'video_title', 'item_title']),
     260,
   );
+  if (isExtraOrTrailer(supplemental, contentType, rawTitle)) {
+    return 'extra';
+  }
   const explicitSeries = cleanText(
     getField(row, [
       'series',

@@ -1870,13 +1870,48 @@ const RUNTIME_PRIME_EPISODE_SEASON_RE =
 const RUNTIME_SHOW_SEASON_RE =
   /^(.{2,}?)\s+(?:season|temporada)\s*(\d{1,2})(?:\s*[-–—:]\s*(.+))?$/i;
 
+const RUNTIME_PREVIEW_EP_SHOW_RE =
+  /^(?:preview|trailer|teaser|recap|promo|sneak\s+peek|bonus|clip)\s+(?:of\s+)?(?:ep(?:isode|is[oó]dio|\.)?\s*(\d{1,3})\s*)?[-–—:]\s*(.{2,})$/i;
+
+const RUNTIME_EP_DASH_SHOW_RE =
+  /^(?:ep(?:isode|is[oó]dio|\.)?)\s*(\d{1,3})\s*[-–—:]\s*(.{2,})$/i;
+
 function parsePrimeOrSeasonTitle(rawSeries: string): {
   seriesTitle: string;
   season: number;
+  episode?: number | null;
   episodeTitle: string;
 } | null {
   const raw = String(rawSeries || '').replace(/\s+/g, ' ').trim();
   if (!raw) return null;
+
+  const previewEp = raw.match(RUNTIME_PREVIEW_EP_SHOW_RE);
+  if (previewEp) {
+    const epNum = previewEp[1] ? Number(previewEp[1]) : null;
+    const showPart = previewEp[2].trim();
+    if (showPart.length >= 2) {
+      return {
+        seriesTitle: showPart,
+        season: 1,
+        episode: epNum && Number.isInteger(epNum) ? epNum : null,
+        episodeTitle: raw,
+      };
+    }
+  }
+
+  const epDash = raw.match(RUNTIME_EP_DASH_SHOW_RE);
+  if (epDash) {
+    const epNum = Number(epDash[1]);
+    const showPart = epDash[2].trim();
+    if (showPart.length >= 2 && Number.isInteger(epNum) && epNum >= 1 && epNum <= 2000) {
+      return {
+        seriesTitle: showPart,
+        season: 1,
+        episode: epNum,
+        episodeTitle: `Episódio ${epNum}`,
+      };
+    }
+  }
 
   const directDashSeason = raw.match(RUNTIME_SHOW_DASH_SEASON_RE);
   if (directDashSeason) {
@@ -1974,7 +2009,7 @@ export function groupWatchEventsBySeries(events: WatchEvent[]): AnimeSeriesGroup
         parsed: {
           seriesTitle: pvSeason.seriesTitle,
           season: pvSeason.season,
-          episode: null,
+          episode: pvSeason.episode ?? null,
           episodeTitle: pvSeason.episodeTitle,
           explicitSeries: true,
           prefixCandidate: null,

@@ -1754,21 +1754,34 @@ async function tmdbFetch<T = Record<string, unknown>>(
   if (auth.mode === 'key') {
     url.searchParams.set('api_key', auth.value);
   }
-  const res = await fetch(url.toString(), {
-    method: 'GET',
-    headers: {
-      Accept: 'application/json',
-      ...(auth.mode === 'bearer' ? { Authorization: `Bearer ${auth.value}` } : {}),
-    },
-    signal: AbortSignal.timeout(12000),
-  });
-  const json = (await res.json().catch(() => null)) as
-    | (T & { status_message?: string })
-    | null;
-  if (!res.ok || !json) {
-    throw new Error(json?.status_message || `TMDB HTTP ${res.status}`);
+  const maxRetries = 2;
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    const res = await fetch(url.toString(), {
+      method: 'GET',
+      headers: {
+        Accept: 'application/json',
+        ...(auth.mode === 'bearer' ? { Authorization: `Bearer ${auth.value}` } : {}),
+      },
+      signal: AbortSignal.timeout(12000),
+    });
+    if ((res.status === 429 || res.status === 502 || res.status === 503) && attempt < maxRetries) {
+      const retryAfterRaw = res.headers.get('Retry-After');
+      const retryAfterSec = retryAfterRaw ? Number(retryAfterRaw) : NaN;
+      const waitMs = Number.isFinite(retryAfterSec) && retryAfterSec > 0
+        ? Math.min(2500, Math.max(400, Math.round(retryAfterSec * 1000)))
+        : 600 * (attempt + 1) + attempt * 200;
+      await new Promise((r) => setTimeout(r, waitMs));
+      continue;
+    }
+    const json = (await res.json().catch(() => null)) as
+      | (T & { status_message?: string })
+      | null;
+    if (!res.ok || !json) {
+      throw new Error(json?.status_message || `TMDB HTTP ${res.status}`);
+    }
+    return json;
   }
-  return json;
+  throw new Error('TMDB HTTP 429');
 }
 
 const LATIN_TITLE_RE = /^[\x20-\x7E\u00C0-\u024F\u2010-\u2027]+$/;
@@ -1792,12 +1805,7 @@ function resolveTmdbTitleForServer(opts: {
   originalLanguage: string | null;
   originCountries: string[];
 }): string {
-  const { isBrazilian, isJapanese } = isBrazilianOrJapaneseTmdb(
-    opts.originalLanguage,
-    opts.originCountries,
-  );
-  if (isBrazilian) return opts.ptTitle || opts.originalTitle || opts.englishTitle || 'Sem título';
-  if (isJapanese) return opts.originalTitle || opts.ptTitle || opts.englishTitle || 'Sem título';
+  // Standardize titles in English across the app (all synopses stay in Portuguese)
   if (opts.englishTitle) return opts.englishTitle;
   if (
     opts.originalTitle &&
@@ -1812,6 +1820,11 @@ function normalizeTmdbSummary(
   item: Record<string, unknown>,
   fallbackType?: 'movie' | 'tv',
   englishTitle?: string | null,
+  overrides?: {
+    posterPath?: unknown;
+    backdropPath?: unknown;
+    overview?: string | null;
+  },
 ): Record<string, unknown> | null {
   const rawType = item.media_type === 'movie' || item.media_type === 'tv' ? item.media_type : fallbackType;
   if (rawType !== 'movie' && rawType !== 'tv') return null;
@@ -1840,6 +1853,14 @@ function normalizeTmdbSummary(
   const originalTitle =
     String(item.original_title || item.original_name || '').trim() || null;
   const cleanEnglish = englishTitle && englishTitle.trim() ? englishTitle.trim() : null;
+  const rawOverview =
+    overrides?.overview && overrides.overview.trim()
+      ? overrides.overview.trim()
+      : typeof item.overview === 'string' && item.overview.trim()
+        ? item.overview.trim()
+        : null;
+  const posterPath = overrides?.posterPath ?? item.poster_path;
+  const backdropPath = overrides?.backdropPath ?? item.backdrop_path;
 
   return {
     id,
@@ -1855,9 +1876,9 @@ function normalizeTmdbSummary(
     englishTitle: cleanEnglish,
     originalLanguage,
     originCountries,
-    overview: typeof item.overview === 'string' && item.overview.trim() ? item.overview.trim() : null,
-    posterUrl: tmdbImg(item.poster_path, 'w500'),
-    backdropUrl: tmdbImg(item.backdrop_path, 'w1280'),
+    overview: rawOverview,
+    posterUrl: tmdbImg(posterPath, 'w500'),
+    backdropUrl: tmdbImg(backdropPath, 'w1280'),
     releaseDate,
     year: yearMatch ? Number(yearMatch[1]) : null,
     voteAverage,
@@ -1870,12 +1891,40 @@ function normalizeTmdbSummary(
 }
 
 async function searchTmdbCatalog(
+  admin: SupabaseClient,
   query: string,
   mediaType: 'movie' | 'tv' | 'multi',
   year?: number | null,
 ): Promise<Array<Record<string, unknown>>> {
   const cleanQuery = query.trim().slice(0, 120);
   if (cleanQuery.length < 2) return [];
+
+  const normQuery = cleanQuery
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+  const safeYear = year && Number.isInteger(year) && year >= 1900 && year <= 2100 ? year : null;
+  const cacheKey = `tmdb:search:v4:${mediaType}:${safeYear ?? 'any'}:${normQuery}`.slice(0, 180);
+
+  try {
+    const { data: cached } = await admin
+      .from('atlas_media_cache')
+      .select('payload,expires_at')
+      .eq('cache_key', cacheKey)
+      .maybeSingle();
+    if (
+      cached?.payload &&
+      Array.isArray((cached.payload as { results?: unknown[] }).results) &&
+      cached.expires_at &&
+      Date.parse(String(cached.expires_at)) > Date.now()
+    ) {
+      return (cached.payload as { results: Array<Record<string, unknown>> }).results;
+    }
+  } catch {
+    // non-fatal cache read miss
+  }
 
   const path =
     mediaType === 'movie'
@@ -1891,14 +1940,14 @@ async function searchTmdbCatalog(
       include_adult: false,
       page: 1,
     };
-    if (includeYear && year && Number.isInteger(year) && year >= 1900 && year <= 2100) {
-      if (mediaType === 'movie') p.primary_release_year = year;
-      else if (mediaType === 'tv') p.first_air_date_year = year;
+    if (includeYear && safeYear) {
+      if (mediaType === 'movie') p.primary_release_year = safeYear;
+      else if (mediaType === 'tv') p.first_air_date_year = safeYear;
     }
     return p;
   };
 
-  const hasYearFilter = Boolean(year && Number.isInteger(year) && year >= 1900 && year <= 2100 && mediaType !== 'multi');
+  const hasYearFilter = Boolean(safeYear && mediaType !== 'multi');
   let [ptData, enData] = await Promise.all([
     tmdbFetch<{ results?: Array<Record<string, unknown>> }>(path, makeParams('pt-BR', hasYearFilter)),
     tmdbFetch<{ results?: Array<Record<string, unknown>> }>(path, makeParams('en-US', hasYearFilter)),
@@ -1916,13 +1965,20 @@ async function searchTmdbCatalog(
   }
 
   const fallbackType = mediaType === 'multi' ? undefined : mediaType;
-  const enTitleByKey = new Map<string, string>();
+  const enByKey = new Map<string, Record<string, unknown>>();
   for (const r of enResults) {
     const t = r.media_type === 'movie' || r.media_type === 'tv' ? r.media_type : fallbackType;
     const id = Number(r.id);
     if (!t || !Number.isSafeInteger(id) || id <= 0) continue;
-    const enTitle = String(r.title || r.name || '').trim();
-    if (enTitle) enTitleByKey.set(`${t}:${id}`, enTitle);
+    enByKey.set(`${t}:${id}`, r);
+  }
+  const ptOverviewByKey = new Map<string, string>();
+  for (const r of ptResults) {
+    const t = r.media_type === 'movie' || r.media_type === 'tv' ? r.media_type : fallbackType;
+    const id = Number(r.id);
+    if (!t || !Number.isSafeInteger(id) || id <= 0) continue;
+    const ov = typeof r.overview === 'string' && r.overview.trim() ? r.overview.trim() : '';
+    if (ov) ptOverviewByKey.set(`${t}:${id}`, ov);
   }
 
   const merged: Array<Record<string, unknown>> = [];
@@ -1934,11 +1990,36 @@ async function searchTmdbCatalog(
     const k = `${t}:${id}`;
     if (seenKeys.has(k)) continue;
     seenKeys.add(k);
-    const normalized = normalizeTmdbSummary(r, fallbackType, enTitleByKey.get(k) || null);
+    const enMatch = enByKey.get(k);
+    const enTitle = enMatch ? String(enMatch.title || enMatch.name || '').trim() || null : null;
+    const normalized = normalizeTmdbSummary(r, fallbackType, enTitle, {
+      posterPath: enMatch?.poster_path || r.poster_path,
+      backdropPath: enMatch?.backdrop_path || r.backdrop_path,
+      overview: ptOverviewByKey.get(k) || null,
+    });
     if (normalized) merged.push(normalized);
   }
 
-  return merged.slice(0, 15);
+  const finalResults = merged.slice(0, 15);
+  try {
+    const ttlMs = finalResults.length > 0 ? 30 * 24 * 60 * 60 * 1000 : DAILY_TTL_MS;
+    const nowIso = new Date().toISOString();
+    await admin.from('atlas_media_cache').upsert(
+      {
+        cache_key: cacheKey,
+        media_type: 'ANIME',
+        anilist_id: 0,
+        payload: { results: finalResults },
+        expires_at: new Date(Date.now() + ttlMs).toISOString(),
+        updated_at: nowIso,
+      },
+      { onConflict: 'cache_key' },
+    );
+  } catch {
+    // non-fatal cache write error
+  }
+
+  return finalResults;
 }
 
 const CREW_PRIORITY_ORDER: Record<string, number> = {
@@ -2016,7 +2097,7 @@ async function fetchAndCacheTmdbDossier(
   tmdbId: number,
   mediaType: 'movie' | 'tv',
 ): Promise<Record<string, unknown>> {
-  const cacheKey = `tmdb:v3:${mediaType}:${tmdbId}`;
+  const cacheKey = `tmdb:v4:${mediaType}:${tmdbId}`;
   try {
     const { data: cached } = await admin
       .from('atlas_media_cache')
@@ -2050,7 +2131,6 @@ async function fetchAndCacheTmdbDossier(
       : [];
   const originalLanguage =
     typeof raw.original_language === 'string' ? raw.original_language : null;
-  const { isBrazilian, isJapanese } = isBrazilianOrJapaneseTmdb(originalLanguage, originCountries);
 
   let overview = typeof raw.overview === 'string' && raw.overview.trim() ? raw.overview.trim() : null;
   let tagline = typeof raw.tagline === 'string' && raw.tagline.trim() ? raw.tagline.trim() : null;
@@ -2058,28 +2138,43 @@ async function fetchAndCacheTmdbDossier(
   let englishPosterPath: string | null = null;
   let englishBackdropPath: string | null = null;
 
-  // Fetch en-US metadata + images when we need English title/artwork OR when PT-BR overview/tagline is missing
-  if ((!isBrazilian && !isJapanese) || !overview) {
+  // Try pt-PT synopsis when pt-BR overview is missing so synopses stay in Portuguese
+  if (!overview) {
     try {
-      const enRaw = await tmdbFetch<Record<string, unknown>>(`/${mediaType}/${tmdbId}`, {
-        language: 'en-US',
-        append_to_response: 'images',
-        include_image_language: 'en,null',
+      const ptRaw = await tmdbFetch<Record<string, unknown>>(`/${mediaType}/${tmdbId}`, {
+        language: 'pt-PT',
       });
-      if (!overview && typeof enRaw.overview === 'string' && enRaw.overview.trim()) {
-        overview = enRaw.overview.trim();
+      if (typeof ptRaw.overview === 'string' && ptRaw.overview.trim()) {
+        overview = ptRaw.overview.trim();
       }
-      if (!tagline && typeof enRaw.tagline === 'string' && enRaw.tagline.trim()) {
-        tagline = enRaw.tagline.trim();
+      if (!tagline && typeof ptRaw.tagline === 'string' && ptRaw.tagline.trim()) {
+        tagline = ptRaw.tagline.trim();
       }
-      const enName = String(enRaw.title || enRaw.name || '').trim();
-      if (enName) englishTitle = enName;
-      const enImages = enRaw.images as { posters?: unknown[]; backdrops?: unknown[] } | undefined;
-      englishPosterPath = pickBestTmdbImagePath(enImages?.posters, 'en', enRaw.poster_path);
-      englishBackdropPath = pickBestTmdbImagePath(enImages?.backdrops, 'en', enRaw.backdrop_path);
     } catch {
-      // keep PT-BR data if en-US fallback fails
+      // non-fatal pt-PT fallback
     }
+  }
+
+  // Always fetch en-US metadata + images so titles and posters/backdrops are standardized in English (or textless)
+  try {
+    const enRaw = await tmdbFetch<Record<string, unknown>>(`/${mediaType}/${tmdbId}`, {
+      language: 'en-US',
+      append_to_response: 'images',
+      include_image_language: 'en,null',
+    });
+    if (!overview && typeof enRaw.overview === 'string' && enRaw.overview.trim()) {
+      overview = enRaw.overview.trim();
+    }
+    if (!tagline && typeof enRaw.tagline === 'string' && enRaw.tagline.trim()) {
+      tagline = enRaw.tagline.trim();
+    }
+    const enName = String(enRaw.title || enRaw.name || '').trim();
+    if (enName) englishTitle = enName;
+    const enImages = enRaw.images as { posters?: unknown[]; backdrops?: unknown[] } | undefined;
+    englishPosterPath = pickBestTmdbImagePath(enImages?.posters, 'en', enRaw.poster_path);
+    englishBackdropPath = pickBestTmdbImagePath(enImages?.backdrops, 'en', enRaw.backdrop_path);
+  } catch {
+    // keep PT-BR data if en-US request fails
   }
 
   // Cast normalization (use aggregate_credits on TV when richer)
@@ -2321,10 +2416,8 @@ async function fetchAndCacheTmdbDossier(
     originalLanguage,
     originCountries,
   });
-  const preferredPosterPath =
-    !isBrazilian && !isJapanese && englishPosterPath ? englishPosterPath : raw.poster_path;
-  const preferredBackdropPath =
-    !isBrazilian && !isJapanese && englishBackdropPath ? englishBackdropPath : raw.backdrop_path;
+  const preferredPosterPath = englishPosterPath || raw.poster_path;
+  const preferredBackdropPath = englishBackdropPath || raw.backdrop_path;
 
   const dossier: Record<string, unknown> = {
     id: tmdbId,
@@ -2399,7 +2492,7 @@ async function fetchAndCacheTmdbDossier(
 
   try {
     const nowIso = new Date().toISOString();
-    const expiresAt = new Date(Date.now() + DAILY_TTL_MS).toISOString();
+    const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
     await admin.from('atlas_media_cache').upsert(
       {
         cache_key: cacheKey,
@@ -3653,8 +3746,17 @@ Deno.serve(async (req: Request) => {
       if (query.length < 2) {
         return Response.json({ error: 'Informe um título para buscar no TMDB.' }, { status: 400, headers });
       }
-      const results = await searchTmdbCatalog(query, mediaType, year);
-      return Response.json({ ok: true, configured: true, results }, { headers });
+      try {
+        const results = await searchTmdbCatalog(admin, query, mediaType, year);
+        return Response.json({ ok: true, configured: true, results }, { headers });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Falha temporária ao consultar TMDB.';
+        const isRateLimit = /\b429\b/.test(msg);
+        return Response.json(
+          { ok: false, configured: true, results: [], error: msg },
+          { status: isRateLimit ? 429 : 502, headers },
+        );
+      }
     }
 
     if (action === 'tmdb_dossier') {
