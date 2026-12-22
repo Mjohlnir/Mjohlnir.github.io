@@ -1872,6 +1872,7 @@ function normalizeTmdbSummary(
       originalLanguage,
       originCountries,
     }),
+    ptTitle: ptTitle || null,
     originalTitle,
     englishTitle: cleanEnglish,
     originalLanguage,
@@ -1906,7 +1907,7 @@ async function searchTmdbCatalog(
     .replace(/\s+/g, ' ')
     .trim();
   const safeYear = year && Number.isInteger(year) && year >= 1900 && year <= 2100 ? year : null;
-  const cacheKey = `tmdb:search:v4:${mediaType}:${safeYear ?? 'any'}:${normQuery}`.slice(0, 180);
+  const cacheKey = `tmdb:search:v5:${mediaType}:${safeYear ?? 'any'}:${normQuery}`.slice(0, 180);
 
   try {
     const { data: cached } = await admin

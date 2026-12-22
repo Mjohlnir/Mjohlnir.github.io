@@ -19,7 +19,7 @@ import type {
 
 export const TMDB_COVER_CACHE_KEY = 'atlas-tmdb-covers-v1';
 export const TMDB_DOSSIER_CACHE_KEY = 'atlas-tmdb-dossiers-v4';
-export const TMDB_MATCHER_VERSION = 6;
+export const TMDB_MATCHER_VERSION = 7;
 const TMDB_DOSSIER_TTL_MS = 24 * 60 * 60 * 1000;
 
 const LATIN_TITLE_RE = /^[\x20-\x7E\u00C0-\u024F\u2010-\u2027]+$/;
@@ -148,8 +148,8 @@ export function findBestTmdbCandidate(
   let bestScore = 0;
 
   for (const cand of candidates) {
-    const rawTitles = [cand.title, cand.originalTitle, cand.englishTitle].filter((t): t is string =>
-      Boolean(t),
+    const rawTitles = [cand.title, cand.ptTitle, cand.originalTitle, cand.englishTitle].filter(
+      (t): t is string => Boolean(t),
     );
     const candVariants: string[] = [];
     for (const rt of rawTitles) {
@@ -669,6 +669,7 @@ export function mergeTmdbCoverCaches(
       merged[key] = {
         ...secondary,
         ...primary,
+        ptTitle: primary.ptTitle ?? secondary.ptTitle,
         originalTitle: primary.originalTitle ?? secondary.originalTitle,
         englishTitle: primary.englishTitle ?? secondary.englishTitle,
         originalLanguage: primary.originalLanguage ?? secondary.originalLanguage,

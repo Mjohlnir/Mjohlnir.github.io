@@ -1506,11 +1506,22 @@ export function fuzzyToDate(d?: FuzzyDate | null): Date | null {
  */
 export function resolveEntryEffectiveDateTs(entry?: Partial<LibraryEntry> | null): number {
   if (!entry) return 0;
+  const updatedTs = Number(entry.updatedAt) || 0;
   const completed = fuzzyToDate(entry.completedAt);
   if (completed && Number.isFinite(completed.getTime())) {
+    if (updatedTs > 0) {
+      const updatedDate = new Date(updatedTs * 1000);
+      const sameDay =
+        updatedDate.getFullYear() === completed.getFullYear() &&
+        updatedDate.getMonth() === completed.getMonth() &&
+        updatedDate.getDate() === completed.getDate();
+      // Quando a obra foi concluída no mesmo dia do updatedAt, usa o horário exato
+      // (evita que completedAt à meia-noite fique atrás de leituras mais cedo no mesmo dia).
+      if (sameDay) return updatedTs;
+    }
     return Math.floor(completed.getTime() / 1000);
   }
-  return Number(entry.updatedAt) || 0;
+  return updatedTs;
 }
 
 export function formatFuzzyDate(d?: FuzzyDate | null): string {
@@ -3069,7 +3080,20 @@ export function isKnownWesternAnimationTitle(rawTitle?: string | null): boolean 
   return WESTERN_ANIMATION_MOVIE_RE.test(clean);
 }
 
+function hasStrongSeriesEvidence(group: AnimeSeriesGroup): boolean {
+  const seriesRows = group.rows.filter((r) => r.media_kind === 'series');
+  if (seriesRows.length === 0) return false;
+  if (seriesRows.some((r) => (r.season ?? 0) > 1 || (r.episode ?? 0) > 1)) return true;
+  const distinctEpTitles = new Set(
+    seriesRows
+      .map((r) => (r.title || '').trim().toLowerCase())
+      .filter((t) => t && t !== 'filme' && t !== 'movie' && t !== 'episódio' && t !== 'episode'),
+  );
+  return distinctEpTitles.size >= 2;
+}
+
 export function isMovieWatchGroup(group: AnimeSeriesGroup): boolean {
+  if (hasStrongSeriesEvidence(group)) return false;
   if (group.rows.some((r) => r.media_kind === 'movie')) return true;
   if (
     /^(jf-movie:|jf-csv-movie:|px-movie:|px-csv-movie:|nf-movie:|pv-movie:|dp-movie:|max-movie:|lb-movie:)/.test(group.id)
@@ -3115,8 +3139,11 @@ export function classifyWatchGroupKind(
     return 'series';
   }
 
-  const explicitKind = group.rows.find((r) => r.media_kind)?.media_kind;
-  const isMovie = explicitKind === 'movie' || isMovieWatchGroup(group);
+  const strongSeries = hasStrongSeriesEvidence(group);
+  const explicitKind = strongSeries
+    ? 'series'
+    : group.rows.find((r) => r.media_kind)?.media_kind;
+  const isMovie = !strongSeries && (explicitKind === 'movie' || isMovieWatchGroup(group));
 
   // Keep anime series and anime movies inside Animes even if synced from Jellyfin/Netflix/Prime/Disney+/Max
   const singleSeason = inferGroupSingleSeason(group.rows);

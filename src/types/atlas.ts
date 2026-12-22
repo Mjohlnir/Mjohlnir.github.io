@@ -253,6 +253,7 @@ export interface TmdbSummaryItem {
   id: number;
   mediaType: TmdbMediaType;
   title: string;
+  ptTitle?: string | null;
   originalTitle?: string | null;
   englishTitle?: string | null;
   originalLanguage?: string | null;
@@ -358,6 +359,7 @@ export interface TmdbCoverCacheItem {
   url: string | null;
   backdropUrl?: string | null;
   title?: string;
+  ptTitle?: string | null;
   originalTitle?: string | null;
   englishTitle?: string | null;
   originalLanguage?: string | null;

@@ -1350,15 +1350,13 @@ export function MediaDossier({
                   ? `${target.mediaType === 'movie' ? 'FILME' : 'SÉRIE'} · TMDB · DESCOBRIR`
                   : target.kind === 'crunchyroll'
                     ? effectiveWatchKind === 'movie'
-                      ? `FILME · ${(
-                          watchMeta?.libraryName ||
-                          [...new Set(target.group.rows.map((r) => formatWatchProviderLabel(r.provider)))].join(' & ')
-                        ).toUpperCase()}`
+                      ? `FILME · ${[...new Set(target.group.rows.map((r) => formatWatchProviderLabel(r.provider)))]
+                          .join(' & ')
+                          .toUpperCase()}`
                       : effectiveWatchKind === 'series'
-                        ? `SÉRIE · ${(
-                            watchMeta?.libraryName ||
-                            [...new Set(target.group.rows.map((r) => formatWatchProviderLabel(r.provider)))].join(' & ')
-                          ).toUpperCase()}`
+                        ? `SÉRIE · ${[...new Set(target.group.rows.map((r) => formatWatchProviderLabel(r.provider)))]
+                            .join(' & ')
+                            .toUpperCase()}`
                         : `ANIME · ${[...new Set(target.group.rows.map((r) => formatWatchProviderLabel(r.provider)))]
                             .join(' & ')
                             .toUpperCase()}`
@@ -1599,11 +1597,7 @@ export function MediaDossier({
                         : 'Anime'}{' '}
                     ·{' '}
                     {watchMeta.providers
-                      .map((p) =>
-                        (p === 'jellyfin' || p === 'plex') && watchMeta.libraryName
-                          ? watchMeta.libraryName
-                          : formatWatchProviderLabel(p),
-                      )
+                      .map((p) => formatWatchProviderLabel(p))
                       .join(' & ')}
                     {(() => {
                       if (effectiveWatchKind === 'movie') return '';

@@ -450,7 +450,8 @@ export function SidebarNav({
                 type="button"
                 disabled={syncing}
                 onClick={onSyncAniList}
-                aria-label="Sincronizar AniList"
+                aria-label="Sincronizar tudo (AniList, feed, Jellyfin e Plex)"
+                title="Sincroniza mangás, animes, feed de atividades e bibliotecas conectadas (Jellyfin e Plex)"
                 className="inline-flex items-center gap-1.5 rounded-lg bg-[#eab56b] px-3 py-1.5 text-xs font-bold text-[#140e06] disabled:opacity-60"
               >
                 <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} aria-hidden="true" />
@@ -524,6 +525,7 @@ export function DesktopContextBar({
               type="button"
               disabled={syncing}
               onClick={onSyncAniList}
+              title="Sincroniza mangás, animes, feed de atividades e bibliotecas conectadas (Jellyfin e Plex)"
               className="inline-flex items-center gap-2 whitespace-nowrap rounded-lg bg-[#eab56b] px-3.5 py-2 text-xs font-bold text-[#140e06] transition hover:brightness-105 disabled:opacity-60"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} aria-hidden="true" />

@@ -82,10 +82,24 @@ import {
   uploadBannerFile,
 } from '@/src/lib/cloud';
 import {
+  clearJellyfinSession,
+  fetchJellyfinLibraries,
+  fetchJellyfinPlayedItems,
+  loadSavedJellyfinSession,
+  mapJellyfinItemToWatchRow,
+} from '@/src/lib/jellyfin';
+import {
   convertLetterboxdRecordsToReviews,
   convertLetterboxdRecordsToWatchRows,
   parseLetterboxdCsvFiles,
 } from '@/src/lib/letterboxd';
+import {
+  clearPlexSession,
+  fetchPlexLibraries,
+  fetchPlexPlayedItems,
+  loadSavedPlexSession,
+  mapPlexItemToWatchRow,
+} from '@/src/lib/plex';
 import { enrichMissingMangaChapters, mergeChapterReferences } from '@/src/lib/chapterLookup';
 import {
   classifyWatchGroupKind,
@@ -1478,11 +1492,165 @@ export default function App() {
           })
           .catch(() => {});
       }
+
+      // Atualiza o feed "Últimas leituras no AniList" após sincronizar
+      void refreshActivity(true, nameToUse);
     } catch (err) {
       pushToast(
         err instanceof Error ? err.message : 'Não foi possível sincronizar o AniList.',
         'error',
       );
+    } finally {
+      setSyncing(false);
+    }
+  }
+
+  async function handleFullSync() {
+    if (!user || syncing) return;
+    const nameToUse = username.trim();
+    const jellySession = loadSavedJellyfinSession();
+    const plexSession = loadSavedPlexSession();
+
+    if (!nameToUse && !jellySession && !plexSession) {
+      setSection('importar');
+      pushToast('Configure seu usuário AniList ou conecte Jellyfin/Plex em Importar.', 'info');
+      return;
+    }
+
+    setSyncing(true);
+    const summary: string[] = [];
+    const warnings: string[] = [];
+    let refreshedMangas: LibraryEntry[] | null = null;
+
+    try {
+      // 1) AniList Mangás + Animes
+      if (nameToUse) {
+        try {
+          const mangaRes = await syncAniListToCloud(user.id, nameToUse, 'MANGA');
+          summary.push(`${mangaRes.synced} mangás`);
+        } catch (err) {
+          warnings.push(
+            `Mangás: ${err instanceof Error ? err.message : 'falha ao sincronizar'}`,
+          );
+        }
+
+        try {
+          const animeRes = await syncAniListToCloud(user.id, nameToUse, 'ANIME');
+          summary.push(`${animeRes.synced} animes`);
+        } catch (err) {
+          warnings.push(
+            `Animes: ${err instanceof Error ? err.message : 'falha ao sincronizar'}`,
+          );
+        }
+
+        const lib = await loadLibraryEntries(user.id);
+        refreshedMangas = lib.mangas;
+        setMangaEntries(hydrateEntriesWithLocalStaff(lib.mangas, activitiesRef.current));
+        setAnimeEntries(lib.animes);
+        setAnimeLastSync(lib.animeLastSync);
+      }
+
+      // 2) Jellyfin (todas as categorias) se houver sessão conectada
+      if (jellySession) {
+        try {
+          const libs = await fetchJellyfinLibraries(jellySession).catch(() => []);
+          const items = await fetchJellyfinPlayedItems(jellySession, [], libs);
+          if (items.length > 0) {
+            const rows = items.map((item) => mapJellyfinItemToWatchRow(item, jellySession.serverUrl));
+            const saved = await importJellyfinRowsToCloud(user.id, rows);
+            summary.push(`Jellyfin (${saved} itens)`);
+          } else {
+            summary.push('Jellyfin (sem novidades)');
+          }
+        } catch (err) {
+          if (err instanceof Error && /expirada/i.test(err.message)) {
+            clearJellyfinSession();
+          }
+          warnings.push(
+            `Jellyfin: ${err instanceof Error ? err.message : 'não foi possível consultar'}`,
+          );
+        }
+      }
+
+      // 3) Plex (todas as categorias) se houver sessão conectada
+      if (plexSession) {
+        try {
+          const libs = await fetchPlexLibraries(plexSession).catch(() => []);
+          const items = await fetchPlexPlayedItems(plexSession, [], libs);
+          if (items.length > 0) {
+            const rows = items.map((item) => mapPlexItemToWatchRow(item, plexSession.serverUrl));
+            const saved = await importPlexRowsToCloud(user.id, rows);
+            summary.push(`Plex (${saved} itens)`);
+          } else {
+            summary.push('Plex (sem novidades)');
+          }
+        } catch (err) {
+          if (err instanceof Error && /expirad|401|token/i.test(err.message)) {
+            clearPlexSession();
+          }
+          warnings.push(
+            `Plex: ${err instanceof Error ? err.message : 'não foi possível consultar'}`,
+          );
+        }
+      }
+
+      if (jellySession || plexSession) {
+        const watch = await loadWatchEvents(user.id);
+        watchEventIdsRef.current = new Set(watch.map((w) => w.id));
+        setWatchEvents(watch);
+      }
+
+      // 4) Feed "Últimas leituras no AniList" + capítulos publicados em segundo plano
+      if (nameToUse) {
+        await refreshActivity(true, nameToUse).catch(() => {});
+        summary.push('feed atualizado');
+      }
+
+      if (refreshedMangas && refreshedMangas.length > 0) {
+        chapterLookupAbort.current?.abort();
+        const controller = new AbortController();
+        chapterLookupAbort.current = controller;
+        void enrichMissingMangaChapters(
+          refreshedMangas,
+          chapterSourcesRef.current,
+          chapterRefs,
+          aliases,
+          (patch) => {
+            if (!Object.keys(patch).length) return;
+            const nextLocal = mergeChapterReferences(chapterSourcesRef.current, patch);
+            chapterSourcesRef.current = nextLocal;
+            setChapterSources((prev) => {
+              const merged = mergeChapterReferences(prev, patch);
+              try {
+                localStorage.setItem(CHAPTER_CACHE_KEY, JSON.stringify(merged));
+              } catch {
+                // ignore
+              }
+              return merged;
+            });
+          },
+          { maxItems: 400, signal: controller.signal },
+        )
+          .then((res) => {
+            if (res.updated > 0 && !controller.signal.aborted) {
+              void setPreference(user.id, 'chapter_sources_cache', chapterSourcesRef.current).catch(
+                () => {},
+              );
+            }
+          })
+          .catch(() => {});
+      }
+
+      if (summary.length && !warnings.length) {
+        pushToast(`Sincronização concluída: ${summary.join(' · ')}.`, 'success');
+      } else if (summary.length && warnings.length) {
+        pushToast(
+          `Sincronizado: ${summary.join(' · ')}. Avisos: ${warnings.join(' | ')}`,
+          'info',
+        );
+      } else {
+        pushToast(warnings.join(' | ') || 'Não foi possível concluir a sincronização.', 'error');
+      }
     } finally {
       setSyncing(false);
     }
@@ -2263,7 +2431,7 @@ export default function App() {
         username={username}
         userRole={userRole}
         syncing={syncing}
-        onSyncAniList={() => void handleSyncAniList(username, section === 'animes' ? 'ANIME' : 'MANGA')}
+        onSyncAniList={() => void handleFullSync()}
         onEditProfile={() => {
           setProfileNameDraft(username);
           setProfileEditOpen(true);
@@ -2307,7 +2475,7 @@ export default function App() {
           title={activeMeta.title}
           subtitle={activeMeta.subtitle}
           syncing={syncing}
-          onSyncAniList={() => void handleSyncAniList(username, section === 'animes' ? 'ANIME' : 'MANGA')}
+          onSyncAniList={() => void handleFullSync()}
           onEditProfile={() => {
             setProfileNameDraft(username);
             setProfileEditOpen(true);

@@ -2755,7 +2755,7 @@ test('SeriesMoviesWorkspace, SidebarNav, MediaDossier e ImportView suportam Sér
       onOpenAnimeAniList: () => {},
     }),
   );
-  assert.match(movieDossierHtml, /FILME · FILMES/);
+  assert.match(movieDossierHtml, /FILME · JELLYFIN/);
   assert.match(movieDossierHtml, /Crise financeira de 2008/);
   assert.match(movieDossierHtml, /Categoria no Atlas/);
   assert.match(movieDossierHtml, /Registro de exibição/);
@@ -6740,7 +6740,7 @@ test('ComicDossier padronizado, remove Assistir episódios, eyebrow FILME, Rings
   assert.equal(TMDB_DOSSIER_CACHE_KEY, 'atlas-tmdb-dossiers-v4');
   assert.ok(TMDB_MATCHER_VERSION >= 6);
   const syncSrc = fs.readFileSync('supabase/functions/atlas-sync/index.ts', 'utf8');
-  assert.match(syncSrc, /tmdb:search:v4:/);
+  assert.match(syncSrc, /tmdb:search:v5:/);
   assert.match(syncSrc, /tmdb:v4:/);
   assert.match(syncSrc, /res\.status === 429/);
   assert.match(syncSrc, /language: 'pt-PT'/);
@@ -6751,3 +6751,108 @@ test('ComicDossier padronizado, remove Assistir episódios, eyebrow FILME, Rings
   assert.match(wsSrc, /if \(dossierRes\.error\)/);
 });
 
+test('FILME · JELLYFIN, ptTitle no TMDB, ordenação de Nano Machine no mesmo dia, proteção série vs filme e sincronização completa', async () => {
+  const fs = await import('node:fs');
+  const { findBestTmdbCandidate, TMDB_MATCHER_VERSION } = loadTsModule('src/lib/tmdb.ts');
+  const { resolveEntryEffectiveDateTs, isMovieWatchGroup, classifyWatchGroupKind } = loadTsModule(
+    'src/lib/mediaHelpers.ts',
+  );
+
+  // 1) MediaDossier exibe plataforma (JELLYFIN) e nunca o nome interno da pasta (Movies)
+  const dossierSrc = fs.readFileSync('src/components/MediaDossier.tsx', 'utf8');
+  assert.doesNotMatch(dossierSrc, /FILME · \$\{\(\s*watchMeta\?\.libraryName/);
+  assert.doesNotMatch(dossierSrc, /SÉRIE · \$\{\(\s*watchMeta\?\.libraryName/);
+  assert.match(dossierSrc, /FILME · \$\{\[\.\.\.new Set\(target\.group\.rows\.map/);
+
+  // 2) ptTitle preservado em atlas-sync e usado em findBestTmdbCandidate
+  const syncSrc = fs.readFileSync('supabase/functions/atlas-sync/index.ts', 'utf8');
+  assert.match(syncSrc, /ptTitle:\s*ptTitle \|\| null/);
+  assert.match(syncSrc, /tmdb:search:v5:/);
+  assert.ok(TMDB_MATCHER_VERSION >= 7);
+
+  const primalFear = findBestTmdbCandidate('As duas faces de um crime', null, 'movie', [
+    {
+      id: 1592,
+      mediaType: 'movie',
+      title: 'Primal Fear',
+      ptTitle: 'As Duas Faces de um Crime',
+      originalTitle: 'Primal Fear',
+      englishTitle: 'Primal Fear',
+      year: 1996,
+      posterUrl: 'https://image.tmdb.org/t/p/w500/pf.jpg',
+      voteCount: 3000,
+    },
+  ]);
+  assert.equal(primalFear?.id, 1592);
+
+  const lastSummer = findBestTmdbCandidate(
+    'Eu sei o que vocês fizeram no verão passado',
+    null,
+    'movie',
+    [
+      {
+        id: 3597,
+        mediaType: 'movie',
+        title: 'I Know What You Did Last Summer',
+        ptTitle: 'Eu Sei o Que Vocês Fizeram no Verão Passado',
+        originalTitle: 'I Know What You Did Last Summer',
+        englishTitle: 'I Know What You Did Last Summer',
+        year: 1997,
+        posterUrl: 'https://image.tmdb.org/t/p/w500/ikwydls.jpg',
+        voteCount: 2500,
+      },
+    ],
+  );
+  assert.equal(lastSummer?.id, 3597);
+
+  // 3) Nano Machine concluído hoje usa updatedAt exato (fica acima de leituras mais cedo no mesmo dia)
+  const earlierToday = Math.floor(new Date(2026, 11, 22, 10, 0, 0).getTime() / 1000);
+  const finishedLaterToday = Math.floor(new Date(2026, 11, 22, 14, 55, 0).getTime() / 1000);
+  const wistoria = {
+    media_type: 'MANGA',
+    anilist_id: 1,
+    updatedAt: earlierToday,
+    completedAt: null,
+  };
+  const nanoMachine = {
+    media_type: 'MANGA',
+    anilist_id: 2,
+    updatedAt: finishedLaterToday,
+    completedAt: { year: 2026, month: 12, day: 22 },
+  };
+  assert.ok(resolveEntryEffectiveDateTs(nanoMachine) > resolveEntryEffectiveDateTs(wistoria));
+
+  // Concluído em dia anterior continua respeitando completedAt mesmo com edição retroativa hoje
+  const oldCompleted = {
+    media_type: 'MANGA',
+    anilist_id: 3,
+    updatedAt: finishedLaterToday,
+    completedAt: { year: 2025, month: 5, day: 10 },
+  };
+  assert.ok(resolveEntryEffectiveDateTs(oldCompleted) < resolveEntryEffectiveDateTs(wistoria));
+
+  // 4) Série com múltiplos episódios não é sequestrada por uma linha isolada marcada como 'movie'
+  const mixedGroup = {
+    id: 'pv-series:exemplo',
+    title: 'Exemplo',
+    rows: [
+      { id: '1', media_kind: 'movie', title: 'Filme', season: 1, episode: 1, provider: 'primevideo' },
+      { id: '2', media_kind: 'series', title: 'Piloto', season: 1, episode: 1, provider: 'primevideo' },
+      { id: '3', media_kind: 'series', title: 'Segundo', season: 1, episode: 2, provider: 'primevideo' },
+    ],
+    completeCount: 3,
+    uniqueEpisodeCount: 2,
+    years: new Set(['2026']),
+    latestDate: '2026-12-22',
+  };
+  assert.equal(isMovieWatchGroup(mixedGroup), false);
+  assert.equal(classifyWatchGroupKind(mixedGroup, [], {}, {}, {}), 'series');
+
+  // 5) Botão Sincronizar do topo dispara handleFullSync (mangás, animes, feed, Jellyfin e Plex)
+  const appSrc = fs.readFileSync('src/App.tsx', 'utf8');
+  assert.match(appSrc, /async function handleFullSync\(\)/);
+  assert.match(appSrc, /onSyncAniList=\{\(\) => void handleFullSync\(\)\}/);
+  assert.match(appSrc, /void refreshActivity\(true, nameToUse\)/);
+  assert.match(appSrc, /loadSavedJellyfinSession\(\)/);
+  assert.match(appSrc, /loadSavedPlexSession\(\)/);
+});
