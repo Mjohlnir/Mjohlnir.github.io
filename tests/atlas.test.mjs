@@ -6747,7 +6747,7 @@ test('ComicDossier padronizado, remove Assistir episódios, eyebrow FILME, Rings
   assert.match(syncSrc, /const preferredPosterPath = isBrazilian \? raw\.poster_path : englishPosterPath \|\| raw\.poster_path/);
   const wsSrc = fs.readFileSync('src/components/SeriesMoviesWorkspace.tsx', 'utf8');
   assert.match(wsSrc, /transientRetriesRef/);
-  assert.match(wsSrc, /if \(searchRes\.error\)/);
+  assert.match(wsSrc, /if \(fallbackRes\.searchFailed\)/);
   assert.match(wsSrc, /if \(dossierRes\.error\)/);
 });
 
@@ -7056,4 +7056,230 @@ test('Letterboxd reviews.csv: diagnóstico claro para arquivo vazio/só cabeçal
   assert.equal(brokenQuote.reviewTextCount, 2);
   assert.equal(brokenQuote.records.find((r) => r.title === 'Movie Two')?.reviewBody, 'Segunda crítica intacta!');
   assert.ok(brokenQuote.warnings.some((w) => w.includes('recuperação automática')));
+});
+
+test('Plex Ver XML URL preenche servidor e token automaticamente; títulos curtos como X (2022) são unificados sem misturar anos', () => {
+  const { parsePlexXmlUrl } = loadTsModule('src/lib/plex.ts');
+  const { groupWatchEventsBySeries } = loadTsModule('src/lib/mediaHelpers.ts');
+  const { extractTmdbSearchQueries } = loadTsModule('src/lib/tmdb.ts');
+
+  // 1) parsePlexXmlUrl
+  const parsed = parsePlexXmlUrl(
+    'https://123-45-67-89.abcdef.plex.direct:32400/library/metadata/4242?X-Plex-Token=SecretTok123',
+  );
+  assert.deepEqual(parsed, {
+    serverUrl: 'https://123-45-67-89.abcdef.plex.direct:32400',
+    token: 'SecretTok123',
+  });
+  const portal = parsePlexXmlUrl('https://app.plex.tv/desktop/#!/');
+  assert.equal(portal?.isPlexWebPortal, true);
+  assert.equal(portal?.token, '');
+  const noToken = parsePlexXmlUrl('https://plex.example.com:32400/library/metadata/1');
+  assert.equal(noToken?.serverUrl, 'https://plex.example.com:32400');
+  assert.equal(noToken?.token, '');
+
+  // 2) groupWatchEventsBySeries unifica X (2022) entre Jellyfin + Plex + Letterboxd e separa X (1999) / It (1990 vs 2017)
+  const groups = groupWatchEventsBySeries([
+    { id: 'jf:x2022', series_id: 'jf-movie:x2022', series: 'X (2022)', provider: 'jellyfin', media_kind: 'movie', production_year: 2022, date: '2026-12-19', completed: true },
+    { id: 'px:x2022', series_id: 'px-movie:x2022', series: 'X (2022)', provider: 'plex', media_kind: 'movie', production_year: 2022, date: '2026-12-20', completed: true },
+    { id: 'lb:x2022', series_id: 'lb-movie:x-2022', series: 'X (2022)', provider: 'letterboxd', media_kind: 'movie', production_year: 2022, date: '2026-12-20', completed: true },
+    { id: 'jf:x1999', series_id: 'jf-movie:x1999', series: 'X (1999)', provider: 'jellyfin', media_kind: 'movie', production_year: 1999, date: '2020-01-01', completed: true },
+    { id: 'jf:it1990', series_id: 'jf-movie:it1990', series: 'It (1990)', provider: 'jellyfin', media_kind: 'movie', production_year: 1990, date: '2020-02-01', completed: true },
+    { id: 'px:it2017', series_id: 'px-movie:it2017', series: 'It (2017)', provider: 'plex', media_kind: 'movie', production_year: 2017, date: '2021-02-01', completed: true },
+  ]);
+  const x2022Groups = groups.filter((g) => g.title.startsWith('X (2022)'));
+  assert.equal(x2022Groups.length, 1);
+  assert.equal(x2022Groups[0].rows.length, 3);
+  assert.equal(groups.filter((g) => g.title.includes('1999')).length, 1);
+  assert.equal(groups.filter((g) => g.title.startsWith('It (')).length, 2);
+
+  // 3) extractTmdbSearchQueries aceita título de 1 caractere quando há ano
+  const qWithYear = extractTmdbSearchQueries('X (2022)', 2022);
+  assert.deepEqual(qWithYear, [{ query: 'X', year: 2022 }]);
+  const qNoYear = extractTmdbSearchQueries('X', null);
+  assert.deepEqual(qNoYear, []);
+});
+
+test('doesReviewMatchMedia vincula críticas de filmes do Letterboxd a filmes de anime com mesmo título e ano', () => {
+  const { doesReviewMatchMedia } = loadTsModule('src/lib/reviews.ts');
+
+  const review = {
+    mediaKey: 'movie:lb:detective-conan-quarter-of-silence:2011',
+    category: 'movie',
+    mediaTitle: 'Detective Conan: Quarter of Silence',
+    mediaYear: 2011,
+  };
+
+  assert.equal(
+    doesReviewMatchMedia(review, {
+      mediaKey: 'anime:al:9963',
+      category: 'anime',
+      title: 'Detective Conan: Quarter of Silence',
+      altTitles: ['Meitantei Conan: Chinmoku no Quarter'],
+      year: 2011,
+    }),
+    true,
+  );
+
+  assert.equal(
+    doesReviewMatchMedia(review, {
+      mediaKey: 'anime:al:1234',
+      category: 'anime',
+      title: 'Detective Conan: Quarter of Silence',
+      year: 2020,
+    }),
+    false,
+  );
+
+  assert.equal(
+    doesReviewMatchMedia(review, {
+      mediaKey: 'manga:al:9963',
+      category: 'manga',
+      title: 'Detective Conan: Quarter of Silence',
+      year: 2011,
+    }),
+    false,
+  );
+});
+
+test('Netflix CSV: episódios com marcador ordinal (1ª noite:) e partes agrupam como série em vez de filme', () => {
+  const { parseStreamingHistoryFile } = loadTsModule('src/lib/streamingImport.ts');
+  const csv = [
+    'Title,Date',
+    '"Canções da Noite: 1ª noite: o primeiro voo",12/10/2025',
+    '"Medo Real: Eerie Hall – Parte 1",12/10/2025',
+    '"Medo Real: Eerie Hall – Parte 2",13/10/2025',
+    '"A Libertação",14/10/2025',
+  ].join('\n');
+
+  const preview = parseStreamingHistoryFile('NetflixViewingHistory.csv', csv);
+  const callOfNight = preview.records.find((r) => r.seriesTitle === 'Canções da Noite');
+  assert.ok(callOfNight, 'Canções da Noite deveria ser identificado como série');
+  assert.equal(callOfNight.kind, 'series');
+  assert.equal(callOfNight.episode, 1);
+
+  const medoReal = preview.records.filter((r) => r.seriesTitle === 'Medo Real');
+  assert.equal(medoReal.length, 2, 'Medo Real deveria agrupar Parte 1 e Parte 2 como série');
+  assert.equal(medoReal[0].kind, 'series');
+  assert.equal(medoReal[1].kind, 'series');
+
+  const movie = preview.records.find((r) => r.seriesTitle === 'A Libertação');
+  assert.equal(movie?.kind, 'movie');
+});
+
+test('searchTmdbBestMatchWithFallback divide título composto e faz fallback para TV/multi sem penalidade de filme', async () => {
+  const { searchTmdbBestMatchWithFallback, extractSplitSeriesPrefix } = loadTsModule('src/lib/tmdb.ts');
+
+  assert.equal(extractSplitSeriesPrefix('Medo Real: Eerie Hall – Parte 1'), 'Medo Real');
+  assert.equal(extractSplitSeriesPrefix('Canções da Noite: 1ª noite: o primeiro voo'), 'Canções da Noite');
+
+  const calls = [];
+  const fakeSearch = async (query, mediaType) => {
+    calls.push({ query, mediaType });
+    if (query === 'Medo Real' && mediaType === 'multi') {
+      return {
+        configured: true,
+        results: [
+          {
+            id: 299999,
+            mediaType: 'tv',
+            title: 'True Haunting',
+            ptTitle: 'Medo Real',
+            originalTitle: 'True Haunting',
+            englishTitle: 'True Haunting',
+            year: 2025,
+            posterUrl: 'https://image.tmdb.org/t/p/w500/true-haunting.jpg',
+            voteCount: 300,
+            popularity: 40,
+          },
+        ],
+      };
+    }
+    return { configured: true, results: [] };
+  };
+
+  const res = await searchTmdbBestMatchWithFallback({
+    title: 'Medo Real: Eerie Hall – Parte 1',
+    year: null,
+    expectedType: 'movie',
+    searchFn: fakeSearch,
+  });
+
+  assert.equal(res.configured, true);
+  assert.equal(res.match?.id, 299999);
+  assert.equal(res.match?.mediaType, 'tv');
+  assert.ok(calls.some((c) => c.query === 'Medo Real' && c.mediaType === 'multi'));
+});
+
+test('Críticas, Usuários e TMDB: paginação, índice O(1), cache TTL, timeout e persistência de capa na importação', async () => {
+  const fs = await import('node:fs');
+  const reviewsSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/ReviewsHubView.tsx'), 'utf8');
+  assert.match(reviewsSrc, /REVIEWS_PAGE_SIZE = 24/);
+  assert.match(reviewsSrc, /catalogIndex = useMemo/);
+  assert.match(reviewsSrc, /visibleReviews\.map\(/);
+  assert.doesNotMatch(reviewsSrc, /localCatalog\.filter\(\(item\) =>/);
+
+  const cloudSrc = fs.readFileSync(path.join(process.cwd(), 'src/lib/cloud.ts'), 'utf8');
+  assert.match(cloudSrc, /ADMIN_USERS_CACHE_TTL_MS/);
+  assert.match(cloudSrc, /REVIEWS_CACHE_TTL_MS/);
+  assert.match(cloudSrc, /invalidateReviewsCache/);
+  assert.match(cloudSrc, /invalidateAdminUsersCache/);
+
+  const dossierSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/MediaDossier.tsx'), 'utf8');
+  assert.match(dossierSrc, /searchTmdbBestMatchWithFallback/);
+  assert.match(dossierSrc, /Promise\.race/);
+
+  const edgeSrc = fs.readFileSync(path.join(process.cwd(), 'supabase/functions/atlas-sync/index.ts'), 'utf8');
+  assert.match(edgeSrc, /ADMIN_USERS_EDGE_CACHE_TTL_MS/);
+  assert.match(edgeSrc, /select\('user_id', \{ count: 'exact', head: true \}\)/);
+  assert.match(edgeSrc, /const mediaCoverUrl = sanitizeSafeUrl\(item\.mediaCoverUrl\);/);
+});
+
+test('Backfill automático de capas das críticas sem reenviar CSV, cache em memória do dossiê TMDB e promoção automática de filme para série', async () => {
+  const fs = await import('node:fs');
+  const { classifyWatchGroupKind } = loadTsModule('src/lib/mediaHelpers.ts');
+
+  const edgeSrc = fs.readFileSync(path.join(process.cwd(), 'supabase/functions/atlas-sync/index.ts'), 'utf8');
+  assert.match(edgeSrc, /if \(action === 'backfill_review_covers'\)/);
+
+  const cloudSrc = fs.readFileSync(path.join(process.cwd(), 'src/lib/cloud.ts'), 'utf8');
+  assert.match(cloudSrc, /export async function backfillReviewCoversCloud/);
+
+  const reviewsSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/ReviewsHubView.tsx'), 'utf8');
+  assert.match(reviewsSrc, /backfillReviewCoversCloud/);
+  assert.match(reviewsSrc, /coverBackfillSentRef/);
+
+  const tmdbSrc = fs.readFileSync(path.join(process.cwd(), 'src/lib/tmdb.ts'), 'utf8');
+  assert.match(tmdbSrc, /tmdbDossierMemoryCache/);
+
+  const group = {
+    id: 'nf:medo-real-eerie-hall-parte-1',
+    title: 'Medo Real: Eerie Hall – Parte 1',
+    rows: [
+      {
+        id: 'nf-1',
+        series_id: 'nf:medo-real-eerie-hall-parte-1',
+        series: 'Medo Real: Eerie Hall – Parte 1',
+        provider: 'netflix',
+        media_kind: 'movie',
+        season: 1,
+        episode: 1,
+        completed: true,
+      },
+    ],
+    uniqueEpisodeCount: 1,
+    totalPlays: 1,
+  };
+  assert.equal(
+    classifyWatchGroupKind(group, [], {}, {}, {}, {
+      'nf:medo-real-eerie-hall-parte-1': {
+        id: 299999,
+        mediaType: 'tv',
+        genres: ['Documentary', 'Mystery'],
+        originalLanguage: 'en',
+        originCountries: ['US'],
+      },
+    }),
+    'series',
+  );
 });

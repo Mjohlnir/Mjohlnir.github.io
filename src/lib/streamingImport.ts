@@ -409,6 +409,30 @@ const SEASON_PART_RE =
 const EPISODE_PREFIX_RE =
   /^(?:episode|episodio|episódio|ep\.?|chapter|capitulo|capítulo|part|parte)\s*(\d+)(?:\s*[-:.]\s*(.+))?$/i;
 
+const ORDINAL_EPISODE_PREFIX_RE =
+  /^(\d{1,3})\s*[ªº°]\s*(?:noite|dia|parte|cap[ií]tulo|ato|ep\.?|epis[oó]dio|li[cç][aã]o|hist[oó]ria|vol\.?|round|fase|miss[aã]o|caso|turno|sess[aã]o|carta|p[aá]gina|festa|etapa|prova|rodada|batalha|n[ií]vel|level|night|day|act|chapter|episode|part)(?:\s*[-:–—.]\s*(.+))?$/i;
+
+const ENGLISH_ORDINAL_EPISODE_RE =
+  /^(\d{1,3})(?:st|nd|rd|th)\s+(?:night|day|act|chapter|episode|part|lesson|case|mission|round|hour)(?:\s*[-:–—.]\s*(.+))?$/i;
+
+function matchAnyEpisodePrefix(segment: string): { episode: number; title: string } | null {
+  const m = segment.match(EPISODE_PREFIX_RE);
+  if (m) {
+    const ep = Number(m[1]);
+    if (Number.isInteger(ep) && ep >= 1 && ep <= 2000) {
+      return { episode: ep, title: cleanText(m[2] || '') };
+    }
+  }
+  const ord = segment.match(ORDINAL_EPISODE_PREFIX_RE) || segment.match(ENGLISH_ORDINAL_EPISODE_RE);
+  if (ord) {
+    const ep = Number(ord[1]);
+    if (Number.isInteger(ep) && ep >= 1 && ep <= 2000) {
+      return { episode: ep, title: cleanText(ord[2] || '') };
+    }
+  }
+  return null;
+}
+
 const SXXEXX_RE = /\bS(\d{1,2})\s*E(\d{1,3})\b(?:\s*[-:.]\s*(.+))?/i;
 
 const SEQUEL_MOVIE_SUFFIX_RE =
@@ -636,27 +660,27 @@ function splitNetflixCompoundTitle(rawTitle: string): {
         twoPartPrefix: null,
       };
     }
-    // Handle "Dungeon Meshi: Episódio 1: Caldeirada/Torta"
-    const secondEpMatch = maybeSeason.match(EPISODE_PREFIX_RE);
+    // Handle "Dungeon Meshi: Episódio 1: Caldeirada/Torta" and "Canções da Noite: 1ª noite: o primeiro voo"
+    const secondEpMatch = matchAnyEpisodePrefix(maybeSeason);
     if (secondEpMatch) {
       const epRest = parts.slice(2).join(': ');
       return {
         seriesTitle: parts[0],
         season: 1,
-        episode: Number(secondEpMatch[1]),
-        episodeTitle: cleanText(secondEpMatch[2] || epRest || maybeSeason),
+        episode: secondEpMatch.episode,
+        episodeTitle: cleanText(secondEpMatch.title || epRest || maybeSeason),
         hasSeasonMarker: true,
         twoPartPrefix: null,
       };
     }
-    // Check if the third part itself starts with "Episode N"
-    const thirdEpMatch = parts[2].match(EPISODE_PREFIX_RE);
+    // Check if the third part itself starts with "Episode N" or ordinal marker
+    const thirdEpMatch = matchAnyEpisodePrefix(parts[2]);
     if (thirdEpMatch) {
       return {
         seriesTitle: parts[0],
         season: 1,
-        episode: Number(thirdEpMatch[1]),
-        episodeTitle: cleanText(thirdEpMatch[2] || parts[2]),
+        episode: thirdEpMatch.episode,
+        episodeTitle: cleanText(thirdEpMatch.title || parts[2]),
         hasSeasonMarker: true,
         twoPartPrefix: null,
       };
@@ -695,13 +719,13 @@ function splitNetflixCompoundTitle(rawTitle: string): {
   }
 
   if (parts.length === 2) {
-    const secondEpMatch = parts[1].match(EPISODE_PREFIX_RE);
+    const secondEpMatch = matchAnyEpisodePrefix(parts[1]);
     if (secondEpMatch) {
       return {
         seriesTitle: parts[0],
         season: 1,
-        episode: Number(secondEpMatch[1]),
-        episodeTitle: cleanText(secondEpMatch[2] || parts[1]),
+        episode: secondEpMatch.episode,
+        episodeTitle: cleanText(secondEpMatch.title || parts[1]),
         hasSeasonMarker: true,
         twoPartPrefix: null,
       };

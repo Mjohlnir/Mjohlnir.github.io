@@ -64,6 +64,51 @@ export function normalizePlexServerUrl(raw: string): string {
   }
 }
 
+export interface ParsedPlexXmlUrl {
+  serverUrl: string;
+  token: string;
+  isPlexWebPortal?: boolean;
+}
+
+/**
+ * Extrai automaticamente a URL base do servidor (ex.: https://xxxx.plex.direct:32400)
+ * e o X-Plex-Token a partir do link completo copiado da aba "Ver XML" no Plex Web.
+ */
+export function parsePlexXmlUrl(raw: string): ParsedPlexXmlUrl | null {
+  const cleaned = String(raw || '').trim().replace(/^["'`]+|["'`]+$/g, '');
+  if (!cleaned) return null;
+  const withProto = /^https?:\/\//i.test(cleaned) ? cleaned : `https://${cleaned}`;
+  try {
+    const parsed = new URL(withProto);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    const host = parsed.hostname.toLowerCase();
+    const isPortal = host === 'app.plex.tv' || host === 'plex.tv' || host === 'www.plex.tv';
+    let token = '';
+    for (const [k, v] of parsed.searchParams.entries()) {
+      if (k.toLowerCase() === 'x-plex-token' && v.trim()) {
+        token = v.trim();
+        break;
+      }
+    }
+    if (!token && parsed.hash.includes('?')) {
+      const hashParams = new URLSearchParams(parsed.hash.slice(parsed.hash.indexOf('?') + 1));
+      for (const [k, v] of hashParams.entries()) {
+        if (k.toLowerCase() === 'x-plex-token' && v.trim()) {
+          token = v.trim();
+          break;
+        }
+      }
+    }
+    return {
+      serverUrl: parsed.origin,
+      token,
+      ...(isPortal ? { isPlexWebPortal: true } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
 export function loadSavedPlexSession(): PlexSession | null {
   if (typeof localStorage === 'undefined') return null;
   try {

@@ -2,6 +2,11 @@ import { createClient, type SupabaseClient } from 'https://esm.sh/@supabase/supa
 
 const ANILIST_ENDPOINT = 'https://graphql.anilist.co';
 const DAILY_TTL_MS = 24 * 60 * 60 * 1000;
+const ADMIN_USERS_EDGE_CACHE_TTL_MS = 60_000;
+let adminUsersEdgeCache: {
+  fetchedAt: number;
+  payload: Record<string, unknown>;
+} | null = null;
 
 function resolveCorsOrigin(req: Request): string {
   const origin = req.headers.get('origin') || '';
@@ -1903,7 +1908,7 @@ async function searchTmdbCatalog(
   year?: number | null,
 ): Promise<Array<Record<string, unknown>>> {
   const cleanQuery = query.trim().slice(0, 120);
-  if (cleanQuery.length < 2) return [];
+  if (cleanQuery.length < 1 || (cleanQuery.length < 2 && !year)) return [];
 
   const normQuery = cleanQuery
     .normalize('NFD')
@@ -3115,6 +3120,13 @@ Deno.serve(async (req: Request) => {
       if (!access.tablesReady) {
         return Response.json({ ok: true, tablesReady: false, migrationReady: false, users: [] }, { headers });
       }
+      if (
+        !body.force &&
+        adminUsersEdgeCache &&
+        Date.now() - adminUsersEdgeCache.fetchedAt < ADMIN_USERS_EDGE_CACHE_TTL_MS
+      ) {
+        return Response.json(adminUsersEdgeCache.payload, { headers });
+      }
 
       let migrationReady = true;
       let rows: Array<Record<string, unknown>> = [];
@@ -3239,19 +3251,48 @@ Deno.serve(async (req: Request) => {
 
       let importSummaryReady = true;
       try {
-        const [libRows, watchRows, prefRows] = await Promise.all([
-          fetchSummaryPages('library_entries', 'user_id, media_type', 50000),
+        const userIds = rows.map((r) => String(r.user_id || '')).filter(Boolean);
+        const [watchRows, prefRows] = await Promise.all([
           fetchSummaryPages('watch_events', 'user_id, source, source_event_id', 50000),
           fetchSummaryPages('user_preferences', 'user_id, value', 5000, (q) =>
             q.eq('preference_key', 'anilist_username'),
           ),
         ]);
-        for (const row of libRows) {
-          const uid = String(row.user_id || '');
-          if (!uid) continue;
-          const s = ensureSummary(uid);
-          if (String(row.media_type || '').toUpperCase() === 'ANIME') s.animeCount += 1;
-          else s.mangaCount += 1;
+        if (userIds.length <= 25) {
+          await Promise.all(
+            userIds.map(async (uid) => {
+              const [mangaRes, animeRes] = await Promise.all([
+                admin
+                  .from('library_entries')
+                  .select('user_id', { count: 'exact', head: true })
+                  .eq('user_id', uid)
+                  .eq('media_type', 'MANGA'),
+                admin
+                  .from('library_entries')
+                  .select('user_id', { count: 'exact', head: true })
+                  .eq('user_id', uid)
+                  .eq('media_type', 'ANIME'),
+              ]);
+              if (mangaRes.error || animeRes.error) {
+                if (!isMissingTableError(mangaRes.error) && !isMissingTableError(animeRes.error)) {
+                  throw mangaRes.error || animeRes.error;
+                }
+                return;
+              }
+              const s = ensureSummary(uid);
+              s.mangaCount = mangaRes.count || 0;
+              s.animeCount = animeRes.count || 0;
+            }),
+          );
+        } else {
+          const libRows = await fetchSummaryPages('library_entries', 'user_id, media_type', 50000);
+          for (const row of libRows) {
+            const uid = String(row.user_id || '');
+            if (!uid) continue;
+            const s = ensureSummary(uid);
+            if (String(row.media_type || '').toUpperCase() === 'ANIME') s.animeCount += 1;
+            else s.mangaCount += 1;
+          }
         }
         for (const row of watchRows) {
           const uid = String(row.user_id || '');
@@ -3316,7 +3357,9 @@ Deno.serve(async (req: Request) => {
           return a.email.localeCompare(b.email);
         });
 
-      return Response.json({ ok: true, tablesReady: true, migrationReady, users }, { headers });
+      const responsePayload = { ok: true, tablesReady: true, migrationReady, users };
+      adminUsersEdgeCache = { fetchedAt: Date.now(), payload: responsePayload };
+      return Response.json(responsePayload, { headers });
     }
 
     if (action === 'admin_get_user_library') {
@@ -3512,6 +3555,7 @@ Deno.serve(async (req: Request) => {
       if (access.role !== 'admin') {
         return Response.json({ error: 'Acesso restrito ao administrador.' }, { status: 403, headers });
       }
+      adminUsersEdgeCache = null;
       const targetUserId = String(body.userId || '').trim();
       if (!/^[0-9a-f-]{36}$/i.test(targetUserId)) {
         return Response.json({ error: 'Identificador de usuário inválido.' }, { status: 400, headers });
@@ -3761,7 +3805,7 @@ Deno.serve(async (req: Request) => {
         body.mediaType === 'movie' || body.mediaType === 'tv' ? body.mediaType : 'multi';
       const year =
         body.year != null && Number.isInteger(Number(body.year)) ? Number(body.year) : null;
-      if (query.length < 2) {
+      if (query.length < 1 || (query.length < 2 && !year)) {
         return Response.json({ error: 'Informe um título para buscar no TMDB.' }, { status: 400, headers });
       }
       try {
@@ -4163,6 +4207,7 @@ Deno.serve(async (req: Request) => {
         const title = ratingOnly ? '' : String(item.title || '').trim().slice(0, 140);
         const containsSpoilers = Boolean(item.containsSpoilers);
         const sourceUrl = sanitizeSafeUrl(item.sourceUrl);
+        const mediaCoverUrl = sanitizeSafeUrl(item.mediaCoverUrl);
         const mediaYear =
           item.mediaYear != null && Number.isInteger(Number(item.mediaYear)) ? Number(item.mediaYear) : null;
         const createdAt =
@@ -4187,6 +4232,7 @@ Deno.serve(async (req: Request) => {
           prev.ratingOnly = mergedBody.length === 0;
           prev.containsSpoilers = Boolean(prev.containsSpoilers) || containsSpoilers;
           prev.sourceUrl = sourceUrl ?? prev.sourceUrl ?? null;
+          prev.mediaCoverUrl = mediaCoverUrl ?? prev.mediaCoverUrl ?? null;
           prev.updatedAt = nowIso;
           imported++;
         } else {
@@ -4195,7 +4241,7 @@ Deno.serve(async (req: Request) => {
             mediaKey,
             category,
             mediaTitle,
-            mediaCoverUrl: null,
+            mediaCoverUrl,
             mediaYear,
             authorUserId: user.id,
             authorName: displayName,
@@ -4227,6 +4273,42 @@ Deno.serve(async (req: Request) => {
       }
       await writeReviewsIndex(all);
       return Response.json({ ok: true, imported }, { headers });
+    }
+
+    if (action === 'backfill_review_covers') {
+      const incoming = Array.isArray(body.updates) ? body.updates.slice(0, 120) : [];
+      if (!incoming.length) {
+        return Response.json({ ok: true, updated: 0 }, { headers });
+      }
+      const { role } = await resolveCallerIdentity();
+      const isAdmin = role === 'admin';
+      const coverByReviewId = new Map<string, string>();
+      for (const raw of incoming) {
+        const item = (raw || {}) as Record<string, unknown>;
+        const reviewId = String(item.reviewId || '').trim();
+        const url = sanitizeSafeUrl(item.mediaCoverUrl);
+        if (reviewId && url) {
+          coverByReviewId.set(reviewId, url);
+        }
+      }
+      if (!coverByReviewId.size) {
+        return Response.json({ ok: true, updated: 0 }, { headers });
+      }
+      const all = await readReviewsIndex();
+      let updated = 0;
+      for (const r of all) {
+        const rid = String(r.id || '');
+        const nextUrl = coverByReviewId.get(rid);
+        if (!nextUrl) continue;
+        if (r.mediaCoverUrl && sanitizeSafeUrl(r.mediaCoverUrl)) continue;
+        if (!isAdmin && String(r.authorUserId || '') !== user.id) continue;
+        r.mediaCoverUrl = nextUrl;
+        updated++;
+      }
+      if (updated > 0) {
+        await writeReviewsIndex(all);
+      }
+      return Response.json({ ok: true, updated }, { headers });
     }
 
     if (action === 'delete_review') {

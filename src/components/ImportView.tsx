@@ -44,6 +44,7 @@ import {
   loadSavedPlexSession,
   mapPlexItemToWatchRow,
   parsePlexFileToWatchRows,
+  parsePlexXmlUrl,
   PlexNetworkError,
   type PlexLibraryView,
   type PlexSession,
@@ -240,6 +241,8 @@ export function ImportView({
     () => loadSavedPlexSession()?.serverUrl || '',
   );
   const [plexToken, setPlexToken] = useState('');
+  const [plexXmlInput, setPlexXmlInput] = useState('');
+  const [showPlexManualFields, setShowPlexManualFields] = useState(false);
   const [plexLibraries, setPlexLibraries] = useState<PlexLibraryView[]>([]);
   const [plexSelectedLibIds, setPlexSelectedLibIds] = useState<string[]>([]);
   const [plexStatus, setPlexStatus] = useState<{ text: string; tone: 'info' | 'error' | 'success' } | null>(null);
@@ -605,8 +608,12 @@ export function ImportView({
     setBusy('plex-connect');
     setPlexStatus(null);
     try {
-      const session = await authenticatePlex(plexServerUrl, plexToken);
+      const parsedXml = parsePlexXmlUrl(plexXmlInput);
+      const effectiveUrl = plexServerUrl.trim() || (parsedXml && !parsedXml.isPlexWebPortal ? parsedXml.serverUrl : '');
+      const effectiveToken = plexToken.trim() || parsedXml?.token || '';
+      const session = await authenticatePlex(effectiveUrl, effectiveToken);
       setPlexToken('');
+      setPlexXmlInput('');
       setPlexSession(session);
       const libs = await fetchPlexLibraries(session).catch(() => []);
       setPlexLibraries(libs);
@@ -1288,7 +1295,7 @@ export function ImportView({
               </h2>
             </div>
             <p className="mt-1 text-xs leading-relaxed text-[#9eb0c7]">
-              Conecte-se ao seu servidor Plex usando a URL e o <code className="font-mono text-[#e2e8f0]">X-Plex-Token</code> para buscar animes, séries e filmes já assistidos — cada categoria vai automaticamente para sua seção no Atlas. Seu token fica salvo apenas neste navegador e nunca é gravado em links ou no banco de dados.
+              Cole apenas o link da aba <strong>Ver XML</strong> do Plex — o Atlas identifica o servidor e o token automaticamente para importar animes, séries e filmes assistidos. Seu token fica salvo apenas neste navegador e nunca é gravado em links ou no banco de dados.
             </p>
             {existingPlexCount > 0 && (
               <p className="mt-1 tabular-nums text-[11px] font-medium text-[#f0b429]">
@@ -1404,44 +1411,110 @@ export function ImportView({
               </button>
             </div>
           </div>
-        ) : (
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <label className="block text-xs font-semibold text-[#cbd5e1]">
-              URL do servidor Plex
-              <input
-                type="url"
-                value={plexServerUrl}
-                onChange={(e) => setPlexServerUrl(e.target.value)}
-                placeholder="https://plex.seudominio.com"
-                className="mt-1.5 w-full rounded-xl border border-white/15 bg-[#090d14] px-3 py-2 text-xs text-white outline-none focus:border-[#e5a00d]"
-              />
-            </label>
-            <label className="block text-xs font-semibold text-[#cbd5e1]">
-              X-Plex-Token
-              <input
-                type="password"
-                value={plexToken}
-                onChange={(e) => setPlexToken(e.target.value)}
-                placeholder="Cole seu X-Plex-Token"
-                className="mt-1.5 w-full rounded-xl border border-white/15 bg-[#090d14] px-3 py-2 text-xs text-white outline-none focus:border-[#e5a00d]"
-              />
-            </label>
-            <p className="text-[11px] text-[#8d9fb6] sm:col-span-2">
-              Para encontrar o token no Plex Web: abra um filme ou episódio → menu <strong>⋯ → Obter informações → Ver XML</strong> e copie o valor de <code className="font-mono text-[#cbd5e1]">X-Plex-Token=…</code> na barra de endereço.
-            </p>
-            <div className="sm:col-span-2">
-              <button
-                type="button"
-                disabled={busy !== null || !plexServerUrl.trim() || !plexToken.trim()}
-                onClick={handleConnectPlex}
-                className="inline-flex items-center gap-2 rounded-xl bg-[#e5a00d] px-4 py-2.5 text-xs font-bold text-[#1a1202] transition hover:brightness-105 disabled:opacity-50"
-              >
-                <Server className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>{busy === 'plex-connect' ? 'Conectando…' : 'Conectar ao Plex'}</span>
-              </button>
+        ) : (() => {
+          const parsedXml = parsePlexXmlUrl(plexXmlInput);
+          const xmlHasBoth = Boolean(parsedXml && !parsedXml.isPlexWebPortal && parsedXml.serverUrl && parsedXml.token);
+          const xmlIsPortal = Boolean(parsedXml?.isPlexWebPortal);
+          const xmlMissingToken = Boolean(parsedXml && !parsedXml.isPlexWebPortal && parsedXml.serverUrl && !parsedXml.token);
+          return (
+            <div className="space-y-3">
+              <label className="block text-xs font-semibold text-[#cbd5e1]">
+                Link do Ver XML do Plex
+                <input
+                  type="text"
+                  value={plexXmlInput}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setPlexXmlInput(val);
+                    const parsed = parsePlexXmlUrl(val);
+                    if (parsed && !parsed.isPlexWebPortal) {
+                      setPlexServerUrl(parsed.serverUrl);
+                      if (parsed.token) setPlexToken(parsed.token);
+                    }
+                  }}
+                  placeholder="Cole aqui o link completo aberto em Ver XML (ex.: https://...plex.direct:32400/library/...?X-Plex-Token=...)"
+                  className="mt-1.5 w-full rounded-xl border border-white/15 bg-[#090d14] px-3 py-2.5 text-xs text-white outline-none focus:border-[#e5a00d]"
+                />
+              </label>
+
+              {xmlHasBoth && (
+                <div className="flex flex-wrap items-center gap-2 rounded-lg border border-emerald-400/25 bg-emerald-500/10 px-3 py-2 text-[11px] text-emerald-200">
+                  <span>
+                    Servidor detectado: <strong className="text-white">{parsedXml!.serverUrl}</strong> · Token preenchido automaticamente.
+                  </span>
+                </div>
+              )}
+
+              {xmlIsPortal && (
+                <p className="rounded-lg border border-amber-400/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
+                  Esse é o endereço do portal Plex Web (<code className="font-mono">app.plex.tv</code>). Abra qualquer filme ou episódio → <strong>⋯ → Obter informações → Ver XML</strong> e cole o link da nova aba que abrir.
+                </p>
+              )}
+
+              {xmlMissingToken && (
+                <p className="rounded-lg border border-amber-400/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
+                  Servidor encontrado (<code className="font-mono">{parsedXml!.serverUrl}</code>), mas o link não inclui <code className="font-mono">X-Plex-Token=…</code>. Copie a URL inteira da aba <strong>Ver XML</strong> ou preencha o token manualmente abaixo.
+                </p>
+              )}
+
+              <div className="rounded-xl border border-white/[0.06] bg-[#0b1019]/80 px-3.5 py-2.5 text-[11px] leading-relaxed text-[#9eb0c7]">
+                <p className="font-semibold text-[#e2e8f0]">Como pegar o link (leva 10 segundos):</p>
+                <ol className="mt-1 list-inside list-decimal space-y-0.5">
+                  <li>No Plex Web, abra qualquer filme, série ou episódio.</li>
+                  <li>Clique em <strong>⋯ → Obter informações → Ver XML</strong>.</li>
+                  <li>Copie a <strong>URL inteira</strong> da nova aba que abrir e cole no campo acima — servidor e token são preenchidos sozinhos.</li>
+                </ol>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <button
+                  type="button"
+                  disabled={busy !== null || !plexServerUrl.trim() || !plexToken.trim()}
+                  onClick={handleConnectPlex}
+                  className="inline-flex items-center gap-2 rounded-xl bg-[#e5a00d] px-4 py-2.5 text-xs font-bold text-[#1a1202] transition hover:brightness-105 disabled:opacity-50"
+                >
+                  <Server className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>{busy === 'plex-connect' ? 'Conectando…' : 'Conectar ao Plex'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setShowPlexManualFields((v) => !v)}
+                  className="text-[11px] font-medium text-[#8d9fb6] hover:text-[#e2e8f0] hover:underline"
+                >
+                  {showPlexManualFields
+                    ? 'Ocultar campos manuais'
+                    : 'Prefere informar URL e token manualmente?'}
+                </button>
+              </div>
+
+              {showPlexManualFields && (
+                <div className="grid grid-cols-1 gap-3 rounded-xl border border-white/[0.07] bg-[#0b1019]/70 p-3 sm:grid-cols-2">
+                  <label className="block text-xs font-semibold text-[#cbd5e1]">
+                    URL do servidor Plex
+                    <input
+                      type="url"
+                      value={plexServerUrl}
+                      onChange={(e) => setPlexServerUrl(e.target.value)}
+                      placeholder="https://xxx.plex.direct:32400"
+                      className="mt-1.5 w-full rounded-xl border border-white/15 bg-[#090d14] px-3 py-2 text-xs text-white outline-none focus:border-[#e5a00d]"
+                    />
+                  </label>
+                  <label className="block text-xs font-semibold text-[#cbd5e1]">
+                    X-Plex-Token
+                    <input
+                      type="password"
+                      value={plexToken}
+                      onChange={(e) => setPlexToken(e.target.value)}
+                      placeholder="Cole seu X-Plex-Token"
+                      className="mt-1.5 w-full rounded-xl border border-white/15 bg-[#090d14] px-3 py-2 text-xs text-white outline-none focus:border-[#e5a00d]"
+                    />
+                  </label>
+                </div>
+              )}
             </div>
-          </div>
-        )}
+          );
+        })()}
 
         {showPlexFile && (
           <div className="space-y-2 rounded-xl border border-white/[0.08] bg-[#0b1019] p-4">

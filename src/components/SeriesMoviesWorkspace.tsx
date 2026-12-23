@@ -33,14 +33,12 @@ import {
 import { collator, computeAnimeWatchProgress, matchesSearch } from '@/src/lib/progress';
 import {
   buildTmdbCoverCacheItem,
-  extractTmdbSearchQueries,
   fetchTmdbDossierCloud,
-  findBestTmdbCandidate,
   hasTmdbSeriesEpisodeMeta,
   readCachedTmdbDossier,
   resolveEffectiveSeriesMetadata,
   resolvePreferredTmdbTitle,
-  searchTmdbCloud,
+  searchTmdbBestMatchWithFallback,
   TMDB_MATCHER_VERSION,
 } from '@/src/lib/tmdb';
 import type {
@@ -453,33 +451,22 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
           }
         }
 
+        let resolvedMediaType: 'tv' | 'movie' = targetMediaType;
         try {
           if (!targetId) {
             const baseMeta = aggregateWatchGroupMeta(g);
-            const queries = extractTmdbSearchQueries(g.title, baseMeta.year ?? null);
-            const first = queries[0];
-            if (!first || first.query.length < 2) continue;
-
-            let best = null;
-            let searchFailed = false;
-            for (const q of queries.slice(0, 3)) {
-              const searchRes = await searchTmdbCloud(q.query, targetMediaType, q.year);
-              if (cancelled) break;
-              if (!searchRes.configured) {
-                tmdbUnavailableRef.current = true;
-                break;
-              }
-              if (searchRes.error) {
-                searchFailed = true;
-                sawTransientError = true;
-                break;
-              }
-              best = findBestTmdbCandidate(g.title, q.year, targetMediaType, searchRes.results);
-              if (best) break;
+            const fallbackRes = await searchTmdbBestMatchWithFallback({
+              title: g.title,
+              year: baseMeta.year ?? null,
+              expectedType: targetMediaType,
+            });
+            if (cancelled) break;
+            if (!fallbackRes.configured) {
+              tmdbUnavailableRef.current = true;
+              break;
             }
-            if (cancelled || tmdbUnavailableRef.current) break;
-
-            if (searchFailed) {
+            if (fallbackRes.searchFailed) {
+              sawTransientError = true;
               const tries = (transientRetriesRef.current.get(g.id) ?? 0) + 1;
               transientRetriesRef.current.set(g.id, tries);
               if (tries < 2) {
@@ -487,8 +474,7 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
               }
               continue;
             }
-
-            if (!best) {
+            if (!fallbackRes.match) {
               onUpdateTmdbRef.current?.({
                 [g.id]: {
                   url: hasPoster ? (cached?.url ?? null) : null,
@@ -498,10 +484,11 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
               });
               continue;
             }
-            targetId = best.id;
+            targetId = fallbackRes.match.id;
+            resolvedMediaType = fallbackRes.match.mediaType;
           }
 
-          const dossierRes = await fetchTmdbDossierCloud(targetId, targetMediaType, {
+          const dossierRes = await fetchTmdbDossierCloud(targetId, resolvedMediaType, {
             skipCache: !isSafeHttpUrl(cached?.url),
           });
           if (cancelled) break;

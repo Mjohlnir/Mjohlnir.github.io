@@ -517,6 +517,7 @@ export async function invokeAtlasSyncEdge<T = Record<string, unknown>>(
     | 'list_reviews'
     | 'upsert_review'
     | 'batch_import_reviews'
+    | 'backfill_review_covers'
     | 'delete_review'
     | 'toggle_review_reaction'
     | 'add_review_comment'
@@ -1496,24 +1497,53 @@ export async function listAdminInvites(): Promise<{
 const USERS_MIGRATION_HINT =
   'Aplique a migração SQL de permissões de usuários (20261219120000_admin_user_permissions.sql) no Supabase e execute o deploy de atlas-sync.';
 
-export async function listAdminUsers(): Promise<{
+const ADMIN_USERS_CACHE_TTL_MS = 60_000;
+let adminUsersCache: {
+  fetchedAt: number;
+  data: { tablesReady: boolean; migrationReady: boolean; users: AtlasUserRecord[] };
+} | null = null;
+let adminUsersInFlight: Promise<{
+  tablesReady: boolean;
+  migrationReady: boolean;
+  users: AtlasUserRecord[];
+}> | null = null;
+
+export function invalidateAdminUsersCache(): void {
+  adminUsersCache = null;
+}
+
+export async function listAdminUsers(options?: { force?: boolean }): Promise<{
   tablesReady: boolean;
   migrationReady: boolean;
   users: AtlasUserRecord[];
 }> {
-  const res = await invokeAtlasSyncEdge<{
-    tablesReady?: boolean;
-    migrationReady?: boolean;
-    users?: AtlasUserRecord[];
-  }>('admin_list_users', {});
-
-  if (res.supported) {
-    return {
-      tablesReady: Boolean(res.data.tablesReady),
-      migrationReady: res.data.migrationReady !== false,
-      users: Array.isArray(res.data.users) ? res.data.users : [],
-    };
+  if (
+    !options?.force &&
+    adminUsersCache &&
+    Date.now() - adminUsersCache.fetchedAt < ADMIN_USERS_CACHE_TTL_MS
+  ) {
+    return adminUsersCache.data;
   }
+  if (!options?.force && adminUsersInFlight) {
+    return adminUsersInFlight;
+  }
+
+  const run = (async () => {
+    const res = await invokeAtlasSyncEdge<{
+      tablesReady?: boolean;
+      migrationReady?: boolean;
+      users?: AtlasUserRecord[];
+    }>('admin_list_users', { ...(options?.force ? { force: true } : {}) });
+
+    if (res.supported) {
+      const payload = {
+        tablesReady: Boolean(res.data.tablesReady),
+        migrationReady: res.data.migrationReady !== false,
+        users: Array.isArray(res.data.users) ? res.data.users : [],
+      };
+      adminUsersCache = { fetchedAt: Date.now(), data: payload };
+      return payload;
+    }
 
   if (res.status === 403) {
     throw new Error(res.error || 'Acesso restrito ao administrador.');
@@ -1581,7 +1611,17 @@ export async function listAdminUsers(): Promise<{
       return a.email.localeCompare(b.email);
     });
 
-  return { tablesReady: true, migrationReady, users };
+  const payload = { tablesReady: true, migrationReady, users };
+  adminUsersCache = { fetchedAt: Date.now(), data: payload };
+  return payload;
+  })();
+
+  adminUsersInFlight = run;
+  try {
+    return await run;
+  } finally {
+    if (adminUsersInFlight === run) adminUsersInFlight = null;
+  }
 }
 
 export async function updateAdminUser(payload: {
@@ -1598,6 +1638,7 @@ export async function updateAdminUser(payload: {
   });
 
   if (res.supported && res.data.user) {
+    invalidateAdminUsersCache();
     return res.data.user;
   }
 
@@ -2018,24 +2059,75 @@ export async function fetchPublicSharedProfile(slug: string): Promise<AtlasShare
   return data;
 }
 
-export async function listCommunityMembers(): Promise<AtlasCommunityMember[]> {
-  const res = await callAtlasEdge<{ members?: AtlasCommunityMember[] }>(
+const REVIEWS_CACHE_TTL_MS = 60_000;
+const reviewsCacheMap = new Map<string, { fetchedAt: number; reviews: AtlasReview[] }>();
+const reviewsInFlightMap = new Map<string, Promise<AtlasReview[]>>();
+let communityMembersCache: { fetchedAt: number; members: AtlasCommunityMember[] } | null = null;
+let communityMembersInFlight: Promise<AtlasCommunityMember[]> | null = null;
+
+export function invalidateReviewsCache(): void {
+  reviewsCacheMap.clear();
+}
+
+export async function listCommunityMembers(options?: {
+  force?: boolean;
+}): Promise<AtlasCommunityMember[]> {
+  if (
+    !options?.force &&
+    communityMembersCache &&
+    Date.now() - communityMembersCache.fetchedAt < REVIEWS_CACHE_TTL_MS
+  ) {
+    return communityMembersCache.members;
+  }
+  if (!options?.force && communityMembersInFlight) {
+    return communityMembersInFlight;
+  }
+  const promise = callAtlasEdge<{ members?: AtlasCommunityMember[] }>(
     'list_community_members',
     {},
-  );
-  return Array.isArray(res.members) ? res.members : [];
+  )
+    .then((res) => {
+      const members = Array.isArray(res.members) ? res.members : [];
+      communityMembersCache = { fetchedAt: Date.now(), members };
+      return members;
+    })
+    .finally(() => {
+      if (communityMembersInFlight === promise) communityMembersInFlight = null;
+    });
+  communityMembersInFlight = promise;
+  return promise;
 }
 
 export async function listReviewsCloud(params?: {
   mediaKey?: string;
   category?: ReviewCategory | 'all';
   authorUserId?: string;
+  force?: boolean;
 }): Promise<AtlasReview[]> {
-  const res = await callAtlasEdge<{ reviews?: AtlasReview[] }>(
+  const { force, ...queryParams } = params || {};
+  const cacheKey = `${queryParams.mediaKey || ''}::${queryParams.category || 'all'}::${queryParams.authorUserId || ''}`;
+  const cached = reviewsCacheMap.get(cacheKey);
+  if (!force && cached && Date.now() - cached.fetchedAt < REVIEWS_CACHE_TTL_MS) {
+    return cached.reviews;
+  }
+  if (!force) {
+    const existing = reviewsInFlightMap.get(cacheKey);
+    if (existing) return existing;
+  }
+  const promise = callAtlasEdge<{ reviews?: AtlasReview[] }>(
     'list_reviews',
-    (params || {}) as Record<string, unknown>,
-  );
-  return Array.isArray(res.reviews) ? res.reviews : [];
+    queryParams as Record<string, unknown>,
+  )
+    .then((res) => {
+      const reviews = Array.isArray(res.reviews) ? res.reviews : [];
+      reviewsCacheMap.set(cacheKey, { fetchedAt: Date.now(), reviews });
+      return reviews;
+    })
+    .finally(() => {
+      if (reviewsInFlightMap.get(cacheKey) === promise) reviewsInFlightMap.delete(cacheKey);
+    });
+  reviewsInFlightMap.set(cacheKey, promise);
+  return promise;
 }
 
 export async function upsertReviewCloud(params: {
@@ -2056,6 +2148,7 @@ export async function upsertReviewCloud(params: {
     'upsert_review',
     params as unknown as Record<string, unknown>,
   );
+  invalidateReviewsCache();
   return res.review;
 }
 
@@ -2064,6 +2157,7 @@ export async function batchImportReviewsCloud(
     mediaKey: string;
     category: ReviewCategory;
     mediaTitle: string;
+    mediaCoverUrl?: string | null;
     mediaYear?: number | null;
     score: number;
     title: string;
@@ -2083,11 +2177,32 @@ export async function batchImportReviewsCloud(
     });
     totalImported += Number(res.imported || 0);
   }
+  invalidateReviewsCache();
   return totalImported;
+}
+
+export async function backfillReviewCoversCloud(
+  updates: Array<{ reviewId: string; mediaCoverUrl: string }>,
+): Promise<number> {
+  const clean = updates.filter((u) => u.reviewId && u.mediaCoverUrl);
+  if (!clean.length) return 0;
+  let totalUpdated = 0;
+  for (let i = 0; i < clean.length; i += 100) {
+    const chunk = clean.slice(i, i + 100);
+    const res = await callAtlasEdge<{ updated?: number }>('backfill_review_covers', {
+      updates: chunk,
+    });
+    totalUpdated += Number(res.updated || 0);
+  }
+  if (totalUpdated > 0) {
+    invalidateReviewsCache();
+  }
+  return totalUpdated;
 }
 
 export async function deleteReviewCloud(reviewId: string): Promise<void> {
   await callAtlasEdge('delete_review', { reviewId });
+  invalidateReviewsCache();
 }
 
 export async function toggleReviewReactionCloud(
@@ -2098,6 +2213,7 @@ export async function toggleReviewReactionCloud(
     reviewId,
     reaction,
   });
+  invalidateReviewsCache();
   return res.review;
 }
 
@@ -2111,6 +2227,7 @@ export async function addReviewCommentCloud(
     body,
     containsSpoilers,
   });
+  invalidateReviewsCache();
   return res.review;
 }
 
@@ -2122,6 +2239,7 @@ export async function deleteReviewCommentCloud(
     reviewId,
     commentId,
   });
+  invalidateReviewsCache();
   return res.review;
 }
 

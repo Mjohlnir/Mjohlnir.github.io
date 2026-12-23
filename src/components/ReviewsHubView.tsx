@@ -23,7 +23,12 @@ import type {
   ReviewCategory,
   TmdbCoverCacheItem,
 } from '@/src/types/atlas';
-import { doesReviewMatchMedia, getScoreBandMeta, REVIEW_CATEGORY_LABELS } from '@/src/lib/reviews';
+import {
+  doesReviewMatchMedia,
+  getScoreBandMeta,
+  normalizeReviewTitleKey,
+  REVIEW_CATEGORY_LABELS,
+} from '@/src/lib/reviews';
 import {
   buildLocalReviewCatalog,
   searchLocalReviewCatalog,
@@ -38,8 +43,9 @@ import {
   resolveMediaTitle,
 } from '@/src/lib/mediaHelpers';
 import { searchMediaOnAniList } from '@/src/lib/anilist';
-import { searchTmdbCloud } from '@/src/lib/tmdb';
+import { searchTmdbBestMatchWithFallback, searchTmdbCloud } from '@/src/lib/tmdb';
 import {
+  backfillReviewCoversCloud,
   listCommunityMembers,
   listReviewsCloud,
   searchComicsCatalogCloud,
@@ -86,6 +92,44 @@ const CATEGORY_TABS: Array<{ id: ReviewCategory | 'all'; label: string }> = [
 
 type SortMode = 'recent' | 'score_desc' | 'score_asc' | 'comments';
 
+const REVIEWS_PAGE_SIZE = 24;
+const REVIEW_COVERS_CACHE_KEY = 'atlas-review-covers-v1';
+
+interface CachedReviewCoverEntry {
+  url: string | null;
+  checkedAt: number;
+}
+
+const REVIEW_COVER_MISS_TTL_MS = 24 * 60 * 60 * 1000;
+
+function readReviewCoversCache(): Record<string, CachedReviewCoverEntry> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(REVIEW_COVERS_CACHE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, CachedReviewCoverEntry>;
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeReviewCoversCache(cache: Record<string, CachedReviewCoverEntry>): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const entries = Object.entries(cache).slice(-800);
+    window.localStorage.setItem(REVIEW_COVERS_CACHE_KEY, JSON.stringify(Object.fromEntries(entries)));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function buildReviewCoverCacheKey(review: Pick<AtlasReview, 'category' | 'mediaTitle' | 'mediaYear'>): string {
+  const norm = normalizeReviewTitleKey(review.mediaTitle);
+  const yearPart = review.mediaYear != null && Number.isInteger(review.mediaYear) ? String(review.mediaYear) : 'na';
+  return `${review.category}::${norm}::${yearPart}`;
+}
+
 function slugifyKey(raw: string): string {
   return String(raw || '')
     .normalize('NFD')
@@ -125,6 +169,19 @@ export const ReviewsHubView: React.FC<ReviewsHubViewProps> = ({
   const [category, setCategory] = useState<ReviewCategory | 'all'>('all');
   const [query, setQuery] = useState('');
   const [sort, setSort] = useState<SortMode>('recent');
+  const [visibleLimit, setVisibleLimit] = useState(REVIEWS_PAGE_SIZE);
+  const [fetchedCoverMap, setFetchedCoverMap] = useState<Record<string, string | null>>(() => {
+    const stored = readReviewCoversCache();
+    const out: Record<string, string | null> = {};
+    for (const [k, v] of Object.entries(stored)) {
+      if (v?.url && isSafeHttpUrl(v.url)) {
+        out[k] = v.url;
+      }
+    }
+    return out;
+  });
+  const coverAttemptedRef = useRef<Set<string>>(new Set());
+  const coverBackfillSentRef = useRef<Set<string>>(new Set());
   const [newOpen, setNewOpen] = useState(false);
   const [editingReview, setEditingReview] = useState<AtlasReview | null>(null);
   const reviewsFeedRef = useRef<HTMLDivElement | null>(null);
@@ -247,6 +304,167 @@ export const ReviewsHubView: React.FC<ReviewsHubViewProps> = ({
       );
     });
   }, [reviews, category, query, sort]);
+
+  const catalogIndex = useMemo(() => {
+    const byKey = new Map<string, LocalReviewCatalogItem>();
+    const byTitle = new Map<string, LocalReviewCatalogItem[]>();
+    const pushTitle = (norm: string, item: LocalReviewCatalogItem) => {
+      if (norm.length < 3) return;
+      const list = byTitle.get(norm);
+      if (list) {
+        if (!list.includes(item)) list.push(item);
+      } else {
+        byTitle.set(norm, [item]);
+      }
+    };
+    for (const item of localCatalog) {
+      byKey.set(item.mediaKey, item);
+      pushTitle(normalizeReviewTitleKey(item.title), item);
+      for (const alt of item.alternateTitles) {
+        pushTitle(normalizeReviewTitleKey(alt), item);
+      }
+    }
+    return { byKey, byTitle };
+  }, [localCatalog]);
+
+  const matchReviewToCatalog = useMemo(() => {
+    return (review: AtlasReview): LocalReviewCatalogItem | undefined => {
+      const exact = catalogIndex.byKey.get(review.mediaKey);
+      if (exact) return exact;
+      const revKey = normalizeReviewTitleKey(review.mediaTitle);
+      if (!revKey || revKey.length < 3) return undefined;
+      const bucket = catalogIndex.byTitle.get(revKey);
+      if (!bucket || bucket.length === 0) return undefined;
+      const matches = bucket.filter((item) =>
+        doesReviewMatchMedia(review, {
+          mediaKey: item.mediaKey,
+          category: item.category,
+          title: item.title,
+          altTitles: item.alternateTitles,
+          year: item.year,
+        }),
+      );
+      if (!matches.length) return undefined;
+      return matches.find((i) => Boolean(i.coverUrl)) || matches[0];
+    };
+  }, [catalogIndex]);
+
+  const visibleReviews = useMemo(
+    () => filtered.slice(0, visibleLimit),
+    [filtered, visibleLimit],
+  );
+
+  useEffect(() => {
+    setVisibleLimit(REVIEWS_PAGE_SIZE);
+  }, [category, query, sort]);
+
+  useEffect(() => {
+    if (loading || visibleReviews.length === 0) return;
+    const stored = readReviewCoversCache();
+    const now = Date.now();
+    const pending: Array<{ key: string; review: AtlasReview }> = [];
+    const seen = new Set<string>();
+    const immediateBackfill: Array<{ reviewId: string; mediaCoverUrl: string }> = [];
+    const canBackfill = (review: AtlasReview) =>
+      !readOnly &&
+      Boolean(currentUserId) &&
+      (currentUserRole === 'admin' || review.authorUserId === currentUserId);
+
+    for (const review of visibleReviews) {
+      if (review.mediaCoverUrl && isSafeHttpUrl(review.mediaCoverUrl)) continue;
+      const matched = matchReviewToCatalog(review);
+      if (matched?.coverUrl && isSafeHttpUrl(matched.coverUrl)) {
+        if (canBackfill(review) && !coverBackfillSentRef.current.has(review.id)) {
+          coverBackfillSentRef.current.add(review.id);
+          immediateBackfill.push({ reviewId: review.id, mediaCoverUrl: matched.coverUrl });
+        }
+        continue;
+      }
+      if (review.category !== 'movie' && review.category !== 'series' && review.category !== 'anime') {
+        continue;
+      }
+      const key = buildReviewCoverCacheKey(review);
+      const cached = stored[key];
+      if (cached?.url && isSafeHttpUrl(cached.url)) {
+        if (canBackfill(review) && !coverBackfillSentRef.current.has(review.id)) {
+          coverBackfillSentRef.current.add(review.id);
+          immediateBackfill.push({ reviewId: review.id, mediaCoverUrl: cached.url });
+        }
+        continue;
+      }
+      if (seen.has(key) || coverAttemptedRef.current.has(key)) continue;
+      if (cached && now - cached.checkedAt < REVIEW_COVER_MISS_TTL_MS) continue;
+      seen.add(key);
+      coverAttemptedRef.current.add(key);
+      pending.push({ key, review });
+      if (pending.length >= 16) break;
+    }
+
+    if (immediateBackfill.length > 0) {
+      void backfillReviewCoversCloud(immediateBackfill).catch(() => {
+        // Non-fatal background persistence; local display already has the cover
+      });
+    }
+
+    if (!pending.length) return;
+    let cancelled = false;
+
+    const run = async () => {
+      let tmdbUnavailable = false;
+      const batchSize = 4;
+      const dbBackfillUpdates: Array<{ reviewId: string; mediaCoverUrl: string }> = [];
+      for (let i = 0; i < pending.length && !cancelled && !tmdbUnavailable; i += batchSize) {
+        const chunk = pending.slice(i, i + batchSize);
+        const updates: Record<string, string | null> = {};
+        let cacheDirty = false;
+        await Promise.all(
+          chunk.map(async ({ key, review }) => {
+            try {
+              const expectedType = review.category === 'series' ? 'tv' : 'movie';
+              const res = await searchTmdbBestMatchWithFallback({
+                title: review.mediaTitle,
+                year: review.mediaYear,
+                expectedType: review.category === 'anime' ? null : expectedType,
+              });
+              if (!res.configured) {
+                tmdbUnavailable = true;
+                return;
+              }
+              if (res.searchFailed) return;
+              const poster = res.match?.posterUrl && isSafeHttpUrl(res.match.posterUrl)
+                ? res.match.posterUrl
+                : null;
+              stored[key] = { url: poster, checkedAt: Date.now() };
+              cacheDirty = true;
+              if (poster) {
+                updates[key] = poster;
+                if (canBackfill(review) && !coverBackfillSentRef.current.has(review.id)) {
+                  coverBackfillSentRef.current.add(review.id);
+                  dbBackfillUpdates.push({ reviewId: review.id, mediaCoverUrl: poster });
+                }
+              }
+            } catch {
+              // ignore transient cover lookup errors
+            }
+          }),
+        );
+        if (cacheDirty) writeReviewCoversCache(stored);
+        if (!cancelled && Object.keys(updates).length > 0) {
+          setFetchedCoverMap((prev) => ({ ...prev, ...updates }));
+        }
+      }
+      if (!cancelled && dbBackfillUpdates.length > 0) {
+        void backfillReviewCoversCloud(dbBackfillUpdates).catch(() => {
+          // Non-fatal background persistence
+        });
+      }
+    };
+
+    void run();
+    return () => {
+      cancelled = true;
+    };
+  }, [loading, visibleReviews, matchReviewToCatalog, readOnly, currentUserId, currentUserRole]);
 
   const counts = useMemo(() => {
     const map: Record<string, number> = { all: reviews.length };
@@ -695,23 +913,21 @@ export const ReviewsHubView: React.FC<ReviewsHubViewProps> = ({
           </div>
         ) : (
           <div className="space-y-4">
-            {filtered.map((review) => {
-              const catalogMatches = localCatalog.filter((item) =>
-                doesReviewMatchMedia(review, {
-                  mediaKey: item.mediaKey,
-                  category: item.category,
-                  title: item.title,
-                  altTitles: item.alternateTitles,
-                  year: item.year,
-                }),
-              );
-              const matchedItem =
-                catalogMatches.find((i) => i.mediaKey === review.mediaKey) ||
-                catalogMatches.find((i) => Boolean(i.coverUrl)) ||
-                catalogMatches[0];
+            {visibleReviews.map((review) => {
+              const matchedItem = matchReviewToCatalog(review);
+              const fallbackKey = buildReviewCoverCacheKey(review);
+              const lazyCover = fetchedCoverMap[fallbackKey] || null;
+              const resolvedCover =
+                (review.mediaCoverUrl && isSafeHttpUrl(review.mediaCoverUrl)
+                  ? review.mediaCoverUrl
+                  : null) ||
+                (matchedItem?.coverUrl && isSafeHttpUrl(matchedItem.coverUrl)
+                  ? matchedItem.coverUrl
+                  : null) ||
+                lazyCover;
               const enrichedReview =
-                !review.mediaCoverUrl && matchedItem?.coverUrl
-                  ? { ...review, mediaCoverUrl: matchedItem.coverUrl }
+                resolvedCover && resolvedCover !== review.mediaCoverUrl
+                  ? { ...review, mediaCoverUrl: resolvedCover }
                   : review;
               return (
                 <CommunityReviewCard
@@ -738,6 +954,26 @@ export const ReviewsHubView: React.FC<ReviewsHubViewProps> = ({
                 />
               );
             })}
+
+            {filtered.length > visibleReviews.length && (
+              <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setVisibleLimit((prev) => prev + REVIEWS_PAGE_SIZE)}
+                  className="rounded-xl border border-white/12 bg-[#111824] px-5 py-2.5 text-xs font-semibold text-white transition hover:border-amber-400/50 hover:bg-[#161f2e]"
+                >
+                  Mostrar mais {Math.min(REVIEWS_PAGE_SIZE, filtered.length - visibleReviews.length)} críticas (
+                  {filtered.length - visibleReviews.length} restantes)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setVisibleLimit(filtered.length)}
+                  className="rounded-xl border border-white/10 bg-transparent px-4 py-2.5 text-xs font-medium text-slate-300 transition hover:border-white/25 hover:text-white"
+                >
+                  Mostrar todas ({filtered.length})
+                </button>
+              </div>
+            )}
           </div>
         )}
       </div>

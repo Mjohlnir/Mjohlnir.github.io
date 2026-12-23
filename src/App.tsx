@@ -101,6 +101,8 @@ import {
   mapPlexItemToWatchRow,
 } from '@/src/lib/plex';
 import { enrichMissingMangaChapters, mergeChapterReferences } from '@/src/lib/chapterLookup';
+import { buildLocalReviewCatalog } from '@/src/lib/reviewCatalog';
+import { normalizeReviewTitleKey } from '@/src/lib/reviews';
 import {
   classifyWatchGroupKind,
   groupWatchEventsBySeries,
@@ -3079,7 +3081,61 @@ export default function App() {
                 }
                 let reviewsSaved = 0;
                 if (reviewDrafts.length > 0) {
-                  reviewsSaved = await batchImportReviewsCloud(reviewDrafts);
+                  const catalog = buildLocalReviewCatalog({
+                    mangaEntries,
+                    animeEntries,
+                    animeGroups: watchGroupClassification.animeOnlyGroups,
+                    seriesGroups: watchGroupClassification.seriesGroups,
+                    movieGroups: watchGroupClassification.movieGroups,
+                    comics,
+                    animeMetadata,
+                    animeCoverCache,
+                    tmdbCoverCache,
+                    aliases,
+                  });
+                  const byTitle = new Map<string, typeof catalog>();
+                  const addToIndex = (norm: string, item: (typeof catalog)[number]) => {
+                    if (norm.length < 3) return;
+                    const existing = byTitle.get(norm);
+                    if (existing) {
+                      if (!existing.includes(item)) existing.push(item);
+                    } else {
+                      byTitle.set(norm, [item]);
+                    }
+                  };
+                  for (const item of catalog) {
+                    if (item.category !== 'movie' && item.category !== 'anime' && item.category !== 'series') continue;
+                    addToIndex(normalizeReviewTitleKey(item.title), item);
+                    for (const alt of item.alternateTitles) {
+                      addToIndex(normalizeReviewTitleKey(alt), item);
+                    }
+                  }
+                  const enrichedDrafts = reviewDrafts.map((draft) => {
+                    const norm = normalizeReviewTitleKey(draft.mediaTitle);
+                    const candidates = (norm.length >= 3 ? byTitle.get(norm) : undefined) || [];
+                    const compatible = candidates.filter((item) => {
+                      const catMatch =
+                        item.category === draft.category ||
+                        (draft.category === 'movie' && item.category === 'anime');
+                      if (!catMatch) return false;
+                      if (
+                        draft.mediaYear != null &&
+                        item.year != null &&
+                        Number.isInteger(draft.mediaYear) &&
+                        Number.isInteger(item.year)
+                      ) {
+                        return Math.abs(draft.mediaYear - item.year) <= 2;
+                      }
+                      return true;
+                    });
+                    const best = compatible.find((c) => Boolean(c.coverUrl)) || compatible[0];
+                    if (!best) return draft;
+                    return {
+                      ...draft,
+                      mediaCoverUrl: best.coverUrl || null,
+                    };
+                  });
+                  reviewsSaved = await batchImportReviewsCloud(enrichedDrafts);
                 }
                 pushToast(
                   `Letterboxd migrado: ${watchedSaved} títulos e ${reviewsSaved} notas/críticas.`,

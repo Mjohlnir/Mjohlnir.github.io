@@ -110,7 +110,7 @@ export function extractTmdbSearchQueries(
   const out: Array<{ query: string; year: number | null }> = [];
   const push = (q: string, y: number | null) => {
     const trimmed = q.trim();
-    if (trimmed.length < 2) return;
+    if (trimmed.length < 1 || (trimmed.length < 2 && y === null)) return;
     if (!out.some((x) => x.query.toLowerCase() === trimmed.toLowerCase() && x.year === y)) {
       out.push({ query: trimmed, year: y });
     }
@@ -133,11 +133,13 @@ export function extractTmdbSearchQueries(
     push(splitParts[1], year);
   }
   const colonIdx = clean.indexOf(':');
-  if (colonIdx >= 5) {
+  if (colonIdx >= 4) {
     const beforeColon = clean.slice(0, colonIdx).trim();
     const afterColon = clean.slice(colonIdx + 1).replace(/\s*[–—:-]\s*(?:parte|part|pt\.?)\s*(?:\d{1,2}|i{1,3}|iv)\s*$/iu, '').trim();
     push(beforeColon, year);
-    if (afterColon.length >= 4) push(afterColon, year);
+    if (afterColon.length >= 4 && !/^\d{1,3}\s*[ªº°]\s*/i.test(afterColon)) {
+      push(afterColon, year);
+    }
   }
   // Fallback removing trailing sequel number ("Quando a Morte Sussurra 2" -> "Quando a Morte Sussurra")
   const withoutSequelNum = clean.replace(/\s+(?:[2-9]|ii|iii|iv)\s*$/i, '').trim();
@@ -154,6 +156,29 @@ export function extractTmdbSearchQueries(
     }
   }
   return out;
+}
+
+const COMPOUND_EPISODE_TITLE_HINT_RE =
+  /:\s*(?:\d{1,3}\s*[ªº°]\s*(?:noite|dia|parte|cap[ií]tulo|ato|ep\.?|epis[oó]dio|li[cç][aã]o|hist[oó]ria|vol\.?)|ep(?:isode|is[oó]dio|\.)?\s*\d+|temporada\s*\d+|season\s*\d+)|[–—-]\s*(?:parte|part|pt\.?)\s*(?:1|i)\b/iu;
+
+export function extractSplitSeriesPrefix(rawTitle: string): string | null {
+  const { clean } = stripTitleNoise(rawTitle);
+  const colonIdx = clean.indexOf(':');
+  if (colonIdx >= 4) {
+    const prefix = clean.slice(0, colonIdx).trim();
+    if (prefix.length >= 3) return prefix;
+  }
+  const dashMatch = clean.match(/^(.{4,}?)\s+[–—]\s+(.+)$/);
+  if (dashMatch) {
+    const prefix = dashMatch[1].trim();
+    if (prefix.length >= 4) return prefix;
+  }
+  return null;
+}
+
+export function looksLikeCompoundEpisodeTitle(rawTitle: string): boolean {
+  const { clean } = stripTitleNoise(rawTitle);
+  return COMPOUND_EPISODE_TITLE_HINT_RE.test(clean);
 }
 
 export function findBestTmdbCandidate(
@@ -810,13 +835,21 @@ function getParsedTmdbDossierStore(): Record<
   }
 }
 
+const tmdbDossierMemoryCache = new Map<string, { fetchedAt: number; dossier: TmdbDossier }>();
+
 export function readCachedTmdbDossier(mediaType: TmdbMediaType, tmdbId: number): TmdbDossier | null {
+  const key = `${mediaType}:${tmdbId}`;
+  const mem = tmdbDossierMemoryCache.get(key);
+  if (mem?.dossier && mem.fetchedAt && Date.now() - mem.fetchedAt <= TMDB_DOSSIER_TTL_MS) {
+    return mem.dossier;
+  }
   if (typeof window === 'undefined') return null;
   try {
     const store = getParsedTmdbDossierStore();
-    const entry = store?.[`${mediaType}:${tmdbId}`];
+    const entry = store?.[key];
     if (!entry?.dossier || !entry.fetchedAt) return null;
     if (Date.now() - entry.fetchedAt > TMDB_DOSSIER_TTL_MS) return null;
+    tmdbDossierMemoryCache.set(key, entry);
     return entry.dossier;
   } catch {
     return null;
@@ -824,6 +857,13 @@ export function readCachedTmdbDossier(mediaType: TmdbMediaType, tmdbId: number):
 }
 
 function writeCachedTmdbDossier(dossier: TmdbDossier): void {
+  const key = `${dossier.mediaType}:${dossier.id}`;
+  const record = { fetchedAt: Date.now(), dossier };
+  tmdbDossierMemoryCache.set(key, record);
+  if (tmdbDossierMemoryCache.size > 200) {
+    const oldestKey = tmdbDossierMemoryCache.keys().next().value;
+    if (oldestKey) tmdbDossierMemoryCache.delete(oldestKey);
+  }
   if (typeof window === 'undefined') return;
   try {
     const raw = getParsedTmdbDossierStore();
@@ -831,13 +871,13 @@ function writeCachedTmdbDossier(dossier: TmdbDossier): void {
       .filter(([, v]) => v?.fetchedAt && Date.now() - v.fetchedAt <= TMDB_DOSSIER_TTL_MS)
       .slice(-80);
     const next = Object.fromEntries(entries);
-    next[`${dossier.mediaType}:${dossier.id}`] = { fetchedAt: Date.now(), dossier };
+    next[key] = record;
     const serialized = JSON.stringify(next);
     tmdbDossierCacheRaw = serialized;
     tmdbDossierCacheParsed = next;
     localStorage.setItem(TMDB_DOSSIER_CACHE_KEY, serialized);
   } catch {
-    // ignore storage errors
+    // ignore storage quota errors — memory cache still keeps dossiers instant for this session
   }
 }
 
@@ -935,5 +975,94 @@ export async function fetchTmdbDossierCloud(
     configured: true,
     dossier: res.data.dossier ?? null,
     ...(res.data.error ? { error: res.data.error } : {}),
+  };
+}
+
+export async function searchTmdbBestMatchWithFallback(options: {
+  title: string;
+  year?: number | null;
+  expectedType: TmdbMediaType | null;
+  searchFn?: typeof searchTmdbCloud;
+}): Promise<{
+  configured: boolean;
+  match: TmdbSummaryItem | null;
+  searchFailed: boolean;
+  error?: string;
+}> {
+  const searchFn = options.searchFn || searchTmdbCloud;
+  const queries = extractTmdbSearchQueries(options.title, options.year ?? null);
+  const first = queries[0];
+  if (!first || first.query.length < 1 || (first.query.length < 2 && first.year === null)) {
+    return { configured: true, match: null, searchFailed: false };
+  }
+
+  let searchFailed = false;
+  let lastError: string | undefined;
+
+  for (const q of queries.slice(0, 3)) {
+    const searchRes = await searchFn(q.query, options.expectedType || 'multi', q.year);
+    if (!searchRes.configured) {
+      return { configured: false, match: null, searchFailed: false, error: searchRes.error };
+    }
+    if (searchRes.error) {
+      searchFailed = true;
+      lastError = searchRes.error;
+      break;
+    }
+    const best = findBestTmdbCandidate(options.title, q.year, options.expectedType, searchRes.results);
+    if (best) {
+      return { configured: true, match: best, searchFailed: false };
+    }
+  }
+
+  // Fallback for compound Netflix/streaming titles (e.g. "Medo Real: Eerie Hall – Parte 1",
+  // "Canções da Noite: 1ª noite: o primeiro voo"): retry the prefix before ":"/"–" on 'multi'
+  // without penalizing TV series matches when the row was misimported as a movie.
+  if (!searchFailed) {
+    const splitPrefix = extractSplitSeriesPrefix(options.title);
+    const shouldTryCrossType =
+      Boolean(splitPrefix) &&
+      (options.title.includes(':') ||
+        looksLikeCompoundEpisodeTitle(options.title) ||
+        options.expectedType === 'movie');
+    if (splitPrefix && shouldTryCrossType) {
+      const prefixRes = await searchFn(splitPrefix, 'multi', options.year ?? null);
+      if (!prefixRes.configured) {
+        return { configured: false, match: null, searchFailed: false, error: prefixRes.error };
+      }
+      if (prefixRes.error) {
+        return { configured: true, match: null, searchFailed: true, error: prefixRes.error };
+      }
+      const isEpisodeLike = looksLikeCompoundEpisodeTitle(options.title);
+      const bestCross = findBestTmdbCandidate(
+        splitPrefix,
+        options.year ?? null,
+        isEpisodeLike ? 'tv' : null,
+        prefixRes.results,
+      );
+      if (bestCross) {
+        // Guard against random loose matches when retrying a bare prefix: require exact/strong title match
+        const prefixNorm = stripLeadingTitleArticle(normalizeTmdbComparisonText(splitPrefix));
+        const candNames = [
+          bestCross.title,
+          bestCross.ptTitle,
+          bestCross.originalTitle,
+          bestCross.englishTitle,
+        ]
+          .filter((t): t is string => Boolean(t))
+          .map((t) => stripLeadingTitleArticle(normalizeTmdbComparisonText(t)));
+        const exactPrefixMatch = candNames.some((n) => n === prefixNorm);
+        if (exactPrefixMatch || isEpisodeLike) {
+          return { configured: true, match: bestCross, searchFailed: false };
+        }
+      }
+    }
+  }
+
+  return {
+    configured: true,
+    match: null,
+    searchFailed,
+    ...(lastError ? { error: lastError } : {}),
   };
 }

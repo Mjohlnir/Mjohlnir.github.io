@@ -2141,14 +2141,35 @@ export function groupWatchEventsBySeries(events: WatchEvent[]): AnimeSeriesGroup
   const rawGroups = [...initialMap.values()];
   const mergedByTitle = new Map<string, AnimeSeriesGroup[]>();
 
-  for (const g of rawGroups) {
-    if (isUnidentifiedWatchTitle(g.title)) continue;
+  const getCrossPlatformBucketKey = (g: AnimeSeriesGroup): string | null => {
+    if (isUnidentifiedWatchTitle(g.title)) return null;
     const isMovie = isMovieWatchGroup(g);
     const normKey = isMovie
       ? canonicalizeMovieDedupKey(g.title)
       : normalizeCrossPlatformTitleKey(g.title);
-    if (!normKey || normKey.length < 3) continue;
-    const bucketKey = `${isMovie ? 'movie' : 'series'}::${normKey}`;
+    if (!normKey) return null;
+    if (normKey.length >= 3) {
+      return `${isMovie ? 'movie' : 'series'}::${normKey}`;
+    }
+    // Support ultra-short movie titles like "X (2022)", "Up (2009)", "It (2017)", "Us (2019)"
+    // strictly requiring a matching 4-digit year so distinct releases never collapse together.
+    if (isMovie && normKey.length >= 1) {
+      const yearFromRow = g.rows.find(
+        (r) => typeof r.production_year === 'number' && r.production_year >= 1888 && r.production_year <= 2100,
+      )?.production_year;
+      const yearFromTitleMatch = g.title.match(/\((\d{4})\)\s*$/);
+      const yearFromTitle = yearFromTitleMatch ? Number(yearFromTitleMatch[1]) : null;
+      const y =
+        yearFromRow ??
+        (yearFromTitle && yearFromTitle >= 1888 && yearFromTitle <= 2100 ? yearFromTitle : null);
+      if (y) return `movie-y::${normKey}::${y}`;
+    }
+    return null;
+  };
+
+  for (const g of rawGroups) {
+    const bucketKey = getCrossPlatformBucketKey(g);
+    if (!bucketKey) continue;
     const list = mergedByTitle.get(bucketKey) || [];
     list.push(g);
     mergedByTitle.set(bucketKey, list);
@@ -2160,11 +2181,8 @@ export function groupWatchEventsBySeries(events: WatchEvent[]): AnimeSeriesGroup
   for (const g of rawGroups) {
     if (consumedIds.has(g.id)) continue;
     const isMovie = isMovieWatchGroup(g);
-    const normKey = isMovie
-      ? canonicalizeMovieDedupKey(g.title)
-      : normalizeCrossPlatformTitleKey(g.title);
-    const bucketKey = `${isMovie ? 'movie' : 'series'}::${normKey}`;
-    const peers = normKey && normKey.length >= 3 ? mergedByTitle.get(bucketKey) || [] : [];
+    const bucketKey = getCrossPlatformBucketKey(g);
+    const peers = bucketKey ? mergedByTitle.get(bucketKey) || [] : [];
 
     if (peers.length <= 1) {
       consumedIds.add(g.id);
@@ -3331,6 +3349,9 @@ export function classifyWatchGroupKind(
   const tmdbMeta = tmdbCoverCache?.[group.id];
   if (isAnimeByTmdbMetadata(tmdbMeta)) {
     return 'anime';
+  }
+  if (tmdbMeta && !tmdbMeta.unmatched && tmdbMeta.mediaType === 'tv') {
+    return 'series';
   }
 
   if (isMovie) {

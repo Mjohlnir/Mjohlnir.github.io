@@ -226,7 +226,10 @@ export function doesReviewMatchMedia(
   },
 ): boolean {
   if (target.mediaKey && review.mediaKey === target.mediaKey) return true;
-  if (review.category !== target.category) return false;
+  const isMovieAnimePair =
+    (review.category === 'movie' && target.category === 'anime') ||
+    (review.category === 'anime' && target.category === 'movie');
+  if (review.category !== target.category && !isMovieAnimePair) return false;
   const revKey = normalizeReviewTitleKey(review.mediaTitle);
   if (!revKey || revKey.length < 3) return false;
 

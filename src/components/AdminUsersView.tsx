@@ -173,11 +173,11 @@ export function AdminUsersView({
     writeViewUserParam(null);
   }, []);
 
-  const loadUsers = useCallback(async () => {
+  const loadUsers = useCallback(async (force = false) => {
     setLoading(true);
     setErrorMsg('');
     try {
-      const res = await listAdminUsers();
+      const res = await listAdminUsers({ force });
       setTablesReady(res.tablesReady);
       setMigrationReady(res.migrationReady);
       setUsers(res.users);
@@ -369,7 +369,7 @@ export function AdminUsersView({
         <button
           type="button"
           disabled={loading}
-          onClick={() => void loadUsers()}
+          onClick={() => void loadUsers(true)}
           className="inline-flex items-center gap-2 rounded-lg border border-white/10 bg-[#0b1019] px-3.5 py-2 text-xs font-semibold text-[#e2e8f0] hover:border-[#eab56b]/50 disabled:opacity-50"
         >
           <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} aria-hidden="true" />

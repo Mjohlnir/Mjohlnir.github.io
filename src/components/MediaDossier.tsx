@@ -67,11 +67,11 @@ import {
   buildTmdbCoverCacheItem,
   extractTmdbSearchQueries,
   fetchTmdbDossierCloud,
-  findBestTmdbCandidate,
   findCrossMediaAnimeMangaMatches,
   readTmdbCoverCache,
   resolveEffectiveSeriesMetadata,
   resolvePreferredTmdbTitle,
+  searchTmdbBestMatchWithFallback,
   searchTmdbCloud,
   TMDB_MATCHER_VERSION,
   translateTmdbJob,
@@ -528,9 +528,15 @@ export function MediaDossier({
             !cachedTmdbCover.unmatched &&
             (cachedTmdbCover.matcherVersion ?? 1) < TMDB_MATCHER_VERSION,
         );
-        fetchTmdbDossierCloud(resolvedTmdbId, resolvedTmdbType, {
-          skipCache: needsEnglishArtworkRefresh,
-        })
+        const dossierTimeout = new Promise<never>((_, reject) =>
+          window.setTimeout(() => reject(new Error('Tempo limite ao consultar o TMDB.')), 15_000),
+        );
+        Promise.race([
+          fetchTmdbDossierCloud(resolvedTmdbId, resolvedTmdbType, {
+            skipCache: needsEnglishArtworkRefresh,
+          }),
+          dossierTimeout,
+        ])
           .then((res) => {
             if (cancelled) return;
             if (!res.configured) {
@@ -566,55 +572,40 @@ export function MediaDossier({
         !cachedTmdbCover?.unmatched
       ) {
         tmdbAutoSearchAttemptedRef.current.add(targetIdentity);
-        const queries = extractTmdbSearchQueries(initialWatchTitle);
-        const first = queries[0];
-        if (first && first.query.length >= 2) {
-          setLoading(true);
-          searchTmdbCloud(first.query, expectedTmdbType || 'multi', first.year)
-            .then(async (res) => {
-              if (cancelled) return;
-              if (!res.configured) {
-                setTmdbNotConfigured(true);
-                setLoading(false);
-                return;
-              }
-              let results = res.results;
-              let best = findBestTmdbCandidate(
-                initialWatchTitle,
-                first.year,
-                expectedTmdbType,
-                results,
-              );
-              if (!best && queries[1]) {
-                const second = await searchTmdbCloud(
-                  queries[1].query,
-                  expectedTmdbType || 'multi',
-                  queries[1].year,
-                );
-                if (cancelled) return;
-                results = second.results;
-                best = findBestTmdbCandidate(
-                  initialWatchTitle,
-                  first.year,
-                  expectedTmdbType,
-                  results,
-                );
-              }
-              if (best) {
-                setAutoMatchedTmdb(best);
-              } else {
+        setLoading(true);
+        const searchTimeout = new Promise<never>((_, reject) =>
+          window.setTimeout(() => reject(new Error('Tempo limite ao buscar no TMDB.')), 15_000),
+        );
+        Promise.race([
+          searchTmdbBestMatchWithFallback({
+            title: initialWatchTitle,
+            expectedType: expectedTmdbType,
+          }),
+          searchTimeout,
+        ])
+          .then((res) => {
+            if (cancelled) return;
+            if (!res.configured) {
+              setTmdbNotConfigured(true);
+              setLoading(false);
+              return;
+            }
+            if (res.match) {
+              setAutoMatchedTmdb(res.match);
+            } else {
+              if (!res.searchFailed) {
                 saveTmdbCoverPatch(target.group.id, {
                   url: null,
                   unmatched: true,
                   matcherVersion: TMDB_MATCHER_VERSION,
                 });
-                setLoading(false);
               }
-            })
-            .catch(() => {
-              if (!cancelled) setLoading(false);
-            });
-        }
+              setLoading(false);
+            }
+          })
+          .catch(() => {
+            if (!cancelled) setLoading(false);
+          });
       }
 
       return () => {
