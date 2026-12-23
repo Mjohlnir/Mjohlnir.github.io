@@ -41,6 +41,7 @@ import {
   searchTmdbBestMatchWithFallback,
   TMDB_MATCHER_VERSION,
 } from '@/src/lib/tmdb';
+import { appendTmdbLog, recordTmdbGroupOutcome, setTmdbWorkerStatus } from '@/src/lib/tmdbLog';
 import type {
   AnimeSeriesGroup,
   AnimeSeriesMetadata,
@@ -143,9 +144,14 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
       const hasTmdbMatch = Boolean(tmdbCached && !tmdbCached.unmatched);
 
       const tmdbId = savedMeta?.tmdbId ?? (hasTmdbMatch ? tmdbCached?.id : undefined);
+      const tmdbMediaTypeForLocal = isSeries
+        ? 'tv'
+        : savedMeta?.tmdbMediaType === 'tv' || tmdbCached?.mediaType === 'tv'
+          ? 'tv'
+          : 'movie';
       const localDossier =
-        isSeries && tmdbId && !hasTmdbSeriesEpisodeMeta(tmdbCached)
-          ? readCachedTmdbDossier('tv', tmdbId)
+        tmdbId && ((isSeries && !hasTmdbSeriesEpisodeMeta(tmdbCached)) || !isSafeHttpUrl(tmdbCached?.url))
+          ? readCachedTmdbDossier(tmdbMediaTypeForLocal, tmdbId)
           : null;
       const meta = hasTmdbMatch
         ? {
@@ -350,6 +356,7 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
   }, [enriched, statusFilter, isSeries, genreFilter, libraryFilter, platformFilter, yearFilter, query, sort]);
 
   const enrichmentStateRef = useRef({
+    isSeries,
     groups,
     filtered,
     visibleLimit,
@@ -357,214 +364,325 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
     tmdbCoverCache,
   });
   enrichmentStateRef.current = {
+    isSeries,
     groups,
     filtered,
     visibleLimit,
     animeMetadata,
     tmdbCoverCache,
   };
-  const enrichmentRunningRef = useRef(false);
+  const mountedRef = useRef(true);
+  const workerActiveRef = useRef(false);
+  const rerunRequestedRef = useRef(false);
   const matcherAttemptKeyRef = useRef<number>(TMDB_MATCHER_VERSION);
   if (matcherAttemptKeyRef.current !== TMDB_MATCHER_VERSION) {
     matcherAttemptKeyRef.current = TMDB_MATCHER_VERSION;
     attemptedTmdbRef.current.clear();
   }
 
-  // Background TMDB enrichment for BOTH movies and series:
-  // Uses refs + a single non-cancelling worker guard so saving one cover NEVER aborts
-  // the rest of the batch (previously every tmdbCoverCache update cancelled items #2–8).
   useEffect(() => {
-    if (!onUpdateTmdbRef.current || tmdbUnavailableRef.current) return;
-    if (enrichmentRunningRef.current) return;
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
-    let unmounted = false;
-    let timerId: number | undefined;
+  // Deadlock-free continuous background TMDB enrichment worker:
+  // If dependencies change while a batch is in flight (StrictMode double-mount,
+  // clicking "Mostrar mais 48", or an item moving to Animes/Séries), it sets
+  // rerunRequestedRef = true instead of cancelling and deadlocking the worker.
+  useEffect(() => {
+    if (!onUpdateTmdbRef.current) {
+      appendTmdbLog('worker não iniciado: callback onUpdateTmdbCoverCache ausente');
+      return;
+    }
+    if (tmdbUnavailableRef.current) {
+      setTmdbWorkerStatus('unavailable');
+      return;
+    }
+    if (workerActiveRef.current) {
+      rerunRequestedRef.current = true;
+      return;
+    }
 
-    const run = async () => {
-      if (enrichmentRunningRef.current || unmounted || tmdbUnavailableRef.current) return;
-      const snap = enrichmentStateRef.current;
-
-      const visibleRank = new Map<string, number>();
-      snap.filtered.slice(0, snap.visibleLimit).forEach((item, idx) => {
-        visibleRank.set(item.group.id, idx);
-      });
-
-      const scoredCandidates: Array<{
-        group: AnimeSeriesGroup;
-        tier: number;
-        visRank: number;
-        latestDate: string;
-      }> = [];
-
-      for (const g of snap.groups) {
-        if (attemptedTmdbRef.current.has(g.id)) continue;
-        const savedMeta = snap.animeMetadata[g.id];
-        const cached = snap.tmdbCoverCache?.[g.id];
-        if (cached?.unmatched && (cached.matcherVersion ?? 1) >= TMDB_MATCHER_VERSION) continue;
-        if (isUnidentifiedWatchTitle(g.title) && !savedMeta?.tmdbId && !cached?.id) continue;
-
-        const isVisible = visibleRank.has(g.id);
-        const visRank = isVisible ? visibleRank.get(g.id)! : Number.MAX_SAFE_INTEGER;
-        const hasPoster = Boolean(
-          (cached && !cached.unmatched && isSafeHttpUrl(cached.url)) || getGroupLatestThumbnail(g.rows),
-        );
-        const hasTmdbId = Boolean(
-          savedMeta?.tmdbId || (cached && !cached.unmatched && typeof cached.id === 'number' && cached.id > 0),
-        );
-        const needsEpisodeMeta = Boolean(
-          isSeries &&
-            savedMeta?.userStatus !== 'COMPLETED' &&
-            !(savedMeta?.confirmed && savedMeta.episodes && savedMeta.episodes > 0) &&
-            !hasTmdbSeriesEpisodeMeta(cached),
-        );
-        const needsArtworkUpgrade = Boolean(
-          cached && !cached.unmatched && cached.id && (cached.matcherVersion ?? 1) < TMDB_MATCHER_VERSION,
-        );
-
-        let tier: number | null = null;
-        if (!hasPoster) {
-          tier = isVisible ? 0 : 3;
-        } else if (!hasTmdbId) {
-          tier = isVisible ? 1 : 4;
-        } else if (needsEpisodeMeta) {
-          tier = isVisible ? 2 : 5;
-        } else if (needsArtworkUpgrade) {
-          tier = 6;
-        }
-
-        if (tier === null) continue;
-        scoredCandidates.push({
-          group: g,
-          tier,
-          visRank,
-          latestDate: String(g.latestDate || ''),
-        });
-      }
-
-      scoredCandidates.sort((a, b) => {
-        if (a.tier !== b.tier) return a.tier - b.tier;
-        if (a.visRank !== b.visRank) return a.visRank - b.visRank;
-        return b.latestDate.localeCompare(a.latestDate);
-      });
-
-      const batch = scoredCandidates.slice(0, 8).map((c) => c.group);
-      if (!batch.length) return;
-      const hasMore = scoredCandidates.length > batch.length;
-
-      enrichmentRunningRef.current = true;
-      const targetMediaType = isSeries ? 'tv' : 'movie';
-      let sawTransientError = false;
-
+    const runLoop = async () => {
+      workerActiveRef.current = true;
+      if (mountedRef.current) setTmdbWorkerStatus('running');
       try {
-        for (const g of batch) {
-          if (unmounted || tmdbUnavailableRef.current) break;
-          attemptedTmdbRef.current.add(g.id);
+        while (mountedRef.current && !tmdbUnavailableRef.current) {
+          rerunRequestedRef.current = false;
+          const snap = enrichmentStateRef.current;
+          const targetMediaType = snap.isSeries ? 'tv' : 'movie';
 
-          const latestSnap = enrichmentStateRef.current;
-          const savedMeta = latestSnap.animeMetadata[g.id];
-          const cached = latestSnap.tmdbCoverCache?.[g.id];
-          const hasPoster = Boolean(
-            (cached && !cached.unmatched && isSafeHttpUrl(cached.url)) || getGroupLatestThumbnail(g.rows),
-          );
-          const needsArtworkUpgrade = Boolean(
-            cached && !cached.unmatched && cached.id && (cached.matcherVersion ?? 1) < TMDB_MATCHER_VERSION,
-          );
-          let targetId = savedMeta?.tmdbId ?? (!cached?.unmatched ? cached?.id : undefined);
+          const visibleRank = new Map<string, number>();
+          snap.filtered.slice(0, snap.visibleLimit).forEach((item, idx) => {
+            visibleRank.set(item.group.id, idx);
+          });
 
-          if (targetId && !needsArtworkUpgrade && isSafeHttpUrl(cached?.url)) {
-            const local = readCachedTmdbDossier(targetMediaType, targetId);
-            if (local) {
-              onUpdateTmdbRef.current?.({ [g.id]: buildTmdbCoverCacheItem(local) });
+          const scoredCandidates: Array<{
+            group: AnimeSeriesGroup;
+            tier: number;
+            visRank: number;
+            latestDate: string;
+            reason: string;
+          }> = [];
+          let skippedUnmatched = 0;
+          let skippedAttempted = 0;
+          let skippedComplete = 0;
+
+          for (const g of snap.groups) {
+            const savedMeta = snap.animeMetadata[g.id];
+            const cached = snap.tmdbCoverCache?.[g.id];
+            const manualTmdbId = savedMeta?.tmdbId;
+            const hasPoster = Boolean(
+              (cached && !cached.unmatched && isSafeHttpUrl(cached.url)) || getGroupLatestThumbnail(g.rows),
+            );
+            const manualMismatch = Boolean(
+              manualTmdbId && (!hasPoster || cached?.id !== manualTmdbId),
+            );
+            if (!manualMismatch && attemptedTmdbRef.current.has(g.id)) {
+              skippedAttempted++;
               continue;
             }
+            if (!manualTmdbId && cached?.unmatched && (cached.matcherVersion ?? 1) >= TMDB_MATCHER_VERSION) {
+              skippedUnmatched++;
+              continue;
+            }
+            if (isUnidentifiedWatchTitle(g.title) && !manualTmdbId && !cached?.id) {
+              continue;
+            }
+
+            const isVisible = visibleRank.has(g.id);
+            const visRank = isVisible ? visibleRank.get(g.id)! : Number.MAX_SAFE_INTEGER;
+            const hasTmdbId = Boolean(
+              manualTmdbId || (cached && !cached.unmatched && typeof cached.id === 'number' && cached.id > 0),
+            );
+            const needsEpisodeMeta = Boolean(
+              snap.isSeries &&
+                savedMeta?.userStatus !== 'COMPLETED' &&
+                !(savedMeta?.confirmed && savedMeta.episodes && savedMeta.episodes > 0) &&
+                !hasTmdbSeriesEpisodeMeta(cached),
+            );
+            const needsArtworkUpgrade = Boolean(
+              !manualTmdbId &&
+                cached &&
+                !cached.unmatched &&
+                cached.id &&
+                (cached.matcherVersion ?? 1) < TMDB_MATCHER_VERSION,
+            );
+
+            let tier: number | null = null;
+            let reason = '';
+            if (manualMismatch) {
+              tier = 0;
+              reason = `associação manual #${manualTmdbId} sem capa no card`;
+            } else if (!hasPoster) {
+              tier = isVisible ? 0 : 3;
+              reason = isVisible ? 'visível sem capa' : 'fora da tela sem capa';
+            } else if (needsArtworkUpgrade) {
+              tier = isVisible ? 1 : 6;
+              reason = `revalidar match v${cached?.matcherVersion ?? 1}→v${TMDB_MATCHER_VERSION}`;
+            } else if (!hasTmdbId) {
+              tier = isVisible ? 1 : 4;
+              reason = 'sem tmdbId';
+            } else if (needsEpisodeMeta) {
+              tier = isVisible ? 2 : 5;
+              reason = 'sem total de episódios';
+            }
+
+            if (tier === null) {
+              skippedComplete++;
+              continue;
+            }
+            scoredCandidates.push({
+              group: g,
+              tier,
+              visRank,
+              latestDate: String(g.latestDate || ''),
+              reason,
+            });
           }
 
-          let resolvedMediaType: 'tv' | 'movie' = targetMediaType;
-          try {
-            if (!targetId) {
-              const baseMeta = aggregateWatchGroupMeta(g);
-              const fallbackRes = await searchTmdbBestMatchWithFallback({
-                title: g.title,
-                year: baseMeta.year ?? null,
-                expectedType: targetMediaType,
+          scoredCandidates.sort((a, b) => {
+            if (a.tier !== b.tier) return a.tier - b.tier;
+            if (a.visRank !== b.visRank) return a.visRank - b.visRank;
+            return b.latestDate.localeCompare(a.latestDate);
+          });
+
+          const batch = scoredCandidates.slice(0, 8);
+          if (!batch.length) {
+            appendTmdbLog(
+              `fila concluída (${snap.isSeries ? 'Séries' : 'Filmes'}): total=${snap.groups.length}, ok=${skippedComplete}, já tentados=${skippedAttempted}, sem match v${TMDB_MATCHER_VERSION}=${skippedUnmatched}`,
+            );
+            if (rerunRequestedRef.current) continue;
+            break;
+          }
+
+          appendTmdbLog(
+            `lote de ${batch.length}/${scoredCandidates.length} pendentes (${snap.isSeries ? 'Séries' : 'Filmes'}, matcher v${TMDB_MATCHER_VERSION})`,
+          );
+          let sawTransientError = false;
+
+          for (const candidate of batch) {
+            if (!mountedRef.current || tmdbUnavailableRef.current) break;
+            const g = candidate.group;
+            attemptedTmdbRef.current.add(g.id);
+
+            const latestSnap = enrichmentStateRef.current;
+            const savedMeta = latestSnap.animeMetadata[g.id];
+            const cached = latestSnap.tmdbCoverCache?.[g.id];
+            const manualTmdbId = savedMeta?.tmdbId;
+            const hasPoster = Boolean(
+              (cached && !cached.unmatched && isSafeHttpUrl(cached.url)) || getGroupLatestThumbnail(g.rows),
+            );
+            const needsArtworkUpgrade = Boolean(
+              !manualTmdbId &&
+                cached &&
+                !cached.unmatched &&
+                cached.id &&
+                (cached.matcherVersion ?? 1) < TMDB_MATCHER_VERSION,
+            );
+            // Only reuse cached.id when it's manually linked OR already at the current matcher version.
+            // On version upgrade (e.g. v9 -> v10), re-search from scratch to replace wrong matches!
+            let targetId =
+              manualTmdbId ??
+              (!needsArtworkUpgrade && !cached?.unmatched ? cached?.id : undefined);
+            let resolvedMediaType: 'tv' | 'movie' =
+              manualTmdbId && savedMeta?.tmdbMediaType
+                ? savedMeta.tmdbMediaType
+                : !needsArtworkUpgrade && cached?.mediaType === 'tv'
+                  ? 'tv'
+                  : !needsArtworkUpgrade && cached?.mediaType === 'movie'
+                    ? 'movie'
+                    : targetMediaType;
+
+            appendTmdbLog(`→ "${g.title}" (${candidate.reason})`);
+
+            if (targetId && !needsArtworkUpgrade) {
+              const local = readCachedTmdbDossier(resolvedMediaType, targetId);
+              if (local && isSafeHttpUrl(local.posterUrl)) {
+                onUpdateTmdbRef.current?.({ [g.id]: buildTmdbCoverCacheItem(local) });
+                appendTmdbLog(`  cache local OK → #${targetId} "${local.title}"`);
+                continue;
+              }
+            }
+
+            try {
+              if (!targetId) {
+                const baseMeta = aggregateWatchGroupMeta(g);
+                const fallbackRes = await searchTmdbBestMatchWithFallback({
+                  title: g.title,
+                  year: baseMeta.year ?? null,
+                  expectedType: targetMediaType,
+                  onTrace: (msg) => appendTmdbLog(`  ${msg}`),
+                });
+                if (!mountedRef.current) break;
+                if (!fallbackRes.configured) {
+                  tmdbUnavailableRef.current = true;
+                  recordTmdbGroupOutcome(g.id, 'unavailable', 'TMDB não configurado no servidor');
+                  appendTmdbLog('  TMDB NÃO CONFIGURADO no servidor — worker pausado.');
+                  break;
+                }
+                if (fallbackRes.searchFailed) {
+                  sawTransientError = true;
+                  const tries = (transientRetriesRef.current.get(g.id) ?? 0) + 1;
+                  transientRetriesRef.current.set(g.id, tries);
+                  const errMsg = fallbackRes.error || 'falha transitória na busca TMDB';
+                  recordTmdbGroupOutcome(g.id, 'error', errMsg);
+                  appendTmdbLog(`  ERRO transitório (tentativa ${tries}/2): ${errMsg}`);
+                  if (tries < 2) {
+                    attemptedTmdbRef.current.delete(g.id);
+                  }
+                  continue;
+                }
+                if (!fallbackRes.match) {
+                  onUpdateTmdbRef.current?.({
+                    [g.id]: {
+                      url: hasPoster ? (cached?.url ?? null) : null,
+                      unmatched: true,
+                      matcherVersion: TMDB_MATCHER_VERSION,
+                    },
+                  });
+                  recordTmdbGroupOutcome(g.id, 'unmatched', `Sem correspondência na busca v${TMDB_MATCHER_VERSION}`);
+                  appendTmdbLog(`  salvo como unmatched (v${TMDB_MATCHER_VERSION})`);
+                  continue;
+                }
+                targetId = fallbackRes.match.id;
+                resolvedMediaType = fallbackRes.match.mediaType;
+              }
+
+              const dossierRes = await fetchTmdbDossierCloud(targetId, resolvedMediaType, {
+                skipCache: needsArtworkUpgrade || !hasPoster,
               });
-              if (unmounted) break;
-              if (!fallbackRes.configured) {
+              if (!mountedRef.current) break;
+              if (!dossierRes.configured) {
                 tmdbUnavailableRef.current = true;
+                recordTmdbGroupOutcome(g.id, 'unavailable', 'TMDB não configurado no servidor');
+                appendTmdbLog('  TMDB NÃO CONFIGURADO ao carregar dossiê — worker pausado.');
                 break;
               }
-              if (fallbackRes.searchFailed) {
+              if (dossierRes.error) {
                 sawTransientError = true;
                 const tries = (transientRetriesRef.current.get(g.id) ?? 0) + 1;
                 transientRetriesRef.current.set(g.id, tries);
+                recordTmdbGroupOutcome(g.id, 'error', `Erro no dossiê #${targetId}: ${dossierRes.error}`);
+                appendTmdbLog(`  ERRO dossiê #${targetId} (tentativa ${tries}/2): ${dossierRes.error}`);
                 if (tries < 2) {
                   attemptedTmdbRef.current.delete(g.id);
                 }
                 continue;
               }
-              if (!fallbackRes.match) {
-                onUpdateTmdbRef.current?.({
-                  [g.id]: {
-                    url: hasPoster ? (cached?.url ?? null) : null,
-                    unmatched: true,
-                    matcherVersion: TMDB_MATCHER_VERSION,
-                  },
-                });
-                continue;
+              if (dossierRes.dossier) {
+                const item = buildTmdbCoverCacheItem(dossierRes.dossier);
+                onUpdateTmdbRef.current?.({ [g.id]: item });
+                recordTmdbGroupOutcome(
+                  g.id,
+                  item.url ? 'saved' : 'error',
+                  item.url
+                    ? `Capa salva (#${item.id} ${item.title})`
+                    : `TMDB retornou #${item.id} (${item.title}) sem imagem de pôster`,
+                );
+                appendTmdbLog(
+                  `  SALVO #${item.id} [${item.mediaType}] "${item.title}" capa=${item.url ? 'OK' : 'VAZIA'}`,
+                );
+              } else {
+                recordTmdbGroupOutcome(g.id, 'error', `Dossiê #${targetId} retornou vazio`);
+                appendTmdbLog(`  dossiê #${targetId} retornou vazio`);
               }
-              targetId = fallbackRes.match.id;
-              resolvedMediaType = fallbackRes.match.mediaType;
-            }
-
-            const dossierRes = await fetchTmdbDossierCloud(targetId, resolvedMediaType, {
-              skipCache: !isSafeHttpUrl(cached?.url),
-            });
-            if (unmounted) break;
-            if (!dossierRes.configured) {
-              tmdbUnavailableRef.current = true;
-              break;
-            }
-            if (dossierRes.error) {
+            } catch (err) {
               sawTransientError = true;
               const tries = (transientRetriesRef.current.get(g.id) ?? 0) + 1;
               transientRetriesRef.current.set(g.id, tries);
+              const msg = err instanceof Error ? err.message : String(err);
+              recordTmdbGroupOutcome(g.id, 'error', msg);
+              appendTmdbLog(`  EXCEÇÃO (tentativa ${tries}/2): ${msg}`);
               if (tries < 2) {
                 attemptedTmdbRef.current.delete(g.id);
               }
-              continue;
             }
-            if (dossierRes.dossier) {
-              onUpdateTmdbRef.current?.({
-                [g.id]: buildTmdbCoverCacheItem(dossierRes.dossier),
-              });
-            }
-          } catch {
-            sawTransientError = true;
-            const tries = (transientRetriesRef.current.get(g.id) ?? 0) + 1;
-            transientRetriesRef.current.set(g.id, tries);
-            if (tries < 2) {
-              attemptedTmdbRef.current.delete(g.id);
+
+            if (mountedRef.current) {
+              await new Promise((r) => setTimeout(r, sawTransientError ? 500 : 120));
             }
           }
 
-          if (!unmounted) {
-            await new Promise((r) => setTimeout(r, sawTransientError ? 450 : 120));
+          if (mountedRef.current && !tmdbUnavailableRef.current) {
+            await new Promise((r) => setTimeout(r, sawTransientError ? 900 : 180));
           }
         }
       } finally {
-        enrichmentRunningRef.current = false;
-      }
-
-      if (!unmounted && hasMore && !tmdbUnavailableRef.current) {
-        timerId = window.setTimeout(() => setTmdbTick((t) => t + 1), sawTransientError ? 900 : 180);
+        workerActiveRef.current = false;
+        if (mountedRef.current) {
+          setTmdbWorkerStatus(tmdbUnavailableRef.current ? 'unavailable' : 'idle');
+          if (rerunRequestedRef.current && !tmdbUnavailableRef.current) {
+            rerunRequestedRef.current = false;
+            setTmdbTick((t) => t + 1);
+          }
+        }
       }
     };
 
-    void run();
-    return () => {
-      unmounted = true;
-      if (timerId) window.clearTimeout(timerId);
-    };
+    void runLoop();
   }, [isSeries, groups.length, visibleLimit, tmdbTick]);
 
   const kpiSummary = useMemo(() => {

@@ -104,6 +104,7 @@ import { enrichMissingMangaChapters, mergeChapterReferences } from '@/src/lib/ch
 import { buildLocalReviewCatalog } from '@/src/lib/reviewCatalog';
 import { normalizeReviewTitleKey } from '@/src/lib/reviews';
 import {
+  aggregateWatchGroupMeta,
   classifyWatchGroupKind,
   groupWatchEventsBySeries,
   mergeAnimeCoverCaches,
@@ -117,10 +118,20 @@ import {
 import { computeMangaProgress, publishedAnimeCount } from '@/src/lib/progress';
 import { getSupabase } from '@/src/lib/supabase';
 import {
+  buildTmdbCoverCacheItem,
+  fetchTmdbDossierCloud,
   mergeTmdbCoverCaches,
   readTmdbCoverCache,
+  searchTmdbBestMatchWithFallback,
+  TMDB_MATCHER_VERSION,
   writeTmdbCoverCache,
 } from '@/src/lib/tmdb';
+import {
+  appendTmdbLog,
+  getTmdbLogSnapshot,
+  recordTmdbGroupOutcome,
+  setTmdbWorkerStatus,
+} from '@/src/lib/tmdbLog';
 import type {
   ActivityItem,
   AniListMedia,
@@ -442,7 +453,7 @@ export default function App() {
     (patch: Record<string, TmdbCoverCacheItem>) => {
       if (!patch || !Object.keys(patch).length) return;
       const prev = tmdbCoverCacheRef.current;
-      const merged = mergeTmdbCoverCaches(prev, patch);
+      const merged = mergeTmdbCoverCaches(prev, patch, { preferPatch: true });
       tmdbCoverCacheRef.current = merged;
       scheduleWriteTmdbCoverLocal();
       setTmdbCoverCache(merged);
@@ -1835,6 +1846,151 @@ export default function App() {
     }
   }
 
+  async function handleReprocessMissingTmdb() {
+    if (!user) return;
+    const targets: Array<{ group: AnimeSeriesGroup; mediaType: 'movie' | 'tv' }> = [
+      ...watchGroupClassification.movieGroups.map((group) => ({ group, mediaType: 'movie' as const })),
+      ...watchGroupClassification.seriesGroups.map((group) => ({ group, mediaType: 'tv' as const })),
+    ];
+    const cacheSnap = tmdbCoverCacheRef.current;
+    const pending = targets.filter(({ group }) => {
+      const savedMeta = animeMetadata[group.id];
+      const cached = cacheSnap[group.id];
+      const manualId = savedMeta?.tmdbId;
+      const hasPoster = Boolean(cached && !cached.unmatched && cached.url && /^https?:\/\//i.test(cached.url));
+      if (manualId && (!hasPoster || cached?.id !== manualId)) return true;
+      if (!hasPoster) return true;
+      if (!manualId && cached && !cached.unmatched && (cached.matcherVersion ?? 1) < TMDB_MATCHER_VERSION) return true;
+      return false;
+    });
+
+    if (!pending.length) {
+      appendTmdbLog(`Auditoria: nenhuma capa pendente ou desatualizada (v${TMDB_MATCHER_VERSION}).`);
+      pushToast('Todas as capas de Filmes e Séries já estão atualizadas.', 'success');
+      return;
+    }
+
+    setTmdbWorkerStatus('running');
+    appendTmdbLog(`Auditoria: iniciando reprocessamento manual de ${pending.length} obra(s) (matcher v${TMDB_MATCHER_VERSION})`);
+    let updated = 0;
+    let unmatched = 0;
+    let failed = 0;
+
+    try {
+      for (const { group, mediaType } of pending) {
+        const savedMeta = animeMetadata[group.id];
+        const cached = tmdbCoverCacheRef.current[group.id];
+        const manualId = savedMeta?.tmdbId;
+        const needsUpgrade = Boolean(
+          !manualId && cached && !cached.unmatched && (cached.matcherVersion ?? 1) < TMDB_MATCHER_VERSION,
+        );
+        let targetId = manualId ?? (!needsUpgrade && !cached?.unmatched ? cached?.id : undefined);
+        let resolvedType: 'movie' | 'tv' =
+          manualId && savedMeta?.tmdbMediaType
+            ? savedMeta.tmdbMediaType
+            : !needsUpgrade && cached?.mediaType === 'tv'
+              ? 'tv'
+              : !needsUpgrade && cached?.mediaType === 'movie'
+                ? 'movie'
+                : mediaType;
+
+        appendTmdbLog(`→ [Auditoria] "${group.title}" (${resolvedType})`);
+
+        try {
+          if (!targetId) {
+            const baseMeta = aggregateWatchGroupMeta(group);
+            const res = await searchTmdbBestMatchWithFallback({
+              title: group.title,
+              year: baseMeta.year ?? null,
+              expectedType: mediaType,
+              onTrace: (msg) => appendTmdbLog(`  ${msg}`),
+            });
+            if (!res.configured) {
+              setTmdbWorkerStatus('unavailable');
+              recordTmdbGroupOutcome(group.id, 'unavailable', 'TMDB não configurado no servidor');
+              appendTmdbLog('  TMDB NÃO CONFIGURADO no servidor — interrompido.');
+              pushToast('TMDB não configurado no servidor.', 'error');
+              return;
+            }
+            if (res.searchFailed) {
+              failed++;
+              const errMsg = res.error || 'falha transitória na busca TMDB';
+              recordTmdbGroupOutcome(group.id, 'error', errMsg);
+              appendTmdbLog(`  ERRO na busca: ${errMsg}`);
+              continue;
+            }
+            if (!res.match) {
+              unmatched++;
+              handleUpdateTmdbCoverCache({
+                [group.id]: {
+                  url: cached?.url ?? null,
+                  unmatched: true,
+                  matcherVersion: TMDB_MATCHER_VERSION,
+                },
+              });
+              recordTmdbGroupOutcome(group.id, 'unmatched', `Sem correspondência na busca v${TMDB_MATCHER_VERSION}`);
+              appendTmdbLog(`  salvo como unmatched (v${TMDB_MATCHER_VERSION})`);
+              continue;
+            }
+            targetId = res.match.id;
+            resolvedType = res.match.mediaType;
+          }
+
+          const dossierRes = await fetchTmdbDossierCloud(targetId, resolvedType, {
+            skipCache: true,
+          });
+          if (!dossierRes.configured) {
+            setTmdbWorkerStatus('unavailable');
+            recordTmdbGroupOutcome(group.id, 'unavailable', 'TMDB não configurado no servidor');
+            appendTmdbLog('  TMDB NÃO CONFIGURADO ao carregar dossiê — interrompido.');
+            pushToast('TMDB não configurado no servidor.', 'error');
+            return;
+          }
+          if (dossierRes.error) {
+            failed++;
+            recordTmdbGroupOutcome(group.id, 'error', `Erro no dossiê #${targetId}: ${dossierRes.error}`);
+            appendTmdbLog(`  ERRO dossiê #${targetId}: ${dossierRes.error}`);
+            continue;
+          }
+          if (dossierRes.dossier) {
+            const item = buildTmdbCoverCacheItem(dossierRes.dossier);
+            handleUpdateTmdbCoverCache({ [group.id]: item });
+            updated++;
+            recordTmdbGroupOutcome(
+              group.id,
+              item.url ? 'saved' : 'error',
+              item.url
+                ? `Capa salva (#${item.id} ${item.title})`
+                : `TMDB retornou #${item.id} (${item.title}) sem imagem de pôster`,
+            );
+            appendTmdbLog(`  SALVO #${item.id} [${item.mediaType}] "${item.title}" capa=${item.url ? 'OK' : 'VAZIA'}`);
+          } else {
+            failed++;
+            recordTmdbGroupOutcome(group.id, 'error', `Dossiê #${targetId} retornou vazio`);
+            appendTmdbLog(`  dossiê #${targetId} retornou vazio`);
+          }
+        } catch (err) {
+          failed++;
+          const msg = err instanceof Error ? err.message : String(err);
+          recordTmdbGroupOutcome(group.id, 'error', msg);
+          appendTmdbLog(`  EXCEÇÃO: ${msg}`);
+        }
+
+        await new Promise((r) => setTimeout(r, 140));
+      }
+
+      appendTmdbLog(`Auditoria concluída: ${updated} salvas, ${unmatched} sem match, ${failed} erro(s).`);
+      pushToast(
+        `Reprocessamento TMDB concluído: ${updated} capa(s) atualizada(s), ${unmatched} sem correspondência, ${failed} erro(s).`,
+        failed > 0 ? 'info' : 'success',
+      );
+    } finally {
+      if (getTmdbLogSnapshot().status !== 'unavailable') {
+        setTmdbWorkerStatus('idle');
+      }
+    }
+  }
+
   async function handleSaveChapterRef(id: number, count: number | null) {
     if (!user) return;
     const next = { ...chapterRefs };
@@ -2922,6 +3078,11 @@ export default function App() {
               adminInvitesEnabled={userRole === 'admin'}
               onRefreshMissingStaff={handleRefreshMissingStaff}
               onRefreshChapterSources={handleRefreshChapters}
+              onReprocessMissingTmdb={handleReprocessMissingTmdb}
+              movieGroups={watchGroupClassification.movieGroups}
+              seriesGroups={watchGroupClassification.seriesGroups}
+              animeMetadata={animeMetadata}
+              tmdbCoverCache={tmdbCoverCache}
               onOpenManga={(id) => openMangaDossier(id)}
               onOpenAnimeAniList={(id) => openAnimeAniListDossier(id)}
               onOpenAnimeSeries={openAnimeSeriesDossier}

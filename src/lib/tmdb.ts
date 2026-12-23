@@ -19,7 +19,7 @@ import type {
 
 export const TMDB_COVER_CACHE_KEY = 'atlas-tmdb-covers-v1';
 export const TMDB_DOSSIER_CACHE_KEY = 'atlas-tmdb-dossiers-v5';
-export const TMDB_MATCHER_VERSION = 9;
+export const TMDB_MATCHER_VERSION = 10;
 const TMDB_DOSSIER_TTL_MS = 24 * 60 * 60 * 1000;
 
 const LATIN_TITLE_RE = /^[\x20-\x7E\u00C0-\u024F\u2010-\u2027]+$/;
@@ -117,6 +117,23 @@ export function extractTmdbSearchQueries(
   };
 
   push(clean, year);
+  // Normalize Unicode dashes ("Operação Sombra – Jack Ryan" -> "Operação Sombra: Jack Ryan" / "Operação Sombra - Jack Ryan")
+  if (/\s+[–—]\s+/.test(clean)) {
+    const colonDash = clean.replace(/\s+[–—]\s+/g, ': ').replace(/\s+/g, ' ').trim();
+    if (colonDash && colonDash !== clean) push(colonDash, year);
+    const spaceDash = clean.replace(/\s+[–—]\s+/g, ' ').replace(/\s+/g, ' ').trim();
+    if (spaceDash && spaceDash !== clean) push(spaceDash, year);
+  }
+  // Normalize ASCII hyphen separator ("Missão Impossível - Nação Secreta" -> "Missão Impossível: Nação Secreta")
+  if (/\s+-\s+/.test(clean)) {
+    const colonHyphen = clean.replace(/\s+-\s+/g, ': ').replace(/\s+/g, ' ').trim();
+    if (colonHyphen && colonHyphen !== clean) push(colonHyphen, year);
+  }
+  // Normalize underscores in stylized titles (e.g. "JUNG_E" -> "JUNG E")
+  if (clean.includes('_')) {
+    const unUnderscored = clean.replace(/_+/g, ' ').replace(/\s+/g, ' ').trim();
+    if (unUnderscored && unUnderscored !== clean) push(unUnderscored, year);
+  }
   // Secondary fallback for numbered franchise entries like "Lord of the Rings 2: The Two Towers" -> "Lord of the Rings: The Two Towers"
   const unnumberedColon = clean.replace(/^(.{4,}?)\s+[1-9]\s*:\s+([a-z\p{L}].{3,})$/iu, '$1: $2').trim();
   if (unnumberedColon && unnumberedColon !== clean) {
@@ -268,16 +285,30 @@ export function findBestTmdbCandidate(
     if (!candVariants.length) continue;
 
     let score = 0;
+    const exactYearMatch = Boolean(targetYear && cand.year && targetYear === cand.year);
     for (const bv of baseVariants) {
+      const bvToks = bv.split(/\s+/).filter((t) => t.length >= 2);
       for (const ct of candVariants) {
+        const ctToks = ct.split(/\s+/).filter((t) => t.length >= 2);
         if (ct === bv) {
           score = Math.max(score, 100);
         } else if (bv.length >= 5 && ct.startsWith(`${bv} `)) {
-          score = Math.max(score, 88);
+          // Candidate has a subtitle after the exact query (e.g. "Matrix" vs "Matrix Reloaded"):
+          // only boost strongly when query has >= 2 words or year matches, so exact matches always win.
+          if (bvToks.length >= 2 || exactYearMatch) {
+            score = Math.max(score, 80);
+          } else {
+            score = Math.max(score, 62);
+          }
         } else if (ct.length >= 5 && bv.startsWith(`${ct} `)) {
-          score = Math.max(score, 84);
+          // Query has a subtitle that candidate lacks (e.g. "Resident Evil – Condenação" vs "Resident Evil" 2026):
+          // NEVER let a short 1-2 word franchise name swallow a subtitled movie unless the year matches!
+          const coverage = bvToks.length > 0 ? ctToks.length / bvToks.length : 0;
+          if (exactYearMatch || (ctToks.length >= 4 && coverage >= 0.55) || coverage >= 0.8) {
+            score = Math.max(score, 82);
+          }
         } else if (baseTokens.length >= 2) {
-          const candTokens = new Set(ct.split(/\s+/).filter((t) => t.length >= 2));
+          const candTokens = new Set(ctToks);
           const shared = baseTokens.filter((t) => candTokens.has(t)).length;
           const ratio = shared / Math.max(baseTokens.length, candTokens.size);
           if (ratio >= 0.72) {
@@ -303,7 +334,12 @@ export function findBestTmdbCandidate(
     }
 
     if (cand.posterUrl) score += 6;
-    if ((cand.voteCount ?? 0) >= 200) score += 4;
+    // Scale vote bonus logarithmically so famous homonyms (e.g. "Arrival" 2016 / "Shooter" 2007)
+    // always beat obscure documentaries or low-vote releases with the exact same title.
+    const vc = cand.voteCount ?? 0;
+    if (vc > 0) {
+      score += Math.min(22, Math.round(Math.log10(vc + 1) * 5));
+    }
     if ((cand.popularity ?? 0) >= 15) score += 3;
 
     if (score > bestScore) {
@@ -810,6 +846,7 @@ export function resolveEffectiveSeriesMetadata(
 export function mergeTmdbCoverCaches(
   local: Record<string, TmdbCoverCacheItem>,
   remote: Record<string, TmdbCoverCacheItem>,
+  options: { preferPatch?: boolean } = {},
 ): Record<string, TmdbCoverCacheItem> {
   const merged: Record<string, TmdbCoverCacheItem> = {};
   const keys = new Set([...Object.keys(local || {}), ...Object.keys(remote || {})]);
@@ -827,17 +864,40 @@ export function mergeTmdbCoverCaches(
     }
     const aMatched = !a.unmatched && Boolean(a.id || a.url);
     const bMatched = !b.unmatched && Boolean(b.id || b.url);
+    if (options.preferPatch && bMatched) {
+      merged[key] = {
+        ...b,
+        ptTitle: b.ptTitle ?? a.ptTitle,
+        originalTitle: b.originalTitle ?? a.originalTitle,
+        englishTitle: b.englishTitle ?? a.englishTitle,
+        originalLanguage: b.originalLanguage ?? a.originalLanguage,
+        originCountries:
+          Array.isArray(b.originCountries) && b.originCountries.length > 0
+            ? b.originCountries
+            : a.originCountries,
+        seasons:
+          Array.isArray(b.seasons) && b.seasons.length > 0 ? b.seasons : a.seasons,
+      };
+      continue;
+    }
     if (aMatched && !bMatched) {
       merged[key] = a;
     } else if (bMatched && !aMatched) {
       merged[key] = b;
     } else {
-      const preferB = (b.matcherVersion ?? 1) > (a.matcherVersion ?? 1);
+      const aVer = a.matcherVersion ?? 1;
+      const bVer = b.matcherVersion ?? 1;
+      const aHasUrl = Boolean(a.url && /^https?:\/\//i.test(a.url));
+      const bHasUrl = Boolean(b.url && /^https?:\/\//i.test(b.url));
+      const preferB =
+        bVer > aVer ||
+        (bVer === aVer && ((bHasUrl && !aHasUrl) || (options.preferPatch && bMatched)));
       const primary = preferB ? b : a;
       const secondary = preferB ? a : b;
       merged[key] = {
         ...secondary,
         ...primary,
+        url: primary.url ?? secondary.url ?? null,
         ptTitle: primary.ptTitle ?? secondary.ptTitle,
         originalTitle: primary.originalTitle ?? secondary.originalTitle,
         englishTitle: primary.englishTitle ?? secondary.englishTitle,
@@ -1081,6 +1141,7 @@ export async function searchTmdbBestMatchWithFallback(options: {
   year?: number | null;
   expectedType: TmdbMediaType | null;
   searchFn?: typeof searchTmdbCloud;
+  onTrace?: (msg: string) => void;
 }): Promise<{
   configured: boolean;
   match: TmdbSummaryItem | null;
@@ -1088,36 +1149,56 @@ export async function searchTmdbBestMatchWithFallback(options: {
   error?: string;
 }> {
   const searchFn = options.searchFn || searchTmdbCloud;
+  const trace = (msg: string) => {
+    try {
+      options.onTrace?.(msg);
+    } catch {
+      // ignore trace errors
+    }
+  };
   const queries = extractTmdbSearchQueries(options.title, options.year ?? null);
   const first = queries[0];
   if (!first || first.query.length < 1 || (first.query.length < 2 && first.year === null)) {
+    trace('pulado (título curto demais)');
     return { configured: true, match: null, searchFailed: false };
   }
 
   let searchFailed = false;
   let lastError: string | undefined;
 
-  // 1) Direct search using expectedType (for regular movies & series)
-  for (const q of queries.slice(0, 3)) {
-    const searchRes = await searchFn(q.query, options.expectedType || 'multi', q.year);
+  // 1) Direct search using expectedType (include normalized dash/colon/underscore variants)
+  const firstNorm = normalizeTmdbComparisonText(first.query);
+  for (const q of queries.slice(0, 4)) {
+    const reqType = options.expectedType || 'multi';
+    const searchRes = await searchFn(q.query, reqType, q.year);
     if (!searchRes.configured) {
+      trace('TMDB_NOT_CONFIGURED no servidor');
       return { configured: false, match: null, searchFailed: false, error: searchRes.error };
     }
     if (searchRes.error) {
+      trace(`erro "${q.query}" [${reqType}]: ${searchRes.error}`);
       searchFailed = true;
       lastError = searchRes.error;
       break;
     }
+    const sample = searchRes.results
+      .slice(0, 3)
+      .map((r) => `${r.title}${r.year ? ` (${r.year})` : ''}[${r.mediaType},v=${r.voteCount ?? 0}]`)
+      .join(' | ');
+    trace(`busca "${q.query}" [${reqType}, ano=${q.year ?? 'any'}] → ${searchRes.results.length} resultado(s)${sample ? `: ${sample}` : ''}`);
     const best = findBestTmdbCandidate(options.title, q.year, options.expectedType, searchRes.results);
     if (best) {
+      trace(`MATCH direto → ${best.title} (${best.year ?? '?'}) [${best.mediaType} #${best.id}, votos=${best.voteCount ?? 0}, capa=${best.posterUrl ? 'sim' : 'NÃO'}]`);
       return { configured: true, match: best, searchFailed: false };
     }
-    // If q.query is a clean stripped variant of the full title (e.g. subtitle after ":", or without "– Parte 1"),
-    // allow strong match against q.query itself (fixes "Naruto O Filme: O Confronto Ninja no País da Neve").
-    if (q.query !== first.query && q.query.length >= 8) {
-      const subMatch = findStrongMatchForQuery(q.query, q.year, options.expectedType, searchRes.results);
-      if (subMatch && getBestCandidateTitleSimilarity(q.query, subMatch) >= 84) {
-        return { configured: true, match: subMatch, searchFailed: false };
+    // Only allow a match against q.query itself when q.query is a clean punctuation/dash/underscore
+    // normalization of the FULL title (NOT a truncated franchise prefix like "Resident Evil").
+    const qNorm = normalizeTmdbComparisonText(q.query);
+    if (q.query !== first.query && qNorm && qNorm === firstNorm) {
+      const altMatch = findStrongMatchForQuery(q.query, q.year, options.expectedType, searchRes.results);
+      if (altMatch && getBestCandidateTitleSimilarity(q.query, altMatch) >= 88) {
+        trace(`MATCH normalizado → ${altMatch.title} (${altMatch.year ?? '?'}) [${altMatch.mediaType} #${altMatch.id}, capa=${altMatch.posterUrl ? 'sim' : 'NÃO'}]`);
+        return { configured: true, match: altMatch, searchFailed: false };
       }
     }
   }
@@ -1134,28 +1215,38 @@ export async function searchTmdbBestMatchWithFallback(options: {
   // 2) Compound Netflix/streaming fallback: split progressively from LONGEST colon prefix to shortest
   // (e.g. "Junji Ito: Histórias Macabras do Japão: Os estranhos irmãos Hikizuri"
   //   -> tries "Junji Ito: Histórias Macabras do Japão" on 'multi' BEFORE trying "Junji Ito").
+  // CRITICAL: When expectedType === 'movie', NEVER accept a different 'movie' matching just the prefix
+  // (prevents "Resident Evil – Condenação" -> "Resident Evil" 2026 and "Drácula – A História Nunca Contada" -> "Dracula: A Love Tale" 2025).
+  // Only accept TV series/anime matches here so misclassified episodes move out of Filmes.
   const isEpisodeLike = looksLikeCompoundEpisodeTitle(options.title);
   const prefixes = extractSplitSeriesPrefixes(options.title);
   const shouldTryCrossType =
     prefixes.length > 0 &&
-    (options.title.includes(':') || isEpisodeLike || options.expectedType === 'movie');
+    (options.title.includes(':') || isEpisodeLike);
 
   if (shouldTryCrossType) {
     for (const prefix of prefixes.slice(0, 3)) {
+      const targetCrossType: TmdbMediaType | null =
+        options.expectedType === 'movie' ? 'tv' : isEpisodeLike ? 'tv' : null;
       const prefixRes = await searchFn(prefix, 'multi', options.year ?? null);
       if (!prefixRes.configured) {
         return { configured: false, match: null, searchFailed: false, error: prefixRes.error };
       }
       if (prefixRes.error) {
+        trace(`erro prefixo "${prefix}": ${prefixRes.error}`);
         return { configured: true, match: null, searchFailed: true, error: prefixRes.error };
       }
-      if (!prefixRes.results.length) continue;
+      const filteredResults = targetCrossType
+        ? prefixRes.results.filter((r) => r.mediaType === targetCrossType)
+        : prefixRes.results;
+      trace(`prefixo "${prefix}" [${targetCrossType ?? 'multi'}] → ${filteredResults.length} resultado(s)`);
+      if (!filteredResults.length) continue;
 
       const bestCross = findStrongMatchForQuery(
         prefix,
         options.year ?? null,
-        isEpisodeLike ? 'tv' : null,
-        prefixRes.results,
+        targetCrossType,
+        filteredResults,
       );
       if (!bestCross) continue;
 
@@ -1163,36 +1254,45 @@ export async function searchTmdbBestMatchWithFallback(options: {
       const prefixWords = normalizeTmdbComparisonText(prefix).split(/\s+/).filter((t) => t.length >= 2);
       const isStrongMultiWordPrefix = prefixWords.length >= 2 && sim >= 74;
       const isExactMatch = sim >= 98;
-      // For multi-colon titles (e.g. "Junji Ito: Histórias Macabras do Japão: <ep>"),
-      // accept TMDB TV/multi matches even when a single extra word exists ("Maniac").
       if (isExactMatch || (isEpisodeLike && (sim >= 70 || isStrongMultiWordPrefix)) || isStrongMultiWordPrefix) {
+        trace(`MATCH prefixo → ${bestCross.title} (${bestCross.year ?? '?'}) [${bestCross.mediaType} #${bestCross.id}, sim=${sim}, capa=${bestCross.posterUrl ? 'sim' : 'NÃO'}]`);
         return { configured: true, match: bestCross, searchFailed: false };
       }
     }
   }
 
-  // 3) Subtitle fallback on 'multi' (handles "Naruto O Filme: O Confronto Ninja no País da Neve"
-  // or anime movies misclassified under Filmes)
+  // 3) Unique long subtitle fallback on 'multi' (handles "Naruto O Filme: O Confronto Ninja no País da Neve"
+  // or anime movies misclassified under Filmes — requires >= 3 words and >= 12 chars so generic subtitles never misfire).
   const colonParts = stripTitleNoise(options.title).clean.split(/:\s*/).map((p) => p.trim()).filter(Boolean);
   if (colonParts.length >= 2) {
     const subtitle = colonParts[colonParts.length - 1]
       .replace(/\s*[–—:-]\s*(?:parte|part|pt\.?)\s*(?:\d{1,2}|i{1,3}|iv)\s*$/iu, '')
       .trim();
-    if (subtitle.length >= 10 && !/^\d{1,3}\s*[ªº°]\s*/i.test(subtitle)) {
+    const subWords = normalizeTmdbComparisonText(subtitle).split(/\s+/).filter((t) => t.length >= 2);
+    if (
+      subtitle.length >= 12 &&
+      subWords.length >= 3 &&
+      !/^\d{1,3}\s*[ªº°]\s*/i.test(subtitle) &&
+      !/^(?:a\s+hist[oó]ria\s+nunca\s+contada|the\s+untold\s+story|o\s+filme|the\s+movie)$/i.test(subtitle)
+    ) {
       const subRes = await searchFn(subtitle, 'multi', options.year ?? null);
       if (!subRes.configured) {
         return { configured: false, match: null, searchFailed: false, error: subRes.error };
       }
       if (subRes.error) {
+        trace(`erro subtítulo "${subtitle}": ${subRes.error}`);
         return { configured: true, match: null, searchFailed: true, error: subRes.error };
       }
+      trace(`subtítulo "${subtitle}" [multi] → ${subRes.results.length} resultado(s)`);
       const bestSub = findStrongMatchForQuery(subtitle, options.year ?? null, null, subRes.results);
-      if (bestSub && getBestCandidateTitleSimilarity(subtitle, bestSub) >= 82) {
+      if (bestSub && getBestCandidateTitleSimilarity(subtitle, bestSub) >= 85) {
+        trace(`MATCH subtítulo → ${bestSub.title} (${bestSub.year ?? '?'}) [${bestSub.mediaType} #${bestSub.id}, capa=${bestSub.posterUrl ? 'sim' : 'NÃO'}]`);
         return { configured: true, match: bestSub, searchFailed: false };
       }
     }
   }
 
+  trace('SEM MATCH em nenhuma etapa');
   return {
     configured: true,
     match: null,

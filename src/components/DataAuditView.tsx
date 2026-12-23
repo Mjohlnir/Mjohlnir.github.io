@@ -7,6 +7,7 @@ import {
   Copy,
   Info,
   RefreshCw,
+  Terminal,
   Trash2,
   UserPlus,
 } from 'lucide-react';
@@ -15,13 +16,93 @@ import {
   listAdminInvites,
   revokeAdminInvite,
 } from '@/src/lib/cloud';
-import { formatIsoDate } from '@/src/lib/mediaHelpers';
-import type { AtlasInviteRecord, AuditIssue } from '@/src/types/atlas';
+import {
+  formatIsoDate,
+  formatWatchProviderLabel,
+  getGroupLatestThumbnail,
+  isSafeHttpUrl,
+  isUnidentifiedWatchTitle,
+  resolvePrimaryStreamingProvider,
+} from '@/src/lib/mediaHelpers';
+import { TMDB_MATCHER_VERSION } from '@/src/lib/tmdb';
+import {
+  clearTmdbLogs,
+  getTmdbLogSnapshot,
+  subscribeTmdbLog,
+} from '@/src/lib/tmdbLog';
+import type {
+  AnimeSeriesGroup,
+  AnimeSeriesMetadata,
+  AtlasInviteRecord,
+  AuditIssue,
+  TmdbCoverCacheItem,
+} from '@/src/types/atlas';
+
+type CoverDiagnosisReason =
+  | 'erro_busca'
+  | 'manual_sem_capa'
+  | 'tmdb_sem_poster'
+  | 'sem_match_atual'
+  | 'unmatched_antigo'
+  | 'revalidar_versao'
+  | 'nunca_buscado'
+  | 'titulo_invalido';
+
+const COVER_REASON_META: Record<
+  CoverDiagnosisReason,
+  { label: string; shortLabel: string; badgeClass: string }
+> = {
+  erro_busca: {
+    label: 'Erro/falha na última busca ou dossiê TMDB',
+    shortLabel: 'Erro TMDB',
+    badgeClass: 'bg-rose-500/15 text-rose-300 border-rose-500/30',
+  },
+  manual_sem_capa: {
+    label: 'Associação manual feita, mas sem pôster no card',
+    shortLabel: 'Manual sem capa',
+    badgeClass: 'bg-violet-500/15 text-violet-200 border-violet-500/30',
+  },
+  tmdb_sem_poster: {
+    label: 'Obra encontrada no TMDB, mas sem imagem de pôster',
+    shortLabel: 'TMDB sem imagem',
+    badgeClass: 'bg-amber-500/15 text-amber-200 border-amber-500/30',
+  },
+  sem_match_atual: {
+    label: `Buscou na v${TMDB_MATCHER_VERSION} e não encontrou correspondência`,
+    shortLabel: `Sem match (v${TMDB_MATCHER_VERSION})`,
+    badgeClass: 'bg-rose-500/15 text-rose-200 border-rose-500/30',
+  },
+  unmatched_antigo: {
+    label: `Travado como sem match em versão antiga (< v${TMDB_MATCHER_VERSION})`,
+    shortLabel: `Sem match antigo`,
+    badgeClass: 'bg-amber-500/15 text-amber-200 border-amber-500/30',
+  },
+  revalidar_versao: {
+    label: `Com capa/ID antigo (< v${TMDB_MATCHER_VERSION}) aguardando revalidação`,
+    shortLabel: `Revalidar (< v${TMDB_MATCHER_VERSION})`,
+    badgeClass: 'bg-sky-500/15 text-sky-200 border-sky-500/30',
+  },
+  nunca_buscado: {
+    label: 'Ainda não foi consultado no TMDB',
+    shortLabel: 'Não buscado',
+    badgeClass: 'bg-white/10 text-[#cbd5e1] border-white/15',
+  },
+  titulo_invalido: {
+    label: 'Título genérico ou não identificado para busca automática',
+    shortLabel: 'Título inválido',
+    badgeClass: 'bg-white/10 text-[#9eb0c7] border-white/10',
+  },
+};
 
 interface DataAuditViewProps {
   issues: AuditIssue[];
   onRefreshMissingStaff: () => Promise<void>;
   onRefreshChapterSources: () => Promise<void>;
+  onReprocessMissingTmdb?: () => Promise<void>;
+  movieGroups?: AnimeSeriesGroup[];
+  seriesGroups?: AnimeSeriesGroup[];
+  animeMetadata?: Record<string, AnimeSeriesMetadata>;
+  tmdbCoverCache?: Record<string, TmdbCoverCacheItem>;
   onOpenManga: (id: number) => void;
   onOpenAnimeAniList: (id: number) => void;
   onOpenAnimeSeries: (seriesId: string) => void;
@@ -33,6 +114,11 @@ export function DataAuditView({
   issues,
   onRefreshMissingStaff,
   onRefreshChapterSources,
+  onReprocessMissingTmdb,
+  movieGroups = [],
+  seriesGroups = [],
+  animeMetadata = {},
+  tmdbCoverCache = {},
   onOpenManga,
   onOpenAnimeAniList,
   onOpenAnimeSeries,
@@ -41,6 +127,7 @@ export function DataAuditView({
 }: DataAuditViewProps) {
   const [severityFilter, setSeverityFilter] = useState<'all' | 'error' | 'warning' | 'info'>('all');
   const [categoryFilter, setCategoryFilter] = useState<string>('all');
+  const [coverReasonFilter, setCoverReasonFilter] = useState<'all' | CoverDiagnosisReason>('all');
   const [busy, setBusy] = useState<string | null>(null);
 
   const [invites, setInvites] = useState<AtlasInviteRecord[]>(initialInvites || []);
@@ -52,6 +139,13 @@ export function DataAuditView({
   const [inviteStatus, setInviteStatus] = useState('');
   const [inviteError, setInviteError] = useState('');
   const [copiedCode, setCopiedCode] = useState('');
+  const [tmdbSnap, setTmdbSnap] = useState(() => getTmdbLogSnapshot());
+  const [copiedTmdbLog, setCopiedTmdbLog] = useState(false);
+
+  useEffect(() => {
+    setTmdbSnap(getTmdbLogSnapshot());
+    return subscribeTmdbLog(() => setTmdbSnap(getTmdbLogSnapshot()));
+  }, []);
 
   const loadInvites = useCallback(async () => {
     if (!adminInvitesEnabled) return;
@@ -131,6 +225,138 @@ export function DataAuditView({
     [issues, severityFilter, categoryFilter],
   );
 
+  const coverDiagnosis = useMemo(() => {
+    const allGroups: Array<{ group: AnimeSeriesGroup; kind: 'Filme' | 'Série' }> = [
+      ...movieGroups.map((group) => ({ group, kind: 'Filme' as const })),
+      ...seriesGroups.map((group) => ({ group, kind: 'Série' as const })),
+    ];
+    let withCover = 0;
+    let missingCover = 0;
+    const reasonCounts: Record<CoverDiagnosisReason, number> = {
+      erro_busca: 0,
+      manual_sem_capa: 0,
+      tmdb_sem_poster: 0,
+      sem_match_atual: 0,
+      unmatched_antigo: 0,
+      revalidar_versao: 0,
+      nunca_buscado: 0,
+      titulo_invalido: 0,
+    };
+    const items: Array<{
+      id: string;
+      title: string;
+      kind: 'Filme' | 'Série';
+      provider: string;
+      reason: CoverDiagnosisReason;
+      detail: string;
+    }> = [];
+
+    for (const { group, kind } of allGroups) {
+      const savedMeta = animeMetadata[group.id];
+      const cached = tmdbCoverCache[group.id];
+      const outcome = tmdbSnap.outcomes[group.id];
+      const hasTmdbPoster = Boolean(cached && !cached.unmatched && isSafeHttpUrl(cached.url));
+      const hasThumb = Boolean(getGroupLatestThumbnail(group.rows));
+      const hasAnyCover = hasTmdbPoster || hasThumb;
+      const manualId = savedMeta?.tmdbId;
+      const provider = formatWatchProviderLabel(resolvePrimaryStreamingProvider(group.rows));
+
+      let reason: CoverDiagnosisReason | null = null;
+      let detail = '';
+
+      if (hasAnyCover) {
+        withCover++;
+        if (!manualId && cached && !cached.unmatched && cached.id && (cached.matcherVersion ?? 1) < TMDB_MATCHER_VERSION) {
+          reason = 'revalidar_versao';
+          detail = `Match atual salvo na v${cached.matcherVersion ?? 1} (#${cached.id} ${cached.title || ''})`;
+        }
+      } else {
+        missingCover++;
+        if (outcome && (outcome.status === 'error' || outcome.status === 'unavailable')) {
+          reason = 'erro_busca';
+          detail = outcome.detail;
+        } else if (manualId) {
+          reason = 'manual_sem_capa';
+          detail = `TMDB #${manualId} vinculado manualmente, mas o card está sem imagem`;
+        } else if (isUnidentifiedWatchTitle(group.title) && !cached?.id) {
+          reason = 'titulo_invalido';
+          detail = 'Título não identificado na importação';
+        } else if (cached && !cached.unmatched && cached.id && !isSafeHttpUrl(cached.url)) {
+          reason = 'tmdb_sem_poster';
+          detail = `TMDB #${cached.id} (${cached.title || group.title}) sem URL de pôster`;
+        } else if (cached?.unmatched && (cached.matcherVersion ?? 1) >= TMDB_MATCHER_VERSION) {
+          reason = 'sem_match_atual';
+          detail = outcome?.detail || `Nenhuma correspondência encontrada na busca v${TMDB_MATCHER_VERSION}`;
+        } else if (cached?.unmatched && (cached.matcherVersion ?? 1) < TMDB_MATCHER_VERSION) {
+          reason = 'unmatched_antigo';
+          detail = `Salvo como sem match na v${cached.matcherVersion ?? 1} — pronto para reprocessar`;
+        } else {
+          reason = 'nunca_buscado';
+          detail = outcome?.detail || 'Aguardando fila automática ou reprocessamento';
+        }
+      }
+
+      if (reason) {
+        reasonCounts[reason]++;
+        items.push({ id: group.id, title: group.title, kind, provider, reason, detail });
+      }
+    }
+
+    const reasonOrder: CoverDiagnosisReason[] = [
+      'erro_busca',
+      'manual_sem_capa',
+      'tmdb_sem_poster',
+      'sem_match_atual',
+      'unmatched_antigo',
+      'nunca_buscado',
+      'revalidar_versao',
+      'titulo_invalido',
+    ];
+    items.sort((a, b) => reasonOrder.indexOf(a.reason) - reasonOrder.indexOf(b.reason) || a.title.localeCompare(b.title, 'pt-BR'));
+
+    return {
+      total: allGroups.length,
+      withCover,
+      missingCover,
+      outdatedCount: reasonCounts.revalidar_versao,
+      reasonCounts,
+      reasonOrder,
+      items,
+    };
+  }, [movieGroups, seriesGroups, animeMetadata, tmdbCoverCache, tmdbSnap.outcomes]);
+
+  const filteredCoverItems = useMemo(
+    () =>
+      coverReasonFilter === 'all'
+        ? coverDiagnosis.items
+        : coverDiagnosis.items.filter((i) => i.reason === coverReasonFilter),
+    [coverDiagnosis.items, coverReasonFilter],
+  );
+
+  function buildFullDiagnosticExport(): string {
+    const header = [
+      `=== AUTODIAGNÓSTICO DE CAPAS TMDB (v${TMDB_MATCHER_VERSION}) ===`,
+      `Total (Filmes + Séries): ${coverDiagnosis.total}`,
+      `Com capa: ${coverDiagnosis.withCover}`,
+      `Sem capa: ${coverDiagnosis.missingCover}`,
+      `Aguardando revalidação (< v${TMDB_MATCHER_VERSION}): ${coverDiagnosis.outdatedCount}`,
+      '',
+      '--- Motivos ---',
+      ...coverDiagnosis.reasonOrder
+        .filter((r) => coverDiagnosis.reasonCounts[r] > 0)
+        .map((r) => `- ${COVER_REASON_META[r].shortLabel}: ${coverDiagnosis.reasonCounts[r]}`),
+      '',
+      '--- Obras com pendência (até 80) ---',
+      ...coverDiagnosis.items
+        .slice(0, 80)
+        .map((i) => `[${i.kind} · ${i.provider}] ${i.title} → ${COVER_REASON_META[i.reason].shortLabel} (${i.detail})`),
+      '',
+      '--- Log TMDB ao vivo ---',
+      ...(tmdbSnap.lines.length > 0 ? tmdbSnap.lines : ['(sem eventos registrados nesta sessão)']),
+    ];
+    return header.join('\n');
+  }
+
   return (
     <div className="space-y-6">
       {/* Header & Safe Repair Actions */}
@@ -179,6 +405,179 @@ export function DataAuditView({
             Reverificar capítulos
           </button>
         </div>
+      </section>
+
+      {/* Centralized TMDB Self-Diagnosis, Missing Cover Breakdown & Live Log */}
+      <section className="space-y-4 rounded-2xl border border-violet-400/25 bg-[#111824] p-5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="space-y-0.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <Terminal className="h-4 w-4 text-violet-300" aria-hidden="true" />
+              <h2 className="font-display text-base font-semibold text-white">
+                Autodiagnóstico e Log TMDB (v{TMDB_MATCHER_VERSION})
+              </h2>
+              <span
+                className={`rounded px-2 py-0.5 text-[10px] font-semibold ${
+                  tmdbSnap.status === 'running'
+                    ? 'bg-violet-400/20 text-violet-200'
+                    : tmdbSnap.status === 'unavailable'
+                      ? 'bg-rose-500/20 text-rose-200'
+                      : 'bg-white/10 text-[#cbd5e1]'
+                }`}
+              >
+                {tmdbSnap.status === 'running'
+                  ? 'buscando capas…'
+                  : tmdbSnap.status === 'unavailable'
+                    ? 'TMDB indisponível no servidor'
+                    : 'ocioso'}
+              </span>
+            </div>
+            <p className="text-xs text-[#9eb0c7]">
+              Mostra exatamente quantas capas faltam em Filmes e Séries, o motivo real de cada uma e o log ao vivo do TMDB.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {onReprocessMissingTmdb && (
+              <button
+                type="button"
+                disabled={busy !== null || tmdbSnap.status === 'running'}
+                onClick={async () => {
+                  setBusy('tmdb');
+                  try {
+                    await onReprocessMissingTmdb();
+                  } finally {
+                    setBusy(null);
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-violet-400/40 bg-violet-400/15 px-3 py-1.5 text-xs font-semibold text-violet-200 hover:bg-violet-400/25 disabled:opacity-50"
+              >
+                <RefreshCw
+                  className={`h-3.5 w-3.5 ${busy === 'tmdb' || tmdbSnap.status === 'running' ? 'animate-spin' : ''}`}
+                  aria-hidden="true"
+                />
+                <span>Reprocessar faltantes</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                try {
+                  void navigator.clipboard.writeText(buildFullDiagnosticExport());
+                  setCopiedTmdbLog(true);
+                  window.setTimeout(() => setCopiedTmdbLog(false), 1800);
+                } catch {
+                  // ignore clipboard errors
+                }
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#0b1019] px-3 py-1.5 text-xs font-semibold text-[#cbd5e1] hover:border-white/25"
+            >
+              <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{copiedTmdbLog ? 'Copiado!' : 'Copiar diagnóstico'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => clearTmdbLogs()}
+              className="rounded-lg border border-white/10 bg-[#0b1019] px-3 py-1.5 text-xs font-semibold text-[#9eb0c7] hover:text-white"
+            >
+              Limpar log
+            </button>
+          </div>
+        </div>
+
+        {/* Cover Diagnosis KPIs */}
+        {coverDiagnosis.total > 0 && (
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+            <div className="rounded-xl border border-white/[0.07] bg-[#0b1019] p-3.5">
+              <p className="tabular-nums text-xl font-bold text-white">{coverDiagnosis.total}</p>
+              <p className="mt-0.5 text-[11px] text-[#8d9fb6]">Filmes e séries no total</p>
+            </div>
+            <div className="rounded-xl border border-emerald-500/25 bg-[#0b1019] p-3.5">
+              <p className="tabular-nums text-xl font-bold text-emerald-300">{coverDiagnosis.withCover}</p>
+              <p className="mt-0.5 text-[11px] text-[#8d9fb6]">Com capa carregada</p>
+            </div>
+            <div className="rounded-xl border border-rose-500/25 bg-[#0b1019] p-3.5">
+              <p className="tabular-nums text-xl font-bold text-rose-300">{coverDiagnosis.missingCover}</p>
+              <p className="mt-0.5 text-[11px] text-[#8d9fb6]">Sem capa agora</p>
+            </div>
+            <div className="rounded-xl border border-sky-500/25 bg-[#0b1019] p-3.5">
+              <p className="tabular-nums text-xl font-bold text-sky-300">{coverDiagnosis.outdatedCount}</p>
+              <p className="mt-0.5 text-[11px] text-[#8d9fb6]">Para revalidar (&lt; v{TMDB_MATCHER_VERSION})</p>
+            </div>
+          </div>
+        )}
+
+        {/* Reason Breakdown Chips */}
+        {coverDiagnosis.items.length > 0 && (
+          <div className="space-y-3">
+            <div className="flex flex-wrap gap-1.5">
+              <button
+                type="button"
+                onClick={() => setCoverReasonFilter('all')}
+                className={`rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition ${
+                  coverReasonFilter === 'all'
+                    ? 'border-violet-400/60 bg-violet-400/20 text-violet-100'
+                    : 'border-white/10 bg-[#0b1019] text-[#9eb0c7] hover:text-white'
+                }`}
+              >
+                Todos ({coverDiagnosis.items.length})
+              </button>
+              {coverDiagnosis.reasonOrder
+                .filter((r) => coverDiagnosis.reasonCounts[r] > 0)
+                .map((r) => (
+                  <button
+                    key={r}
+                    type="button"
+                    onClick={() => setCoverReasonFilter(r)}
+                    className={`rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition ${
+                      coverReasonFilter === r
+                        ? 'border-violet-400/60 bg-violet-400/20 text-violet-100'
+                        : 'border-white/10 bg-[#0b1019] text-[#9eb0c7] hover:text-white'
+                    }`}
+                  >
+                    {COVER_REASON_META[r].shortLabel} ({coverDiagnosis.reasonCounts[r]})
+                  </button>
+                ))}
+            </div>
+
+            <div className="max-h-72 divide-y divide-white/[0.06] overflow-y-auto rounded-xl border border-white/[0.06] bg-[#0b1019]">
+              {filteredCoverItems.slice(0, 120).map((item) => (
+                <div
+                  key={item.id}
+                  className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 text-xs"
+                >
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="truncate font-semibold text-white">{item.title}</span>
+                      <span className="text-[10px] font-medium text-[#7c8da5]">
+                        {item.kind} · {item.provider}
+                      </span>
+                      <span
+                        className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${COVER_REASON_META[item.reason].badgeClass}`}
+                      >
+                        {COVER_REASON_META[item.reason].shortLabel}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-[#8d9fb6]">{item.detail}</p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => onOpenAnimeSeries(item.id)}
+                    className="shrink-0 rounded-lg border border-white/10 bg-[#111824] px-2.5 py-1 text-[11px] font-medium text-[#e2e8f0] hover:border-violet-400/50"
+                  >
+                    Inspecionar
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        <pre className="max-h-64 overflow-auto rounded-xl border border-white/[0.06] bg-[#070b11] p-3.5 font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-[#cbd5e1]">
+          {tmdbSnap.lines.length > 0
+            ? tmdbSnap.lines.join('\n')
+            : 'Nenhuma busca registrada ainda nesta sessão. Abra Filmes/Séries ou clique em "Reprocessar faltantes" para executar a verificação agora.'}
+        </pre>
       </section>
 
       {/* Admin Invite Management Panel */}

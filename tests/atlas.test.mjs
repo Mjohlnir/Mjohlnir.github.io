@@ -7368,9 +7368,10 @@ test('Multi-dois-pontos (Junji Ito), subtítulo (Naruto O Filme), TMDB_MATCHER_V
   });
   assert.equal(narutoRes.match?.id, 16906);
 
-  // Verifica que SeriesMoviesWorkspace não cancela o lote inteiro ao atualizar tmdbCoverCache
+  // Verifica que SeriesMoviesWorkspace não cancela nem entra em deadlock ao atualizar tmdbCoverCache
   const wsSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/SeriesMoviesWorkspace.tsx'), 'utf8');
-  assert.match(wsSrc, /enrichmentRunningRef/);
+  assert.match(wsSrc, /workerActiveRef/);
+  assert.match(wsSrc, /rerunRequestedRef/);
   assert.match(wsSrc, /enrichmentStateRef/);
   assert.match(wsSrc, /\}, \[isSeries, groups\.length, visibleLimit, tmdbTick\]\);/);
 
@@ -7378,3 +7379,181 @@ test('Multi-dois-pontos (Junji Ito), subtítulo (Naruto O Filme), TMDB_MATCHER_V
   const dossierSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/MediaDossier.tsx'), 'utf8');
   assert.match(dossierSrc, /cachedTmdbCover\?\.unmatched && \(cachedTmdbCover\.matcherVersion \?\? 1\) >= TMDB_MATCHER_VERSION/);
 });
+
+test('TMDB v10 bloqueia falsos positivos de franquia (Resident Evil/Drácula), desambigua homônimos (A Chegada), sobrescreve associação manual (Drive My Car) e expõe Log TMDB', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const {
+    TMDB_MATCHER_VERSION,
+    findBestTmdbCandidate,
+    searchTmdbBestMatchWithFallback,
+    mergeTmdbCoverCaches,
+  } = loadTsModule('src/lib/tmdb.ts');
+
+  assert.ok(TMDB_MATCHER_VERSION >= 10, 'TMDB_MATCHER_VERSION deve ser >= 10 para revalidar capas v9');
+
+  // 1) "Resident Evil – Condenação" NUNCA pode dar match em "Resident Evil" (2026)
+  const reRes = await searchTmdbBestMatchWithFallback({
+    title: 'Resident Evil – Condenação',
+    year: null,
+    expectedType: 'movie',
+    searchFn: async (q, type) => {
+      if (type === 'movie' && /Resident Evil/i.test(q)) {
+        return {
+          configured: true,
+          results: [
+            {
+              id: 9992026,
+              mediaType: 'movie',
+              title: 'Resident Evil',
+              ptTitle: 'Resident Evil',
+              englishTitle: 'Resident Evil',
+              year: 2026,
+              posterUrl: 'https://image.tmdb.org/t/p/w500/re2026.jpg',
+              voteCount: 300,
+              popularity: 50,
+            },
+            {
+              id: 121696,
+              mediaType: 'movie',
+              title: 'Resident Evil: Damnation',
+              ptTitle: 'Resident Evil: Condenação',
+              englishTitle: 'Resident Evil: Damnation',
+              year: 2012,
+              posterUrl: 'https://image.tmdb.org/t/p/w500/redamnation.jpg',
+              voteCount: 850,
+              popularity: 25,
+            },
+          ],
+        };
+      }
+      return { configured: true, results: [] };
+    },
+  });
+  assert.equal(reRes.match?.id, 121696);
+
+  // Mesmo se o filme correto não estiver na lista, NÃO pode cair no "Resident Evil" (2026)
+  const reNoMatch = await searchTmdbBestMatchWithFallback({
+    title: 'Resident Evil – Condenação',
+    year: null,
+    expectedType: 'movie',
+    searchFn: async (_q, type) => {
+      if (type === 'movie') {
+        return {
+          configured: true,
+          results: [
+            {
+              id: 9992026,
+              mediaType: 'movie',
+              title: 'Resident Evil',
+              ptTitle: 'Resident Evil',
+              englishTitle: 'Resident Evil',
+              year: 2026,
+              posterUrl: 'https://image.tmdb.org/t/p/w500/re2026.jpg',
+              voteCount: 300,
+              popularity: 50,
+            },
+          ],
+        };
+      }
+      return { configured: true, results: [] };
+    },
+  });
+  assert.equal(reNoMatch.match, null);
+
+  // 2) "Drácula – A História Nunca Contada" NÃO pode dar match em "Dracula: A Love Tale" (2025)
+  const draculaNoMatch = await searchTmdbBestMatchWithFallback({
+    title: 'Drácula – A História Nunca Contada',
+    year: null,
+    expectedType: 'movie',
+    searchFn: async (_q, type) => {
+      if (type === 'movie') {
+        return {
+          configured: true,
+          results: [
+            {
+              id: 1246049,
+              mediaType: 'movie',
+              title: 'Dracula: A Love Tale',
+              ptTitle: 'Drácula: Uma História de Amor Eterno',
+              englishTitle: 'Dracula: A Love Tale',
+              year: 2025,
+              posterUrl: 'https://image.tmdb.org/t/p/w500/dracula2025.jpg',
+              voteCount: 150,
+              popularity: 40,
+            },
+          ],
+        };
+      }
+      return { configured: true, results: [] };
+    },
+  });
+  assert.equal(draculaNoMatch.match, null);
+
+  // 3) Homônimos ("A Chegada"): filme famoso vence documentário obscuro com poucos votos
+  const arrival = findBestTmdbCandidate('A Chegada', null, 'movie', [
+    {
+      id: 888001,
+      mediaType: 'movie',
+      title: 'A Chegada',
+      ptTitle: 'A Chegada',
+      year: 2024,
+      posterUrl: 'https://image.tmdb.org/t/p/w500/doc.jpg',
+      voteCount: 2,
+      popularity: 1,
+    },
+    {
+      id: 329865,
+      mediaType: 'movie',
+      title: 'Arrival',
+      ptTitle: 'A Chegada',
+      englishTitle: 'Arrival',
+      year: 2016,
+      posterUrl: 'https://image.tmdb.org/t/p/w500/arrival.jpg',
+      voteCount: 17500,
+      popularity: 45,
+    },
+  ]);
+  assert.equal(arrival?.id, 329865);
+
+  // 4) mergeTmdbCoverCaches com preferPatch sobrescreve mesma matcherVersion (corrige Drive My Car)
+  const merged = mergeTmdbCoverCaches(
+    {
+      'drive-my-car': {
+        id: 111,
+        mediaType: 'movie',
+        url: null,
+        title: 'Old Broken',
+        matcherVersion: TMDB_MATCHER_VERSION,
+      },
+    },
+    {
+      'drive-my-car': {
+        id: 758866,
+        mediaType: 'movie',
+        url: 'https://image.tmdb.org/t/p/w500/drivemycar.jpg',
+        title: 'Drive My Car',
+        matcherVersion: TMDB_MATCHER_VERSION,
+      },
+    },
+    { preferPatch: true },
+  );
+  assert.equal(merged['drive-my-car'].id, 758866);
+  assert.equal(merged['drive-my-car'].url, 'https://image.tmdb.org/t/p/w500/drivemycar.jpg');
+
+  // 5) Painel Log TMDB centralizado em Auditoria de dados (sem poluir Filmes/Séries)
+  const appSrc = fs.readFileSync(path.join(process.cwd(), 'src/App.tsx'), 'utf8');
+  assert.match(appSrc, /mergeTmdbCoverCaches\(prev, patch, \{ preferPatch: true \}\)/);
+  assert.match(appSrc, /onReprocessMissingTmdb=\{handleReprocessMissingTmdb\}/);
+  const auditSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/DataAuditView.tsx'), 'utf8');
+  assert.match(auditSrc, /Autodiagnóstico e Log TMDB/);
+  assert.match(auditSrc, /Reprocessar faltantes/);
+  assert.match(auditSrc, /Copiar diagnóstico/);
+  assert.match(auditSrc, /Sem capa agora/);
+  const wsSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/SeriesMoviesWorkspace.tsx'), 'utf8');
+  assert.doesNotMatch(wsSrc, /Log TMDB/);
+  assert.doesNotMatch(wsSrc, /Reprocessar faltantes/);
+  assert.match(wsSrc, /onTrace:/);
+  assert.match(wsSrc, /@\/src\/lib\/tmdbLog/);
+});
+
