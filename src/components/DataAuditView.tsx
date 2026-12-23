@@ -99,6 +99,7 @@ interface DataAuditViewProps {
   onRefreshMissingStaff: () => Promise<void>;
   onRefreshChapterSources: () => Promise<void>;
   onReprocessMissingTmdb?: () => Promise<void>;
+  onCancelReprocessTmdb?: () => void;
   movieGroups?: AnimeSeriesGroup[];
   seriesGroups?: AnimeSeriesGroup[];
   animeMetadata?: Record<string, AnimeSeriesMetadata>;
@@ -115,6 +116,7 @@ export function DataAuditView({
   onRefreshMissingStaff,
   onRefreshChapterSources,
   onReprocessMissingTmdb,
+  onCancelReprocessTmdb,
   movieGroups = [],
   seriesGroups = [],
   animeMetadata = {},
@@ -272,7 +274,11 @@ export function DataAuditView({
         }
       } else {
         missingCover++;
-        if (outcome && (outcome.status === 'error' || outcome.status === 'unavailable')) {
+        if (
+          outcome &&
+          (outcome.status === 'error' || outcome.status === 'unavailable') &&
+          !outcome.detail.includes('sem imagem de pôster')
+        ) {
           reason = 'erro_busca';
           detail = outcome.detail;
         } else if (manualId) {
@@ -426,14 +432,14 @@ export function DataAuditView({
                 }`}
               >
                 {tmdbSnap.status === 'running'
-                  ? 'buscando capas…'
+                  ? `buscando capas…${tmdbSnap.progressLabel ? ` (${tmdbSnap.progressLabel})` : ''}`
                   : tmdbSnap.status === 'unavailable'
                     ? 'TMDB indisponível no servidor'
                     : 'ocioso'}
               </span>
             </div>
             <p className="text-xs text-[#9eb0c7]">
-              Mostra exatamente quantas capas faltam em Filmes e Séries, o motivo real de cada uma e o log ao vivo do TMDB.
+              Mostra quantas capas faltam em Filmes e Séries, o motivo real de cada uma e reprocessa a sua biblioteca e a dos outros usuários com progresso ao vivo.
             </p>
           </div>
 
@@ -456,7 +462,16 @@ export function DataAuditView({
                   className={`h-3.5 w-3.5 ${busy === 'tmdb' || tmdbSnap.status === 'running' ? 'animate-spin' : ''}`}
                   aria-hidden="true"
                 />
-                <span>Reprocessar faltantes</span>
+                <span>Reprocessar faltantes (todos)</span>
+              </button>
+            )}
+            {onCancelReprocessTmdb && tmdbSnap.runStats?.active && (
+              <button
+                type="button"
+                onClick={() => onCancelReprocessTmdb()}
+                className="rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-xs font-semibold text-rose-200 hover:bg-rose-500/25"
+              >
+                Parar
               </button>
             )}
             <button
@@ -484,6 +499,67 @@ export function DataAuditView({
             </button>
           </div>
         </div>
+
+        {/* Live Reprocessing Progress Bar & Counters */}
+        {tmdbSnap.runStats && (
+          <div className="space-y-2.5 rounded-xl border border-violet-400/30 bg-[#0b1019] p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="font-semibold text-white">
+                {tmdbSnap.runStats.active
+                  ? 'Reprocessando ao vivo…'
+                  : tmdbSnap.runStats.cancelled
+                    ? 'Reprocessamento interrompido'
+                    : 'Último reprocessamento concluído'}
+              </span>
+              <span className="tabular-nums text-[#cbd5e1]">
+                {tmdbSnap.runStats.total > 0
+                  ? `${tmdbSnap.runStats.processed} / ${tmdbSnap.runStats.total} (${Math.round(
+                      (tmdbSnap.runStats.processed / tmdbSnap.runStats.total) * 100,
+                    )}%)`
+                  : 'Preparando…'}
+              </span>
+            </div>
+            {tmdbSnap.runStats.total > 0 && (
+              <div className="h-2 overflow-hidden rounded-full bg-white/10">
+                <div
+                  className="h-full rounded-full bg-violet-400 transition-all duration-300"
+                  style={{
+                    width: `${Math.min(
+                      100,
+                      Math.round((tmdbSnap.runStats.processed / tmdbSnap.runStats.total) * 100),
+                    )}%`,
+                  }}
+                />
+              </div>
+            )}
+            <div className="grid grid-cols-2 gap-2 text-[11px] sm:grid-cols-4">
+              <div className="rounded-lg border border-emerald-500/20 bg-emerald-500/10 px-2.5 py-1.5">
+                <span className="text-emerald-200/80">Resolvidas: </span>
+                <strong className="tabular-nums text-emerald-300">{tmdbSnap.runStats.resolved}</strong>
+              </div>
+              <div className="rounded-lg border border-amber-500/20 bg-amber-500/10 px-2.5 py-1.5">
+                <span className="text-amber-200/80">Sem capa/match: </span>
+                <strong className="tabular-nums text-amber-300">{tmdbSnap.runStats.skipped}</strong>
+              </div>
+              <div className="rounded-lg border border-rose-500/20 bg-rose-500/10 px-2.5 py-1.5">
+                <span className="text-rose-200/80">Erros: </span>
+                <strong className="tabular-nums text-rose-300">{tmdbSnap.runStats.failed}</strong>
+              </div>
+              <div className="rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1.5">
+                <span className="text-[#9eb0c7]">Faltam: </span>
+                <strong className="tabular-nums text-white">
+                  {Math.max(0, tmdbSnap.runStats.total - tmdbSnap.runStats.processed)}
+                </strong>
+              </div>
+            </div>
+            {tmdbSnap.runStats.currentLabel && (
+              <p className="truncate text-[11px] text-[#9eb0c7]">
+                <span className="text-[#7c8da5]">Agora: </span>
+                {tmdbSnap.runStats.currentLabel}
+              </p>
+            )}
+          </div>
+        )}
 
         {/* Cover Diagnosis KPIs */}
         {coverDiagnosis.total > 0 && (

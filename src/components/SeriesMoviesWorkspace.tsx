@@ -41,7 +41,12 @@ import {
   searchTmdbBestMatchWithFallback,
   TMDB_MATCHER_VERSION,
 } from '@/src/lib/tmdb';
-import { appendTmdbLog, recordTmdbGroupOutcome, setTmdbWorkerStatus } from '@/src/lib/tmdbLog';
+import {
+  appendTmdbLog,
+  recordTmdbGroupOutcome,
+  setTmdbWorkerProgress,
+  setTmdbWorkerStatus,
+} from '@/src/lib/tmdbLog';
 import type {
   AnimeSeriesGroup,
   AnimeSeriesMetadata,
@@ -86,8 +91,10 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
   const isSeries = mode === 'series';
   const storageKey = isSeries ? 'atlas-series-layout' : 'atlas-filmes-layout';
   const attemptedTmdbRef = useRef<Set<string>>(new Set());
+  const attemptedManualIdRef = useRef<Map<string, number>>(new Map());
   const transientRetriesRef = useRef<Map<string, number>>(new Map());
   const tmdbUnavailableRef = useRef(false);
+  const workerOwnerRef = useRef(`workspace-${mode}`);
   const onUpdateTmdbRef = useRef(onUpdateTmdbCoverCache);
   onUpdateTmdbRef.current = onUpdateTmdbCoverCache;
 
@@ -187,7 +194,11 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
         (localDossier?.posterUrl && isSafeHttpUrl(localDossier.posterUrl) ? localDossier.posterUrl : '') ||
         getGroupLatestThumbnail(g.rows);
 
-      const preferredTmdbTitle = hasTmdbMatch
+      const hasValidTmdbPoster = Boolean(
+        hasTmdbMatch &&
+          (isSafeHttpUrl(tmdbCached?.url) || isSafeHttpUrl(localDossier?.posterUrl)),
+      );
+      const preferredTmdbTitle = hasValidTmdbPoster
         ? resolvePreferredTmdbTitle({
             title: localDossier?.title || tmdbCached?.title,
             ptTitle: tmdbCached?.ptTitle,
@@ -382,8 +393,12 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
 
   useEffect(() => {
     mountedRef.current = true;
+    const owner = workerOwnerRef.current;
     return () => {
       mountedRef.current = false;
+      if (workerActiveRef.current && !tmdbUnavailableRef.current) {
+        setTmdbWorkerStatus('idle', owner);
+      }
     };
   }, []);
 
@@ -405,9 +420,10 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
       return;
     }
 
+    const owner = workerOwnerRef.current;
     const runLoop = async () => {
       workerActiveRef.current = true;
-      if (mountedRef.current) setTmdbWorkerStatus('running');
+      if (mountedRef.current) setTmdbWorkerStatus('running', owner);
       try {
         while (mountedRef.current && !tmdbUnavailableRef.current) {
           rerunRequestedRef.current = false;
@@ -437,8 +453,11 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
             const hasPoster = Boolean(
               (cached && !cached.unmatched && isSafeHttpUrl(cached.url)) || getGroupLatestThumbnail(g.rows),
             );
+            const manualAlreadyTried = Boolean(
+              manualTmdbId && attemptedManualIdRef.current.get(g.id) === manualTmdbId,
+            );
             const manualMismatch = Boolean(
-              manualTmdbId && (!hasPoster || cached?.id !== manualTmdbId),
+              manualTmdbId && !manualAlreadyTried && (!hasPoster || cached?.id !== manualTmdbId),
             );
             if (!manualMismatch && attemptedTmdbRef.current.has(g.id)) {
               skippedAttempted++;
@@ -532,6 +551,10 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
             const savedMeta = latestSnap.animeMetadata[g.id];
             const cached = latestSnap.tmdbCoverCache?.[g.id];
             const manualTmdbId = savedMeta?.tmdbId;
+            if (manualTmdbId) {
+              attemptedManualIdRef.current.set(g.id, manualTmdbId);
+            }
+            setTmdbWorkerProgress(`${skippedComplete + skippedAttempted + 1}/${snap.groups.length}`);
             const hasPoster = Boolean(
               (cached && !cached.unmatched && isSafeHttpUrl(cached.url)) || getGroupLatestThumbnail(g.rows),
             );
@@ -637,7 +660,7 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
                 onUpdateTmdbRef.current?.({ [g.id]: item });
                 recordTmdbGroupOutcome(
                   g.id,
-                  item.url ? 'saved' : 'error',
+                  'saved',
                   item.url
                     ? `Capa salva (#${item.id} ${item.title})`
                     : `TMDB retornou #${item.id} (${item.title}) sem imagem de pôster`,
@@ -672,12 +695,10 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
         }
       } finally {
         workerActiveRef.current = false;
-        if (mountedRef.current) {
-          setTmdbWorkerStatus(tmdbUnavailableRef.current ? 'unavailable' : 'idle');
-          if (rerunRequestedRef.current && !tmdbUnavailableRef.current) {
-            rerunRequestedRef.current = false;
-            setTmdbTick((t) => t + 1);
-          }
+        setTmdbWorkerStatus(tmdbUnavailableRef.current ? 'unavailable' : 'idle', owner);
+        if (mountedRef.current && rerunRequestedRef.current && !tmdbUnavailableRef.current) {
+          rerunRequestedRef.current = false;
+          setTmdbTick((t) => t + 1);
         }
       }
     };

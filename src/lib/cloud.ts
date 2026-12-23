@@ -511,6 +511,7 @@ export async function invokeAtlasSyncEdge<T = Record<string, unknown>>(
     | 'admin_list_users'
     | 'admin_update_user'
     | 'admin_get_user_library'
+    | 'admin_save_user_tmdb_cache'
     | 'get_share_settings'
     | 'save_share_settings'
     | 'list_community_members'
@@ -1675,6 +1676,8 @@ export async function fetchAdminUserLibrary(userId: string): Promise<AtlasAdminU
     watchEvents?: RawDbWatchRow[];
     truncated?: { library?: boolean; watchEvents?: boolean };
     lastSync?: { manga?: string | null; anime?: string | null };
+    tmdbCoverCache?: Record<string, TmdbCoverCacheItem>;
+    animeMetadata?: Record<string, AnimeSeriesMetadata>;
   }>('admin_get_user_library', { userId: targetId });
 
   if (!res.supported) {
@@ -1748,7 +1751,41 @@ export async function fetchAdminUserLibrary(userId: string): Promise<AtlasAdminU
       manga: res.data.lastSync?.manga ?? null,
       anime: res.data.lastSync?.anime ?? null,
     },
+    tmdbCoverCache:
+      res.data.tmdbCoverCache && typeof res.data.tmdbCoverCache === 'object'
+        ? res.data.tmdbCoverCache
+        : {},
+    animeMetadata:
+      res.data.animeMetadata && typeof res.data.animeMetadata === 'object'
+        ? res.data.animeMetadata
+        : {},
   };
+}
+
+export async function saveAdminUserTmdbCache(
+  userId: string,
+  patch: Record<string, TmdbCoverCacheItem>,
+): Promise<{ ok: boolean; saved?: number; unsupported?: boolean; error?: string }> {
+  const targetId = String(userId || '').trim();
+  if (!/^[0-9a-f-]{36}$/i.test(targetId)) {
+    return { ok: false, error: 'Identificador de usuário inválido.' };
+  }
+  if (!Object.keys(patch).length) return { ok: true, saved: 0 };
+
+  const res = await invokeAtlasSyncEdge<{ ok?: boolean; saved?: number; error?: string }>(
+    'admin_save_user_tmdb_cache',
+    { userId: targetId, patch },
+  );
+  if (!res.supported) {
+    return {
+      ok: false,
+      unsupported: true,
+      error:
+        res.error ||
+        'Ação admin_save_user_tmdb_cache indisponível — faça o deploy da função atlas-sync atualizada no Supabase.',
+    };
+  }
+  return { ok: true, saved: res.data.saved ?? Object.keys(patch).length };
 }
 
 export async function createAdminInvite(input: {

@@ -6,15 +6,31 @@ export interface TmdbGroupOutcome {
   at: number;
 }
 
+export interface TmdbRunStats {
+  total: number;
+  processed: number;
+  resolved: number;
+  skipped: number;
+  failed: number;
+  currentLabel: string | null;
+  active: boolean;
+  cancelled?: boolean;
+}
+
 export interface TmdbLogSnapshot {
   lines: string[];
   status: TmdbWorkerStatus;
+  progressLabel: string | null;
+  runStats: TmdbRunStats | null;
   outcomes: Record<string, TmdbGroupOutcome>;
 }
 
 const MAX_TMDB_LOG_LINES = 300;
 let logLines: string[] = [];
 let workerStatus: TmdbWorkerStatus = 'idle';
+let activeWorkerOwner: string | null = null;
+let workerProgressLabel: string | null = null;
+let workerRunStats: TmdbRunStats | null = null;
 let groupOutcomes: Record<string, TmdbGroupOutcome> = {};
 const listeners = new Set<() => void>();
 
@@ -52,20 +68,52 @@ export function recordTmdbGroupOutcome(
   emit();
 }
 
-export function setTmdbWorkerStatus(next: TmdbWorkerStatus): void {
-  if (workerStatus === next) return;
+export function setTmdbWorkerStatus(next: TmdbWorkerStatus, owner?: string): void {
+  if (next === 'running') {
+    activeWorkerOwner = owner ?? 'default';
+  } else if (next === 'idle') {
+    if (owner && activeWorkerOwner && owner !== activeWorkerOwner) {
+      return;
+    }
+    activeWorkerOwner = null;
+    workerProgressLabel = null;
+  } else if (next === 'unavailable') {
+    activeWorkerOwner = null;
+    workerProgressLabel = null;
+  }
+  if (workerStatus === next && next !== 'running') return;
   workerStatus = next;
+  emit();
+}
+
+export function setTmdbWorkerProgress(label: string | null): void {
+  if (workerProgressLabel === label) return;
+  workerProgressLabel = label;
+  emit();
+}
+
+export function setTmdbRunStats(next: TmdbRunStats | null): void {
+  workerRunStats = next;
   emit();
 }
 
 export function clearTmdbLogs(): void {
   logLines = [];
   groupOutcomes = {};
+  if (!workerRunStats?.active) {
+    workerRunStats = null;
+  }
   emit();
 }
 
 export function getTmdbLogSnapshot(): TmdbLogSnapshot {
-  return { lines: logLines, status: workerStatus, outcomes: groupOutcomes };
+  return {
+    lines: logLines,
+    status: workerStatus,
+    progressLabel: workerProgressLabel,
+    runStats: workerRunStats,
+    outcomes: groupOutcomes,
+  };
 }
 
 export function subscribeTmdbLog(listener: () => void): () => void {

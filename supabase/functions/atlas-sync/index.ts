@@ -3447,7 +3447,7 @@ Deno.serve(async (req: Request) => {
           .from('user_preferences')
           .select('preference_key, value')
           .eq('user_id', targetUserId)
-          .in('preference_key', ['anilist_username', 'hidden_library_ids']),
+          .in('preference_key', ['anilist_username', 'hidden_library_ids', 'tmdb_cover_cache', 'anime_metadata']),
         admin
           .from('sync_state')
           .select('media_type, last_success')
@@ -3457,10 +3457,16 @@ Deno.serve(async (req: Request) => {
       let anilistUsername: string | null = null;
       const hiddenManga = new Set<number>();
       const hiddenAnime = new Set<number>();
+      let tmdbCoverCache: Record<string, unknown> = {};
+      let animeMetadata: Record<string, unknown> = {};
       if (!prefsRes.error && Array.isArray(prefsRes.data)) {
         for (const pref of prefsRes.data as Array<{ preference_key?: string; value?: unknown }>) {
           if (pref.preference_key === 'anilist_username') {
             anilistUsername = sanitizeAniListUsername(pref.value);
+          } else if (pref.preference_key === 'tmdb_cover_cache' && pref.value && typeof pref.value === 'object') {
+            tmdbCoverCache = pref.value as Record<string, unknown>;
+          } else if (pref.preference_key === 'anime_metadata' && pref.value && typeof pref.value === 'object') {
+            animeMetadata = pref.value as Record<string, unknown>;
           } else if (pref.preference_key === 'hidden_library_ids' && pref.value && typeof pref.value === 'object') {
             const map = pref.value as { MANGA?: unknown[]; ANIME?: unknown[] };
             for (const id of Array.isArray(map.MANGA) ? map.MANGA : []) {
@@ -3545,9 +3551,73 @@ Deno.serve(async (req: Request) => {
             watchEvents: watchRes.truncated,
           },
           lastSync,
+          tmdbCoverCache,
+          animeMetadata,
         },
         { headers },
       );
+    }
+
+    if (action === 'admin_save_user_tmdb_cache') {
+      const access = await resolveUserAccess(admin, user);
+      if (access.role !== 'admin') {
+        return Response.json({ error: 'Acesso restrito ao administrador.' }, { status: 403, headers });
+      }
+      const targetUserId = String(body.userId || '').trim();
+      if (!/^[0-9a-f-]{36}$/i.test(targetUserId)) {
+        return Response.json({ error: 'Identificador de usuário inválido.' }, { status: 400, headers });
+      }
+      const rawPatch =
+        body.patch && typeof body.patch === 'object' && !Array.isArray(body.patch)
+          ? (body.patch as Record<string, unknown>)
+          : null;
+      if (!rawPatch || !Object.keys(rawPatch).length) {
+        return Response.json({ ok: true, saved: 0 }, { headers });
+      }
+
+      const { data: existingPref } = await admin
+        .from('user_preferences')
+        .select('value')
+        .eq('user_id', targetUserId)
+        .eq('preference_key', 'tmdb_cover_cache')
+        .maybeSingle();
+
+      const merged: Record<string, unknown> = {
+        ...((existingPref?.value && typeof existingPref.value === 'object'
+          ? (existingPref.value as Record<string, unknown>)
+          : {})),
+      };
+      let saved = 0;
+      for (const [k, v] of Object.entries(rawPatch)) {
+        if (!k || k.length > 260 || !v || typeof v !== 'object') continue;
+        merged[k] = v;
+        saved += 1;
+      }
+
+      const keys = Object.keys(merged);
+      if (keys.length > 4000) {
+        for (const k of keys.slice(0, keys.length - 4000)) {
+          delete merged[k];
+        }
+      }
+
+      const { error: upsertErr } = await admin.from('user_preferences').upsert(
+        {
+          user_id: targetUserId,
+          preference_key: 'tmdb_cover_cache',
+          value: merged,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'user_id,preference_key' },
+      );
+      if (upsertErr) {
+        return Response.json(
+          { error: extractErrorMessage(upsertErr, 'Falha ao salvar capas TMDB do usuário.') },
+          { status: 500, headers },
+        );
+      }
+
+      return Response.json({ ok: true, saved }, { headers });
     }
 
     if (action === 'admin_update_user') {

@@ -340,6 +340,11 @@ export function findBestTmdbCandidate(
     if (vc > 0) {
       score += Math.min(22, Math.round(Math.log10(vc + 1) * 5));
     }
+    if (!cand.posterUrl && vc < 5) {
+      // Strongly penalize unreleased/stub placeholder entries without poster or votes (e.g. planned live-action Naruto #1210043)
+      // so an exact-title + matching-type stub (100+10-40=70) falls below the 75 threshold, while exact-year matches (+18) still pass.
+      score -= 40;
+    }
     if ((cand.popularity ?? 0) >= 15) score += 3;
 
     if (score > bestScore) {

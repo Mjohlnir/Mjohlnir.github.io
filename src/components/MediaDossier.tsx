@@ -297,15 +297,6 @@ export function MediaDossier({
             : 'anime')
       : null;
   const isNonAnimeWatch = effectiveWatchKind === 'series' || effectiveWatchKind === 'movie';
-  const isTmdbMode = target.kind === 'tmdb' || isNonAnimeWatch;
-  const expectedTmdbType: TmdbMediaType | null =
-    target.kind === 'tmdb'
-      ? target.mediaType
-      : isNonAnimeWatch
-        ? effectiveWatchKind === 'movie'
-          ? 'movie'
-          : 'tv'
-        : null;
 
   const singleSeason =
     target.kind === 'crunchyroll' ? inferGroupSingleSeason(target.group.rows) : null;
@@ -349,13 +340,47 @@ export function MediaDossier({
         autoMatchedMedia?.id
       : undefined;
 
+  const hasManualAniListLink =
+    target.kind === 'crunchyroll' && Boolean(animeMetadata[target.group.id]?.anilistId);
+  const rawTmdbCacheEntry =
+    target.kind === 'crunchyroll' ? localTmdbCache[target.group.id] : undefined;
+  const hasManualTmdbLink =
+    target.kind === 'crunchyroll' && Boolean(animeMetadata[target.group.id]?.tmdbId);
+  const hasLinkedTmdb =
+    target.kind === 'crunchyroll' &&
+    Boolean(
+      hasManualTmdbLink ||
+        (rawTmdbCacheEntry &&
+          !rawTmdbCacheEntry.unmatched &&
+          typeof rawTmdbCacheEntry.id === 'number' &&
+          rawTmdbCacheEntry.id > 0),
+    );
+  const useTmdbFallbackForAnime =
+    target.kind === 'crunchyroll' &&
+    !isNonAnimeWatch &&
+    !hasManualAniListLink &&
+    (hasManualTmdbLink || (!resolvedCrunchyAniListId && hasLinkedTmdb));
+  const isTmdbMode = target.kind === 'tmdb' || isNonAnimeWatch || useTmdbFallbackForAnime;
+
+  const expectedTmdbType: TmdbMediaType | null =
+    target.kind === 'tmdb'
+      ? target.mediaType
+      : isTmdbMode && target.kind === 'crunchyroll'
+        ? animeMetadata[target.group.id]?.tmdbMediaType ||
+          (!rawTmdbCacheEntry?.unmatched ? rawTmdbCacheEntry?.mediaType : undefined) ||
+          (effectiveWatchKind === 'movie' ||
+          target.group.rows.some((r) => r.media_kind === 'movie')
+            ? 'movie'
+            : 'tv')
+        : null;
+
   const cachedTmdbCover =
-    target.kind === 'crunchyroll' && isNonAnimeWatch ? localTmdbCache[target.group.id] : undefined;
+    target.kind === 'crunchyroll' && isTmdbMode ? rawTmdbCacheEntry : undefined;
 
   const resolvedTmdbId: number | undefined =
     target.kind === 'tmdb'
       ? target.tmdbId
-      : target.kind === 'crunchyroll' && isNonAnimeWatch
+      : target.kind === 'crunchyroll' && isTmdbMode
         ? animeMetadata[target.group.id]?.tmdbId ??
           (!cachedTmdbCover?.unmatched ? cachedTmdbCover?.id : undefined) ??
           autoMatchedTmdb?.id
@@ -369,6 +394,12 @@ export function MediaDossier({
         autoMatchedTmdb?.mediaType ||
         expectedTmdbType ||
         'movie';
+
+  const isWatchMovie =
+    target.kind === 'crunchyroll' &&
+    (effectiveWatchKind === 'movie' ||
+      target.group.rows.some((r) => r.media_kind === 'movie') ||
+      (isTmdbMode && resolvedTmdbType === 'movie'));
 
   useEffect(() => {
     if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
@@ -579,6 +610,7 @@ export function MediaDossier({
         Promise.race([
           searchTmdbBestMatchWithFallback({
             title: initialWatchTitle,
+            year: watchMeta?.year ?? null,
             expectedType: expectedTmdbType,
           }),
           searchTimeout,
@@ -593,7 +625,9 @@ export function MediaDossier({
             if (res.match) {
               setAutoMatchedTmdb(res.match);
             } else {
-              if (!res.searchFailed) {
+              if (res.searchFailed) {
+                setError(res.error || 'Falha temporária ao buscar esta obra no TMDB.');
+              } else if (!readOnly) {
                 saveTmdbCoverPatch(target.group.id, {
                   url: null,
                   unmatched: true,
@@ -603,8 +637,11 @@ export function MediaDossier({
               setLoading(false);
             }
           })
-          .catch(() => {
-            if (!cancelled) setLoading(false);
+          .catch((err) => {
+            if (!cancelled) {
+              setError(err instanceof Error ? err.message : 'Tempo limite ao buscar no TMDB.');
+              setLoading(false);
+            }
           });
       }
 
@@ -708,7 +745,7 @@ export function MediaDossier({
   useEffect(() => {
     if (
       target.kind !== 'crunchyroll' ||
-      isNonAnimeWatch ||
+      isTmdbMode ||
       !resolvedCrunchyAniListId ||
       watchedSeasons.length <= 1
     ) {
@@ -747,7 +784,7 @@ export function MediaDossier({
   }, [
     target,
     targetIdentity,
-    isNonAnimeWatch,
+    isTmdbMode,
     resolvedCrunchyAniListId,
     watchedSeasons.length,
     animeMetadata,
@@ -945,7 +982,7 @@ export function MediaDossier({
   );
 
   const crunchyBaseMedia: AniListMedia | null =
-    target.kind === 'crunchyroll' && !isNonAnimeWatch
+    target.kind === 'crunchyroll' && !isTmdbMode
       ? matchedLocalEntry?.media ?? autoMatchedMedia ?? null
       : null;
 
@@ -973,7 +1010,7 @@ export function MediaDossier({
       ? resolveMediaTitle(primaryMedia, aliases)
       : target.kind === 'tmdb'
         ? preferredTmdbDossierTitle || tmdbDossier?.title || tmdbPreview?.title || 'Obra TMDB'
-        : isNonAnimeWatch
+        : isTmdbMode
           ? preferredTmdbDossierTitle ||
             resolveWatchGroupTitle(target.group, animeMetadata[target.group.id], null, null, aliases)
           : resolveWatchGroupTitle(
@@ -1202,7 +1239,7 @@ export function MediaDossier({
   ]);
 
   const seasonWatchLinks = useMemo(() => {
-    if (target.kind === 'crunchyroll' && !isNonAnimeWatch) {
+    if (target.kind === 'crunchyroll' && !isNonAnimeWatch && !isWatchMovie) {
       return buildAnimeSeasonWatchLinks({
         group: target.group,
         resolvedTitle: pageTitle,
@@ -1211,7 +1248,7 @@ export function MediaDossier({
       });
     }
     return [];
-  }, [target, isNonAnimeWatch, pageTitle, jellyfinServerUrl, plexServerUrl]);
+  }, [target, isNonAnimeWatch, isWatchMovie, pageTitle, jellyfinServerUrl, plexServerUrl]);
 
   const franchiseRoot = details || (primaryMedia?.relations?.edges?.length ? primaryMedia : null);
   const franchiseTimeline = useMemo(() => {
@@ -1343,7 +1380,7 @@ export function MediaDossier({
                   : target.kind === 'crunchyroll'
                     ? (() => {
                         const kindLabel =
-                          effectiveWatchKind === 'movie'
+                          isWatchMovie
                             ? 'FILME'
                             : effectiveWatchKind === 'series'
                               ? 'SÉRIE'
@@ -1583,7 +1620,7 @@ export function MediaDossier({
                 <div>
                   <span className="block text-[10px] text-[#7c8da5]">Formato / Biblioteca</span>
                   <strong className="text-white">
-                    {effectiveWatchKind === 'movie'
+                    {isWatchMovie
                       ? 'Filme'
                       : effectiveWatchKind === 'series'
                         ? 'Série'
@@ -1593,8 +1630,8 @@ export function MediaDossier({
                       return primaryProvider ? ` · ${formatWatchProviderLabel(primaryProvider)}` : '';
                     })()}
                     {(() => {
-                      if (effectiveWatchKind === 'movie') return '';
-                      const meta = isNonAnimeWatch
+                      if (isWatchMovie) return '';
+                      const meta = isTmdbMode
                         ? resolveEffectiveSeriesMetadata(
                             target.group.rows,
                             animeMetadata[target.group.id],
@@ -1625,21 +1662,29 @@ export function MediaDossier({
                       ? 'Avaliação Jellyfin'
                       : watchMeta.providers.includes('plex')
                         ? 'Avaliação Plex'
-                        : 'Nota comunidade AniList'}
+                        : isTmdbMode
+                          ? 'Nota TMDB'
+                          : 'Nota comunidade AniList'}
                   </span>
                   <strong className="tabular-nums text-[#eab56b]">
                     {watchMeta.providers.includes('jellyfin') || watchMeta.providers.includes('plex')
                       ? watchMeta.communityRating != null
                         ? `★ ${watchMeta.communityRating.toFixed(1)} / 10`
-                        : '—'
-                      : cachedCrunchyCover?.averageScore != null
-                        ? `${cachedCrunchyCover.averageScore}/100`
-                        : '—'}
+                        : tmdbDossier?.voteAverage
+                          ? `★ ${tmdbDossier.voteAverage.toFixed(1)} / 10`
+                          : '—'
+                      : isTmdbMode
+                        ? tmdbDossier?.voteAverage
+                          ? `★ ${tmdbDossier.voteAverage.toFixed(1)} / 10`
+                          : '—'
+                        : cachedCrunchyCover?.averageScore != null
+                          ? `${cachedCrunchyCover.averageScore}/100`
+                          : '—'}
                   </strong>
                 </div>
                 <div>
                   <span className="block text-[10px] text-[#7c8da5]">
-                    {effectiveWatchKind === 'movie' ? 'Duração / Exibido em' : 'Duração acumulada'}
+                    {isWatchMovie ? 'Duração / Exibido em' : 'Duração acumulada'}
                   </span>
                   <strong className="tabular-nums text-white">
                     {watchMeta.totalDurationMs > 0
@@ -1656,7 +1701,7 @@ export function MediaDossier({
 
             <div className="max-w-xl space-y-2">
               {target.kind === 'tmdb' ? null : target.kind === 'crunchyroll' ? (
-                effectiveWatchKind === 'movie' ? (
+                isWatchMovie ? (
                   <p className="tabular-nums text-xs text-[#cbd5e1]">
                     {target.group.completeCount > 0 ? 'Assistido' : 'Reprodução parcial'}
                     {target.group.latestDate ? ` em ${formatIsoDate(target.group.latestDate)}` : ''}
@@ -1665,7 +1710,7 @@ export function MediaDossier({
                   <ProgressBar
                     model={computeAnimeWatchProgress(
                       target.group.rows,
-                      isNonAnimeWatch
+                      isTmdbMode
                         ? resolveEffectiveSeriesMetadata(
                             target.group.rows,
                             animeMetadata[target.group.id],
@@ -1778,7 +1823,7 @@ export function MediaDossier({
               )}
             </div>
 
-            {target.kind === 'crunchyroll' && !isNonAnimeWatch && !primaryMedia?.id && (
+            {target.kind === 'crunchyroll' && !isTmdbMode && !primaryMedia?.id && (
               <p className="inline-flex flex-wrap items-center gap-1.5 rounded-lg border border-violet-400/25 bg-violet-500/10 px-3 py-1.5 text-[11px] text-violet-200">
                 Registrado via{' '}
                 <strong>
@@ -1866,7 +1911,7 @@ export function MediaDossier({
                 </button>
               )}
 
-              {!readOnly && target.kind === 'crunchyroll' && isNonAnimeWatch && (
+              {!readOnly && target.kind === 'crunchyroll' && isTmdbMode && (
                 <button
                   type="button"
                   disabled={searchingTmdb}
@@ -2080,7 +2125,7 @@ export function MediaDossier({
       )}
 
       {/* Manual TMDB Search & Link Picker */}
-      {target.kind === 'crunchyroll' && isNonAnimeWatch && tmdbSearchOpen && (
+      {target.kind === 'crunchyroll' && isTmdbMode && tmdbSearchOpen && (
         <section className="space-y-4 rounded-2xl border border-violet-400/35 bg-[#111824] p-6">
           <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
             <div className="flex-1">
@@ -2299,7 +2344,7 @@ export function MediaDossier({
         <section className="rounded-2xl border border-white/[0.07] bg-[#111824] p-6">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <h2 className="font-display text-lg font-semibold text-white">
-              {effectiveWatchKind === 'movie' ? 'Registro de exibição' : 'Histórico de episódios'}
+              {isWatchMovie ? 'Registro de exibição' : 'Histórico de episódios'}
             </h2>
             {heroWatchLinks.length > 0 && (
               <div className="flex flex-wrap items-center gap-2">
@@ -2338,7 +2383,7 @@ export function MediaDossier({
                   >
                     <span className="tabular-nums text-[#8d9fb6]">{formatIsoDate(r.date)}</span>
                     <span className="min-w-0 text-white">
-                      {effectiveWatchKind === 'movie'
+                      {isWatchMovie
                         ? watchMeta?.libraryName
                           ? `Exibição completa (${watchMeta.libraryName})`
                           : 'Exibição completa'
@@ -3161,7 +3206,7 @@ export function MediaDossier({
                 : 'movie'
               : effectiveWatchKind === 'series'
                 ? 'series'
-                : effectiveWatchKind === 'movie'
+                : isWatchMovie
                   ? 'movie'
                   : 'anime';
         const reviewMediaKey =

@@ -3614,6 +3614,19 @@ export function buildWatchEpisodeLinks(
     return links;
   }
 
+  if (rawProvider === 'letterboxd') {
+    const explicit = isSafeHttpUrl(row.episode_url) ? row.episode_url! : null;
+    if (explicit) {
+      links.push({
+        provider: 'letterboxd',
+        label: 'Ver no Letterboxd',
+        url: explicit,
+        direct: true,
+      });
+    }
+    return links;
+  }
+
   const rawEpId = row.episode_id != null ? String(row.episode_id) : null;
 
   if (isPx) {

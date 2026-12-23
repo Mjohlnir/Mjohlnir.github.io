@@ -7557,3 +7557,170 @@ test('TMDB v10 bloqueia falsos positivos de franquia (Resident Evil/Drácula), d
   assert.match(wsSrc, /@\/src\/lib\/tmdbLog/);
 });
 
+test('Autodiagnóstico v10: bloqueia loop em manual sem capa, libera Reprocessar faltantes, protege placeholder Naruto e mantém dossiê TMDB em filme de anime', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const { findBestTmdbCandidate } = loadTsModule('src/lib/tmdb.ts');
+  const tmdbLog = loadTsModule('src/lib/tmdbLog.ts');
+
+  // 1) Placeholder sem pôster e sem votos ("Naruto" live-action #1210043) não pode vencer match automático
+  const placeholderOnly = findBestTmdbCandidate('Naruto', null, 'movie', [
+    {
+      id: 1210043,
+      mediaType: 'movie',
+      title: 'Naruto',
+      ptTitle: 'Naruto',
+      englishTitle: 'Naruto',
+      year: null,
+      posterUrl: null,
+      voteCount: 0,
+      popularity: 1,
+    },
+  ]);
+  assert.equal(placeholderOnly, null);
+
+  // 2) Se houver o filme real com pôster e votos junto do placeholder, o filme real vence
+  const realVsPlaceholder = findBestTmdbCandidate('Naruto', null, 'movie', [
+    {
+      id: 1210043,
+      mediaType: 'movie',
+      title: 'Naruto',
+      year: null,
+      posterUrl: null,
+      voteCount: 0,
+      popularity: 1,
+    },
+    {
+      id: 16906,
+      mediaType: 'movie',
+      title: 'Naruto',
+      year: 2004,
+      posterUrl: 'https://image.tmdb.org/t/p/w500/naruto2004.jpg',
+      voteCount: 650,
+      popularity: 25,
+    },
+  ]);
+  assert.equal(realVsPlaceholder?.id, 16906);
+
+  // 3) tmdbLog owner guard: unmount do workspace libera status imediatamente,
+  //    e fim atrasado de workspace não derruba execução da Auditoria
+  tmdbLog.setTmdbWorkerStatus('running', 'workspace-movie');
+  assert.equal(tmdbLog.getTmdbLogSnapshot().status, 'running');
+  tmdbLog.setTmdbWorkerStatus('idle', 'workspace-movie');
+  assert.equal(tmdbLog.getTmdbLogSnapshot().status, 'idle');
+
+  tmdbLog.setTmdbWorkerStatus('running', 'audit');
+  tmdbLog.setTmdbWorkerProgress('3/100');
+  assert.equal(tmdbLog.getTmdbLogSnapshot().status, 'running');
+  assert.equal(tmdbLog.getTmdbLogSnapshot().progressLabel, '3/100');
+  tmdbLog.setTmdbWorkerStatus('idle', 'workspace-movie');
+  assert.equal(tmdbLog.getTmdbLogSnapshot().status, 'running');
+  assert.equal(tmdbLog.getTmdbLogSnapshot().progressLabel, '3/100');
+  tmdbLog.setTmdbWorkerStatus('idle', 'audit');
+  assert.equal(tmdbLog.getTmdbLogSnapshot().status, 'idle');
+  assert.equal(tmdbLog.getTmdbLogSnapshot().progressLabel, null);
+
+  // 4) SeriesMoviesWorkspace: sem loop infinito em manual sem capa e sem renomear card com match sem pôster
+  const wsSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/SeriesMoviesWorkspace.tsx'), 'utf8');
+  assert.match(wsSrc, /attemptedManualIdRef/);
+  assert.match(wsSrc, /manualAlreadyTried/);
+  assert.match(wsSrc, /hasValidTmdbPoster/);
+  assert.match(wsSrc, /setTmdbWorkerStatus\('idle', owner\)/);
+  assert.doesNotMatch(wsSrc, /if \(mountedRef\.current\) \{\s*setTmdbWorkerStatus\(/);
+
+  // 5) MediaDossier: filme de anime com TMDB vinculado e sem AniList mantém dossiê TMDB e mostra Registro de exibição
+  const dossierSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/MediaDossier.tsx'), 'utf8');
+  assert.match(dossierSrc, /useTmdbFallbackForAnime/);
+  assert.match(dossierSrc, /const isTmdbMode = target\.kind === 'tmdb' \|\| isNonAnimeWatch \|\| useTmdbFallbackForAnime;/);
+  assert.match(dossierSrc, /const isWatchMovie =/);
+  assert.match(dossierSrc, /isWatchMovie \? 'Registro de exibição' : 'Histórico de episódios'/);
+
+  // 6) DataAuditView: "sem imagem de pôster" não aparece como erro_busca e exibe progressLabel ao vivo
+  const auditSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/DataAuditView.tsx'), 'utf8');
+  assert.match(auditSrc, /!outcome\.detail\.includes\('sem imagem de pôster'\)/);
+  assert.match(auditSrc, /tmdbSnap\.progressLabel/);
+});
+
+test('The Menu (Letterboxd sem Buscar no CR, Nota TMDB, year), progresso ao vivo na Auditoria e reprocessamento multi-usuário pelo admin', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const { buildWatchEpisodeLinks } = loadTsModule('src/lib/mediaHelpers.ts');
+  const tmdbLog = loadTsModule('src/lib/tmdbLog.ts');
+
+  // 1) Letterboxd nunca cai em "Buscar no CR"
+  const lbNoUrl = buildWatchEpisodeLinks(
+    {
+      id: 'lb-menu-1',
+      episode_id: 'lb-menu-1',
+      series_id: 'lb-menu',
+      series: 'The Menu (2022)',
+      provider: 'letterboxd',
+      completed: true,
+      date: '2026-10-05T00:00:00Z',
+    },
+    'The Menu (2022)',
+  );
+  assert.equal(lbNoUrl.length, 0);
+
+  const lbWithUrl = buildWatchEpisodeLinks(
+    {
+      id: 'lb-menu-2',
+      episode_id: 'lb-menu-2',
+      series_id: 'lb-menu',
+      series: 'The Menu (2022)',
+      provider: 'letterboxd',
+      episode_url: 'https://letterboxd.com/film/the-menu-2022/',
+      completed: true,
+      date: '2026-10-05T00:00:00Z',
+    },
+    'The Menu (2022)',
+  );
+  assert.equal(lbWithUrl.length, 1);
+  assert.equal(lbWithUrl[0].label, 'Ver no Letterboxd');
+
+  // 2) runStats ao vivo no tmdbLog
+  tmdbLog.setTmdbRunStats({
+    total: 50,
+    processed: 12,
+    resolved: 9,
+    skipped: 2,
+    failed: 1,
+    currentLabel: 'João · The Menu (2022)',
+    active: true,
+  });
+  const snap = tmdbLog.getTmdbLogSnapshot();
+  assert.equal(snap.runStats?.total, 50);
+  assert.equal(snap.runStats?.processed, 12);
+  assert.equal(snap.runStats?.resolved, 9);
+  assert.equal(snap.runStats?.skipped, 2);
+  assert.equal(snap.runStats?.failed, 1);
+  assert.equal(snap.runStats?.currentLabel, 'João · The Menu (2022)');
+  tmdbLog.setTmdbRunStats(null);
+
+  // 3) DataAuditView exibe barra e contadores ao vivo + botão Parar
+  const auditSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/DataAuditView.tsx'), 'utf8');
+  assert.match(auditSrc, /Reprocessar faltantes \(todos\)/);
+  assert.match(auditSrc, /Resolvidas:/);
+  assert.match(auditSrc, /Sem capa\/match:/);
+  assert.match(auditSrc, /Erros:/);
+  assert.match(auditSrc, /Faltam:/);
+  assert.match(auditSrc, /onCancelReprocessTmdb/);
+
+  // 4) MediaDossier passa year na busca automática, exibe Nota TMDB e não grava unmatched em readOnly
+  const dossierSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/MediaDossier.tsx'), 'utf8');
+  assert.match(dossierSrc, /year: watchMeta\?\.year \?\? null/);
+  assert.match(dossierSrc, /Nota TMDB/);
+  assert.match(dossierSrc, /else if \(!readOnly\)/);
+
+  // 5) Admin multi-usuário no App.tsx e atlas-sync
+  const appSrc = fs.readFileSync(path.join(process.cwd(), 'src/App.tsx'), 'utf8');
+  assert.match(appSrc, /listAdminUsers\(\{ force: true \}\)/);
+  assert.match(appSrc, /fetchAdminUserLibrary\(other\.user_id\)/);
+  assert.match(appSrc, /saveAdminUserTmdbCache/);
+  assert.match(appSrc, /setTmdbRunStats/);
+
+  const edgeSrc = fs.readFileSync(path.join(process.cwd(), 'supabase/functions/atlas-sync/index.ts'), 'utf8');
+  assert.match(edgeSrc, /if \(action === 'admin_save_user_tmdb_cache'\)/);
+  assert.match(edgeSrc, /tmdbCoverCache,/);
+});
+

@@ -41,6 +41,7 @@ import {
 import {
   batchImportReviewsCloud,
   exportFullAccountBackup,
+  fetchAdminUserLibrary,
   fetchAtlasAccessProfile,
   fetchChapterReferencesFromEdge,
   fetchPublicSharedProfile,
@@ -53,6 +54,7 @@ import {
   importLetterboxdRowsToCloud,
   importPlexRowsToCloud,
   importStreamingRowsToCloud,
+  listAdminUsers,
   loadAllAnimeSeriesMetadata,
   loadComicsLibrary,
   loadCriticalRatings,
@@ -66,6 +68,7 @@ import {
   removeSingleLibraryEntry,
   resolveBannerPreference,
   restoreAccountBackup,
+  saveAdminUserTmdbCache,
   saveAnimeSeriesMetadata,
   saveAniListUsername,
   saveBanner,
@@ -130,6 +133,8 @@ import {
   appendTmdbLog,
   getTmdbLogSnapshot,
   recordTmdbGroupOutcome,
+  setTmdbRunStats,
+  setTmdbWorkerProgress,
   setTmdbWorkerStatus,
 } from '@/src/lib/tmdbLog';
 import type {
@@ -389,6 +394,7 @@ export default function App() {
   animeCoverCacheRef.current = animeCoverCache;
   const tmdbCoverCacheRef = useRef(tmdbCoverCache);
   tmdbCoverCacheRef.current = tmdbCoverCache;
+  const tmdbAuditCancelRef = useRef(false);
   const watchEventIdsRef = useRef<Set<string>>(new Set());
   useEffect(() => {
     watchEventIdsRef.current = new Set(watchEvents.map((w) => w.id));
@@ -1846,40 +1852,227 @@ export default function App() {
     }
   }
 
+  function handleCancelTmdbReprocess() {
+    tmdbAuditCancelRef.current = true;
+    appendTmdbLog('Auditoria: cancelamento solicitado — finalizando item atual e salvando progresso…');
+  }
+
   async function handleReprocessMissingTmdb() {
     if (!user) return;
-    const targets: Array<{ group: AnimeSeriesGroup; mediaType: 'movie' | 'tv' }> = [
-      ...watchGroupClassification.movieGroups.map((group) => ({ group, mediaType: 'movie' as const })),
-      ...watchGroupClassification.seriesGroups.map((group) => ({ group, mediaType: 'tv' as const })),
-    ];
-    const cacheSnap = tmdbCoverCacheRef.current;
-    const pending = targets.filter(({ group }) => {
-      const savedMeta = animeMetadata[group.id];
-      const cached = cacheSnap[group.id];
-      const manualId = savedMeta?.tmdbId;
-      const hasPoster = Boolean(cached && !cached.unmatched && cached.url && /^https?:\/\//i.test(cached.url));
-      if (manualId && (!hasPoster || cached?.id !== manualId)) return true;
-      if (!hasPoster) return true;
-      if (!manualId && cached && !cached.unmatched && (cached.matcherVersion ?? 1) < TMDB_MATCHER_VERSION) return true;
-      return false;
+    tmdbAuditCancelRef.current = false;
+    setTmdbWorkerStatus('running', 'audit');
+    setTmdbWorkerProgress('levantando obras…');
+    setTmdbRunStats({
+      total: 0,
+      processed: 0,
+      resolved: 0,
+      skipped: 0,
+      failed: 0,
+      currentLabel: 'Analisando biblioteca própria e dos outros usuários…',
+      active: true,
     });
 
-    if (!pending.length) {
-      appendTmdbLog(`Auditoria: nenhuma capa pendente ou desatualizada (v${TMDB_MATCHER_VERSION}).`);
-      pushToast('Todas as capas de Filmes e Séries já estão atualizadas.', 'success');
-      return;
+    interface AuditTmdbTask {
+      ownerUserId: string;
+      ownerLabel: string;
+      isSelf: boolean;
+      group: AnimeSeriesGroup;
+      mediaType: 'movie' | 'tv';
+      savedMeta?: AnimeSeriesMetadata;
+      cached?: TmdbCoverCacheItem;
     }
 
-    setTmdbWorkerStatus('running');
-    appendTmdbLog(`Auditoria: iniciando reprocessamento manual de ${pending.length} obra(s) (matcher v${TMDB_MATCHER_VERSION})`);
-    let updated = 0;
-    let unmatched = 0;
-    let failed = 0;
+    const tasks: AuditTmdbTask[] = [];
+    const enqueueLibrary = (
+      ownerUserId: string,
+      ownerLabel: string,
+      isSelf: boolean,
+      movieGroups: AnimeSeriesGroup[],
+      seriesGroups: AnimeSeriesGroup[],
+      metaMap: Record<string, AnimeSeriesMetadata>,
+      cacheMap: Record<string, TmdbCoverCacheItem>,
+    ) => {
+      const targets: Array<{ group: AnimeSeriesGroup; mediaType: 'movie' | 'tv' }> = [
+        ...movieGroups.map((group) => ({ group, mediaType: 'movie' as const })),
+        ...seriesGroups.map((group) => ({ group, mediaType: 'tv' as const })),
+      ];
+      for (const { group, mediaType } of targets) {
+        const savedMeta = metaMap[group.id];
+        const cached = cacheMap[group.id];
+        const manualId = savedMeta?.tmdbId;
+        const hasPoster = Boolean(cached && !cached.unmatched && cached.url && /^https?:\/\//i.test(cached.url));
+        const needsManualFix = Boolean(manualId && (!hasPoster || cached?.id !== manualId));
+        const needsUpgrade = Boolean(
+          !manualId && cached && !cached.unmatched && (cached.matcherVersion ?? 1) < TMDB_MATCHER_VERSION,
+        );
+        if (needsManualFix || !hasPoster || needsUpgrade) {
+          tasks.push({ ownerUserId, ownerLabel, isSelf, group, mediaType, savedMeta, cached });
+        }
+      }
+    };
+
+    const selfLabel = username?.trim() || 'Sua biblioteca';
+    enqueueLibrary(
+      user.id,
+      selfLabel,
+      true,
+      watchGroupClassification.movieGroups,
+      watchGroupClassification.seriesGroups,
+      animeMetadata,
+      tmdbCoverCacheRef.current,
+    );
+
+    const otherUserPendingPatches = new Map<string, Record<string, TmdbCoverCacheItem>>();
+    const otherUserLabels = new Map<string, string>();
+    let remoteSaveUnsupportedWarned = false;
+
+    const flushRemotePatch = async (targetUserId: string, force = false) => {
+      const patch = otherUserPendingPatches.get(targetUserId);
+      if (!patch || !Object.keys(patch).length) return;
+      if (!force && Object.keys(patch).length < 8) return;
+      if (remoteSaveUnsupportedWarned) {
+        otherUserPendingPatches.delete(targetUserId);
+        return;
+      }
+      const res = await saveAdminUserTmdbCache(targetUserId, patch);
+      otherUserPendingPatches.delete(targetUserId);
+      const label = otherUserLabels.get(targetUserId) || targetUserId;
+      if (!res.ok) {
+        if (res.unsupported) {
+          remoteSaveUnsupportedWarned = true;
+          appendTmdbLog(
+            `AVISO: ${res.error || 'atlas-sync desatualizado no Supabase — capas de outros usuários não puderam ser gravadas.'}`,
+          );
+          pushToast(
+            'Faça o deploy da função atlas-sync atualizada para gravar capas na conta de outros usuários.',
+            'info',
+          );
+        } else {
+          appendTmdbLog(`ERRO ao salvar capas de ${label}: ${res.error || 'falha desconhecida'}`);
+        }
+      } else {
+        appendTmdbLog(`  [${label}] ${res.saved ?? Object.keys(patch).length} capa(s) gravada(s) no perfil`);
+      }
+    };
 
     try {
-      for (const { group, mediaType } of pending) {
-        const savedMeta = animeMetadata[group.id];
-        const cached = tmdbCoverCacheRef.current[group.id];
+      if (userRole === 'admin') {
+        try {
+          const usersRes = await listAdminUsers({ force: true });
+          const others = (usersRes.users || []).filter(
+            (u) => u.user_id !== user.id && u.status !== 'suspended',
+          );
+          for (const other of others) {
+            if (tmdbAuditCancelRef.current) break;
+            const otherName = other.display_name?.trim() || other.email || 'Usuário';
+            otherUserLabels.set(other.user_id, otherName);
+            setTmdbRunStats({
+              total: tasks.length,
+              processed: 0,
+              resolved: 0,
+              skipped: 0,
+              failed: 0,
+              currentLabel: `Lendo biblioteca de ${otherName}…`,
+              active: true,
+            });
+            try {
+              const lib = await fetchAdminUserLibrary(other.user_id);
+              const groups = groupWatchEventsBySeries(lib.watchEvents || []);
+              const otherMeta = lib.animeMetadata || {};
+              const otherCache = lib.tmdbCoverCache || {};
+              const movieGroups: AnimeSeriesGroup[] = [];
+              const seriesGroups: AnimeSeriesGroup[] = [];
+              for (const g of groups) {
+                const kind = classifyWatchGroupKind(
+                  g,
+                  lib.animes || [],
+                  {},
+                  {},
+                  {},
+                  otherCache,
+                );
+                if (kind === 'movie') movieGroups.push(g);
+                else if (kind === 'series') seriesGroups.push(g);
+              }
+              const beforeCount = tasks.length;
+              enqueueLibrary(other.user_id, otherName, false, movieGroups, seriesGroups, otherMeta, otherCache);
+              const added = tasks.length - beforeCount;
+              appendTmdbLog(
+                `Auditoria [${otherName}]: ${movieGroups.length} filmes, ${seriesGroups.length} séries, ${added} pendente(s)`,
+              );
+            } catch (err) {
+              appendTmdbLog(
+                `AVISO: não foi possível ler biblioteca de ${otherName}: ${err instanceof Error ? err.message : String(err)}`,
+              );
+            }
+          }
+        } catch (err) {
+          appendTmdbLog(
+            `AVISO: falha ao listar outros usuários (processando apenas sua biblioteca): ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
+
+      if (!tasks.length) {
+        setTmdbRunStats({
+          total: 0,
+          processed: 0,
+          resolved: 0,
+          skipped: 0,
+          failed: 0,
+          currentLabel: 'Nenhuma capa pendente encontrada.',
+          active: false,
+        });
+        appendTmdbLog(`Auditoria: nenhuma capa pendente ou desatualizada (v${TMDB_MATCHER_VERSION}).`);
+        pushToast('Todas as capas de Filmes e Séries já estão atualizadas.', 'success');
+        return;
+      }
+
+      const runMatchCache = new Map<string, TmdbCoverCacheItem>();
+      let resolved = 0;
+      let skipped = 0;
+      let failed = 0;
+      let processed = 0;
+
+      appendTmdbLog(
+        `Auditoria: iniciando reprocessamento de ${tasks.length} obra(s) em todos os usuários acessíveis (matcher v${TMDB_MATCHER_VERSION})`,
+      );
+      setTmdbRunStats({
+        total: tasks.length,
+        processed: 0,
+        resolved: 0,
+        skipped: 0,
+        failed: 0,
+        currentLabel: `${tasks[0].ownerLabel} · ${tasks[0].group.title}`,
+        active: true,
+      });
+
+      const queuePatch = (task: AuditTmdbTask, item: TmdbCoverCacheItem) => {
+        if (task.isSelf) {
+          handleUpdateTmdbCoverCache({ [task.group.id]: item });
+        } else {
+          const cur = otherUserPendingPatches.get(task.ownerUserId) || {};
+          cur[task.group.id] = item;
+          otherUserPendingPatches.set(task.ownerUserId, cur);
+        }
+      };
+
+      for (let i = 0; i < tasks.length; i++) {
+        if (tmdbAuditCancelRef.current) break;
+        const task = tasks[i];
+        const { group, mediaType, savedMeta, cached } = task;
+        const label = `${task.ownerLabel} · ${group.title}`;
+        setTmdbWorkerProgress(`${i + 1}/${tasks.length}`);
+        setTmdbRunStats({
+          total: tasks.length,
+          processed,
+          resolved,
+          skipped,
+          failed,
+          currentLabel: label,
+          active: true,
+        });
+
         const manualId = savedMeta?.tmdbId;
         const needsUpgrade = Boolean(
           !manualId && cached && !cached.unmatched && (cached.matcherVersion ?? 1) < TMDB_MATCHER_VERSION,
@@ -1894,11 +2087,49 @@ export default function App() {
                 ? 'movie'
                 : mediaType;
 
-        appendTmdbLog(`→ [Auditoria] "${group.title}" (${resolvedType})`);
+        const baseMeta = aggregateWatchGroupMeta(group);
+        const dedupKey = targetId
+          ? `id:${resolvedType}:${targetId}`
+          : `q:${mediaType}:${group.title.trim().toLowerCase()}:${baseMeta.year ?? ''}`;
+
+        const cachedInRun = runMatchCache.get(dedupKey);
+        if (cachedInRun) {
+          queuePatch(task, cachedInRun);
+          if (cachedInRun.url) {
+            resolved++;
+            if (task.isSelf) {
+              recordTmdbGroupOutcome(group.id, 'saved', `Capa reaproveitada (#${cachedInRun.id} ${cachedInRun.title})`);
+            }
+          } else {
+            skipped++;
+            if (task.isSelf) {
+              recordTmdbGroupOutcome(
+                group.id,
+                cachedInRun.unmatched ? 'unmatched' : 'saved',
+                cachedInRun.unmatched
+                  ? `Sem correspondência na busca v${TMDB_MATCHER_VERSION}`
+                  : `TMDB retornou #${cachedInRun.id} (${cachedInRun.title}) sem imagem de pôster`,
+              );
+            }
+          }
+          processed++;
+          setTmdbRunStats({
+            total: tasks.length,
+            processed,
+            resolved,
+            skipped,
+            failed,
+            currentLabel: label,
+            active: true,
+          });
+          if (!task.isSelf) await flushRemotePatch(task.ownerUserId, false);
+          continue;
+        }
+
+        appendTmdbLog(`→ [${i + 1}/${tasks.length}] ${label} (${resolvedType})`);
 
         try {
           if (!targetId) {
-            const baseMeta = aggregateWatchGroupMeta(group);
             const res = await searchTmdbBestMatchWithFallback({
               title: group.title,
               year: baseMeta.year ?? null,
@@ -1907,7 +2138,9 @@ export default function App() {
             });
             if (!res.configured) {
               setTmdbWorkerStatus('unavailable');
-              recordTmdbGroupOutcome(group.id, 'unavailable', 'TMDB não configurado no servidor');
+              if (task.isSelf) {
+                recordTmdbGroupOutcome(group.id, 'unavailable', 'TMDB não configurado no servidor');
+              }
               appendTmdbLog('  TMDB NÃO CONFIGURADO no servidor — interrompido.');
               pushToast('TMDB não configurado no servidor.', 'error');
               return;
@@ -1915,21 +2148,26 @@ export default function App() {
             if (res.searchFailed) {
               failed++;
               const errMsg = res.error || 'falha transitória na busca TMDB';
-              recordTmdbGroupOutcome(group.id, 'error', errMsg);
+              if (task.isSelf) recordTmdbGroupOutcome(group.id, 'error', errMsg);
               appendTmdbLog(`  ERRO na busca: ${errMsg}`);
+              processed++;
               continue;
             }
             if (!res.match) {
-              unmatched++;
-              handleUpdateTmdbCoverCache({
-                [group.id]: {
-                  url: cached?.url ?? null,
-                  unmatched: true,
-                  matcherVersion: TMDB_MATCHER_VERSION,
-                },
-              });
-              recordTmdbGroupOutcome(group.id, 'unmatched', `Sem correspondência na busca v${TMDB_MATCHER_VERSION}`);
+              const unmatchedItem: TmdbCoverCacheItem = {
+                url: cached?.url ?? null,
+                unmatched: true,
+                matcherVersion: TMDB_MATCHER_VERSION,
+              };
+              runMatchCache.set(dedupKey, unmatchedItem);
+              queuePatch(task, unmatchedItem);
+              skipped++;
+              if (task.isSelf) {
+                recordTmdbGroupOutcome(group.id, 'unmatched', `Sem correspondência na busca v${TMDB_MATCHER_VERSION}`);
+              }
               appendTmdbLog(`  salvo como unmatched (v${TMDB_MATCHER_VERSION})`);
+              processed++;
+              if (!task.isSelf) await flushRemotePatch(task.ownerUserId, false);
               continue;
             }
             targetId = res.match.id;
@@ -1937,56 +2175,105 @@ export default function App() {
           }
 
           const dossierRes = await fetchTmdbDossierCloud(targetId, resolvedType, {
-            skipCache: true,
+            skipCache: Boolean(needsUpgrade),
           });
           if (!dossierRes.configured) {
             setTmdbWorkerStatus('unavailable');
-            recordTmdbGroupOutcome(group.id, 'unavailable', 'TMDB não configurado no servidor');
+            if (task.isSelf) {
+              recordTmdbGroupOutcome(group.id, 'unavailable', 'TMDB não configurado no servidor');
+            }
             appendTmdbLog('  TMDB NÃO CONFIGURADO ao carregar dossiê — interrompido.');
             pushToast('TMDB não configurado no servidor.', 'error');
             return;
           }
           if (dossierRes.error) {
             failed++;
-            recordTmdbGroupOutcome(group.id, 'error', `Erro no dossiê #${targetId}: ${dossierRes.error}`);
+            if (task.isSelf) {
+              recordTmdbGroupOutcome(group.id, 'error', `Erro no dossiê #${targetId}: ${dossierRes.error}`);
+            }
             appendTmdbLog(`  ERRO dossiê #${targetId}: ${dossierRes.error}`);
+            processed++;
             continue;
           }
           if (dossierRes.dossier) {
             const item = buildTmdbCoverCacheItem(dossierRes.dossier);
-            handleUpdateTmdbCoverCache({ [group.id]: item });
-            updated++;
-            recordTmdbGroupOutcome(
-              group.id,
-              item.url ? 'saved' : 'error',
-              item.url
-                ? `Capa salva (#${item.id} ${item.title})`
-                : `TMDB retornou #${item.id} (${item.title}) sem imagem de pôster`,
-            );
+            runMatchCache.set(dedupKey, item);
+            runMatchCache.set(`id:${resolvedType}:${targetId}`, item);
+            queuePatch(task, item);
+            if (item.url) resolved++;
+            else skipped++;
+            if (task.isSelf) {
+              recordTmdbGroupOutcome(
+                group.id,
+                'saved',
+                item.url
+                  ? `Capa salva (#${item.id} ${item.title})`
+                  : `TMDB retornou #${item.id} (${item.title}) sem imagem de pôster`,
+              );
+            }
             appendTmdbLog(`  SALVO #${item.id} [${item.mediaType}] "${item.title}" capa=${item.url ? 'OK' : 'VAZIA'}`);
           } else {
             failed++;
-            recordTmdbGroupOutcome(group.id, 'error', `Dossiê #${targetId} retornou vazio`);
+            if (task.isSelf) {
+              recordTmdbGroupOutcome(group.id, 'error', `Dossiê #${targetId} retornou vazio`);
+            }
             appendTmdbLog(`  dossiê #${targetId} retornou vazio`);
           }
         } catch (err) {
           failed++;
           const msg = err instanceof Error ? err.message : String(err);
-          recordTmdbGroupOutcome(group.id, 'error', msg);
+          if (task.isSelf) recordTmdbGroupOutcome(group.id, 'error', msg);
           appendTmdbLog(`  EXCEÇÃO: ${msg}`);
         }
 
-        await new Promise((r) => setTimeout(r, 140));
+        processed++;
+        setTmdbRunStats({
+          total: tasks.length,
+          processed,
+          resolved,
+          skipped,
+          failed,
+          currentLabel: label,
+          active: true,
+        });
+        if (!task.isSelf) await flushRemotePatch(task.ownerUserId, false);
+        await new Promise((r) => setTimeout(r, 120));
       }
 
-      appendTmdbLog(`Auditoria concluída: ${updated} salvas, ${unmatched} sem match, ${failed} erro(s).`);
+      for (const targetUserId of [...otherUserPendingPatches.keys()]) {
+        await flushRemotePatch(targetUserId, true);
+      }
+
+      const wasCancelled = tmdbAuditCancelRef.current;
+      setTmdbRunStats({
+        total: tasks.length,
+        processed,
+        resolved,
+        skipped,
+        failed,
+        currentLabel: wasCancelled
+          ? `Interrompido (${tasks.length - processed} restante(s)).`
+          : 'Concluído.',
+        active: false,
+        cancelled: wasCancelled,
+      });
+      appendTmdbLog(
+        `Auditoria ${wasCancelled ? 'interrompida' : 'concluída'}: ${resolved} resolvida(s), ${skipped} sem capa/match, ${failed} erro(s), ${tasks.length - processed} restante(s).`,
+      );
       pushToast(
-        `Reprocessamento TMDB concluído: ${updated} capa(s) atualizada(s), ${unmatched} sem correspondência, ${failed} erro(s).`,
+        wasCancelled
+          ? `Reprocessamento pausado: ${resolved} resolvida(s), ${tasks.length - processed} restante(s).`
+          : `Reprocessamento TMDB concluído: ${resolved} capa(s) resolvida(s), ${skipped} sem imagem/match, ${failed} erro(s).`,
         failed > 0 ? 'info' : 'success',
       );
     } finally {
-      if (getTmdbLogSnapshot().status !== 'unavailable') {
-        setTmdbWorkerStatus('idle');
+      tmdbAuditCancelRef.current = false;
+      const snap = getTmdbLogSnapshot();
+      if (snap.runStats?.active) {
+        setTmdbRunStats({ ...snap.runStats, active: false });
+      }
+      if (snap.status !== 'unavailable') {
+        setTmdbWorkerStatus('idle', 'audit');
       }
     }
   }
@@ -3079,6 +3366,7 @@ export default function App() {
               onRefreshMissingStaff={handleRefreshMissingStaff}
               onRefreshChapterSources={handleRefreshChapters}
               onReprocessMissingTmdb={handleReprocessMissingTmdb}
+              onCancelReprocessTmdb={handleCancelTmdbReprocess}
               movieGroups={watchGroupClassification.movieGroups}
               seriesGroups={watchGroupClassification.seriesGroups}
               animeMetadata={animeMetadata}

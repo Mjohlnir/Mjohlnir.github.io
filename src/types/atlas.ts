@@ -76,6 +76,8 @@ export interface AtlasAdminUserLibraryResponse {
     manga: string | null;
     anime: string | null;
   };
+  tmdbCoverCache?: Record<string, TmdbCoverCacheItem>;
+  animeMetadata?: Record<string, AnimeSeriesMetadata>;
 }
 
 export interface AtlasInviteRecord {
