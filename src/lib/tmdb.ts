@@ -412,12 +412,73 @@ export function readTmdbCoverCache(): Record<string, TmdbCoverCacheItem> {
   }
 }
 
+export function compactTmdbCoverCacheItem(
+  item: TmdbCoverCacheItem,
+  options: { maxOverviewLen?: number; dropOverview?: boolean; dropBackdrop?: boolean } = {},
+): TmdbCoverCacheItem {
+  const { maxOverviewLen = 220, dropOverview = false, dropBackdrop = false } = options;
+  const overview =
+    !dropOverview && typeof item.overview === 'string' && item.overview.trim()
+      ? item.overview.trim().slice(0, maxOverviewLen)
+      : undefined;
+  const out: TmdbCoverCacheItem = {
+    ...(item.id !== undefined ? { id: item.id } : {}),
+    ...(item.mediaType ? { mediaType: item.mediaType } : {}),
+    url: item.url ?? null,
+    ...(!dropBackdrop && item.backdropUrl ? { backdropUrl: item.backdropUrl } : {}),
+    ...(item.title ? { title: item.title } : {}),
+    ...(item.ptTitle ? { ptTitle: item.ptTitle } : {}),
+    ...(item.originalTitle ? { originalTitle: item.originalTitle } : {}),
+    ...(item.englishTitle ? { englishTitle: item.englishTitle } : {}),
+    ...(item.originalLanguage ? { originalLanguage: item.originalLanguage } : {}),
+    ...(Array.isArray(item.originCountries) && item.originCountries.length > 0
+      ? { originCountries: item.originCountries }
+      : {}),
+    ...(overview ? { overview } : {}),
+    ...(Array.isArray(item.genres) && item.genres.length > 0 ? { genres: item.genres } : {}),
+    ...(typeof item.voteAverage === 'number' ? { voteAverage: item.voteAverage } : {}),
+    ...(typeof item.year === 'number' ? { year: item.year } : {}),
+    ...(item.imdbId ? { imdbId: item.imdbId } : {}),
+    ...(item.status ? { status: item.status } : {}),
+    ...(item.lastAirDate ? { lastAirDate: item.lastAirDate } : {}),
+    ...(typeof item.numberOfSeasons === 'number' ? { numberOfSeasons: item.numberOfSeasons } : {}),
+    ...(typeof item.numberOfEpisodes === 'number' ? { numberOfEpisodes: item.numberOfEpisodes } : {}),
+    ...(item.mediaType === 'tv' && Array.isArray(item.seasons) && item.seasons.length > 0
+      ? { seasons: item.seasons }
+      : {}),
+    ...(typeof item.lastAiredSeason === 'number' ? { lastAiredSeason: item.lastAiredSeason } : {}),
+    ...(typeof item.lastAiredEpisode === 'number' ? { lastAiredEpisode: item.lastAiredEpisode } : {}),
+    ...(typeof item.nextAiredSeason === 'number' ? { nextAiredSeason: item.nextAiredSeason } : {}),
+    ...(typeof item.nextAiredEpisode === 'number' ? { nextAiredEpisode: item.nextAiredEpisode } : {}),
+    ...(item.unmatched ? { unmatched: true } : {}),
+    ...(typeof item.matcherVersion === 'number' ? { matcherVersion: item.matcherVersion } : {}),
+  };
+  return out;
+}
+
 export function writeTmdbCoverCache(cache: Record<string, TmdbCoverCacheItem>): void {
   if (typeof window === 'undefined') return;
+  const entries = Object.entries(cache || {});
   try {
-    localStorage.setItem(TMDB_COVER_CACHE_KEY, JSON.stringify(cache));
+    const compact: Record<string, TmdbCoverCacheItem> = {};
+    for (const [k, v] of entries) {
+      if (!v || typeof v !== 'object') continue;
+      compact[k] = compactTmdbCoverCacheItem(v, { maxOverviewLen: 220 });
+    }
+    localStorage.setItem(TMDB_COVER_CACHE_KEY, JSON.stringify(compact));
   } catch {
-    // ignore storage quota errors
+    // Quota fallback: keep ALL matched entries without heavy text/backdrop so covers are never dropped
+    try {
+      const lean: Record<string, TmdbCoverCacheItem> = {};
+      for (const [k, v] of entries) {
+        if (!v || typeof v !== 'object' || v.unmatched) continue;
+        if (!v.id && !v.url) continue;
+        lean[k] = compactTmdbCoverCacheItem(v, { dropOverview: true, dropBackdrop: true });
+      }
+      localStorage.setItem(TMDB_COVER_CACHE_KEY, JSON.stringify(lean));
+    } catch {
+      // ignore storage quota errors
+    }
   }
 }
 
@@ -438,11 +499,12 @@ export function buildTmdbCoverCacheItem(dossier: TmdbDossier): TmdbCoverCacheIte
     url: dossier.posterUrl || null,
     backdropUrl: dossier.backdropUrl || null,
     title: resolvePreferredTmdbTitle(dossier) || dossier.title,
+    ptTitle: dossier.ptTitle ?? null,
     originalTitle: dossier.originalTitle ?? null,
     englishTitle: dossier.englishTitle ?? null,
     originalLanguage: dossier.originalLanguage ?? null,
     originCountries: dossier.originCountries ?? [],
-    overview: dossier.overview || null,
+    overview: dossier.overview ? dossier.overview.trim().slice(0, 240) : null,
     genres: dossier.genres,
     voteAverage: dossier.voteAverage ?? null,
     year: dossier.year ?? null,

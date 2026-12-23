@@ -13,7 +13,7 @@ import {
   normalizeCriticalDimensions,
 } from '@/src/lib/mediaHelpers';
 import { getAtlasConfig, getSupabase } from '@/src/lib/supabase';
-import { mergeTmdbCoverCaches } from '@/src/lib/tmdb';
+import { compactTmdbCoverCacheItem, mergeTmdbCoverCaches } from '@/src/lib/tmdb';
 import type {
   ActivityItem,
   AniListMedia,
@@ -600,8 +600,21 @@ export async function saveSyncedTmdbCoverCache(
   userId: string,
   cache: Record<string, TmdbCoverCacheItem>,
 ): Promise<void> {
-  const entries = Object.entries(cache || {}).slice(0, 600);
-  await setPreference(userId, 'tmdb_covers_cache', Object.fromEntries(entries));
+  const matched = Object.entries(cache || {})
+    .filter(([, v]) => v && !v.unmatched && (Boolean(v.id && v.id > 0) || Boolean(v.url)))
+    .sort(([, a], [, b]) => {
+      const scoreA = (a.id ? 2 : 0) + (a.url ? 1 : 0);
+      const scoreB = (b.id ? 2 : 0) + (b.url ? 1 : 0);
+      if (scoreB !== scoreA) return scoreB - scoreA;
+      return (b.matcherVersion ?? 1) - (a.matcherVersion ?? 1);
+    })
+    .slice(0, 4000);
+
+  const compact: Record<string, TmdbCoverCacheItem> = {};
+  for (const [k, v] of matched) {
+    compact[k] = compactTmdbCoverCacheItem(v, { dropOverview: true, dropBackdrop: true });
+  }
+  await setPreference(userId, 'tmdb_covers_cache', compact);
 }
 
 export async function syncMyAnimeListToCloud(

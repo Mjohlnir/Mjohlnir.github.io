@@ -309,6 +309,7 @@ export interface TmdbDossier {
   id: number;
   mediaType: TmdbMediaType;
   title: string;
+  ptTitle?: string | null;
   originalTitle?: string | null;
   englishTitle?: string | null;
   tagline?: string | null;

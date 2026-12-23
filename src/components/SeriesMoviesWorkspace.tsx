@@ -351,7 +351,10 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
       });
   }, [enriched, statusFilter, isSeries, genreFilter, libraryFilter, platformFilter, yearFilter, query, sort]);
 
-  // Background TMDB enrichment for BOTH movies and series missing covers, episode meta, or outdated artwork
+  // Background TMDB enrichment for BOTH movies and series:
+  // Prioritizes visible missing covers FIRST, then missing TMDB IDs (so cross-language
+  // duplicates like LOTR / Senhor dos Anéis merge automatically without clicking cards),
+  // then missing series episode counts, and ONLY runs artwork upgrades LAST.
   useEffect(() => {
     if (!onUpdateTmdbRef.current || tmdbUnavailableRef.current) return;
 
@@ -360,40 +363,67 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
       visibleRank.set(item.group.id, idx);
     });
 
-    const allCandidates = groups
-      .filter((g) => {
-        if (attemptedTmdbRef.current.has(g.id)) return false;
-        const savedMeta = animeMetadata[g.id];
-        const cached = tmdbCoverCache?.[g.id];
-        if (cached?.unmatched && (cached.matcherVersion ?? 1) >= TMDB_MATCHER_VERSION) return false;
-        if (isUnidentifiedWatchTitle(g.title) && !savedMeta?.tmdbId && !cached?.id) return false;
+    const scoredCandidates: Array<{
+      group: AnimeSeriesGroup;
+      tier: number;
+      visRank: number;
+      latestDate: string;
+    }> = [];
 
-        const needsArtworkUpgrade = Boolean(
-          cached && !cached.unmatched && cached.id && (cached.matcherVersion ?? 1) < TMDB_MATCHER_VERSION,
-        );
-        if (needsArtworkUpgrade) return true;
+    for (const g of groups) {
+      if (attemptedTmdbRef.current.has(g.id)) continue;
+      const savedMeta = animeMetadata[g.id];
+      const cached = tmdbCoverCache?.[g.id];
+      if (cached?.unmatched && (cached.matcherVersion ?? 1) >= TMDB_MATCHER_VERSION) continue;
+      if (isUnidentifiedWatchTitle(g.title) && !savedMeta?.tmdbId && !cached?.id) continue;
 
-        const hasPoster = Boolean(
-          (cached && !cached.unmatched && isSafeHttpUrl(cached.url)) || getGroupLatestThumbnail(g.rows),
-        );
-        if (!hasPoster) return true;
+      const isVisible = visibleRank.has(g.id);
+      const visRank = isVisible ? visibleRank.get(g.id)! : Number.MAX_SAFE_INTEGER;
+      const hasPoster = Boolean(
+        (cached && !cached.unmatched && isSafeHttpUrl(cached.url)) || getGroupLatestThumbnail(g.rows),
+      );
+      const hasTmdbId = Boolean(
+        savedMeta?.tmdbId || (cached && !cached.unmatched && typeof cached.id === 'number' && cached.id > 0),
+      );
+      const needsEpisodeMeta = Boolean(
+        isSeries &&
+          savedMeta?.userStatus !== 'COMPLETED' &&
+          !(savedMeta?.confirmed && savedMeta.episodes && savedMeta.episodes > 0) &&
+          !hasTmdbSeriesEpisodeMeta(cached),
+      );
+      const needsArtworkUpgrade = Boolean(
+        cached && !cached.unmatched && cached.id && (cached.matcherVersion ?? 1) < TMDB_MATCHER_VERSION,
+      );
 
-        if (!isSeries) return false;
-        if (savedMeta?.userStatus === 'COMPLETED') return false;
-        if (savedMeta?.confirmed && savedMeta.episodes && savedMeta.episodes > 0) return false;
-        if (hasTmdbSeriesEpisodeMeta(cached)) return false;
-        return true;
-      })
-      .sort((a, b) => {
-        const ra = visibleRank.has(a.id) ? visibleRank.get(a.id)! : Number.MAX_SAFE_INTEGER;
-        const rb = visibleRank.has(b.id) ? visibleRank.get(b.id)! : Number.MAX_SAFE_INTEGER;
-        if (ra !== rb) return ra - rb;
-        return String(b.latestDate || '').localeCompare(String(a.latestDate || ''));
+      let tier: number | null = null;
+      if (!hasPoster) {
+        tier = isVisible ? 0 : 3;
+      } else if (!hasTmdbId) {
+        tier = isVisible ? 1 : 4;
+      } else if (needsEpisodeMeta) {
+        tier = isVisible ? 2 : 5;
+      } else if (needsArtworkUpgrade) {
+        tier = 6;
+      }
+
+      if (tier === null) continue;
+      scoredCandidates.push({
+        group: g,
+        tier,
+        visRank,
+        latestDate: String(g.latestDate || ''),
       });
+    }
 
-    const batch = allCandidates.slice(0, 6);
+    scoredCandidates.sort((a, b) => {
+      if (a.tier !== b.tier) return a.tier - b.tier;
+      if (a.visRank !== b.visRank) return a.visRank - b.visRank;
+      return b.latestDate.localeCompare(a.latestDate);
+    });
+
+    const batch = scoredCandidates.slice(0, 8).map((c) => c.group);
     if (!batch.length) return;
-    const hasMore = allCandidates.length > batch.length;
+    const hasMore = scoredCandidates.length > batch.length;
 
     let cancelled = false;
     let timerId: number | undefined;
@@ -407,6 +437,9 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
 
         const savedMeta = animeMetadata[g.id];
         const cached = tmdbCoverCache?.[g.id];
+        const hasPoster = Boolean(
+          (cached && !cached.unmatched && isSafeHttpUrl(cached.url)) || getGroupLatestThumbnail(g.rows),
+        );
         const needsArtworkUpgrade = Boolean(
           cached && !cached.unmatched && cached.id && (cached.matcherVersion ?? 1) < TMDB_MATCHER_VERSION,
         );
@@ -458,7 +491,7 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
             if (!best) {
               onUpdateTmdbRef.current?.({
                 [g.id]: {
-                  url: null,
+                  url: hasPoster ? (cached?.url ?? null) : null,
                   unmatched: true,
                   matcherVersion: TMDB_MATCHER_VERSION,
                 },
@@ -469,7 +502,7 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
           }
 
           const dossierRes = await fetchTmdbDossierCloud(targetId, targetMediaType, {
-            skipCache: needsArtworkUpgrade || !isSafeHttpUrl(cached?.url),
+            skipCache: !isSafeHttpUrl(cached?.url),
           });
           if (cancelled) break;
           if (!dossierRes.configured) {
@@ -500,12 +533,12 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
         }
 
         if (!cancelled) {
-          await new Promise((r) => setTimeout(r, sawTransientError ? 600 : 260));
+          await new Promise((r) => setTimeout(r, sawTransientError ? 550 : 180));
         }
       }
 
       if (!cancelled && hasMore && !tmdbUnavailableRef.current) {
-        timerId = window.setTimeout(() => setTmdbTick((t) => t + 1), sawTransientError ? 1400 : 450);
+        timerId = window.setTimeout(() => setTmdbTick((t) => t + 1), sawTransientError ? 1200 : 300);
       }
     };
 

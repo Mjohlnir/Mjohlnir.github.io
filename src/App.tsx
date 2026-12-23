@@ -559,26 +559,46 @@ export default function App() {
   const tmdbMatchedCacheSig = useMemo(() => {
     const entries: string[] = [];
     for (const [k, v] of Object.entries(tmdbCoverCache)) {
-      if (v && !v.unmatched && typeof v.id === 'number' && v.id > 0) {
-        const mType = v.mediaType === 'tv' ? 'tv' : 'movie';
-        entries.push(`${k}:${mType}:${v.id}`);
-      }
+      if (!v || v.unmatched) continue;
+      const hasId = typeof v.id === 'number' && v.id > 0;
+      const hasAnimMeta =
+        Array.isArray(v.genres) &&
+        v.genres.length > 0 &&
+        Boolean(v.originalLanguage || (Array.isArray(v.originCountries) && v.originCountries.length));
+      if (!hasId && !hasAnimMeta) continue;
+      const mType = v.mediaType === 'tv' ? 'tv' : 'movie';
+      const lang = v.originalLanguage || '';
+      const countries = (v.originCountries || []).join(',');
+      const genres = (v.genres || []).join(',');
+      entries.push(`${k}\t${mType}\t${hasId ? v.id : 0}\t${lang}\t${countries}\t${genres}`);
     }
     entries.sort();
-    return entries.join('|');
+    return entries.join('\n');
   }, [tmdbCoverCache]);
 
   const stableTmdbCoverCacheForMerge = useMemo(() => {
-    const obj: Record<string, { id?: number; mediaType?: string; unmatched?: boolean }> = {};
+    const obj: Record<
+      string,
+      {
+        id?: number;
+        mediaType?: string;
+        genres?: string[];
+        originalLanguage?: string | null;
+        originCountries?: string[];
+      }
+    > = {};
     if (!tmdbMatchedCacheSig) return obj;
-    for (const entry of tmdbMatchedCacheSig.split('|')) {
-      const lastColon = entry.lastIndexOf(':');
-      const prevColon = entry.lastIndexOf(':', lastColon - 1);
-      if (prevColon <= 0 || lastColon <= prevColon) continue;
-      const key = entry.slice(0, prevColon);
-      const mediaType = entry.slice(prevColon + 1, lastColon);
-      const id = Number(entry.slice(lastColon + 1));
-      if (id > 0) obj[key] = { id, mediaType };
+    for (const entry of tmdbMatchedCacheSig.split('\n')) {
+      const [key, mediaType, idStr, lang, countriesStr, genresStr] = entry.split('\t');
+      if (!key) continue;
+      const id = Number(idStr);
+      obj[key] = {
+        ...(id > 0 ? { id } : {}),
+        mediaType,
+        ...(lang ? { originalLanguage: lang } : {}),
+        ...(countriesStr ? { originCountries: countriesStr.split(',').filter(Boolean) } : {}),
+        ...(genresStr ? { genres: genresStr.split(',').filter(Boolean) } : {}),
+      };
     }
     return obj;
   }, [tmdbMatchedCacheSig]);
@@ -601,6 +621,7 @@ export default function App() {
         stableAnimeCoverCacheForClassify,
         aliases,
         categoryOverrides,
+        stableTmdbCoverCacheForMerge,
       );
       kindById[g.id] = kind;
       if (kind === 'series') seriesGroups.push(g);
@@ -1955,13 +1976,19 @@ export default function App() {
     if (!sharedProfile) {
       return { kindById, animeOnlyGroups, seriesGroups, movieGroups, animeOnlyWatchEvents: [] as WatchEvent[] };
     }
-    for (const g of sharedWatchGroups) {
+    const mergedShared = mergeWatchGroupsByResolvedIds(
+      sharedWatchGroups,
+      sharedProfile.tmdbCoverCache || {},
+      sharedProfile.animeCoverCache || {},
+    );
+    for (const g of mergedShared) {
       const kind = classifyWatchGroupKind(
         g,
         sharedProfile.animes || [],
         sharedProfile.animeCoverCache || {},
         sharedProfile.aliases || {},
         {},
+        sharedProfile.tmdbCoverCache || {},
       );
       kindById[g.id] = kind;
       if (kind === 'series') seriesGroups.push(g);

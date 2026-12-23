@@ -3234,12 +3234,47 @@ export function isMovieWatchGroup(group: AnimeSeriesGroup): boolean {
   );
 }
 
+export function isAnimeByTmdbMetadata(
+  tmdb?: {
+    genres?: string[];
+    originalLanguage?: string | null;
+    originCountries?: string[];
+    unmatched?: boolean;
+  } | null,
+): boolean {
+  if (!tmdb || tmdb.unmatched) return false;
+  const genres = Array.isArray(tmdb.genres) ? tmdb.genres : [];
+  const hasAnimationGenre = genres.some((g) => {
+    const norm = normalizeSearchText(String(g || ''));
+    return norm === 'animation' || norm === 'animacao' || norm === 'anime';
+  });
+  if (!hasAnimationGenre) return false;
+  const lang = String(tmdb.originalLanguage || '').trim().toLowerCase();
+  if (lang === 'ja' || lang === 'zh') return true;
+  const countries = Array.isArray(tmdb.originCountries) ? tmdb.originCountries : [];
+  return countries.some((c) => {
+    const up = String(c || '').trim().toUpperCase();
+    return up === 'JP' || up === 'CN' || up === 'TW';
+  });
+}
+
 export function classifyWatchGroupKind(
   group: AnimeSeriesGroup,
   animeEntries: LibraryEntry[],
   animeCoverCache: Record<string, AnimeCoverCacheItem> = {},
   aliases: Record<string, string> = {},
   categoryOverrides: Record<string, 'anime' | 'series' | 'movie'> = {},
+  tmdbCoverCache: Record<
+    string,
+    {
+      id?: number;
+      mediaType?: string;
+      genres?: string[];
+      originalLanguage?: string | null;
+      originCountries?: string[];
+      unmatched?: boolean;
+    }
+  > = {},
 ): 'anime' | 'series' | 'movie' {
   const override = categoryOverrides?.[group.id];
   if (override === 'anime' || override === 'series' || override === 'movie') {
@@ -3288,6 +3323,13 @@ export function classifyWatchGroupKind(
 
   // Respect explicit 'anime' media_kind only when it isn't flagged as a Western/non-anime movie
   if (explicitKind === 'anime' && !isMovie) {
+    return 'anime';
+  }
+
+  // Classify Japanese/Chinese animation confirmed by TMDB (e.g. Shokugeki no Soma, BASTARD!!,
+  // Record of Ragnarok, Kotaro Lives Alone, Legend of Exorcism) inside Animes, never Séries.
+  const tmdbMeta = tmdbCoverCache?.[group.id];
+  if (isAnimeByTmdbMetadata(tmdbMeta)) {
     return 'anime';
   }
 

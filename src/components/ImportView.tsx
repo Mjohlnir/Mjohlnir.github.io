@@ -1841,7 +1841,18 @@ export function ImportView({
                 setLetterboxdStatus(null);
                 try {
                   const loaded = await Promise.all(
-                    selected.map(async (f) => ({ name: f.name, content: await f.text() })),
+                    selected.map(async (f) => {
+                      const buf = await f.arrayBuffer();
+                      const bytes = new Uint8Array(buf);
+                      let encoding = 'utf-8';
+                      if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
+                        encoding = 'utf-16le';
+                      } else if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
+                        encoding = 'utf-16be';
+                      }
+                      const content = new TextDecoder(encoding).decode(buf);
+                      return { name: f.name, content };
+                    }),
                   );
                   const preview = parseLetterboxdCsvFiles(loaded);
                   setLetterboxdFiles(loaded);

@@ -114,13 +114,70 @@ function cleanReviewText(raw: string): string {
     .slice(0, 4000);
 }
 
-function parseCsvMatrix(text: string): string[][] {
+function parseCsvMatrix(text: string): { rows: string[][]; recoveredUnclosedQuote: boolean } {
   const clean = text.replace(/^\uFEFF/, '');
   const delimiter = detectCsvDelimiter(clean);
+
+  const parseStrict = (input: string): { rows: string[][]; unclosedQuote: boolean } => {
+    const rows: string[][] = [];
+    let row: string[] = [];
+    let field = '';
+    let inQuotes = false;
+
+    for (let i = 0; i < input.length; i++) {
+      const ch = input[i];
+      if (inQuotes) {
+        if (ch === '"') {
+          if (input[i + 1] === '"') {
+            field += '"';
+            i++;
+          } else {
+            inQuotes = false;
+          }
+        } else {
+          field += ch;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inQuotes = true;
+      } else if (ch === delimiter) {
+        row.push(field);
+        field = '';
+      } else if (ch === '\r') {
+        if (input[i + 1] === '\n') i++;
+        row.push(field);
+        if (row.some((c) => c.trim() !== '')) rows.push(row);
+        row = [];
+        field = '';
+      } else if (ch === '\n') {
+        row.push(field);
+        if (row.some((c) => c.trim() !== '')) rows.push(row);
+        row = [];
+        field = '';
+      } else {
+        field += ch;
+      }
+    }
+    if (field.length > 0 || row.length > 0) {
+      row.push(field);
+      if (row.some((c) => c.trim() !== '')) rows.push(row);
+    }
+    return { rows, unclosedQuote: inQuotes };
+  };
+
+  const strict = parseStrict(clean);
+  if (!strict.unclosedQuote) {
+    return { rows: strict.rows, recoveredUnclosedQuote: false };
+  }
+
+  // Fallback recovery when a stray unescaped double quote traps strict RFC-4180 parsing.
+  // Flush the broken quote whenever a newline starts a new ISO-dated Letterboxd record.
   const rows: string[][] = [];
   let row: string[] = [];
   let field = '';
   let inQuotes = false;
+  const isoRowStartRe = /^"?\d{4}-\d{2}-\d{2}"?\s*[,;\t]/;
 
   for (let i = 0; i < clean.length; i++) {
     const ch = clean[i];
@@ -132,9 +189,18 @@ function parseCsvMatrix(text: string): string[][] {
         } else {
           inQuotes = false;
         }
-      } else {
-        field += ch;
+        continue;
       }
+      if ((ch === '\n' || ch === '\r') && isoRowStartRe.test(clean.slice(i + (ch === '\r' && clean[i + 1] === '\n' ? 2 : 1), i + 18))) {
+        if (ch === '\r' && clean[i + 1] === '\n') i++;
+        inQuotes = false;
+        row.push(field);
+        if (row.some((c) => c.trim() !== '')) rows.push(row);
+        row = [];
+        field = '';
+        continue;
+      }
+      field += ch;
       continue;
     }
     if (ch === '"') {
@@ -161,7 +227,7 @@ function parseCsvMatrix(text: string): string[][] {
     row.push(field);
     if (row.some((c) => c.trim() !== '')) rows.push(row);
   }
-  return rows;
+  return { rows, recoveredUnclosedQuote: true };
 }
 
 function toIsoDate(raw: unknown): string | null {
@@ -249,9 +315,15 @@ export function parseLetterboxdCsvFiles(
       continue;
     }
 
-    const matrix = parseCsvMatrix(file.content || '');
-    if (matrix.length < 2) {
-      warnings.push(`Arquivo "${file.name}" vazio ou sem linhas de dados.`);
+    const rawContent = file.content || '';
+    const { rows: matrix, recoveredUnclosedQuote } = parseCsvMatrix(rawContent);
+    if (recoveredUnclosedQuote) {
+      warnings.push(
+        `Arquivo "${file.name}" continha aspas sem fechamento; aplicamos recuperação automática das linhas.`,
+      );
+    }
+    if (matrix.length === 0) {
+      warnings.push(`Arquivo "${file.name}" está totalmente vazio (0 bytes ou apenas espaços).`);
       continue;
     }
 
@@ -281,6 +353,19 @@ export function parseLetterboxdCsvFiles(
       'resenha',
       'analise',
     ]);
+
+    if (idxReview !== -1) sawReviewColumn = true;
+
+    if (matrix.length < 2) {
+      if (idxReview !== -1) {
+        warnings.push(
+          `Arquivo "${file.name}" contém apenas o cabeçalho (0 críticas escritas dentro do arquivo exportado pelo Letterboxd).`,
+        );
+      } else {
+        warnings.push(`Arquivo "${file.name}" vazio ou sem linhas de dados.`);
+      }
+      continue;
+    }
 
     if (idxName === -1) {
       warnings.push(`Arquivo "${file.name}" não possui a coluna "Name" esperada do Letterboxd.`);

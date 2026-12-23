@@ -5990,7 +5990,7 @@ test('Regressões de UI/Sync: rodapé fixo nos cards de anime, capas TMDB para f
     /\{watchLinks\.length > 0 && \(\s*<div className="flex flex-wrap items-center justify-between gap-1\.5 border-t/,
   );
 
-  assert.match(seriesMoviesSrc, /if \(!hasPoster\) return true;/);
+  assert.match(seriesMoviesSrc, /if \(!hasPoster\) \{\s*tier = isVisible \? 0 : 3;/);
   assert.match(seriesMoviesSrc, /setTmdbTick\(\(t\) => t \+ 1\)/);
 
   assert.match(atlasSyncSrc, /externalLinks\{url site type\}/);
@@ -6950,3 +6950,110 @@ test('plataforma única sem MOVIES/Letterboxd, obras BR em PT-BR, dedup cross-id
   assert.match(wsSrc, /resolvePrimaryStreamingProvider\(g\.rows\)/);
 });
 
+test('cache TMDB compacto até 4000 itens, ID automático para filmes com thumbnail e separação de animes via TMDB', async () => {
+  const fs = await import('node:fs');
+  const { isAnimeByTmdbMetadata, classifyWatchGroupKind } = loadTsModule('src/lib/mediaHelpers.ts');
+  const { compactTmdbCoverCacheItem } = loadTsModule('src/lib/tmdb.ts');
+
+  // 1) TMDB metadata moves JP/CN animation out of Séries into Animes, while keeping US animation and live-action in Séries
+  assert.equal(
+    isAnimeByTmdbMetadata({ genres: ['Animação', 'Comédia'], originalLanguage: 'ja', originCountries: ['JP'] }),
+    true,
+  );
+  assert.equal(
+    isAnimeByTmdbMetadata({ genres: ['Animation', 'Sci-Fi & Fantasy'], originalLanguage: 'zh', originCountries: ['CN'] }),
+    true,
+  );
+  assert.equal(
+    isAnimeByTmdbMetadata({ genres: ['Animação', 'Action & Adventure'], originalLanguage: 'en', originCountries: ['US'] }),
+    false,
+  );
+  assert.equal(
+    isAnimeByTmdbMetadata({ genres: ['Action & Adventure', 'Sci-Fi & Fantasy'], originalLanguage: 'en', originCountries: ['US'] }),
+    false,
+  );
+
+  const nfGroup = (id, title) => ({
+    id,
+    title,
+    rows: [{ id: `${id}:1`, provider: 'netflix', media_kind: 'series', season: 1, episode: 1, date: '2025-06-23', completed: true }],
+    completeCount: 1,
+    uniqueEpisodeCount: 1,
+    years: new Set(['2025']),
+    latestDate: '2025-06-23',
+  });
+  const tmdbMeta = {
+    'nf-series:bastard': { id: 155485, mediaType: 'tv', genres: ['Animação', 'Action & Adventure'], originalLanguage: 'ja', originCountries: ['JP'] },
+    'nf-series:blue-eye': { id: 225180, mediaType: 'tv', genres: ['Animação', 'Action & Adventure'], originalLanguage: 'en', originCountries: ['US'] },
+    'nf-series:one-piece-la': { id: 111110, mediaType: 'tv', genres: ['Action & Adventure', 'Sci-Fi & Fantasy'], originalLanguage: 'en', originCountries: ['US'] },
+  };
+  assert.equal(classifyWatchGroupKind(nfGroup('nf-series:bastard', 'BASTARD!!'), [], {}, {}, {}, tmdbMeta), 'anime');
+  assert.equal(classifyWatchGroupKind(nfGroup('nf-series:blue-eye', 'Blue Eye Samurai'), [], {}, {}, {}, tmdbMeta), 'series');
+  assert.equal(classifyWatchGroupKind(nfGroup('nf-series:one-piece-la', 'ONE PIECE: A Série'), [], {}, {}, {}, tmdbMeta), 'series');
+
+  // 2) compactTmdbCoverCacheItem preserves essential fields and trims bloat
+  const compactedMovie = compactTmdbCoverCacheItem(
+    {
+      id: 1830,
+      mediaType: 'movie',
+      url: 'https://image.tmdb.org/t/p/w500/low.jpg',
+      backdropUrl: 'https://image.tmdb.org/t/p/w1280/bg.jpg',
+      title: 'Lord of War',
+      ptTitle: 'O Senhor das Armas',
+      overview: 'A'.repeat(500),
+      genres: ['Crime', 'Drama'],
+      seasons: [{ seasonNumber: 1, episodeCount: 1 }],
+    },
+    { dropOverview: true, dropBackdrop: true },
+  );
+  assert.equal(compactedMovie.id, 1830);
+  assert.equal(compactedMovie.ptTitle, 'O Senhor das Armas');
+  assert.equal(compactedMovie.overview, undefined);
+  assert.equal(compactedMovie.backdropUrl, undefined);
+  assert.equal(compactedMovie.seasons, undefined);
+
+  // 3) Cloud backup keeps up to 4000 matched items instead of arbitrary slice(0, 600)
+  const cloudSrc = fs.readFileSync('src/lib/cloud.ts', 'utf8');
+  assert.match(cloudSrc, /\.slice\(0, 4000\)/);
+  assert.doesNotMatch(cloudSrc, /saveSyncedTmdbCoverCache[\s\S]{0,200}\.slice\(0, 600\)/);
+
+  // 4) SeriesMoviesWorkspace no longer skips movies with Jellyfin thumbnails when TMDB ID is missing
+  const wsSrc = fs.readFileSync('src/components/SeriesMoviesWorkspace.tsx', 'utf8');
+  assert.doesNotMatch(wsSrc, /if \(!isSeries\) return false;/);
+  assert.match(wsSrc, /else if \(!hasTmdbId\)/);
+  assert.match(wsSrc, /else if \(needsArtworkUpgrade\)/);
+});
+
+test('Letterboxd reviews.csv: diagnóstico claro para arquivo vazio/só cabeçalho e recuperação de aspas sem fechamento', () => {
+  const { parseLetterboxdCsvFiles } = loadTsModule('src/lib/letterboxd.ts');
+
+  // 1) Header-only reviews.csv não gera aviso contraditório pedindo para incluir reviews.csv
+  const headerOnly = parseLetterboxdCsvFiles([
+    { name: 'ratings.csv', content: 'Date,Name,Year,Letterboxd URI,Rating\n2026-01-01,Se7en,1995,https://boxd.it/1,4.5' },
+    { name: 'reviews.csv', content: 'Date,Name,Year,Letterboxd URI,Rating,Rewatch,Review,Tags,Watched Date\n' },
+  ]);
+  assert.equal(headerOnly.reviewTextCount, 0);
+  assert.ok(headerOnly.warnings.some((w) => w.includes('contém apenas o cabeçalho')));
+  assert.ok(!headerOnly.warnings.some((w) => w.includes('Nenhum arquivo com a coluna "Review"')));
+
+  // 2) Arquivo 0 bytes indica claramente que está vazio
+  const emptyFile = parseLetterboxdCsvFiles([
+    { name: 'reviews.csv', content: '   ' },
+  ]);
+  assert.ok(emptyFile.warnings.some((w) => w.includes('totalmente vazio')));
+
+  // 3) Aspas sem fechamento em uma crítica não engolem as críticas seguintes
+  const brokenQuote = parseLetterboxdCsvFiles([
+    {
+      name: 'reviews.csv',
+      content: [
+        'Date,Name,Year,Letterboxd URI,Rating,Rewatch,Review,Tags,Watched Date',
+        '2026-01-01,Movie One,2020,https://boxd.it/m1,4.0,,Uma crítica com "aspas sem fechar,,2026-01-01',
+        '2026-01-02,Movie Two,2021,https://boxd.it/m2,5.0,,"Segunda crítica intacta!",,2026-01-02',
+      ].join('\n'),
+    },
+  ]);
+  assert.equal(brokenQuote.reviewTextCount, 2);
+  assert.equal(brokenQuote.records.find((r) => r.title === 'Movie Two')?.reviewBody, 'Segunda crítica intacta!');
+  assert.ok(brokenQuote.warnings.some((w) => w.includes('recuperação automática')));
+});
