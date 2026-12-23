@@ -105,6 +105,7 @@ import {
   classifyWatchGroupKind,
   groupWatchEventsBySeries,
   mergeAnimeCoverCaches,
+  mergeWatchGroupsByResolvedIds,
   normalizeCriticalDimensions,
   readAnimeCoverCache,
   resolveMediaTitle,
@@ -555,13 +556,45 @@ export default function App() {
     return obj;
   }, [animeMatchedCacheSig]);
 
+  const tmdbMatchedCacheSig = useMemo(() => {
+    const entries: string[] = [];
+    for (const [k, v] of Object.entries(tmdbCoverCache)) {
+      if (v && !v.unmatched && typeof v.id === 'number' && v.id > 0) {
+        const mType = v.mediaType === 'tv' ? 'tv' : 'movie';
+        entries.push(`${k}:${mType}:${v.id}`);
+      }
+    }
+    entries.sort();
+    return entries.join('|');
+  }, [tmdbCoverCache]);
+
+  const stableTmdbCoverCacheForMerge = useMemo(() => {
+    const obj: Record<string, { id?: number; mediaType?: string; unmatched?: boolean }> = {};
+    if (!tmdbMatchedCacheSig) return obj;
+    for (const entry of tmdbMatchedCacheSig.split('|')) {
+      const lastColon = entry.lastIndexOf(':');
+      const prevColon = entry.lastIndexOf(':', lastColon - 1);
+      if (prevColon <= 0 || lastColon <= prevColon) continue;
+      const key = entry.slice(0, prevColon);
+      const mediaType = entry.slice(prevColon + 1, lastColon);
+      const id = Number(entry.slice(lastColon + 1));
+      if (id > 0) obj[key] = { id, mediaType };
+    }
+    return obj;
+  }, [tmdbMatchedCacheSig]);
+
   const watchGroupClassification = useMemo(() => {
+    const mergedGroups = mergeWatchGroupsByResolvedIds(
+      animeGroups,
+      stableTmdbCoverCacheForMerge,
+      stableAnimeCoverCacheForClassify,
+    );
     const kindById: Record<string, WatchMediaKind> = {};
     const animeOnlyGroups: AnimeSeriesGroup[] = [];
     const seriesGroups: AnimeSeriesGroup[] = [];
     const movieGroups: AnimeSeriesGroup[] = [];
 
-    for (const g of animeGroups) {
+    for (const g of mergedGroups) {
       const kind = classifyWatchGroupKind(
         g,
         animeEntries,
@@ -577,7 +610,14 @@ export default function App() {
 
     const animeOnlyWatchEvents = animeOnlyGroups.flatMap((g) => g.rows);
     return { kindById, animeOnlyGroups, seriesGroups, movieGroups, animeOnlyWatchEvents };
-  }, [animeGroups, animeEntries, stableAnimeCoverCacheForClassify, aliases, categoryOverrides]);
+  }, [
+    animeGroups,
+    animeEntries,
+    stableTmdbCoverCacheForMerge,
+    stableAnimeCoverCacheForClassify,
+    aliases,
+    categoryOverrides,
+  ]);
 
   const providerCounts = useMemo(() => {
     let crunchyroll = 0;

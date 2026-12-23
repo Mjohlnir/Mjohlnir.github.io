@@ -1940,7 +1940,7 @@ test('MediaDossier exibe série unificada e Universo da Franquia completo com te
     }),
   );
 
-  assert.match(html, /ANIME · CRUNCHYROLL &amp; JELLYFIN/);
+  assert.match(html, /ANIME · CRUNCHYROLL/);
   assert.match(html, /Série unificada no Atlas \(2 temporadas no histórico: T1, T2\)/);
   assert.match(html, /Universo da Franquia: Temporadas, Filmes, OVAs, ONAs e Spin-offs/);
   assert.match(html, /Franchise Saga Season 2/);
@@ -2690,7 +2690,7 @@ test('SeriesMoviesWorkspace, SidebarNav, MediaDossier e ImportView suportam Sér
   );
   assert.match(seriesHtml, /Chernobyl/);
   assert.match(seriesHtml, /Mais filtros/);
-  assert.match(seriesHtml, /Ver episódios \(1\)/);
+  assert.match(seriesHtml, /Episódios \(1\)/);
   assert.match(seriesHtml, /Modo de visualização/);
 
   const filmesHtml = renderToStaticMarkup(
@@ -4089,7 +4089,7 @@ test('episódios do mesmo dia em ordem, textos sem auditoria e matching indexado
       originalLanguage: 'pt',
       originCountries: ['BR'],
     }),
-    'City of God',
+    'Cidade de Deus',
   );
   assert.equal(
     tmdbHelpers.resolvePreferredTmdbTitle({
@@ -4145,7 +4145,7 @@ test('MobLand não rotula título PT-BR como original, convite aceito exibe nome
   const { SidebarNav } = loadTsModule('src/components/SidebarNav.tsx');
   const tmdbHelpers = loadTsModule('src/lib/tmdb.ts');
 
-  assert.equal(tmdbHelpers.TMDB_DOSSIER_CACHE_KEY, 'atlas-tmdb-dossiers-v4');
+  assert.equal(tmdbHelpers.TMDB_DOSSIER_CACHE_KEY, 'atlas-tmdb-dossiers-v5');
   assert.ok(tmdbHelpers.TMDB_MATCHER_VERSION >= 6);
 
   // 1) MobLand dossier must NOT display "Título original: Terra da Máfia"
@@ -6737,14 +6737,14 @@ test('ComicDossier padronizado, remove Assistir episódios, eyebrow FILME, Rings
   assert.equal(classifyWatchGroupKind(rescuedGroups[0], [], {}, {}, {}), 'series');
 
   // 4) TMDB English artwork + PT-BR synopsis + server DB search cache + 429 retry
-  assert.equal(TMDB_DOSSIER_CACHE_KEY, 'atlas-tmdb-dossiers-v4');
-  assert.ok(TMDB_MATCHER_VERSION >= 6);
+  assert.equal(TMDB_DOSSIER_CACHE_KEY, 'atlas-tmdb-dossiers-v5');
+  assert.ok(TMDB_MATCHER_VERSION >= 8);
   const syncSrc = fs.readFileSync('supabase/functions/atlas-sync/index.ts', 'utf8');
-  assert.match(syncSrc, /tmdb:search:v5:/);
-  assert.match(syncSrc, /tmdb:v4:/);
+  assert.match(syncSrc, /tmdb:search:v6:/);
+  assert.match(syncSrc, /tmdb:v5:/);
   assert.match(syncSrc, /res\.status === 429/);
   assert.match(syncSrc, /language: 'pt-PT'/);
-  assert.match(syncSrc, /const preferredPosterPath = englishPosterPath \|\| raw\.poster_path/);
+  assert.match(syncSrc, /const preferredPosterPath = isBrazilian \? raw\.poster_path : englishPosterPath \|\| raw\.poster_path/);
   const wsSrc = fs.readFileSync('src/components/SeriesMoviesWorkspace.tsx', 'utf8');
   assert.match(wsSrc, /transientRetriesRef/);
   assert.match(wsSrc, /if \(searchRes\.error\)/);
@@ -6762,13 +6762,13 @@ test('FILME · JELLYFIN, ptTitle no TMDB, ordenação de Nano Machine no mesmo d
   const dossierSrc = fs.readFileSync('src/components/MediaDossier.tsx', 'utf8');
   assert.doesNotMatch(dossierSrc, /FILME · \$\{\(\s*watchMeta\?\.libraryName/);
   assert.doesNotMatch(dossierSrc, /SÉRIE · \$\{\(\s*watchMeta\?\.libraryName/);
-  assert.match(dossierSrc, /FILME · \$\{\[\.\.\.new Set\(target\.group\.rows\.map/);
+  assert.match(dossierSrc, /resolvePrimaryStreamingProvider\(target\.group\.rows\)/);
 
   // 2) ptTitle preservado em atlas-sync e usado em findBestTmdbCandidate
   const syncSrc = fs.readFileSync('supabase/functions/atlas-sync/index.ts', 'utf8');
   assert.match(syncSrc, /ptTitle:\s*ptTitle \|\| null/);
-  assert.match(syncSrc, /tmdb:search:v5:/);
-  assert.ok(TMDB_MATCHER_VERSION >= 7);
+  assert.match(syncSrc, /tmdb:search:v6:/);
+  assert.ok(TMDB_MATCHER_VERSION >= 8);
 
   const primalFear = findBestTmdbCandidate('As duas faces de um crime', null, 'movie', [
     {
@@ -6856,3 +6856,97 @@ test('FILME · JELLYFIN, ptTitle no TMDB, ordenação de Nano Machine no mesmo d
   assert.match(appSrc, /loadSavedJellyfinSession\(\)/);
   assert.match(appSrc, /loadSavedPlexSession\(\)/);
 });
+
+test('plataforma única sem MOVIES/Letterboxd, obras BR em PT-BR, dedup cross-idioma por TMDB ID e Séries em grade Ampla vertical', async () => {
+  const fs = await import('node:fs');
+  const {
+    resolvePrimaryStreamingProvider,
+    mergeWatchGroupsByResolvedIds,
+    canonicalizeMovieDedupKey,
+    buildWatchGroupExternalLinks,
+  } = loadTsModule('src/lib/mediaHelpers.ts');
+  const { resolvePreferredTmdbTitle, extractTmdbSearchQueries } = loadTsModule('src/lib/tmdb.ts');
+
+  // 1) Plataforma única: ignora Letterboxd e escolhe a primeira plataforma onde o usuário assistiu
+  assert.equal(
+    resolvePrimaryStreamingProvider([
+      { id: '1', provider: 'jellyfin', date: '2026-12-22' },
+      { id: '2', provider: 'primevideo', date: '2025-05-10' },
+      { id: '3', provider: 'letterboxd', date: '2020-01-01' },
+    ]),
+    'primevideo',
+  );
+  assert.equal(
+    resolvePrimaryStreamingProvider([{ id: '1', provider: 'letterboxd', date: '2026-01-01' }]),
+    null,
+  );
+
+  // 2) Obras brasileiras preservam título em português (ex.: O Auto da Compadecida 2)
+  assert.equal(
+    resolvePreferredTmdbTitle({
+      title: 'O Auto da Compadecida 2',
+      originalTitle: 'O Auto da Compadecida 2',
+      englishTitle: "The Rogue's Trial",
+      originalLanguage: 'pt',
+      originCountries: ['BR'],
+    }),
+    'O Auto da Compadecida 2',
+  );
+
+  // 3) Queries limpas para "Medo Real: Eerie Hall – Parte 1" e "Quando a Morte Sussurra 2"
+  const eerieQs = extractTmdbSearchQueries('Medo Real: Eerie Hall – Parte 1', 2024).map((q) => q.query);
+  assert.ok(eerieQs.some((q) => q.includes('Eerie Hall') && !q.includes('Parte 1')));
+
+  // 4) Dedup de "Lord of the Rings 1: The Fellowship..." == "The Lord of the Rings: The Fellowship..."
+  assert.equal(
+    canonicalizeMovieDedupKey('The Lord of the Rings 1: The Fellowship of the Ring (2001)'),
+    canonicalizeMovieDedupKey('The Lord of the Rings: The Fellowship of the Ring'),
+  );
+
+  // 5) Merge cross-idioma por TMDB ID une "O Senhor dos Anéis" (Netflix) + "The Lord of the Rings" (Jellyfin + Prime)
+  const merged = mergeWatchGroupsByResolvedIds(
+    [
+      {
+        id: 'jf-movie:lotr1',
+        title: 'The Lord of the Rings: The Fellowship of the Ring',
+        rows: [
+          { id: 'jf:1', provider: 'jellyfin', date: '2026-12-22', completed: true, media_kind: 'movie', series_url: 'https://jf.example/1' },
+          { id: 'pv:1', provider: 'primevideo', date: '2024-02-01', completed: true, media_kind: 'movie' },
+        ],
+        completeCount: 2,
+        uniqueEpisodeCount: 1,
+        years: new Set(['2026', '2024']),
+        latestDate: '2026-12-22',
+      },
+      {
+        id: 'nf-movie:sociedade',
+        title: 'O Senhor dos Anéis – A Sociedade do Anel',
+        rows: [
+          { id: 'nf:1', provider: 'netflix', date: '2020-05-09', completed: true, media_kind: 'movie' },
+        ],
+        completeCount: 1,
+        uniqueEpisodeCount: 1,
+        years: new Set(['2020']),
+        latestDate: '2020-05-09',
+      },
+    ],
+    {
+      'jf-movie:lotr1': { id: 120, mediaType: 'movie' },
+      'nf-movie:sociedade': { id: 120, mediaType: 'movie' },
+    },
+  );
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].rows.length, 3);
+  const links = buildWatchGroupExternalLinks({ group: merged[0], resolvedTitle: merged[0].title });
+  assert.deepEqual(
+    links.map((l) => l.provider),
+    ['jellyfin', 'netflix', 'primevideo'],
+  );
+
+  // 6) SeriesMoviesWorkspace usa grade 4 colunas vertical unificada para Séries e Filmes, sem meta.libraryName no topo do card
+  const wsSrc = fs.readFileSync('src/components/SeriesMoviesWorkspace.tsx', 'utf8');
+  assert.doesNotMatch(wsSrc, /meta\.libraryName \|\| providerLabel/);
+  assert.doesNotMatch(wsSrc, /lg:grid-cols-3\s*'\s*:\s*'grid grid-cols-1 gap-4 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4/);
+  assert.match(wsSrc, /resolvePrimaryStreamingProvider\(g\.rows\)/);
+});
+

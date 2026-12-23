@@ -1805,7 +1805,12 @@ function resolveTmdbTitleForServer(opts: {
   originalLanguage: string | null;
   originCountries: string[];
 }): string {
-  // Standardize titles in English across the app (all synopses stay in Portuguese)
+  const { isBrazilian } = isBrazilianOrJapaneseTmdb(opts.originalLanguage, opts.originCountries);
+  // Obras brasileiras mantêm sempre o título original em português (nunca traduzir para inglês)
+  if (isBrazilian) {
+    return opts.ptTitle || opts.originalTitle || opts.englishTitle || 'Sem título';
+  }
+  // Obras estrangeiras seguem padronizadas em inglês (sinopses continuam em português)
   if (opts.englishTitle) return opts.englishTitle;
   if (
     opts.originalTitle &&
@@ -1907,7 +1912,7 @@ async function searchTmdbCatalog(
     .replace(/\s+/g, ' ')
     .trim();
   const safeYear = year && Number.isInteger(year) && year >= 1900 && year <= 2100 ? year : null;
-  const cacheKey = `tmdb:search:v5:${mediaType}:${safeYear ?? 'any'}:${normQuery}`.slice(0, 180);
+  const cacheKey = `tmdb:search:v6:${mediaType}:${safeYear ?? 'any'}:${normQuery}`.slice(0, 180);
 
   try {
     const { data: cached } = await admin
@@ -1993,9 +1998,16 @@ async function searchTmdbCatalog(
     seenKeys.add(k);
     const enMatch = enByKey.get(k);
     const enTitle = enMatch ? String(enMatch.title || enMatch.name || '').trim() || null : null;
+    const origLang = typeof r.original_language === 'string' ? r.original_language : null;
+    const origCountries = Array.isArray(r.origin_country)
+      ? (r.origin_country as string[]).filter(Boolean)
+      : [];
+    const { isBrazilian } = isBrazilianOrJapaneseTmdb(origLang, origCountries);
     const normalized = normalizeTmdbSummary(r, fallbackType, enTitle, {
-      posterPath: enMatch?.poster_path || r.poster_path,
-      backdropPath: enMatch?.backdrop_path || r.backdrop_path,
+      posterPath: isBrazilian ? r.poster_path || enMatch?.poster_path : enMatch?.poster_path || r.poster_path,
+      backdropPath: isBrazilian
+        ? r.backdrop_path || enMatch?.backdrop_path
+        : enMatch?.backdrop_path || r.backdrop_path,
       overview: ptOverviewByKey.get(k) || null,
     });
     if (normalized) merged.push(normalized);
@@ -2098,7 +2110,7 @@ async function fetchAndCacheTmdbDossier(
   tmdbId: number,
   mediaType: 'movie' | 'tv',
 ): Promise<Record<string, unknown>> {
-  const cacheKey = `tmdb:v4:${mediaType}:${tmdbId}`;
+  const cacheKey = `tmdb:v5:${mediaType}:${tmdbId}`;
   try {
     const { data: cached } = await admin
       .from('atlas_media_cache')
@@ -2156,26 +2168,31 @@ async function fetchAndCacheTmdbDossier(
     }
   }
 
-  // Always fetch en-US metadata + images so titles and posters/backdrops are standardized in English (or textless)
-  try {
-    const enRaw = await tmdbFetch<Record<string, unknown>>(`/${mediaType}/${tmdbId}`, {
-      language: 'en-US',
-      append_to_response: 'images',
-      include_image_language: 'en,null',
-    });
-    if (!overview && typeof enRaw.overview === 'string' && enRaw.overview.trim()) {
-      overview = enRaw.overview.trim();
+  const { isBrazilian } = isBrazilianOrJapaneseTmdb(originalLanguage, originCountries);
+
+  // Para obras estrangeiras, busca metadados e pôsteres em inglês (ou sem texto).
+  // Para obras brasileiras, preserva título e pôster em português do Brasil.
+  if (!isBrazilian) {
+    try {
+      const enRaw = await tmdbFetch<Record<string, unknown>>(`/${mediaType}/${tmdbId}`, {
+        language: 'en-US',
+        append_to_response: 'images',
+        include_image_language: 'en,null',
+      });
+      if (!overview && typeof enRaw.overview === 'string' && enRaw.overview.trim()) {
+        overview = enRaw.overview.trim();
+      }
+      if (!tagline && typeof enRaw.tagline === 'string' && enRaw.tagline.trim()) {
+        tagline = enRaw.tagline.trim();
+      }
+      const enName = String(enRaw.title || enRaw.name || '').trim();
+      if (enName) englishTitle = enName;
+      const enImages = enRaw.images as { posters?: unknown[]; backdrops?: unknown[] } | undefined;
+      englishPosterPath = pickBestTmdbImagePath(enImages?.posters, 'en', enRaw.poster_path);
+      englishBackdropPath = pickBestTmdbImagePath(enImages?.backdrops, 'en', enRaw.backdrop_path);
+    } catch {
+      // keep PT-BR data if en-US request fails
     }
-    if (!tagline && typeof enRaw.tagline === 'string' && enRaw.tagline.trim()) {
-      tagline = enRaw.tagline.trim();
-    }
-    const enName = String(enRaw.title || enRaw.name || '').trim();
-    if (enName) englishTitle = enName;
-    const enImages = enRaw.images as { posters?: unknown[]; backdrops?: unknown[] } | undefined;
-    englishPosterPath = pickBestTmdbImagePath(enImages?.posters, 'en', enRaw.poster_path);
-    englishBackdropPath = pickBestTmdbImagePath(enImages?.backdrops, 'en', enRaw.backdrop_path);
-  } catch {
-    // keep PT-BR data if en-US request fails
   }
 
   // Cast normalization (use aggregate_credits on TV when richer)
@@ -2417,8 +2434,8 @@ async function fetchAndCacheTmdbDossier(
     originalLanguage,
     originCountries,
   });
-  const preferredPosterPath = englishPosterPath || raw.poster_path;
-  const preferredBackdropPath = englishBackdropPath || raw.backdrop_path;
+  const preferredPosterPath = isBrazilian ? raw.poster_path : englishPosterPath || raw.poster_path;
+  const preferredBackdropPath = isBrazilian ? raw.backdrop_path : englishBackdropPath || raw.backdrop_path;
 
   const dossier: Record<string, unknown> = {
     id: tmdbId,

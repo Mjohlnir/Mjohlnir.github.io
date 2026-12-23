@@ -1860,7 +1860,10 @@ export function stripMovieEditionNoise(rawTitle: string): string {
 }
 
 export function canonicalizeMovieDedupKey(rawTitle: string): string {
-  const cleaned = stripMovieEditionNoise(rawTitle).replace(/['’‘`]/g, '');
+  const cleaned = stripMovieEditionNoise(rawTitle)
+    .replace(/['’‘`]/g, '')
+    // "The Lord of the Rings 1: The Fellowship..." == "The Lord of the Rings: The Fellowship..."
+    .replace(/^(.{4,}?)\s+[1-9]\s*:\s+/i, '$1: ');
   const norm = collapseNormalizedKey(normalizeSearchText(cleaned))
     .replace(/\bzero\b/g, '0')
     .replace(/^(?:the|a|an|o|os|as)\s+/i, '')
@@ -3068,6 +3071,128 @@ export function formatWatchProviderLabel(provider?: string | null): string {
   return WATCH_PROVIDER_LABELS[key] || provider || 'Crunchyroll';
 }
 
+/**
+ * Retorna UMA única plataforma de streaming principal para exibição no card/cabeçalho:
+ * - Ignora `letterboxd` (é plataforma de reviews, não de streaming).
+ * - Prioriza a primeira plataforma em que o usuário assistiu (menor data válida).
+ * - Em empate ou sem data, segue `providerPriorityRank`.
+ */
+export function resolvePrimaryStreamingProvider(rows: WatchEvent[]): string | null {
+  const streamingRows = rows.filter((r) => {
+    const p = (r.provider || 'crunchyroll').trim().toLowerCase();
+    return p !== '' && p !== 'letterboxd';
+  });
+  if (!streamingRows.length) return null;
+
+  let bestProvider = (streamingRows[0].provider || 'crunchyroll').trim().toLowerCase();
+  let bestTs = Number.POSITIVE_INFINITY;
+  let bestRank = providerPriorityRank(bestProvider);
+
+  for (const r of streamingRows) {
+    const p = (r.provider || 'crunchyroll').trim().toLowerCase();
+    const rawTs = r.date ? Date.parse(r.date) : Number.NaN;
+    const ts = Number.isFinite(rawTs) ? rawTs : Number.POSITIVE_INFINITY;
+    const rank = providerPriorityRank(p);
+    if (ts < bestTs || (ts === bestTs && rank < bestRank)) {
+      bestTs = ts;
+      bestRank = rank;
+      bestProvider = p;
+    }
+  }
+  return bestProvider;
+}
+
+/**
+ * Mescla grupos duplicados entre idiomas/plataformas que apontam para o MESMO TMDB ID (filmes/séries)
+ * ou mesmo AniList ID (animes), unificando todas as reproduções e links verificados num único card.
+ */
+export function mergeWatchGroupsByResolvedIds(
+  groups: AnimeSeriesGroup[],
+  tmdbCoverCache: Record<string, { id?: number; mediaType?: string; unmatched?: boolean }> = {},
+  animeCoverCache: Record<string, { id?: number; unmatched?: boolean }> = {},
+): AnimeSeriesGroup[] {
+  const bucketMap = new Map<string, AnimeSeriesGroup[]>();
+
+  for (const g of groups) {
+    const tmdb = tmdbCoverCache[g.id];
+    const anime = animeCoverCache[g.id];
+    let key: string | null = null;
+    if (tmdb && !tmdb.unmatched && tmdb.id && tmdb.id > 0) {
+      const mType = tmdb.mediaType === 'tv' ? 'tv' : tmdb.mediaType === 'movie' ? 'movie' : isMovieWatchGroup(g) ? 'movie' : 'tv';
+      key = `tmdb:${mType}:${tmdb.id}`;
+    } else if (anime && !anime.unmatched && anime.id && anime.id > 0) {
+      key = `anilist:${anime.id}`;
+    }
+    if (!key) continue;
+    const list = bucketMap.get(key) || [];
+    list.push(g);
+    bucketMap.set(key, list);
+  }
+
+  const consumed = new Set<string>();
+  const out: AnimeSeriesGroup[] = [];
+
+  for (const g of groups) {
+    if (consumed.has(g.id)) continue;
+    const tmdb = tmdbCoverCache[g.id];
+    const anime = animeCoverCache[g.id];
+    let key: string | null = null;
+    if (tmdb && !tmdb.unmatched && tmdb.id && tmdb.id > 0) {
+      const mType = tmdb.mediaType === 'tv' ? 'tv' : tmdb.mediaType === 'movie' ? 'movie' : isMovieWatchGroup(g) ? 'movie' : 'tv';
+      key = `tmdb:${mType}:${tmdb.id}`;
+    } else if (anime && !anime.unmatched && anime.id && anime.id > 0) {
+      key = `anilist:${anime.id}`;
+    }
+
+    const peers = key ? bucketMap.get(key) || [] : [];
+    if (peers.length <= 1) {
+      consumed.add(g.id);
+      out.push(g);
+      continue;
+    }
+
+    const sortedPeers = [...peers].sort((a, b) => {
+      const pa = Math.min(...a.rows.map((r) => providerPriorityRank(r.provider)));
+      const pb = Math.min(...b.rows.map((r) => providerPriorityRank(r.provider)));
+      if (pa !== pb) return pa - pb;
+      return b.rows.length - a.rows.length;
+    });
+
+    const primary = sortedPeers[0];
+    const seenRowIds = new Set<string>();
+    const combinedRows: WatchEvent[] = [];
+    const combinedYears = new Set<string>();
+    let latestDate = '';
+    let completeCount = 0;
+
+    for (const peer of sortedPeers) {
+      consumed.add(peer.id);
+      for (const r of peer.rows) {
+        if (seenRowIds.has(r.id)) continue;
+        seenRowIds.add(r.id);
+        combinedRows.push(r);
+        if (r.completed) completeCount++;
+        if (r.date) {
+          combinedYears.add(r.date.slice(0, 4));
+          if (r.date > latestDate) latestDate = r.date;
+        }
+      }
+    }
+
+    out.push({
+      id: primary.id,
+      title: primary.title,
+      rows: combinedRows,
+      completeCount,
+      uniqueEpisodeCount: countUniqueCompletedEpisodes(combinedRows).count,
+      years: combinedYears,
+      latestDate,
+    });
+  }
+
+  return out;
+}
+
 const WESTERN_ANIMATION_MOVIE_RE =
   /^(?:snow white(?: and the seven dwarfs)?|branca de neve(?: e os sete an[oõ]es)?|frozen|cars|carros|toy story|finding nemo|procurando nemo|finding dory|procurando dory|the lion king|o rei le[aã]o|aladdin|mulan|tangled|enrolados|moana|encanto|zootopia|inside out|divertida mente|up(?:\s+altas aventuras)?|wall[-\s]?e|ratatouille|brave|valente|coco|viva\s*-?\s*a vida [eé] uma festa|soul|luca|turning red|red:\s*crescer [eé] uma fera|elemental|elementos|monsters,?\s*inc\.?|monstros s\.?a\.?|monsters university|universidade monstros|the incredibles|os incr[ií]veis|a bug'?s life|vida de inseto|onward|dois irm[aã]os|lightyear|raya and the last dragon|raya e o [uú]ltimo drag[aã]o|big hero 6|operação big hero|wreck-it ralph|detona ralph|ralph breaks the internet|beauty and the beast|a bela e a fera|cinderella|cinderela|sleeping beauty|a bela adormecida|the little mermaid|a pequena sereia|pocahontas|hercules|h[eé]rcules|tarzan|lilo\s*(?:&|and|e)\s*stitch|peter pan|bambi|dumbo|pinocchio|pin[oó]quio|fantasia|robin hood|the aristocats|aristogatas|the jungle book|mogli|101 dalmatians|101 d[aá]lmatas|the hunchback of notre dame|the emperor'?s new groove|a nova onda do imperador|atlantis:\s*the lost empire|treasure planet|planeta do tesouro|brother bear|irm[aã]o urso|bolt|the princess and the frog|a princesa e o sapo|wish|strange world|mundo estranho|shrek|madagascar|kung fu panda|how to train your dragon|como treinar o seu drag[aã]o|despicable me|meu malvado favorito|minions|the secret life of pets|sing|ice age|a era do gelo|rio|spider-man:\s*(?:into|across|beyond) the spider-verse|puss in boots|gato de botas|megamind|megamente|trolls|the boss baby|o poderoso chefinho|hotel transylvania|hotel transilv[aâ]nia|the lego movie|uma aventura lego|wallace\s*(?:&|and)\s*gromit|chicken run|a fuga das galinhas)(?:\s*[:\-–]\s*.+)?(?:\s*\d+)?(?:\s*\(\d{4}\))?$/i;
 
@@ -3452,16 +3577,16 @@ export function buildWatchEpisodeLinks(
 
   if (isJf) {
     const base = extractJellyfinBaseUrl([row], jellyfinServerUrl);
-    if (base) {
-      const explicit = isSafeHttpUrl(row.episode_url) ? row.episode_url! : null;
-      const directUrl = explicit || buildJellyfinItemUrl(base, rawEpId || row.id);
+    const explicit = isSafeHttpUrl(row.episode_url) ? row.episode_url! : null;
+    if (explicit || base) {
+      const directUrl = explicit || (base ? buildJellyfinItemUrl(base, rawEpId || row.id) : null);
       const searchQ = [
         !isUnidentifiedWatchTitle(seriesTitle) ? seriesTitle : row.series,
         row.season != null && row.episode != null ? `S${row.season}E${row.episode}` : row.title,
       ]
         .filter((x) => x && !isUnidentifiedWatchTitle(x))
         .join(' ');
-      const fallbackUrl = buildJellyfinSearchUrl(base, searchQ || row.title || seriesTitle);
+      const fallbackUrl = base ? buildJellyfinSearchUrl(base, searchQ || row.title || seriesTitle) : null;
       const finalUrl = directUrl || fallbackUrl;
       if (finalUrl && isSafeHttpUrl(finalUrl)) {
         links.push({
@@ -3564,13 +3689,14 @@ export function buildWatchGroupExternalLinks(params: {
   }
 
   const jfBase = extractJellyfinBaseUrl(group.rows, jellyfinServerUrl);
-  if (hasJf && jfBase) {
-    const explicit = group.rows.find((r) => r.provider === 'jellyfin' && isSafeHttpUrl(r.series_url))
-      ?.series_url;
+  const jfExplicit = hasJf
+    ? group.rows.find((r) => r.provider === 'jellyfin' && isSafeHttpUrl(r.series_url))?.series_url
+    : undefined;
+  if (hasJf && (jfBase || jfExplicit)) {
     const jfRow = group.rows.find((r) => r.provider === 'jellyfin');
     const rawTarget = jfRow?.series_id || group.id;
-    const directUrl = explicit || buildJellyfinItemUrl(jfBase, rawTarget);
-    const url = directUrl || buildJellyfinSearchUrl(jfBase, title);
+    const directUrl = jfExplicit || (jfBase ? buildJellyfinItemUrl(jfBase, rawTarget) : null);
+    const url = directUrl || (jfBase ? buildJellyfinSearchUrl(jfBase, title) : null);
     if (url && isSafeHttpUrl(url)) {
       links.push({
         provider: 'jellyfin',
@@ -3649,7 +3775,17 @@ export function buildWatchGroupExternalLinks(params: {
     }
   }
 
-  return links;
+  const dedupedLinks: WatchLinkItem[] = [];
+  const seenProviders = new Set<string>();
+  for (const item of links) {
+    if (!item?.url || !isSafeHttpUrl(item.url)) continue;
+    if (item.provider === 'letterboxd' && !includeLetterboxd) continue;
+    if (seenProviders.has(item.provider)) continue;
+    seenProviders.add(item.provider);
+    dedupedLinks.push(item);
+  }
+  dedupedLinks.sort((a, b) => providerPriorityRank(a.provider) - providerPriorityRank(b.provider));
+  return dedupedLinks;
 }
 
 export function buildAnimeSeasonWatchLinks(params: {

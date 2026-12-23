@@ -38,6 +38,7 @@ import {
   formatIsoDate,
   formatMediaFormatLabel,
   formatWatchProviderLabel,
+  resolvePrimaryStreamingProvider,
   getCriticalMean,
   getGroupLatestThumbnail,
   inferGroupSingleSeason,
@@ -1349,17 +1350,18 @@ export function MediaDossier({
                 {target.kind === 'tmdb'
                   ? `${target.mediaType === 'movie' ? 'FILME' : 'SÉRIE'} · TMDB · DESCOBRIR`
                   : target.kind === 'crunchyroll'
-                    ? effectiveWatchKind === 'movie'
-                      ? `FILME · ${[...new Set(target.group.rows.map((r) => formatWatchProviderLabel(r.provider)))]
-                          .join(' & ')
-                          .toUpperCase()}`
-                      : effectiveWatchKind === 'series'
-                        ? `SÉRIE · ${[...new Set(target.group.rows.map((r) => formatWatchProviderLabel(r.provider)))]
-                            .join(' & ')
-                            .toUpperCase()}`
-                        : `ANIME · ${[...new Set(target.group.rows.map((r) => formatWatchProviderLabel(r.provider)))]
-                            .join(' & ')
-                            .toUpperCase()}`
+                    ? (() => {
+                        const kindLabel =
+                          effectiveWatchKind === 'movie'
+                            ? 'FILME'
+                            : effectiveWatchKind === 'series'
+                              ? 'SÉRIE'
+                              : 'ANIME';
+                        const primaryProvider = resolvePrimaryStreamingProvider(target.group.rows);
+                        return primaryProvider
+                          ? `${kindLabel} · ${formatWatchProviderLabel(primaryProvider).toUpperCase()}`
+                          : kindLabel;
+                      })()
                     : `${formatMediaFormatLabel(primaryMedia?.format || target.mediaType).toUpperCase()} · ${
                         (target.mediaType === 'MANGA'
                           ? MANGA_STATUS_LABELS[target.entry.status || '']
@@ -1594,11 +1596,11 @@ export function MediaDossier({
                       ? 'Filme'
                       : effectiveWatchKind === 'series'
                         ? 'Série'
-                        : 'Anime'}{' '}
-                    ·{' '}
-                    {watchMeta.providers
-                      .map((p) => formatWatchProviderLabel(p))
-                      .join(' & ')}
+                        : 'Anime'}
+                    {(() => {
+                      const primaryProvider = resolvePrimaryStreamingProvider(target.group.rows);
+                      return primaryProvider ? ` · ${formatWatchProviderLabel(primaryProvider)}` : '';
+                    })()}
                     {(() => {
                       if (effectiveWatchKind === 'movie') return '';
                       const meta = isNonAnimeWatch

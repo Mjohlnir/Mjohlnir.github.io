@@ -18,8 +18,8 @@ import type {
 } from '@/src/types/atlas';
 
 export const TMDB_COVER_CACHE_KEY = 'atlas-tmdb-covers-v1';
-export const TMDB_DOSSIER_CACHE_KEY = 'atlas-tmdb-dossiers-v4';
-export const TMDB_MATCHER_VERSION = 7;
+export const TMDB_DOSSIER_CACHE_KEY = 'atlas-tmdb-dossiers-v5';
+export const TMDB_MATCHER_VERSION = 8;
 const TMDB_DOSSIER_TTL_MS = 24 * 60 * 60 * 1000;
 
 const LATIN_TITLE_RE = /^[\x20-\x7E\u00C0-\u024F\u2010-\u2027]+$/;
@@ -40,6 +40,7 @@ export function isBrazilianOrJapaneseOrigin(info?: {
 
 export function resolvePreferredTmdbTitle(info?: {
   title?: string | null;
+  ptTitle?: string | null;
   originalTitle?: string | null;
   englishTitle?: string | null;
   originalLanguage?: string | null;
@@ -47,18 +48,28 @@ export function resolvePreferredTmdbTitle(info?: {
 } | null): string {
   if (!info) return '';
   const lang = String(info.originalLanguage || '').trim().toLowerCase();
+  const countries = Array.isArray(info.originCountries)
+    ? info.originCountries.map((c) => String(c || '').trim().toUpperCase())
+    : [];
+  const isBrazilian = lang === 'pt' || countries.includes('BR');
   const title = String(info.title || '').trim();
+  const ptTitle = String(info.ptTitle || '').trim();
   const original = String(info.originalTitle || '').trim();
   const english = String(info.englishTitle || '').trim();
 
-  // Standardize titles in English across the app (all synopses stay in Portuguese)
+  // Obras brasileiras permanecem sempre em português
+  if (isBrazilian) {
+    return ptTitle || original || title || english;
+  }
+
+  // Demais obras permanecem padronizadas em inglês (sinopses em português)
   if (english) {
     return english;
   }
   if (original && (lang === 'en' || LATIN_TITLE_RE.test(original))) {
     return original;
   }
-  return title || original;
+  return title || ptTitle || original;
 }
 
 function stripTitleNoise(raw: string): { clean: string; year: number | null } {
@@ -107,9 +118,14 @@ export function extractTmdbSearchQueries(
 
   push(clean, year);
   // Secondary fallback for numbered franchise entries like "Lord of the Rings 2: The Two Towers" -> "Lord of the Rings: The Two Towers"
-  const unnumberedColon = clean.replace(/^(.{4,}?)\s+[2-9]\s*:\s+([a-z\p{L}].{3,})$/iu, '$1: $2').trim();
+  const unnumberedColon = clean.replace(/^(.{4,}?)\s+[1-9]\s*:\s+([a-z\p{L}].{3,})$/iu, '$1: $2').trim();
   if (unnumberedColon && unnumberedColon !== clean) {
     push(unnumberedColon, year);
+  }
+  // Fallback removing trailing "– Parte 1" / "- Part 2" / "– Part I"
+  const withoutPart = clean.replace(/\s*[–—:-]\s*(?:parte|part|pt\.?)\s*(?:\d{1,2}|i{1,3}|iv)\s*$/iu, '').trim();
+  if (withoutPart && withoutPart !== clean && withoutPart.length >= 3) {
+    push(withoutPart, year);
   }
   const splitParts = clean.split(/\s+[–—-]\s+/).map((p) => p.trim()).filter((p) => p.length >= 3);
   if (splitParts.length >= 2) {
@@ -118,12 +134,23 @@ export function extractTmdbSearchQueries(
   }
   const colonIdx = clean.indexOf(':');
   if (colonIdx >= 5) {
-    push(clean.slice(0, colonIdx), year);
+    const beforeColon = clean.slice(0, colonIdx).trim();
+    const afterColon = clean.slice(colonIdx + 1).replace(/\s*[–—:-]\s*(?:parte|part|pt\.?)\s*(?:\d{1,2}|i{1,3}|iv)\s*$/iu, '').trim();
+    push(beforeColon, year);
+    if (afterColon.length >= 4) push(afterColon, year);
+  }
+  // Fallback removing trailing sequel number ("Quando a Morte Sussurra 2" -> "Quando a Morte Sussurra")
+  const withoutSequelNum = clean.replace(/\s+(?:[2-9]|ii|iii|iv)\s*$/i, '').trim();
+  if (withoutSequelNum && withoutSequelNum !== clean && withoutSequelNum.length >= 4 && year !== null) {
+    push(withoutSequelNum, year);
   }
   if (year !== null) {
     push(clean, null);
     if (unnumberedColon && unnumberedColon !== clean) {
       push(unnumberedColon, null);
+    }
+    if (withoutPart && withoutPart !== clean && withoutPart.length >= 3) {
+      push(withoutPart, null);
     }
   }
   return out;

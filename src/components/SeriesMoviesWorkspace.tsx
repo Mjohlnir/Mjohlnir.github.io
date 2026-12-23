@@ -26,6 +26,7 @@ import {
   getGroupLatestThumbnail,
   isSafeHttpUrl,
   isUnidentifiedWatchTitle,
+  resolvePrimaryStreamingProvider,
   resolveWatchGroupTitle,
   translateGenre,
 } from '@/src/lib/mediaHelpers';
@@ -185,6 +186,7 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
       const preferredTmdbTitle = hasTmdbMatch
         ? resolvePreferredTmdbTitle({
             title: localDossier?.title || tmdbCached?.title,
+            ptTitle: tmdbCached?.ptTitle,
             originalTitle: localDossier?.originalTitle || tmdbCached?.originalTitle,
             englishTitle: localDossier?.englishTitle || tmdbCached?.englishTitle,
             originalLanguage: localDossier?.originalLanguage || tmdbCached?.originalLanguage,
@@ -843,11 +845,9 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
               ? 'grid grid-cols-1 gap-3'
               : layout === 'compact'
                 ? 'grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5'
-                : layout === 'medium'
-                  ? 'grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5'
-                  : isSeries
-                    ? 'grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3'
-                    : 'grid grid-cols-1 gap-4 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4'
+              : layout === 'medium'
+                ? 'grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5'
+                : 'grid grid-cols-1 gap-4 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4'
           }
         >
           {filtered.slice(0, visibleLimit).map((item) => {
@@ -856,16 +856,12 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
             const durationText = formatDurationMinutes(meta.totalDurationMs);
             const genresText = meta.genres.slice(0, 2).map(translateGenre).join(' · ');
 
-            const nonLetterboxdProviders = g.rows.filter(
-              (r) => (r.provider || '').trim().toLowerCase() !== 'letterboxd',
-            );
-            const providerLabel = [
-              ...new Set(
-                (nonLetterboxdProviders.length > 0 ? nonLetterboxdProviders : g.rows).map((r) =>
-                  formatWatchProviderLabel(r.provider),
-                ),
-              ),
-            ].join(' & ');
+            const primaryProvider = resolvePrimaryStreamingProvider(g.rows);
+            const primaryProviderLabel = primaryProvider
+              ? formatWatchProviderLabel(primaryProvider)
+              : isSeries
+                ? 'Série'
+                : 'Filme';
             const externalLinks = buildWatchGroupExternalLinks({
               group: g,
               resolvedTitle: displayTitle,
@@ -905,8 +901,11 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
                       <div className="flex flex-wrap items-baseline justify-between gap-2">
                         <div className="min-w-0">
                           <p className="text-[10px] font-semibold tracking-wider text-violet-300">
-                            {isSeries ? 'SÉRIE' : 'FILME'} ·{' '}
-                            {(meta.libraryName || providerLabel).toUpperCase()}
+                            {primaryProvider
+                              ? `${isSeries ? 'SÉRIE' : 'FILME'} · ${primaryProviderLabel.toUpperCase()}`
+                              : isSeries
+                                ? 'SÉRIE'
+                                : 'FILME'}
                           </p>
                           <h3 className="truncate font-display text-sm font-semibold text-white">
                             {displayTitle}
@@ -928,7 +927,7 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
                           genresText,
                         ]
                           .filter(Boolean)
-                          .join(' · ') || providerLabel}
+                          .join(' · ') || primaryProviderLabel}
                       </p>
 
                       {isSeries && model ? (
@@ -962,77 +961,85 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
               return (
                 <article
                   key={g.id}
-                  className="flex flex-col overflow-hidden rounded-xl border border-white/[0.07] bg-[#111824]"
+                  className="group flex flex-col overflow-hidden rounded-xl border border-white/[0.07] bg-[#111824] transition hover:border-violet-400/50"
                 >
                   <button
                     type="button"
                     onClick={() => onOpenGroup(g.id)}
-                    className={`flex flex-1 text-left transition hover:bg-white/[0.02] ${
-                      layout === 'medium' || layout === 'compact' ? 'gap-3 p-3' : 'gap-3.5 p-3.5'
-                    }`}
+                    className="flex flex-1 flex-col text-left"
                   >
+                    <div className="aspect-[2/3] w-full overflow-hidden bg-[#0c121c]">
+                      <MediaImage
+                        src={coverUrl}
+                        alt={displayTitle}
+                        title={displayTitle}
+                        kind="anime"
+                        className="transition-transform duration-300 group-hover:scale-[1.03]"
+                      />
+                    </div>
                     <div
-                      className={`aspect-[2/3] shrink-0 overflow-hidden rounded-lg border border-white/10 bg-[#0c121c] ${
-                        layout === 'compact' ? 'w-14' : layout === 'medium' ? 'w-16' : 'w-20'
+                      className={`flex flex-1 flex-col justify-between ${
+                        layout === 'compact' ? 'gap-1.5 p-2.5' : layout === 'medium' ? 'gap-2 p-3' : 'gap-2.5 p-3.5'
                       }`}
                     >
-                      <MediaImage src={coverUrl} alt={displayTitle} title={displayTitle} kind="anime" />
-                    </div>
-                    <div className="min-w-0 flex-1 space-y-2">
-                      <div>
-                        <p className="truncate text-[10px] font-semibold tracking-wider text-violet-300">
-                          SÉRIE · {(meta.libraryName || providerLabel).toUpperCase()}
-                        </p>
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between gap-2 text-[10px]">
+                          <span className="truncate font-semibold tracking-wider text-violet-300">
+                            {primaryProviderLabel.toUpperCase()}
+                          </span>
+                          {meta.officialRating && (
+                            <span className="shrink-0 font-medium text-[#8d9fb6]">
+                              {meta.officialRating}
+                            </span>
+                          )}
+                        </div>
                         <h3
-                          className={`mt-0.5 line-clamp-2 font-display font-semibold text-white ${
+                          className={`line-clamp-2 font-display font-semibold text-white ${
                             layout === 'medium' || layout === 'compact' ? 'text-[13px]' : 'text-sm'
                           }`}
                         >
                           {displayTitle}
                         </h3>
+                        <p className="tabular-nums truncate text-[11px] text-[#8d9fb6]">
+                          {[
+                            `${g.uniqueEpisodeCount || g.rows.length} ${(g.uniqueEpisodeCount || g.rows.length) === 1 ? 'ep.' : 'ep.'}`,
+                            seasons.length > 1 ? `${seasons.length} temp.` : '',
+                            layout !== 'compact' ? genresText : '',
+                          ]
+                            .filter(Boolean)
+                            .join(' · ')}
+                        </p>
+                        {model && (
+                          <ProgressBar
+                            model={model}
+                            unit="episódios assistidos"
+                            compact={layout === 'compact' || layout === 'medium'}
+                          />
+                        )}
                       </div>
 
-                      <p className="tabular-nums truncate text-[11px] text-[#9eb0c7]">
-                        {[
-                          meta.communityRating != null ? `★ ${meta.communityRating.toFixed(1)}` : '',
-                          `${g.rows.length} ${g.rows.length === 1 ? 'episódio' : 'episódios'}`,
-                          seasons.length > 1 ? `${seasons.length} temp.` : '',
-                        ]
-                          .filter(Boolean)
-                          .join(' · ')}
-                      </p>
-
-                      {model && (
-                        <ProgressBar
-                          model={model}
-                          unit="episódios assistidos"
-                          compact={layout === 'compact' || layout === 'medium'}
-                        />
-                      )}
-
-                      {layout !== 'compact' && (genresText || latest) && (
-                        <p className="tabular-nums truncate text-[11px] text-[#7c8da5]">
-                          {latest
-                            ? `Último: ${
-                                latest.metadata ? `T${latest.season ?? '?'} · EP ${latest.episode ?? '?'}` : 'ep.'
-                              } · ${formatIsoDate(latest.date)}`
-                            : genresText}
-                        </p>
-                      )}
+                      <div className="tabular-nums flex items-center justify-between border-t border-white/[0.06] pt-2 text-xs">
+                        <span className="font-semibold text-[#eab56b]">
+                          {meta.communityRating != null ? `★ ${meta.communityRating.toFixed(1)}` : 'Em dia'}
+                        </span>
+                        <span className="text-[#9eb0c7]">
+                          {latest?.date ? formatIsoDate(latest.date) : meta.year || '—'}
+                        </span>
+                      </div>
                     </div>
                   </button>
 
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.06] px-3.5 py-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.06] bg-[#0b1019]/70 px-3 py-1.5">
                     <button
                       type="button"
                       onClick={() => setExpandedSeries(isExpanded ? null : g.id)}
-                      className="inline-flex items-center gap-1.5 text-xs font-medium text-violet-300 hover:underline"
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-violet-300 hover:underline"
                     >
-                      <span>{isExpanded ? 'Ocultar episódios' : `Ver episódios (${g.rows.length})`}</span>
+                      <span>{isExpanded ? 'Ocultar' : `Episódios (${g.rows.length})`}</span>
                       {isExpanded ? (
-                        <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
+                        <ChevronUp className="h-3 w-3" aria-hidden="true" />
                       ) : (
-                        <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+                        <ChevronDown className="h-3 w-3" aria-hidden="true" />
                       )}
                     </button>
                     {externalLinks.length > 0 && (
@@ -1054,16 +1061,16 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
                   </div>
 
                   {isExpanded && (
-                    <div className="max-h-64 divide-y divide-white/[0.06] overflow-y-auto border-t border-white/[0.06] bg-[#0b1019] px-3.5 py-2">
+                    <div className="max-h-56 divide-y divide-white/[0.06] overflow-y-auto border-t border-white/[0.06] bg-[#0b1019] px-3 py-2">
                       {g.rows
                         .slice()
                         .sort(compareWatchEventsByDayAndEpisode)
                         .map((r) => {
                           const w = computeWatchStatus(r);
                           return (
-                            <div key={r.id} className="flex items-center gap-3 py-2 text-xs">
+                            <div key={r.id} className="flex items-center gap-3 py-1.5 text-xs">
                               <div className="min-w-0 flex-1">
-                                <p className="font-medium text-white">
+                                <p className="truncate font-medium text-white">
                                   {r.metadata
                                     ? `T${r.season ?? '?'} · EP ${r.episode ?? '?'}`
                                     : 'Episódio não identificado'}
@@ -1111,7 +1118,7 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
                     <div>
                       <div className="flex items-center justify-between gap-2 text-[10px]">
                         <span className="truncate font-semibold tracking-wider text-violet-300">
-                          {(meta.libraryName || providerLabel).toUpperCase()}
+                          {primaryProviderLabel.toUpperCase()}
                         </span>
                         {meta.officialRating && (
                           <span className="shrink-0 font-medium text-[#8d9fb6]">
@@ -1128,7 +1135,7 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
                       </h3>
                       {(layout === 'large' || layout === 'medium') && (
                         <p className="mt-1 truncate text-[11px] text-[#8d9fb6]">
-                          {[genresText, durationText].filter(Boolean).join(' · ') || providerLabel}
+                          {[genresText, durationText].filter(Boolean).join(' · ') || primaryProviderLabel}
                         </p>
                       )}
                       {layout === 'large' && meta.overview && (
