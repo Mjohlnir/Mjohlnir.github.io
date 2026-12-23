@@ -7283,3 +7283,98 @@ test('Backfill automático de capas das críticas sem reenviar CSV, cache em mem
     'series',
   );
 });
+
+test('Multi-dois-pontos (Junji Ito), subtítulo (Naruto O Filme), TMDB_MATCHER_VERSION >= 9 e fila de capas sem autocancelamento', async () => {
+  const fs = await import('node:fs');
+  const {
+    TMDB_MATCHER_VERSION,
+    extractSplitSeriesPrefixes,
+    looksLikeCompoundEpisodeTitle,
+    searchTmdbBestMatchWithFallback,
+  } = loadTsModule('src/lib/tmdb.ts');
+
+  assert.ok(TMDB_MATCHER_VERSION >= 9, 'TMDB_MATCHER_VERSION deve subir para reprocessar unmatched antigos');
+
+  const junjiTitle = 'Junji Ito: Histórias Macabras do Japão: Os estranhos irmãos Hikizuri';
+  assert.deepEqual(extractSplitSeriesPrefixes(junjiTitle), [
+    'Junji Ito: Histórias Macabras do Japão',
+    'Junji Ito',
+  ]);
+  assert.equal(looksLikeCompoundEpisodeTitle(junjiTitle), true);
+
+  const junjiCalls = [];
+  const junjiRes = await searchTmdbBestMatchWithFallback({
+    title: junjiTitle,
+    year: null,
+    expectedType: 'movie',
+    searchFn: async (q, mt) => {
+      junjiCalls.push({ q, mt });
+      if (q === 'Junji Ito: Histórias Macabras do Japão' && mt === 'multi') {
+        return {
+          configured: true,
+          results: [
+            {
+              id: 203670,
+              mediaType: 'tv',
+              title: 'Junji Ito Maniac: Japanese Tales of the Macabre',
+              ptTitle: 'Junji Ito Maniac: Histórias Macabras do Japão',
+              originalTitle: '伊藤潤二『マニアック』',
+              englishTitle: 'Junji Ito Maniac: Japanese Tales of the Macabre',
+              year: 2023,
+              posterUrl: 'https://image.tmdb.org/t/p/w500/junji.jpg',
+              voteCount: 250,
+              popularity: 35,
+            },
+          ],
+        };
+      }
+      return { configured: true, results: [] };
+    },
+  });
+  assert.equal(junjiRes.match?.id, 203670);
+  assert.equal(junjiRes.match?.mediaType, 'tv');
+  assert.ok(
+    junjiCalls.some((c) => c.q === 'Junji Ito: Histórias Macabras do Japão' && c.mt === 'multi'),
+    'Deveria tentar o prefixo mais específico antes do último ":" em multi',
+  );
+
+  // Naruto O Filme: subtítulo resolve mesmo quando a busca cheia em 'movie' retorna vazio
+  const narutoRes = await searchTmdbBestMatchWithFallback({
+    title: 'Naruto O Filme: O Confronto Ninja no País da Neve',
+    year: null,
+    expectedType: 'movie',
+    searchFn: async (q, mt) => {
+      if (q === 'O Confronto Ninja no País da Neve' && mt === 'multi') {
+        return {
+          configured: true,
+          results: [
+            {
+              id: 16906,
+              mediaType: 'movie',
+              title: 'Naruto the Movie: Ninja Clash in the Land of Snow',
+              ptTitle: 'Naruto o Filme: Confronto Ninja no País da Neve',
+              originalTitle: '劇場版 NARUTO 大活劇！雪姫忍法帖だってばよ!!',
+              englishTitle: 'Naruto the Movie: Ninja Clash in the Land of Snow',
+              year: 2004,
+              posterUrl: 'https://image.tmdb.org/t/p/w500/naruto.jpg',
+              voteCount: 400,
+              popularity: 30,
+            },
+          ],
+        };
+      }
+      return { configured: true, results: [] };
+    },
+  });
+  assert.equal(narutoRes.match?.id, 16906);
+
+  // Verifica que SeriesMoviesWorkspace não cancela o lote inteiro ao atualizar tmdbCoverCache
+  const wsSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/SeriesMoviesWorkspace.tsx'), 'utf8');
+  assert.match(wsSrc, /enrichmentRunningRef/);
+  assert.match(wsSrc, /enrichmentStateRef/);
+  assert.match(wsSrc, /\}, \[isSeries, groups\.length, visibleLimit, tmdbTick\]\);/);
+
+  // Verifica que MediaDossier reprocessa unmatched gravado com matcherVersion antigo
+  const dossierSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/MediaDossier.tsx'), 'utf8');
+  assert.match(dossierSrc, /cachedTmdbCover\?\.unmatched && \(cachedTmdbCover\.matcherVersion \?\? 1\) >= TMDB_MATCHER_VERSION/);
+});

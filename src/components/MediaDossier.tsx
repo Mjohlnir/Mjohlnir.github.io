@@ -569,7 +569,7 @@ export function MediaDossier({
         target.kind === 'crunchyroll' &&
         !isUnidentifiedWatchTitle(initialWatchTitle) &&
         !tmdbAutoSearchAttemptedRef.current.has(targetIdentity) &&
-        !cachedTmdbCover?.unmatched
+        !(cachedTmdbCover?.unmatched && (cachedTmdbCover.matcherVersion ?? 1) >= TMDB_MATCHER_VERSION)
       ) {
         tmdbAutoSearchAttemptedRef.current.add(targetIdentity);
         setLoading(true);

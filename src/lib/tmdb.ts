@@ -19,7 +19,7 @@ import type {
 
 export const TMDB_COVER_CACHE_KEY = 'atlas-tmdb-covers-v1';
 export const TMDB_DOSSIER_CACHE_KEY = 'atlas-tmdb-dossiers-v5';
-export const TMDB_MATCHER_VERSION = 8;
+export const TMDB_MATCHER_VERSION = 9;
 const TMDB_DOSSIER_TTL_MS = 24 * 60 * 60 * 1000;
 
 const LATIN_TITLE_RE = /^[\x20-\x7E\u00C0-\u024F\u2010-\u2027]+$/;
@@ -161,24 +161,79 @@ export function extractTmdbSearchQueries(
 const COMPOUND_EPISODE_TITLE_HINT_RE =
   /:\s*(?:\d{1,3}\s*[ªº°]\s*(?:noite|dia|parte|cap[ií]tulo|ato|ep\.?|epis[oó]dio|li[cç][aã]o|hist[oó]ria|vol\.?)|ep(?:isode|is[oó]dio|\.)?\s*\d+|temporada\s*\d+|season\s*\d+)|[–—-]\s*(?:parte|part|pt\.?)\s*(?:1|i)\b/iu;
 
-export function extractSplitSeriesPrefix(rawTitle: string): string | null {
+const SEGMENT_EPISODE_OR_SEASON_MARKER_RE =
+  /^(?:\d{1,3}\s*[ªº°]\s*(?:noite|dia|parte|cap[ií]tulo|ato|ep\.?|epis[oó]dio|li[cç][aã]o|hist[oó]ria|vol\.?|round|fase|miss[aã]o|caso|turno|night|day|act|chapter|episode|part)|(?:season|temporada|temp\.?|episode|epis[oó]dio|ep\.?|vol\.?|volume|part|parte|book|livro|chapter|cap[ií]tulo|s)\s*\d*)$/i;
+
+export function extractSplitSeriesPrefixes(rawTitle: string): string[] {
   const { clean } = stripTitleNoise(rawTitle);
-  const colonIdx = clean.indexOf(':');
-  if (colonIdx >= 4) {
-    const prefix = clean.slice(0, colonIdx).trim();
-    if (prefix.length >= 3) return prefix;
+  const out: string[] = [];
+  const push = (val: string) => {
+    const trimmed = val.replace(/[:\-–—\s]+$/, '').trim();
+    if (trimmed.length < 3) return;
+    if (!out.some((x) => x.toLowerCase() === trimmed.toLowerCase())) {
+      out.push(trimmed);
+    }
+  };
+
+  // Multi-colon titles (e.g. "Junji Ito: Histórias Macabras do Japão: Os estranhos irmãos Hikizuri"):
+  // try MOST specific real prefix first ("Junji Ito: Histórias Macabras do Japão"), skipping
+  // episode/season marker segments like "1ª noite" or "Temporada 1".
+  const colonParts = clean.split(/:\s*/).map((p) => p.trim()).filter(Boolean);
+  if (colonParts.length >= 2) {
+    for (let len = colonParts.length - 1; len >= 1; len--) {
+      if (SEGMENT_EPISODE_OR_SEASON_MARKER_RE.test(colonParts[len - 1])) continue;
+      const joined = colonParts.slice(0, len).join(': ').trim();
+      if (joined.length >= 3) push(joined);
+    }
+    if (!out.length && colonParts[0].length >= 3) {
+      push(colonParts[0]);
+    }
   }
+
   const dashMatch = clean.match(/^(.{4,}?)\s+[–—]\s+(.+)$/);
   if (dashMatch) {
-    const prefix = dashMatch[1].trim();
-    if (prefix.length >= 4) return prefix;
+    push(dashMatch[1]);
   }
-  return null;
+  return out;
+}
+
+export function extractSplitSeriesPrefix(rawTitle: string): string | null {
+  return extractSplitSeriesPrefixes(rawTitle)[0] ?? null;
 }
 
 export function looksLikeCompoundEpisodeTitle(rawTitle: string): boolean {
   const { clean } = stripTitleNoise(rawTitle);
-  return COMPOUND_EPISODE_TITLE_HINT_RE.test(clean);
+  if (COMPOUND_EPISODE_TITLE_HINT_RE.test(clean)) return true;
+  const colonParts = clean.split(/:\s*/).map((p) => p.trim()).filter(Boolean);
+  if (colonParts.length >= 3 && colonParts[0].length >= 3 && colonParts[colonParts.length - 1].length >= 3) {
+    return true;
+  }
+  return false;
+}
+
+function scoreTitlePairSimilarity(queryTitle: string, candidateTitle: string): number {
+  const qNorm = stripLeadingTitleArticle(normalizeTmdbComparisonText(queryTitle));
+  const cNorm = stripLeadingTitleArticle(normalizeTmdbComparisonText(candidateTitle));
+  if (!qNorm || !cNorm) return 0;
+  if (qNorm === cNorm) return 100;
+  if (qNorm.length >= 5 && cNorm.startsWith(`${qNorm} `)) return 88;
+  if (cNorm.length >= 5 && qNorm.startsWith(`${cNorm} `)) return 84;
+  const qTokens = qNorm.split(/\s+/).filter((t) => t.length >= 2);
+  const cTokens = cNorm.split(/\s+/).filter((t) => t.length >= 2);
+  if (!qTokens.length || !cTokens.length) return 0;
+  const cSet = new Set(cTokens);
+  const qSet = new Set(qTokens);
+  const shared = qTokens.filter((t) => cSet.has(t)).length;
+  const denom = Math.max(qSet.size, cSet.size);
+  const maxRatio = shared / denom;
+  const queryCoverage = shared / qSet.size;
+  if (qSet.size >= 3 && queryCoverage >= 0.8 && maxRatio >= 0.65) {
+    return Math.round(70 + maxRatio * 24);
+  }
+  if (qSet.size >= 2 && maxRatio >= 0.68) {
+    return Math.round(64 + maxRatio * 26);
+  }
+  return 0;
 }
 
 export function findBestTmdbCandidate(
@@ -978,6 +1033,49 @@ export async function fetchTmdbDossierCloud(
   };
 }
 
+function getBestCandidateTitleSimilarity(queryTitle: string, cand: TmdbSummaryItem): number {
+  const names = [cand.title, cand.ptTitle, cand.originalTitle, cand.englishTitle].filter(
+    (t): t is string => Boolean(t),
+  );
+  let best = 0;
+  for (const name of names) {
+    best = Math.max(best, scoreTitlePairSimilarity(queryTitle, name));
+  }
+  return best;
+}
+
+function findStrongMatchForQuery(
+  queryTitle: string,
+  expectedYear: number | null | undefined,
+  expectedType: TmdbMediaType | null,
+  candidates: TmdbSummaryItem[],
+): TmdbSummaryItem | null {
+  const strict = findBestTmdbCandidate(queryTitle, expectedYear, expectedType, candidates);
+  if (strict) return strict;
+  // Also handle strong token-overlap matches (e.g. "Junji Ito: Histórias Macabras do Japão"
+  // vs "Junji Ito Maniac: Histórias Macabras do Japão")
+  let best: TmdbSummaryItem | null = null;
+  let bestScore = 0;
+  for (const cand of candidates) {
+    let sim = getBestCandidateTitleSimilarity(queryTitle, cand);
+    if (sim < 72) continue;
+    if (expectedType && cand.mediaType === expectedType) sim += 8;
+    else if (expectedType && cand.mediaType !== expectedType) sim -= 14;
+    if (expectedYear && cand.year) {
+      const diff = Math.abs(expectedYear - cand.year);
+      if (diff === 0) sim += 14;
+      else if (diff === 1) sim += 6;
+      else if (diff >= 3) sim -= 14;
+    }
+    if (cand.posterUrl) sim += 4;
+    if (sim > bestScore) {
+      bestScore = sim;
+      best = cand;
+    }
+  }
+  return bestScore >= 78 ? best : null;
+}
+
 export async function searchTmdbBestMatchWithFallback(options: {
   title: string;
   year?: number | null;
@@ -999,6 +1097,7 @@ export async function searchTmdbBestMatchWithFallback(options: {
   let searchFailed = false;
   let lastError: string | undefined;
 
+  // 1) Direct search using expectedType (for regular movies & series)
   for (const q of queries.slice(0, 3)) {
     const searchRes = await searchFn(q.query, options.expectedType || 'multi', q.year);
     if (!searchRes.configured) {
@@ -1013,48 +1112,83 @@ export async function searchTmdbBestMatchWithFallback(options: {
     if (best) {
       return { configured: true, match: best, searchFailed: false };
     }
+    // If q.query is a clean stripped variant of the full title (e.g. subtitle after ":", or without "– Parte 1"),
+    // allow strong match against q.query itself (fixes "Naruto O Filme: O Confronto Ninja no País da Neve").
+    if (q.query !== first.query && q.query.length >= 8) {
+      const subMatch = findStrongMatchForQuery(q.query, q.year, options.expectedType, searchRes.results);
+      if (subMatch && getBestCandidateTitleSimilarity(q.query, subMatch) >= 84) {
+        return { configured: true, match: subMatch, searchFailed: false };
+      }
+    }
   }
 
-  // Fallback for compound Netflix/streaming titles (e.g. "Medo Real: Eerie Hall – Parte 1",
-  // "Canções da Noite: 1ª noite: o primeiro voo"): retry the prefix before ":"/"–" on 'multi'
-  // without penalizing TV series matches when the row was misimported as a movie.
-  if (!searchFailed) {
-    const splitPrefix = extractSplitSeriesPrefix(options.title);
-    const shouldTryCrossType =
-      Boolean(splitPrefix) &&
-      (options.title.includes(':') ||
-        looksLikeCompoundEpisodeTitle(options.title) ||
-        options.expectedType === 'movie');
-    if (splitPrefix && shouldTryCrossType) {
-      const prefixRes = await searchFn(splitPrefix, 'multi', options.year ?? null);
+  if (searchFailed) {
+    return {
+      configured: true,
+      match: null,
+      searchFailed: true,
+      ...(lastError ? { error: lastError } : {}),
+    };
+  }
+
+  // 2) Compound Netflix/streaming fallback: split progressively from LONGEST colon prefix to shortest
+  // (e.g. "Junji Ito: Histórias Macabras do Japão: Os estranhos irmãos Hikizuri"
+  //   -> tries "Junji Ito: Histórias Macabras do Japão" on 'multi' BEFORE trying "Junji Ito").
+  const isEpisodeLike = looksLikeCompoundEpisodeTitle(options.title);
+  const prefixes = extractSplitSeriesPrefixes(options.title);
+  const shouldTryCrossType =
+    prefixes.length > 0 &&
+    (options.title.includes(':') || isEpisodeLike || options.expectedType === 'movie');
+
+  if (shouldTryCrossType) {
+    for (const prefix of prefixes.slice(0, 3)) {
+      const prefixRes = await searchFn(prefix, 'multi', options.year ?? null);
       if (!prefixRes.configured) {
         return { configured: false, match: null, searchFailed: false, error: prefixRes.error };
       }
       if (prefixRes.error) {
         return { configured: true, match: null, searchFailed: true, error: prefixRes.error };
       }
-      const isEpisodeLike = looksLikeCompoundEpisodeTitle(options.title);
-      const bestCross = findBestTmdbCandidate(
-        splitPrefix,
+      if (!prefixRes.results.length) continue;
+
+      const bestCross = findStrongMatchForQuery(
+        prefix,
         options.year ?? null,
         isEpisodeLike ? 'tv' : null,
         prefixRes.results,
       );
-      if (bestCross) {
-        // Guard against random loose matches when retrying a bare prefix: require exact/strong title match
-        const prefixNorm = stripLeadingTitleArticle(normalizeTmdbComparisonText(splitPrefix));
-        const candNames = [
-          bestCross.title,
-          bestCross.ptTitle,
-          bestCross.originalTitle,
-          bestCross.englishTitle,
-        ]
-          .filter((t): t is string => Boolean(t))
-          .map((t) => stripLeadingTitleArticle(normalizeTmdbComparisonText(t)));
-        const exactPrefixMatch = candNames.some((n) => n === prefixNorm);
-        if (exactPrefixMatch || isEpisodeLike) {
-          return { configured: true, match: bestCross, searchFailed: false };
-        }
+      if (!bestCross) continue;
+
+      const sim = getBestCandidateTitleSimilarity(prefix, bestCross);
+      const prefixWords = normalizeTmdbComparisonText(prefix).split(/\s+/).filter((t) => t.length >= 2);
+      const isStrongMultiWordPrefix = prefixWords.length >= 2 && sim >= 74;
+      const isExactMatch = sim >= 98;
+      // For multi-colon titles (e.g. "Junji Ito: Histórias Macabras do Japão: <ep>"),
+      // accept TMDB TV/multi matches even when a single extra word exists ("Maniac").
+      if (isExactMatch || (isEpisodeLike && (sim >= 70 || isStrongMultiWordPrefix)) || isStrongMultiWordPrefix) {
+        return { configured: true, match: bestCross, searchFailed: false };
+      }
+    }
+  }
+
+  // 3) Subtitle fallback on 'multi' (handles "Naruto O Filme: O Confronto Ninja no País da Neve"
+  // or anime movies misclassified under Filmes)
+  const colonParts = stripTitleNoise(options.title).clean.split(/:\s*/).map((p) => p.trim()).filter(Boolean);
+  if (colonParts.length >= 2) {
+    const subtitle = colonParts[colonParts.length - 1]
+      .replace(/\s*[–—:-]\s*(?:parte|part|pt\.?)\s*(?:\d{1,2}|i{1,3}|iv)\s*$/iu, '')
+      .trim();
+    if (subtitle.length >= 10 && !/^\d{1,3}\s*[ªº°]\s*/i.test(subtitle)) {
+      const subRes = await searchFn(subtitle, 'multi', options.year ?? null);
+      if (!subRes.configured) {
+        return { configured: false, match: null, searchFailed: false, error: subRes.error };
+      }
+      if (subRes.error) {
+        return { configured: true, match: null, searchFailed: true, error: subRes.error };
+      }
+      const bestSub = findStrongMatchForQuery(subtitle, options.year ?? null, null, subRes.results);
+      if (bestSub && getBestCandidateTitleSimilarity(subtitle, bestSub) >= 82) {
+        return { configured: true, match: bestSub, searchFailed: false };
       }
     }
   }
@@ -1062,7 +1196,6 @@ export async function searchTmdbBestMatchWithFallback(options: {
   return {
     configured: true,
     match: null,
-    searchFailed,
-    ...(lastError ? { error: lastError } : {}),
+    searchFailed: false,
   };
 }
