@@ -22,6 +22,7 @@ import {
   compareWatchEventsByDayAndEpisode,
   computeWatchStatus,
   formatIsoDate,
+  formatWatchEpisodeLabel,
   formatWatchProviderLabel,
   getGroupLatestThumbnail,
   isSafeHttpUrl,
@@ -1034,7 +1035,7 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
             layout === 'list'
               ? 'grid grid-cols-1 gap-3'
               : layout === 'compact'
-                ? 'grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5'
+                ? 'grid grid-cols-2 gap-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6'
               : layout === 'medium'
                 ? 'grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5'
                 : 'grid grid-cols-1 gap-4 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4'
@@ -1261,10 +1262,12 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
                             <div key={r.id} className="flex items-center gap-3 py-1.5 text-xs">
                               <div className="min-w-0 flex-1">
                                 <p className="truncate font-medium text-white">
-                                  {r.metadata
-                                    ? `T${r.season ?? '?'} · EP ${r.episode ?? '?'}`
-                                    : 'Episódio não identificado'}
-                                  {r.title ? ` — ${r.title}` : ''}
+                                  {(() => {
+                                    const epLabel = formatWatchEpisodeLabel(r);
+                                    const showTitle =
+                                      r.title && epLabel !== r.title.trim() && !epLabel.includes(r.title.trim());
+                                    return `${epLabel}${showTitle ? ` — ${r.title}` : ''}`;
+                                  })()}
                                 </p>
                                 <p className="tabular-nums text-[10px] text-[#7c8da5]">
                                   {formatIsoDate(r.date)} ·{' '}

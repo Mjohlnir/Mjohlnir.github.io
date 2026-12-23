@@ -15,6 +15,8 @@ export interface TmdbRunStats {
   currentLabel: string | null;
   active: boolean;
   cancelled?: boolean;
+  startedAt?: number;
+  finishedAt?: number;
 }
 
 export interface TmdbLogSnapshot {

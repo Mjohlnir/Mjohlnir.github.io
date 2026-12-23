@@ -1651,6 +1651,28 @@ export function resolveWatchGroupTitle(
   return group.title || 'Título não identificado';
 }
 
+export function formatWatchEpisodeLabel(
+  row?: Pick<WatchEvent, 'season' | 'episode' | 'title' | 'metadata'> | null,
+): string {
+  if (!row) return 'Episódio assistido';
+  const hasSeason = typeof row.season === 'number' && Number.isFinite(row.season) && row.season > 0;
+  const hasEp = typeof row.episode === 'number' && Number.isFinite(row.episode) && row.episode > 0;
+  if (hasSeason && hasEp) return `T${row.season} · EP ${row.episode}`;
+  if (hasEp) return `EP ${row.episode}`;
+  const rawTitle = String(row.title || '').trim();
+  const meaningfulTitle =
+    rawTitle &&
+    !/^(?:epis[oó]dio|episode|filme|movie|sem identifica[cç][aã]o|epis[oó]dio n[aã]o identificado)$/i.test(
+      rawTitle,
+    )
+      ? rawTitle
+      : '';
+  if (hasSeason && meaningfulTitle) return `T${row.season} · ${meaningfulTitle}`;
+  if (meaningfulTitle) return meaningfulTitle;
+  if (hasSeason) return `Temporada ${row.season}`;
+  return 'Episódio assistido';
+}
+
 const STREAMING_DEDUP_PROVIDERS = new Set(['netflix', 'primevideo', 'disneyplus', 'max']);
 
 const RUNTIME_SEASON_PART_RE =
@@ -1872,6 +1894,80 @@ export function canonicalizeMovieDedupKey(rawTitle: string): string {
   return norm;
 }
 
+const ORDINAL_SEASON_MAP: Record<string, number> = {
+  first: 1,
+  second: 2,
+  third: 3,
+  fourth: 4,
+  fifth: 5,
+  sixth: 6,
+  seventh: 7,
+  eighth: 8,
+  ninth: 9,
+  tenth: 10,
+  eleventh: 11,
+  twelfth: 12,
+  thirteenth: 13,
+  fourteenth: 14,
+  fifteenth: 15,
+  sixteenth: 16,
+  seventeenth: 17,
+  eighteenth: 18,
+  nineteenth: 19,
+  twentieth: 20,
+};
+
+function parseOrdinalOrNumberSeason(raw: string): number | null {
+  const lower = raw.trim().toLowerCase();
+  if (lower in ORDINAL_SEASON_MAP) return ORDINAL_SEASON_MAP[lower];
+  const numeric = lower.replace(/(?:st|nd|rd|th)$/, '');
+  const n = Number(numeric);
+  return Number.isInteger(n) && n >= 1 && n <= 60 ? n : null;
+}
+
+const RUNTIME_PRIME_COMPLETE_ORDINAL_SEASON_RE =
+  /^(.{2,}?)\s*[-–—]\s*(.{2,}?)(?::\s*|\s+)(?:the\s+)?(?:complete\s+)?(first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|eleventh|twelfth|thirteenth|fourteenth|fifteenth|sixteenth|seventeenth|eighteenth|nineteenth|twentieth|\d{1,2}(?:st|nd|rd|th)?)\s+season(?:\s*[-–—:]\s*(.+))?$/i;
+
+const RUNTIME_SHOW_COMPLETE_ORDINAL_SEASON_RE =
+  /^(.{2,}?)(?::\s*|\s+)(?:the\s+)?complete\s+(first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|eleventh|twelfth|thirteenth|fourteenth|fifteenth|sixteenth|seventeenth|eighteenth|nineteenth|twentieth|\d{1,2}(?:st|nd|rd|th)?)\s+season(?:\s*[-–—:]\s*(.+))?$/i;
+
+const PRIME_HYPHEN_BAD_TAILS = new Set([
+  'man', 'men', 'boy', 'boys', 'girl', 'girls', 'war', 'day', 'out', 'off', 'up', 'in',
+  'chi', 'ass', 'fi', 'ray', 'dl', 'hd', '4k', 'br', 'pt', 'us', 'uk', 'tv', 'air',
+  'part', 'vol', 'cut', 'edition', 'version',
+]);
+
+const PRIME_HYPHEN_BAD_PREFIXES = new Set([
+  'spider', 'x', 'iron', 'ant', 'bat', 'super', 'kick', 'sci', 'blu', 'web', 'step',
+  'ex', 'co', 're', 'pre', 'non', 'sub', 'anti', 'semi', 'self', 'shang', 'pac', 'bi',
+]);
+
+function extractPrimeDashSuffixCandidates(rawTitle: string): Array<{ episodeTitle: string; showTitle: string }> {
+  const clean = String(rawTitle || '').replace(/\s+/g, ' ').trim();
+  if (!clean || !/[-–—]/.test(clean)) return [];
+  const results: Array<{ episodeTitle: string; showTitle: string }> = [];
+  const dashRe = /[-–—]/g;
+  let match: RegExpExecArray | null;
+  while ((match = dashRe.exec(clean)) !== null) {
+    const idx = match.index;
+    const left = clean.slice(0, idx).trim();
+    const right = clean.slice(idx + 1).trim();
+    if (left.length < 3 || right.length < 4) continue;
+    // Reject obvious compound-word hyphens (e.g. "Spider-Man", "X-Men", "Kick-Ass")
+    const leftLower = left.toLowerCase();
+    const rightLower = right.toLowerCase();
+    if (PRIME_HYPHEN_BAD_PREFIXES.has(leftLower) || PRIME_HYPHEN_BAD_TAILS.has(rightLower)) {
+      continue;
+    }
+    if (RUNTIME_SEQUEL_MOVIE_SUFFIX_RE.test(right)) continue;
+    // Strip trailing "(2020)" or edition tags only for validation; keep clean show title
+    const showClean = right.replace(/\s*\(\d{4}\)\s*$/, '').trim();
+    if (showClean.length < 4 || PRIME_HYPHEN_BAD_TAILS.has(showClean.toLowerCase())) continue;
+    results.push({ episodeTitle: left, showTitle: showClean });
+  }
+  return results;
+}
+
 const RUNTIME_SHOW_DASH_SEASON_RE =
   /^(.{2,}?)\s*[-–—]+\s*(?:season|temporada|temp\.?)\s*(\d{1,2})(?:\s*[-–—:]\s*(.+))?$/i;
 
@@ -1923,6 +2019,34 @@ function parsePrimeOrSeasonTitle(rawSeries: string): {
         season: 1,
         episode: epNum,
         episodeTitle: `Episódio ${epNum}`,
+      };
+    }
+  }
+
+  // Handle Prime Video "<Episode>-<Show>: The Complete Second Season" (and hyphenated shows like "The Fresh Prince of Bel-Air")
+  const completeOrdEp = raw.match(RUNTIME_PRIME_COMPLETE_ORDINAL_SEASON_RE);
+  if (completeOrdEp) {
+    const epPart = completeOrdEp[1].trim();
+    const showPart = completeOrdEp[2].trim();
+    const seasonNum = parseOrdinalOrNumberSeason(completeOrdEp[3]);
+    if (showPart.length >= 2 && epPart.length >= 2 && seasonNum !== null) {
+      return {
+        seriesTitle: showPart,
+        season: seasonNum,
+        episodeTitle: (completeOrdEp[4] || epPart).trim(),
+      };
+    }
+  }
+
+  const showCompleteOrd = raw.match(RUNTIME_SHOW_COMPLETE_ORDINAL_SEASON_RE);
+  if (showCompleteOrd) {
+    const showPart = showCompleteOrd[1].trim();
+    const seasonNum = parseOrdinalOrNumberSeason(showCompleteOrd[2]);
+    if (showPart.length >= 2 && seasonNum !== null) {
+      return {
+        seriesTitle: showPart,
+        season: seasonNum,
+        episodeTitle: (showCompleteOrd[3] || 'Episódio').trim(),
       };
     }
   }
@@ -2030,11 +2154,21 @@ export function groupWatchEventsBySeries(events: WatchEvent[]): AnimeSeriesGroup
         },
       };
     }
-    if (!r.series.includes(': ')) {
-      return null;
-    }
-    const parsed = parseStreamingCompoundShow(r.series);
+    const parsed = r.series.includes(': ')
+      ? parseStreamingCompoundShow(r.series)
+      : {
+          seriesTitle: r.series.trim(),
+          season: null,
+          episode: null,
+          episodeTitle: null,
+          explicitSeries: false,
+          prefixCandidate: null,
+        };
     const hasEditionNoise = stripMovieEditionNoise(r.series) !== r.series.trim();
+    const primeDashCandidates =
+      provider === 'primevideo' && !parsed.explicitSeries && !hasEditionNoise
+        ? extractPrimeDashSuffixCandidates(r.series)
+        : [];
     if (
       !parsed.explicitSeries &&
       parsed.prefixCandidate &&
@@ -2043,20 +2177,34 @@ export function groupWatchEventsBySeries(events: WatchEvent[]): AnimeSeriesGroup
       return {
         provider,
         parsed: { ...parsed, prefixCandidate: null },
+        primeDashCandidates,
       };
     }
-    return { provider, parsed };
+    return { provider, parsed, primeDashCandidates };
   });
 
   // Count repeated prefix candidates per streaming provider (require >= 2 distinct full titles)
   const prefixVariants = new Map<string, Set<string>>();
+  // Count repeated Prime Video "<EpisodeName>-<ShowName>" suffix candidates (require >= 2 distinct full titles)
+  const primeSuffixVariants = new Map<string, Set<string>>();
   for (let i = 0; i < events.length; i++) {
     const info = parsedByIdx[i];
-    if (!info || info.parsed.explicitSeries || !info.parsed.prefixCandidate) continue;
-    const pKey = `${info.provider}::${info.parsed.prefixCandidate.toLowerCase()}`;
-    const set = prefixVariants.get(pKey) || new Set<string>();
-    set.add(info.parsed.seriesTitle.toLowerCase());
-    prefixVariants.set(pKey, set);
+    if (!info || info.parsed.explicitSeries) continue;
+    if (info.parsed.prefixCandidate) {
+      const pKey = `${info.provider}::${info.parsed.prefixCandidate.toLowerCase()}`;
+      const set = prefixVariants.get(pKey) || new Set<string>();
+      set.add(info.parsed.seriesTitle.toLowerCase());
+      prefixVariants.set(pKey, set);
+    }
+    if (info.provider === 'primevideo' && info.primeDashCandidates?.length) {
+      const fullKey = info.parsed.seriesTitle.toLowerCase();
+      for (const cand of info.primeDashCandidates) {
+        const sKey = cand.showTitle.toLowerCase();
+        const set = primeSuffixVariants.get(sKey) || new Set<string>();
+        set.add(fullKey);
+        primeSuffixVariants.set(sKey, set);
+      }
+    }
   }
 
   // Group normalized events by series_id (or canonicalized streaming show key)
@@ -2069,6 +2217,14 @@ export function groupWatchEventsBySeries(events: WatchEvent[]): AnimeSeriesGroup
 
     if (info) {
       const { provider, parsed } = info;
+      // Check repeated Prime Video "<EpisodeName>-<ShowName>" promotion (prefer longest repeated show name)
+      const matchedPrimeDash =
+        !parsed.explicitSeries && provider === 'primevideo' && info.primeDashCandidates?.length
+          ? info.primeDashCandidates
+              .filter((c) => (primeSuffixVariants.get(c.showTitle.toLowerCase())?.size ?? 0) >= 2)
+              .sort((a, b) => b.showTitle.length - a.showTitle.length)[0]
+          : undefined;
+
       if (parsed.explicitSeries) {
         const slug = normalizeCrossPlatformTitleKey(parsed.seriesTitle).replace(/[^a-z0-9]+/g, '-');
         const isLiveAction = NON_ANIME_LIVE_ACTION_RE.test(parsed.seriesTitle);
@@ -2084,6 +2240,20 @@ export function groupWatchEventsBySeries(events: WatchEvent[]): AnimeSeriesGroup
               ? parsed.episodeTitle || raw.title
               : raw.title,
           media_kind: isLiveAction ? 'series' : raw.media_kind === 'movie' ? 'series' : raw.media_kind,
+        };
+      } else if (matchedPrimeDash) {
+        const slug = normalizeCrossPlatformTitleKey(matchedPrimeDash.showTitle).replace(/[^a-z0-9]+/g, '-');
+        key = `${provider}:series:${slug}`;
+        r = {
+          ...raw,
+          series_id: raw.series_id || key,
+          series: matchedPrimeDash.showTitle,
+          season: raw.season ?? 1,
+          title:
+            !raw.title || raw.title === 'Filme'
+              ? matchedPrimeDash.episodeTitle || 'Episódio'
+              : raw.title,
+          media_kind: raw.media_kind === 'movie' ? 'series' : raw.media_kind,
         };
       } else if (parsed.prefixCandidate) {
         const pKey = `${provider}::${parsed.prefixCandidate.toLowerCase()}`;

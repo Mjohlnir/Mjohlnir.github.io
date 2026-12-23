@@ -36,6 +36,7 @@ interface SidebarNavProps {
   username: string;
   userRole?: AtlasUserRole;
   syncing: boolean;
+  syncStatusLabel?: string | null;
   onSyncAniList: () => void;
   onEditProfile: () => void;
   onShareProfile?: () => void;
@@ -77,6 +78,7 @@ export function SidebarNav({
   username,
   userRole = 'member',
   syncing,
+  syncStatusLabel,
   onSyncAniList,
   onEditProfile,
   onShareProfile,
@@ -455,7 +457,7 @@ export function SidebarNav({
                 className="inline-flex items-center gap-1.5 rounded-lg bg-[#eab56b] px-3 py-1.5 text-xs font-bold text-[#140e06] disabled:opacity-60"
               >
                 <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} aria-hidden="true" />
-                <span>{syncing ? 'Sync…' : 'Sincronizar'}</span>
+                <span>{syncing ? (syncStatusLabel || 'Sync…') : 'Sincronizar'}</span>
               </button>
               {onShareProfile && (
                 <button
@@ -490,6 +492,7 @@ export function DesktopContextBar({
   title,
   subtitle,
   syncing,
+  syncStatusLabel,
   onSyncAniList,
   onEditProfile,
   onShareProfile,
@@ -499,6 +502,7 @@ export function DesktopContextBar({
   title: string;
   subtitle?: string;
   syncing: boolean;
+  syncStatusLabel?: string | null;
   onSyncAniList: () => void;
   onEditProfile: () => void;
   onShareProfile?: () => void;
@@ -529,7 +533,7 @@ export function DesktopContextBar({
               className="inline-flex items-center gap-2 whitespace-nowrap rounded-lg bg-[#eab56b] px-3.5 py-2 text-xs font-bold text-[#140e06] transition hover:brightness-105 disabled:opacity-60"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} aria-hidden="true" />
-              <span>{syncing ? 'Sincronizando…' : 'Sincronizar'}</span>
+              <span>{syncing ? (syncStatusLabel || 'Sincronizando…') : 'Sincronizar'}</span>
             </button>
 
             {onShareProfile && (

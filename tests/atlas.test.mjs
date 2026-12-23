@@ -4465,7 +4465,8 @@ test('Busca global no topo, Jellyfin sem AniList (Witch Hat Atelier), total de e
     }),
   );
   assert.match(animeHtml, /Witch Hat Atelier/);
-  assert.match(animeHtml, /Registrados via streaming \(fora do AniList\)/);
+  assert.match(animeHtml, /Todos \(2\)/);
+  assert.match(animeHtml, /Jellyfin/);
 
   const trackingHtml = renderToStaticMarkup(
     React.createElement(TrackingHubView, {
@@ -7699,7 +7700,7 @@ test('The Menu (Letterboxd sem Buscar no CR, Nota TMDB, year), progresso ao vivo
 
   // 3) DataAuditView exibe barra e contadores ao vivo + botão Parar
   const auditSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/DataAuditView.tsx'), 'utf8');
-  assert.match(auditSrc, /Reprocessar faltantes \(todos\)/);
+  assert.match(auditSrc, /Reprocessar somente faltantes/);
   assert.match(auditSrc, /Resolvidas:/);
   assert.match(auditSrc, /Sem capa\/match:/);
   assert.match(auditSrc, /Erros:/);
@@ -7723,4 +7724,224 @@ test('The Menu (Letterboxd sem Buscar no CR, Nota TMDB, year), progresso ao vivo
   assert.match(edgeSrc, /if \(action === 'admin_save_user_tmdb_cache'\)/);
   assert.match(edgeSrc, /tmdbCoverCache,/);
 });
+
+test('Reprocessar somente faltantes + timers, Prime Video Episode-Show/Complete Season, Jellyfin IsResumable, Animes Todos+Recentes e padronização cross-page', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const React = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const jellyfin = loadTsModule('src/lib/jellyfin.ts');
+  const { AnimeWorkspace } = loadTsModule('src/components/AnimeWorkspace.tsx');
+
+  // 1) Prime Video EpisodeName-ShowName & Complete Ordinal Season agrupam em séries reais sem quebrar Spider-Man / X-Men
+  const primeRows = [
+    {
+      id: 'pv-1',
+      episode_id: 'pv-1',
+      series_id: 'pv-sup-1',
+      series: 'Bad Day at Black Rock-Supernatural',
+      provider: 'primevideo',
+      completed: true,
+      date: '2024-01-01T20:00:00Z',
+    },
+    {
+      id: 'pv-2',
+      episode_id: 'pv-2',
+      series_id: 'pv-sup-2',
+      series: 'All Hell Breaks Loose-Supernatural',
+      provider: 'primevideo',
+      completed: true,
+      date: '2024-01-02T20:00:00Z',
+    },
+    {
+      id: 'pv-3',
+      episode_id: 'pv-3',
+      series_id: 'pv-tvd-1',
+      series: 'Bad Moon Rising-The Vampire Diaries: The Complete Second Season',
+      provider: 'primevideo',
+      completed: true,
+      date: '2024-01-03T20:00:00Z',
+    },
+    {
+      id: 'pv-4',
+      episode_id: 'pv-4',
+      series_id: 'pv-fp-1',
+      series: 'Bang the Drum, Ashley-The Fresh Prince of Bel-Air: The Complete First Season',
+      provider: 'primevideo',
+      completed: true,
+      date: '2024-01-04T20:00:00Z',
+    },
+    {
+      id: 'pv-5',
+      episode_id: 'pv-5',
+      series_id: 'pv-boys-1',
+      series: 'Fifteen Inches of Sheer Dynamite-The Boys',
+      provider: 'primevideo',
+      completed: true,
+      date: '2024-01-05T20:00:00Z',
+    },
+    {
+      id: 'pv-6',
+      episode_id: 'pv-6',
+      series_id: 'pv-boys-2',
+      series: 'The Name of the Game-The Boys',
+      provider: 'primevideo',
+      completed: true,
+      date: '2024-01-06T20:00:00Z',
+    },
+    {
+      id: 'pv-7',
+      episode_id: 'pv-7',
+      series_id: 'pv-spidey-1',
+      series: 'Spider-Man',
+      provider: 'primevideo',
+      completed: true,
+      date: '2024-01-07T20:00:00Z',
+    },
+    {
+      id: 'pv-8',
+      episode_id: 'pv-8',
+      series_id: 'pv-xmen-1',
+      series: 'X-Men',
+      provider: 'primevideo',
+      completed: true,
+      date: '2024-01-08T20:00:00Z',
+    },
+  ];
+  const groupedPrime = mediaHelpers.groupWatchEventsBySeries(primeRows);
+  const primeTitles = groupedPrime.map((g) => g.title);
+  assert.ok(primeTitles.includes('Supernatural'), `Esperava Supernatural agrupado, veio: ${primeTitles.join(', ')}`);
+  assert.equal(groupedPrime.find((g) => g.title === 'Supernatural')?.rows.length, 2);
+  assert.ok(primeTitles.includes('The Vampire Diaries'), `Esperava The Vampire Diaries, veio: ${primeTitles.join(', ')}`);
+  assert.equal(groupedPrime.find((g) => g.title === 'The Vampire Diaries')?.rows[0]?.season, 2);
+  assert.ok(primeTitles.includes('The Fresh Prince of Bel-Air'), `Esperava The Fresh Prince of Bel-Air, veio: ${primeTitles.join(', ')}`);
+  assert.equal(groupedPrime.find((g) => g.title === 'The Fresh Prince of Bel-Air')?.rows[0]?.season, 1);
+  assert.ok(primeTitles.includes('The Boys'), `Esperava The Boys agrupado, veio: ${primeTitles.join(', ')}`);
+  assert.equal(groupedPrime.find((g) => g.title === 'The Boys')?.rows.length, 2);
+  assert.ok(primeTitles.includes('Spider-Man'), 'Spider-Man não pode ser dividido por hífen');
+  assert.ok(primeTitles.includes('X-Men'), 'X-Men não pode ser dividido por hífen');
+
+  // 2) formatWatchEpisodeLabel evita "sem identificação" / "Episódio não identificado"
+  assert.equal(mediaHelpers.formatWatchEpisodeLabel({ season: 2, episode: 5, title: 'Pilot' }), 'T2 · EP 5');
+  assert.equal(mediaHelpers.formatWatchEpisodeLabel({ season: null, episode: 4, title: '' }), 'EP 4');
+  assert.equal(mediaHelpers.formatWatchEpisodeLabel({ season: 1, episode: null, title: 'Os estranhos irmãos Hikizuri' }), 'T1 · Os estranhos irmãos Hikizuri');
+  assert.equal(mediaHelpers.formatWatchEpisodeLabel({ season: null, episode: null, title: 'Bad Day at Black Rock' }), 'Bad Day at Black Rock');
+  assert.equal(mediaHelpers.formatWatchEpisodeLabel({ season: null, episode: null, title: '' }), 'Episódio assistido');
+
+  // 3) Jellyfin suporta episódios em andamento (IsResumable) com completed: false e playhead_ms
+  const resumableRow = jellyfin.mapJellyfinItemToWatchRow(
+    {
+      Id: 'jf-fn-1',
+      Name: 'Transfloration',
+      Type: 'Episode',
+      SeriesName: 'Fool Night',
+      SeriesId: 'jf-fn-series',
+      ParentIndexNumber: 1,
+      IndexNumber: 1,
+      RunTimeTicks: 24 * 60 * 10000000,
+      UserData: {
+        Played: false,
+        PlaybackPositionTicks: 12 * 60 * 10000000,
+        LastPlayedDate: '2026-12-23T18:00:00Z',
+      },
+    },
+    'https://jf.example.com',
+    { name: 'Animes', collectionType: 'tvshows' },
+  );
+  assert.equal(resumableRow.completed, false);
+  assert.equal(resumableRow.playhead_ms, 12 * 60 * 1000);
+  assert.equal(resumableRow.media_kind, 'anime');
+  const jfSrc = fs.readFileSync(path.join(process.cwd(), 'src/lib/jellyfin.ts'), 'utf8');
+  assert.match(jfSrc, /IsResumable/);
+
+  // 4) AnimeWorkspace: aba padrão Todos unifica AniList + Streaming (Fool Night no topo acima de Gate antigo!)
+  const gateOldEntry = {
+    media_type: 'ANIME',
+    anilist_id: 20994,
+    status: 'CURRENT',
+    progress: 12,
+    score: 8,
+    updatedAt: Math.floor(Date.parse('2016-05-01T10:00:00Z') / 1000),
+    media: {
+      id: 20994,
+      type: 'ANIME',
+      status: 'FINISHED',
+      episodes: 12,
+      title: { romaji: 'GATE', english: 'GATE' },
+      genres: ['Action', 'Fantasy'],
+    },
+  };
+  const foolNightWatchEvents = [
+    {
+      id: 'jf:fn-ep1',
+      episode_id: 'jf:fn-ep1',
+      series_id: 'jf-series:fool-night',
+      series: 'Fool Night',
+      season: 1,
+      episode: 1,
+      title: 'Episódio 1',
+      completed: false,
+      metadata: true,
+      date: '2026-12-23T18:00:00Z',
+      provider: 'jellyfin',
+      media_kind: 'anime',
+    },
+  ];
+  const foolNightGroups = mediaHelpers.groupWatchEventsBySeries(foolNightWatchEvents);
+  const animeHtml = renderToStaticMarkup(
+    React.createElement(AnimeWorkspace, {
+      animeEntries: [gateOldEntry],
+      animeLastSync: null,
+      watchEvents: foolNightWatchEvents,
+      animeGroups: foolNightGroups,
+      animeMetadata: {},
+      aliases: {},
+      bannerPref: { mode: 'automatic' },
+      onSaveBanner: async () => {},
+      onUploadBanner: async () => {},
+      onOpenAnimeSeries: () => {},
+      onOpenAnimeAniList: () => {},
+    }),
+  );
+  assert.match(animeHtml, /Todos \(2\)/);
+  assert.match(animeHtml, /Fool Night/);
+  assert.match(animeHtml, /GATE/);
+  assert.ok(
+    animeHtml.indexOf('Fool Night') < animeHtml.indexOf('GATE'),
+    'Fool Night assistido hoje no Jellyfin deve aparecer ANTES de GATE de 2016 em Todos + Mais recentes',
+  );
+  assert.doesNotMatch(animeHtml, /Metadados ausentes/);
+  assert.doesNotMatch(animeHtml, /Episódio não identificado/);
+
+  // 5) Auditoria: strictly missing-only (sem needsUpgrade), concorrência paralela, timers decorrido/restante e sincronização global isolada
+  const appSrc = fs.readFileSync(path.join(process.cwd(), 'src/App.tsx'), 'utf8');
+  assert.match(appSrc, /TMDB_AUDIT_CONCURRENCY = 5/);
+  assert.match(appSrc, /const hasAnyCover = hasPoster \|\| hasThumb;/);
+  assert.match(appSrc, /if \(hasAnyCover\)/);
+  assert.doesNotMatch(appSrc, /needsUpgrade/);
+  assert.match(appSrc, /startedAt/);
+  assert.match(appSrc, /syncStatusLabel/);
+
+  const auditSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/DataAuditView.tsx'), 'utf8');
+  assert.match(auditSrc, /Decorrido/);
+  assert.match(auditSrc, /Restante/);
+  assert.match(auditSrc, /formatTimerDuration/);
+
+  // 6) Padronização cross-page: todas as abas usam grade compacta de 6 colunas e ampla de 4 colunas
+  for (const rel of [
+    'src/components/MangaWorkspace.tsx',
+    'src/components/AnimeWorkspace.tsx',
+    'src/components/SeriesMoviesWorkspace.tsx',
+    'src/components/ComicsWorkspace.tsx',
+  ]) {
+    const src = fs.readFileSync(path.join(process.cwd(), rel), 'utf8');
+    assert.match(src, /lg:grid-cols-6/, `${rel} deve suportar grade compacta lg:grid-cols-6`);
+    assert.match(src, /lg:grid-cols-4/, `${rel} deve suportar grade ampla lg:grid-cols-4`);
+  }
+  const animeSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/AnimeWorkspace.tsx'), 'utf8');
+  assert.match(animeSrc, /Concluídos \(/);
+  assert.match(animeSrc, /Pendentes \(/);
+  assert.doesNotMatch(animeSrc, /Metadados ausentes/);
+});
+
 

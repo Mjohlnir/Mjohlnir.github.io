@@ -143,11 +143,30 @@ export function DataAuditView({
   const [copiedCode, setCopiedCode] = useState('');
   const [tmdbSnap, setTmdbSnap] = useState(() => getTmdbLogSnapshot());
   const [copiedTmdbLog, setCopiedTmdbLog] = useState(false);
+  const [timerNowMs, setTimerNowMs] = useState(() => Date.now());
 
   useEffect(() => {
     setTmdbSnap(getTmdbLogSnapshot());
     return subscribeTmdbLog(() => setTmdbSnap(getTmdbLogSnapshot()));
   }, []);
+
+  const isTmdbRunActive = Boolean(tmdbSnap.runStats?.active);
+  useEffect(() => {
+    if (!isTmdbRunActive) return;
+    setTimerNowMs(Date.now());
+    const id = window.setInterval(() => setTimerNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [isTmdbRunActive]);
+
+  const formatTimerDuration = (ms: number): string => {
+    const totalSec = Math.max(0, Math.round(ms / 1000));
+    const h = Math.floor(totalSec / 3600);
+    const m = Math.floor((totalSec % 3600) / 60);
+    const s = totalSec % 60;
+    if (h > 0) return `${h}h ${String(m).padStart(2, '0')}m ${String(s).padStart(2, '0')}s`;
+    if (m > 0) return `${m}m ${String(s).padStart(2, '0')}s`;
+    return `${s}s`;
+  };
 
   const loadInvites = useCallback(async () => {
     if (!adminInvitesEnabled) return;
@@ -439,7 +458,7 @@ export function DataAuditView({
               </span>
             </div>
             <p className="text-xs text-[#9eb0c7]">
-              Mostra quantas capas faltam em Filmes e Séries, o motivo real de cada uma e reprocessa a sua biblioteca e a dos outros usuários com progresso ao vivo.
+              Mostra quantas capas realmente faltam em Filmes e Séries, o motivo de cada uma e reprocessa apenas as pendentes (ignorando tudo que já possui capa).
             </p>
           </div>
 
@@ -462,7 +481,7 @@ export function DataAuditView({
                   className={`h-3.5 w-3.5 ${busy === 'tmdb' || tmdbSnap.status === 'running' ? 'animate-spin' : ''}`}
                   aria-hidden="true"
                 />
-                <span>Reprocessar faltantes (todos)</span>
+                <span>Reprocessar somente faltantes</span>
               </button>
             )}
             {onCancelReprocessTmdb && tmdbSnap.runStats?.active && (
@@ -500,66 +519,91 @@ export function DataAuditView({
           </div>
         </div>
 
-        {/* Live Reprocessing Progress Bar & Counters */}
-        {tmdbSnap.runStats && (
-          <div className="space-y-2.5 rounded-xl border border-violet-400/30 bg-[#0b1019] p-4">
-            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-              <span className="font-semibold text-white">
-                {tmdbSnap.runStats.active
-                  ? 'Reprocessando ao vivo…'
-                  : tmdbSnap.runStats.cancelled
-                    ? 'Reprocessamento interrompido'
-                    : 'Último reprocessamento concluído'}
-              </span>
-              <span className="tabular-nums text-[#cbd5e1]">
-                {tmdbSnap.runStats.total > 0
-                  ? `${tmdbSnap.runStats.processed} / ${tmdbSnap.runStats.total} (${Math.round(
-                      (tmdbSnap.runStats.processed / tmdbSnap.runStats.total) * 100,
-                    )}%)`
-                  : 'Preparando…'}
-              </span>
+        {/* Live Reprocessing Progress Bar, Timers & Counters */}
+        {tmdbSnap.runStats && (() => {
+          const stats = tmdbSnap.runStats;
+          const remaining = Math.max(0, stats.total - stats.processed);
+          const startedAt = stats.startedAt ?? 0;
+          const endRef = stats.active ? timerNowMs : (stats.finishedAt ?? timerNowMs);
+          const elapsedMs = startedAt > 0 ? Math.max(0, endRef - startedAt) : 0;
+          const etaMs =
+            stats.active && startedAt > 0 && stats.processed >= 3 && remaining > 0
+              ? Math.round((elapsedMs / stats.processed) * remaining)
+              : null;
+          return (
+            <div className="space-y-2.5 rounded-xl border border-violet-400/30 bg-[#0b1019] p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="font-semibold text-white">
+                  {stats.active
+                    ? 'Reprocessando faltantes ao vivo…'
+                    : stats.cancelled
+                      ? 'Reprocessamento interrompido'
+                      : 'Último reprocessamento concluído'}
+                </span>
+                <span className="tabular-nums text-[#cbd5e1]">
+                  {stats.total > 0
+                    ? `${stats.processed} / ${stats.total} (${Math.round(
+                        (stats.processed / stats.total) * 100,
+                      )}%)`
+                    : 'Preparando…'}
+                </span>
+              </div>
+              {stats.total > 0 && (
+                <div className="h-2 overflow-hidden rounded-full bg-white/10">
+                  <div
+                    className="h-full rounded-full bg-violet-400 transition-all duration-300"
+                    style={{
+                      width: `${Math.min(
+                        100,
+                        Math.round((stats.processed / stats.total) * 100),
+                      )}%`,
+                    }}
+                  />
+                </div>
+              )}
+              <div className="grid grid-cols-2 gap-2 text-[11px] sm:grid-cols-6">
+                <div className="rounded-lg border border-emerald-500/20 bg-emerald-500/10 px-2.5 py-1.5">
+                  <span className="text-emerald-200/80">Resolvidas: </span>
+                  <strong className="tabular-nums text-emerald-300">{stats.resolved}</strong>
+                </div>
+                <div className="rounded-lg border border-amber-500/20 bg-amber-500/10 px-2.5 py-1.5">
+                  <span className="text-amber-200/80">Sem capa/match: </span>
+                  <strong className="tabular-nums text-amber-300">{stats.skipped}</strong>
+                </div>
+                <div className="rounded-lg border border-rose-500/20 bg-rose-500/10 px-2.5 py-1.5">
+                  <span className="text-rose-200/80">Erros: </span>
+                  <strong className="tabular-nums text-rose-300">{stats.failed}</strong>
+                </div>
+                <div className="rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1.5">
+                  <span className="text-[#9eb0c7]">Faltam: </span>
+                  <strong className="tabular-nums text-white">{remaining}</strong>
+                </div>
+                <div className="rounded-lg border border-sky-500/20 bg-sky-500/10 px-2.5 py-1.5">
+                  <span className="text-sky-200/80">Decorrido: </span>
+                  <strong className="tabular-nums text-sky-200">
+                    {startedAt > 0 ? formatTimerDuration(elapsedMs) : '0s'}
+                  </strong>
+                </div>
+                <div className="rounded-lg border border-violet-400/25 bg-violet-500/10 px-2.5 py-1.5">
+                  <span className="text-violet-200/80">Restante: </span>
+                  <strong className="tabular-nums text-violet-200">
+                    {!stats.active
+                      ? '0s'
+                      : etaMs !== null
+                        ? `~${formatTimerDuration(etaMs)}`
+                        : 'calculando…'}
+                  </strong>
+                </div>
+              </div>
+              {stats.currentLabel && (
+                <p className="truncate text-[11px] text-[#9eb0c7]">
+                  <span className="text-[#7c8da5]">Agora: </span>
+                  {stats.currentLabel}
+                </p>
+              )}
             </div>
-            {tmdbSnap.runStats.total > 0 && (
-              <div className="h-2 overflow-hidden rounded-full bg-white/10">
-                <div
-                  className="h-full rounded-full bg-violet-400 transition-all duration-300"
-                  style={{
-                    width: `${Math.min(
-                      100,
-                      Math.round((tmdbSnap.runStats.processed / tmdbSnap.runStats.total) * 100),
-                    )}%`,
-                  }}
-                />
-              </div>
-            )}
-            <div className="grid grid-cols-2 gap-2 text-[11px] sm:grid-cols-4">
-              <div className="rounded-lg border border-emerald-500/20 bg-emerald-500/10 px-2.5 py-1.5">
-                <span className="text-emerald-200/80">Resolvidas: </span>
-                <strong className="tabular-nums text-emerald-300">{tmdbSnap.runStats.resolved}</strong>
-              </div>
-              <div className="rounded-lg border border-amber-500/20 bg-amber-500/10 px-2.5 py-1.5">
-                <span className="text-amber-200/80">Sem capa/match: </span>
-                <strong className="tabular-nums text-amber-300">{tmdbSnap.runStats.skipped}</strong>
-              </div>
-              <div className="rounded-lg border border-rose-500/20 bg-rose-500/10 px-2.5 py-1.5">
-                <span className="text-rose-200/80">Erros: </span>
-                <strong className="tabular-nums text-rose-300">{tmdbSnap.runStats.failed}</strong>
-              </div>
-              <div className="rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1.5">
-                <span className="text-[#9eb0c7]">Faltam: </span>
-                <strong className="tabular-nums text-white">
-                  {Math.max(0, tmdbSnap.runStats.total - tmdbSnap.runStats.processed)}
-                </strong>
-              </div>
-            </div>
-            {tmdbSnap.runStats.currentLabel && (
-              <p className="truncate text-[11px] text-[#9eb0c7]">
-                <span className="text-[#7c8da5]">Agora: </span>
-                {tmdbSnap.runStats.currentLabel}
-              </p>
-            )}
-          </div>
-        )}
+          );
+        })()}
 
         {/* Cover Diagnosis KPIs */}
         {coverDiagnosis.total > 0 && (

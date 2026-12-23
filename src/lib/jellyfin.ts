@@ -31,6 +31,7 @@ export interface JellyfinItem {
     Played?: boolean;
     LastPlayedDate?: string | null;
     PlayCount?: number | null;
+    PlaybackPositionTicks?: number | null;
   } | null;
 }
 
@@ -195,14 +196,15 @@ export async function fetchJellyfinLibraries(
     }));
 }
 
-async function fetchPlayedItemsSingleScope(
+async function fetchItemsByFilterSingleScope(
   session: JellyfinSession,
+  filterName: 'IsPlayed' | 'IsResumable',
   parentId?: string,
 ): Promise<JellyfinItem[]> {
   const params = new URLSearchParams({
     userId: session.userId,
     Recursive: 'true',
-    Filters: 'IsPlayed',
+    Filters: filterName,
     SortBy: 'DatePlayed',
     SortOrder: 'Ascending',
     IncludeItemTypes: 'Movie,Episode',
@@ -234,6 +236,25 @@ async function fetchPlayedItemsSingleScope(
 
   const data = (await res.json().catch(() => null)) as { Items?: JellyfinItem[] } | null;
   return Array.isArray(data?.Items) ? data.Items : [];
+}
+
+async function fetchPlayedItemsSingleScope(
+  session: JellyfinSession,
+  parentId?: string,
+): Promise<JellyfinItem[]> {
+  // Busca itens já concluídos (IsPlayed) E itens em andamento ("Continuar assistindo" / IsResumable)
+  const [played, resumable] = await Promise.all([
+    fetchItemsByFilterSingleScope(session, 'IsPlayed', parentId),
+    fetchItemsByFilterSingleScope(session, 'IsResumable', parentId).catch(() => [] as JellyfinItem[]),
+  ]);
+  const merged = new Map<string, JellyfinItem>();
+  for (const item of resumable) {
+    if (item?.Id) merged.set(item.Id, item);
+  }
+  for (const item of played) {
+    if (item?.Id) merged.set(item.Id, item);
+  }
+  return [...merged.values()];
 }
 
 export async function fetchJellyfinPlayedItems(
@@ -414,7 +435,15 @@ export function mapJellyfinItemToWatchRow(
   lib?: { name?: string | null; collectionType?: string | null } | null,
 ): Record<string, unknown> {
   const isEpisode = item.Type === 'Episode';
-  const lastPlayed = item.UserData?.LastPlayedDate || null;
+  const playheadTicks = item.UserData?.PlaybackPositionTicks;
+  const playheadMs =
+    typeof playheadTicks === 'number' && Number.isFinite(playheadTicks) && playheadTicks > 0
+      ? Math.round(playheadTicks / 10000)
+      : null;
+  const isPlayed =
+    item.UserData?.Played === true ||
+    (item.UserData?.Played !== false && playheadMs === null);
+  const lastPlayed = item.UserData?.LastPlayedDate || (!isPlayed ? new Date().toISOString() : null);
   const durationMs =
     typeof item.RunTimeTicks === 'number' && Number.isFinite(item.RunTimeTicks) && item.RunTimeTicks > 0
       ? Math.round(item.RunTimeTicks / 10000)
@@ -462,7 +491,8 @@ export function mapJellyfinItemToWatchRow(
       title: (item.Name || '').trim(),
       date: lastPlayed,
       duration_ms: durationMs,
-      completed: true,
+      ...(playheadMs !== null ? { playhead_ms: playheadMs } : {}),
+      completed: isPlayed,
       thumbnail,
       provider: 'jellyfin',
       metadata: hasSeasonAndEp,
@@ -491,7 +521,8 @@ export function mapJellyfinItemToWatchRow(
     title: 'Filme',
     date: lastPlayed,
     duration_ms: durationMs,
-    completed: true,
+    ...(playheadMs !== null ? { playhead_ms: playheadMs } : {}),
+    completed: isPlayed,
     thumbnail,
     provider: 'jellyfin',
     metadata: true,

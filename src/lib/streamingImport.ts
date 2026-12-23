@@ -466,6 +466,43 @@ function collapseDuplicatedColonParts(parts: string[]): string[] {
   return out;
 }
 
+const ORDINAL_SEASON_WORDS: Record<string, number> = {
+  first: 1,
+  second: 2,
+  third: 3,
+  fourth: 4,
+  fifth: 5,
+  sixth: 6,
+  seventh: 7,
+  eighth: 8,
+  ninth: 9,
+  tenth: 10,
+  eleventh: 11,
+  twelfth: 12,
+  thirteenth: 13,
+  fourteenth: 14,
+  fifteenth: 15,
+  sixteenth: 16,
+  seventeenth: 17,
+  eighteenth: 18,
+  nineteenth: 19,
+  twentieth: 20,
+};
+
+function parseImportOrdinalSeason(raw: string): number | null {
+  const lower = raw.trim().toLowerCase();
+  if (lower in ORDINAL_SEASON_WORDS) return ORDINAL_SEASON_WORDS[lower];
+  const numeric = lower.replace(/(?:st|nd|rd|th)$/, '');
+  const n = Number(numeric);
+  return Number.isInteger(n) && n >= 1 && n <= 60 ? n : null;
+}
+
+const PRIME_COMPLETE_ORDINAL_SEASON_RE =
+  /^(.{2,}?)\s*[-–—]\s*(.{2,}?)(?::\s*|\s+)(?:the\s+)?(?:complete\s+)?(first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|eleventh|twelfth|thirteenth|fourteenth|fifteenth|sixteenth|seventeenth|eighteenth|nineteenth|twentieth|\d{1,2}(?:st|nd|rd|th)?)\s+season(?:\s*[-–—:]\s*(.+))?$/i;
+
+const SHOW_COMPLETE_ORDINAL_SEASON_RE =
+  /^(.{2,}?)(?::\s*|\s+)(?:the\s+)?complete\s+(first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|eleventh|twelfth|thirteenth|fourteenth|fifteenth|sixteenth|seventeenth|eighteenth|nineteenth|twentieth|\d{1,2}(?:st|nd|rd|th)?)\s+season(?:\s*[-–—:]\s*(.+))?$/i;
+
 const SHOW_DASH_SEASON_RE =
   /^(.{2,}?)\s*[-–—]+\s*(?:season|temporada|temp\.?)\s*(\d{1,2})(?:\s*[-–—:]\s*(.+))?$/i;
 
@@ -512,6 +549,40 @@ function splitNetflixCompoundTitle(rawTitle: string): {
         season: 1,
         episode: epNum,
         episodeTitle: `Episódio ${epNum}`,
+        hasSeasonMarker: true,
+        twoPartPrefix: null,
+      };
+    }
+  }
+
+  // Handle Prime Video "<Episode>-<Show>: The Complete Second Season"
+  const completeOrdEp = title.match(PRIME_COMPLETE_ORDINAL_SEASON_RE);
+  if (completeOrdEp) {
+    const epPart = cleanText(completeOrdEp[1], 180);
+    const showPart = cleanText(completeOrdEp[2], 180);
+    const seasonNum = parseImportOrdinalSeason(completeOrdEp[3]);
+    if (showPart.length >= 2 && epPart.length >= 2 && seasonNum !== null) {
+      return {
+        seriesTitle: showPart,
+        season: seasonNum,
+        episode: null,
+        episodeTitle: cleanText(completeOrdEp[4] || epPart),
+        hasSeasonMarker: true,
+        twoPartPrefix: null,
+      };
+    }
+  }
+
+  const showCompleteOrd = title.match(SHOW_COMPLETE_ORDINAL_SEASON_RE);
+  if (showCompleteOrd) {
+    const showPart = cleanText(showCompleteOrd[1], 180);
+    const seasonNum = parseImportOrdinalSeason(showCompleteOrd[2]);
+    if (showPart.length >= 2 && seasonNum !== null) {
+      return {
+        seriesTitle: showPart,
+        season: seasonNum,
+        episode: null,
+        episodeTitle: cleanText(showCompleteOrd[3] || 'Episódio'),
         hasSeasonMarker: true,
         twoPartPrefix: null,
       };
@@ -1115,18 +1186,77 @@ export function parseStreamingHistoryFile(
   }
 
   // Promote repeated multi-part "Show: Episode Title" or "Show: Subtitle: Episode Title" entries
-  // (e.g., Netflix single-season shows exported without "Season 1" in the string, such as
-  // "Cyberpunk: Mercenários: <ep>" or "Mushi-Shi: Next Passage: <ep>")
+  // AND repeated Prime Video "<EpisodeName>-<ShowName>" entries (e.g., "Bad Day at Black Rock-Supernatural")
   const prefixCounts = new Map<string, Set<string>>();
+  const primeSuffixCounts = new Map<string, Set<string>>();
+  const primeBadTails = new Set([
+    'man', 'men', 'boy', 'boys', 'girl', 'girls', 'war', 'day', 'out', 'off', 'up', 'in',
+    'chi', 'ass', 'fi', 'ray', 'dl', 'hd', '4k', 'br', 'pt', 'us', 'uk', 'tv', 'air',
+    'part', 'vol', 'cut', 'edition', 'version',
+  ]);
+  const primeBadPrefixes = new Set([
+    'spider', 'x', 'iron', 'ant', 'bat', 'super', 'kick', 'sci', 'blu', 'web', 'step',
+    'ex', 'co', 're', 'pre', 'non', 'sub', 'anti', 'semi', 'self', 'shang', 'pac', 'bi',
+  ]);
+  const extractPrimeDashCandidates = (raw: string) => {
+    const out: Array<{ ep: string; show: string }> = [];
+    const dashRe = /[-–—]/g;
+    let m: RegExpExecArray | null;
+    while ((m = dashRe.exec(raw)) !== null) {
+      const left = raw.slice(0, m.index).trim();
+      const right = raw.slice(m.index + 1).trim();
+      if (left.length < 3 || right.length < 4) continue;
+      if (primeBadPrefixes.has(left.toLowerCase()) || primeBadTails.has(right.toLowerCase())) continue;
+      if (SEQUEL_MOVIE_SUFFIX_RE.test(right)) continue;
+      const showClean = right.replace(/\s*\(\d{4}\)\s*$/, '').trim();
+      if (showClean.length < 4 || primeBadTails.has(showClean.toLowerCase())) continue;
+      out.push({ ep: left, show: showClean });
+    }
+    return out;
+  };
+
   for (const entry of mappedEntries) {
-    if (!entry.twoPartPrefix) continue;
-    const key = entry.twoPartPrefix.toLowerCase();
-    const set = prefixCounts.get(key) || new Set<string>();
-    set.add(entry.record.seriesTitle.toLowerCase());
-    prefixCounts.set(key, set);
+    if (entry.twoPartPrefix) {
+      const key = entry.twoPartPrefix.toLowerCase();
+      const set = prefixCounts.get(key) || new Set<string>();
+      set.add(entry.record.seriesTitle.toLowerCase());
+      prefixCounts.set(key, set);
+    }
+    if (
+      effectivePlatform === 'primevideo' &&
+      entry.record.kind === 'movie' &&
+      /[-–—]/.test(entry.record.seriesTitle)
+    ) {
+      const fullLower = entry.record.seriesTitle.toLowerCase();
+      for (const c of extractPrimeDashCandidates(entry.record.seriesTitle)) {
+        const set = primeSuffixCounts.get(c.show.toLowerCase()) || new Set<string>();
+        set.add(fullLower);
+        primeSuffixCounts.set(c.show.toLowerCase(), set);
+      }
+    }
   }
 
   const records = mappedEntries.map(({ record, twoPartPrefix }) => {
+    if (
+      effectivePlatform === 'primevideo' &&
+      record.kind === 'movie' &&
+      /[-–—]/.test(record.seriesTitle)
+    ) {
+      const matched = extractPrimeDashCandidates(record.seriesTitle)
+        .filter((c) => (primeSuffixCounts.get(c.show.toLowerCase())?.size ?? 0) >= 2)
+        .sort((a, b) => b.show.length - a.show.length)[0];
+      if (matched) {
+        return {
+          ...record,
+          seriesTitle: matched.show,
+          episodeTitle: matched.ep || 'Episódio',
+          season: 1,
+          episode: null,
+          kind: 'series' as const,
+          hasStructuredEpisode: false,
+        };
+      }
+    }
     if (twoPartPrefix) {
       const variants = prefixCounts.get(twoPartPrefix.toLowerCase());
       if (variants && variants.size >= 2) {

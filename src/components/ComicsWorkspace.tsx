@@ -132,9 +132,32 @@ export const ComicsWorkspace: React.FC<ComicsWorkspaceProps> = ({
   const [publisherFilter, setPublisherFilter] = useState('ALL');
   const [sortMode, setSortMode] = useState<SortMode>('updated');
   const [query, setQuery] = useState('');
-  const [layout, setLayout] = useState<LayoutMode>('medium');
+  const [layout, setLayout] = useState<LayoutMode>(() => {
+    try {
+      const saved = localStorage.getItem('atlas-comics-layout');
+      if (saved === 'large' || saved === 'medium' || saved === 'compact' || saved === 'list') {
+        return saved;
+      }
+    } catch {
+      // ignore
+    }
+    return 'medium';
+  });
+  const [visibleLimit, setVisibleLimit] = useState(48);
   const [selectedComicId, setSelectedComicId] = useState<string | null>(null);
   const [addOpen, setAddOpen] = useState(false);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('atlas-comics-layout', layout);
+    } catch {
+      // ignore
+    }
+  }, [layout]);
+
+  useEffect(() => {
+    setVisibleLimit(48);
+  }, [statusFilter, pubStatusFilter, publisherFilter, query, sortMode]);
 
   // Comic Vine search modal state (Cobra Critic style)
   const [cvQuery, setCvQuery] = useState('');
@@ -193,6 +216,23 @@ export const ComicsWorkspace: React.FC<ComicsWorkspaceProps> = ({
       : null;
     return { total, reading, completed, planning, issuesSum, avgRating };
   }, [comics]);
+
+  const statusTabs = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const c of comics) {
+      counts[c.status] = (counts[c.status] || 0) + 1;
+    }
+    return [
+      { value: 'ALL' as const, label: `Todos (${comics.length})` },
+      ...(Object.keys(STATUS_LABELS) as ComicStatus[])
+        .map((code) => ({
+          value: code,
+          label: `${STATUS_LABELS[code]} (${counts[code] || 0})`,
+          count: counts[code] || 0,
+        }))
+        .filter((t) => t.count > 0 || statusFilter === t.value),
+    ];
+  }, [comics, statusFilter]);
 
   const publishers = useMemo(
     () =>
@@ -606,6 +646,23 @@ export const ComicsWorkspace: React.FC<ComicsWorkspaceProps> = ({
 
       {/* Standardized Filter & Layout Toolbar */}
       <section className="space-y-3 rounded-2xl border border-white/[0.07] bg-[#111824] p-4">
+        <div className="flex flex-wrap gap-1.5">
+          {statusTabs.map((tab) => (
+            <button
+              key={tab.value}
+              type="button"
+              onClick={() => setStatusFilter(tab.value)}
+              className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
+                statusFilter === tab.value
+                  ? 'border-[#eab56b]/60 bg-[#eab56b]/15 text-[#eab56b]'
+                  : 'border-white/10 bg-[#0c121c] text-[#9eb0c7] hover:text-white'
+              }`}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
+
         <div className="flex flex-col gap-2.5 lg:flex-row lg:items-center">
           <div className="relative flex-1">
             <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#7f93ad]" />
@@ -618,19 +675,6 @@ export const ComicsWorkspace: React.FC<ComicsWorkspaceProps> = ({
             />
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <select
-              aria-label="Filtrar por status de leitura"
-              value={statusFilter}
-              onChange={(e) => setStatusFilter(e.target.value as ComicStatus | 'ALL')}
-              className="rounded-lg border border-white/10 bg-[#090d14] px-2.5 py-2 text-xs text-white"
-            >
-              <option value="ALL">Todos os status</option>
-              {(Object.keys(STATUS_LABELS) as ComicStatus[]).map((s) => (
-                <option key={s} value={s}>
-                  {STATUS_LABELS[s]}
-                </option>
-              ))}
-            </select>
             <select
               aria-label="Filtrar por status de publicação"
               value={pubStatusFilter}
@@ -679,7 +723,7 @@ export const ComicsWorkspace: React.FC<ComicsWorkspaceProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
           <div className="flex items-center gap-3">
             <p className="tabular-nums text-xs text-[#9eb0c7]">
-              Mostrando {filtered.length} de {comics.length} quadrinhos
+              Mostrando {Math.min(filtered.length, visibleLimit)} de {filtered.length} quadrinhos
             </p>
             {(query || statusFilter !== 'ALL' || pubStatusFilter !== 'ALL' || publisherFilter !== 'ALL') && (
               <button
@@ -756,8 +800,8 @@ export const ComicsWorkspace: React.FC<ComicsWorkspaceProps> = ({
           )}
         </div>
       ) : layout === 'list' ? (
-        <div className="space-y-2.5">
-          {filtered.map((comic) => {
+        <div className="grid grid-cols-1 gap-3">
+          {filtered.slice(0, visibleLimit).map((comic) => {
             const pubKey: ComicPublicationStatus = comic.publicationStatus || 'UNKNOWN';
             const progressModel = buildComicProgressModel(comic);
             return (
@@ -854,15 +898,16 @@ export const ComicsWorkspace: React.FC<ComicsWorkspaceProps> = ({
         </div>
       ) : (
         <div
+          data-layout={layout}
           className={
             layout === 'large'
-              ? 'grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3'
+              ? 'grid grid-cols-1 gap-4 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4'
               : layout === 'compact'
                 ? 'grid grid-cols-2 gap-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6'
-                : 'grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5'
+                : 'grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5'
           }
         >
-          {filtered.map((comic) => {
+          {filtered.slice(0, visibleLimit).map((comic) => {
             const pubKey: ComicPublicationStatus = comic.publicationStatus || 'UNKNOWN';
             const progressModel = buildComicProgressModel(comic);
             return (
@@ -979,6 +1024,25 @@ export const ComicsWorkspace: React.FC<ComicsWorkspaceProps> = ({
               </article>
             );
           })}
+        </div>
+      )}
+
+      {filtered.length > visibleLimit && (
+        <div className="flex flex-wrap gap-3">
+          <button
+            type="button"
+            onClick={() => setVisibleLimit((n) => n + 48)}
+            className="flex-1 rounded-xl border border-white/10 bg-[#111824] py-3 text-xs font-semibold text-[#e2e8f0] transition hover:border-amber-400/50"
+          >
+            Mostrar mais 48 quadrinhos
+          </button>
+          <button
+            type="button"
+            onClick={() => setVisibleLimit(filtered.length)}
+            className="rounded-xl border border-amber-400/30 bg-amber-400/10 px-5 py-3 text-xs font-semibold text-amber-300 transition hover:bg-amber-400/20"
+          >
+            Mostrar todos ({filtered.length})
+          </button>
         </div>
       )}
 
