@@ -1545,7 +1545,11 @@ export function getWatchEventActivityTimestamp(
   if (!row) return 0;
   const playheadVal = Number(row.playhead ?? row.playhead_ms ?? 0);
   const hasProgress = Number.isFinite(playheadVal) && playheadVal > 0;
-  const isCompleted = row.completed === true;
+  const isCompleted =
+    (row.completed as unknown) === true ||
+    (row.completed as unknown) === 1 ||
+    (typeof (row.completed as unknown) === 'string' &&
+      ['true', '1'].includes(String(row.completed).trim().toLowerCase()));
   if (!isCompleted && !hasProgress) return 0;
   return parseIsoActivitySeconds(row.date);
 }
@@ -1607,7 +1611,6 @@ function resolveAniListEntryActivityTs(
     }
   }
 
-  const status = String(entry.status || '').trim().toUpperCase();
   const updatedTs = toUnixSeconds(entry.updatedAt);
   const completed = fuzzyToDate(entry.completedAt);
   let completedTs = 0;
@@ -1624,29 +1627,26 @@ function resolveAniListEntryActivityTs(
     }
   }
 
-  const realTs = Math.max(best, completedTs);
-
-  // PLANNING, DROPPED e PAUSED nunca usam entry.updatedAt isolado:
-  // evita que timestamps sintéticos de sync/importação promovam itens parados.
-  if (status === 'PLANNING' || status === 'DROPPED' || status === 'PAUSED') {
-    return realTs;
-  }
-
-  // COMPLETED exige ListActivity ou completedAt para não promover importações sem data real.
-  if (status === 'COMPLETED') {
-    return realTs;
-  }
-
-  // CURRENT/REPEATING (ou status ausente): prioriza atividade real e usa updatedAt só como fallback inferior.
-  return realTs > 0 ? realTs : updatedTs;
+  // Camada 1: apenas atividade real (ListActivity.createdAt e completedAt).
+  // entry.updatedAt isolado nunca promove nenhum status (nem CURRENT/REPEATING) acima de atividade real;
+  // entra apenas como desempate interno da Camada 2 via getEntryFallbackUpdatedTs.
+  return Math.max(best, completedTs);
 }
 
 /**
- * Helper único de timestamp efetivo de atividade (segundos Unix) para ordenação "Mais recentes".
+ * Timestamp bruto de `entry.updatedAt` (segundos Unix) para uso EXCLUSIVO como
+ * desempate interno da Camada 2 (itens sem atividade real) em `compareByActivityTimestampDesc`.
+ */
+export function getEntryFallbackUpdatedTs(entry?: Partial<LibraryEntry> | null): number {
+  return toUnixSeconds(entry?.updatedAt);
+}
+
+/**
+ * Helper único de timestamp efetivo de atividade real (segundos Unix) para ordenação "Mais recentes".
  * - Ignora sempre `syncedAt`, `importedAt`, `fetchedAt`, `createdAt` de cache e `updated_at` do banco.
- * - AniList: prioriza `ListActivity.createdAt` e `completedAt`; `mediaList.updatedAt` isolado só serve
- *   como fallback inferior para `CURRENT`/`REPEATING` (nunca promove `PLANNING`/`DROPPED`/`PAUSED` ou `COMPLETED` sem data real).
- * - Streaming: apenas linhas com `completed === true` ou `playhead > 0` e `date` válida.
+ * - AniList: apenas `ListActivity.createdAt` e `completedAt` contam como atividade real (Camada 1);
+ *   `mediaList.updatedAt` isolado é reservado exclusivamente ao desempate da Camada 2.
+ * - Streaming: apenas linhas com `completed` verdadeiro (`true`/`"true"`/`1`) ou `playhead > 0` e `date` válida.
  */
 export function getEffectiveActivityTimestamp(item: EffectiveActivityInput): number {
   if (!item || typeof item !== 'object') return 0;
@@ -1709,16 +1709,33 @@ export function getEffectiveActivityTimestamp(item: EffectiveActivityInput): num
 }
 
 /**
- * Comparador decrescente de atividade efetiva com desempate determinístico por ID.
+ * Comparador decrescente em 2 camadas para "Mais recentes":
+ * - Camada 1 (topo): itens com atividade real (ts > 0), ordenados por ts decrescente.
+ * - Camada 2 (inferior): itens sem atividade real (ts === 0), usando fallbackUpdatedTs
+ *   somente como desempate interno dessa camada inferior (nunca acima da Camada 1).
+ * - Desempate final determinístico por ID.
  */
 export function compareByActivityTimestampDesc(
   tsA: number,
   tsB: number,
   idA: string | number,
   idB: string | number,
+  fallbackUpdatedTsA = 0,
+  fallbackUpdatedTsB = 0,
 ): number {
-  const diff = (Number.isFinite(tsB) ? tsB : 0) - (Number.isFinite(tsA) ? tsA : 0);
-  if (diff !== 0) return diff;
+  const realA = Number.isFinite(tsA) && tsA > 0 ? tsA : 0;
+  const realB = Number.isFinite(tsB) && tsB > 0 ? tsB : 0;
+  if (realA > 0 || realB > 0) {
+    if (realA > 0 && realB === 0) return -1;
+    if (realB > 0 && realA === 0) return 1;
+    const diff = realB - realA;
+    if (diff !== 0) return diff;
+  } else {
+    const fbA = Number.isFinite(fallbackUpdatedTsA) && fallbackUpdatedTsA > 0 ? fallbackUpdatedTsA : 0;
+    const fbB = Number.isFinite(fallbackUpdatedTsB) && fallbackUpdatedTsB > 0 ? fallbackUpdatedTsB : 0;
+    const fbDiff = fbB - fbA;
+    if (fbDiff !== 0) return fbDiff;
+  }
   return String(idA).localeCompare(String(idB), 'en', { numeric: true });
 }
 
@@ -2676,7 +2693,7 @@ export const ANIME_COVER_CACHE_KEY = 'atlasAnimeCoversV21';
 export const ANIME_MATCHER_VERSION = 3;
 
 const DISTINCT_EDITION_QUALIFIER_RE =
-  /\b(?:0|zero|movie|film|filme|memorial edition|golden age|next passage|live[\s-]?action|a serie|legends|stories|origins|chronicles|gaiden|side story|another story|brotherhood|shippuden|ova|special|especial|recap|season\s*[2-9]|[2-9](?:nd|rd|th)\s+season|part\s*[2-9]|ii|iii|iv|v)\b/i;
+  /\b(?:0|zero|movie|film|filme|memorial edition|golden age|next passage|live[\s-]?action|a serie|legends|stories|origins|chronicles|gaiden|side story|another story|brotherhood|shippuden|thousand[\s-]?year blood war|sennen kessen[\s-]?hen|the conflict|the separation|the calamity|guerra sangrenta|ova|special|especial|recap|season\s*[2-9]|[2-9](?:nd|rd|th)\s+season|part\s*[2-9]|ii|iii|iv|v)\b/i;
 
 function normalizeZeroTokens(norm: string): string {
   return norm.replace(/\bzero\b/g, '0').replace(/\s+/g, ' ').trim();

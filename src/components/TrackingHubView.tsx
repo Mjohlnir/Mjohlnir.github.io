@@ -14,6 +14,7 @@ import {
   formatIsoDate,
   formatWatchProviderLabel,
   getEffectiveActivityTimestamp,
+  getEntryFallbackUpdatedTs,
   getGroupLatestThumbnail,
   inferGroupSingleSeason,
   isSafeHttpUrl,
@@ -559,6 +560,8 @@ export function TrackingHubView({
           b.lastActivityTs,
           a.entry?.anilist_id ?? a.group?.id ?? a.key,
           b.entry?.anilist_id ?? b.group?.id ?? b.key,
+          getEntryFallbackUpdatedTs(a.entry),
+          getEntryFallbackUpdatedTs(b.entry),
         );
       }
       if (sortBy === 'pending_desc') {
@@ -609,6 +612,8 @@ export function TrackingHubView({
           b.lastUpdatedTs,
           a.entry.anilist_id,
           b.entry.anilist_id,
+          getEntryFallbackUpdatedTs(a.entry),
+          getEntryFallbackUpdatedTs(b.entry),
         );
       }
       if (sortBy === 'pending_desc') {
@@ -839,9 +844,15 @@ export function TrackingHubView({
                       />
                       <p className="tabular-nums truncate text-[11px] text-[#7c8da5]">
                         Fontes: {row.sourceTags.join(' + ')}
-                        {row.lastActivityTs > 0
-                          ? ` · Atualizado em ${new Date(row.lastActivityTs * 1000).toLocaleDateString('pt-BR')}`
-                          : ''}
+                        {(() => {
+                          const displayTs =
+                            row.lastActivityTs > 0
+                              ? row.lastActivityTs
+                              : getEntryFallbackUpdatedTs(row.entry);
+                          return displayTs > 0
+                            ? ` · Atualizado em ${new Date(displayTs * 1000).toLocaleDateString('pt-BR')}`
+                            : '';
+                        })()}
                         {row.entry && row.entry.score > 0
                           ? ` · ★ ${row.entry.score.toFixed(1)}`
                           : ''}
@@ -960,9 +971,15 @@ export function TrackingHubView({
                             />
 
                             <p className="tabular-nums text-[11px] text-[#7c8da5]">
-                              {lastUpdatedTs > 0
-                                ? `Atualizado em ${new Date(lastUpdatedTs * 1000).toLocaleDateString('pt-BR')} · `
-                                : ''}
+                              {(() => {
+                                const displayTs =
+                                  lastUpdatedTs > 0
+                                    ? lastUpdatedTs
+                                    : getEntryFallbackUpdatedTs(entry);
+                                return displayTs > 0
+                                  ? `Atualizado em ${new Date(displayTs * 1000).toLocaleDateString('pt-BR')} · `
+                                  : '';
+                              })()}
                               {source?.checkedAt
                                 ? `Verificado em ${formatIsoDate(source.checkedAt)}`
                                 : 'Sem verificação automática recente'}

@@ -46,6 +46,7 @@ import {
   formatWatchEpisodeLabel,
   formatWatchProviderLabel,
   getEffectiveActivityTimestamp,
+  getEntryFallbackUpdatedTs,
   getGroupLatestThumbnail,
   inferGroupSingleSeason,
   isCompatibleCachedAnimeMatch,
@@ -758,6 +759,8 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
             resolveAnimeRecentTs(b),
             a.anilist_id,
             b.anilist_id,
+            getEntryFallbackUpdatedTs(a),
+            getEntryFallbackUpdatedTs(b),
           );
         }
         if (sort === 'count') {
@@ -863,7 +866,9 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
       if (sort === 'recent') {
         const idA = a.kind === 'anilist' ? a.entry.anilist_id : a.group.id;
         const idB = b.kind === 'anilist' ? b.entry.anilist_id : b.group.id;
-        return compareByActivityTimestampDesc(a.recentTs, b.recentTs, idA, idB);
+        const fbA = a.kind === 'anilist' ? getEntryFallbackUpdatedTs(a.entry) : 0;
+        const fbB = b.kind === 'anilist' ? getEntryFallbackUpdatedTs(b.entry) : 0;
+        return compareByActivityTimestampDesc(a.recentTs, b.recentTs, idA, idB, fbA, fbB);
       }
       if (sort === 'count') return b.progressCount - a.progressCount || collator.compare(a.sortTitle, b.sortTitle);
       if (sort === 'year') return b.yearNum - a.yearNum || collator.compare(a.sortTitle, b.sortTitle);

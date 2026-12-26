@@ -304,7 +304,19 @@ export function normalizeWatchRecord(raw: Record<string, unknown>): WatchEvent {
     (raw.updated_at as string) ||
     null;
   const duration = raw.duration_ms ?? meta.duration_ms ?? null;
-  const playhead = raw.playhead ?? raw.playhead_seconds ?? null;
+  const rawPlayhead = raw.playhead ?? raw.playhead_seconds ?? raw.playhead_ms ?? null;
+  const parsedPlayhead =
+    rawPlayhead == null || rawPlayhead === '' ? null : Number(rawPlayhead);
+  const playhead =
+    parsedPlayhead !== null && Number.isFinite(parsedPlayhead) ? parsedPlayhead : null;
+  const toSafeBoolean = (val: unknown): boolean => {
+    if (val === true || val === 1) return true;
+    if (typeof val === 'string') {
+      const s = val.trim().toLowerCase();
+      return s === 'true' || s === '1';
+    }
+    return false;
+  };
 
   const idStr = id ? String(id) : '';
   const inferredProvider =
@@ -365,9 +377,9 @@ export function normalizeWatchRecord(raw: Record<string, unknown>): WatchEvent {
         : Number(raw.episode ?? meta.episode_number),
     title: String(raw.title || panel.title || meta.title || ''),
     date,
-    playhead: playhead == null ? null : Number(playhead),
+    playhead,
     duration_ms: duration == null ? null : Number(duration),
-    completed: raw.completed === true || raw.fully_watched === true,
+    completed: toSafeBoolean(raw.completed) || toSafeBoolean(raw.fully_watched),
     thumbnail: thumbnailFromRaw(raw),
     metadata: Boolean(
       raw.metadata === true || meta.series_title || raw.series || raw.episode != null,

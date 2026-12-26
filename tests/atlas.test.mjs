@@ -6806,7 +6806,7 @@ test('FILME · JELLYFIN, ptTitle no TMDB, ordenação de Nano Machine no mesmo d
   );
   assert.equal(lastSummer?.id, 3597);
 
-  // 3) Nano Machine concluído hoje usa updatedAt exato (fica acima de leituras mais cedo no mesmo dia)
+  // 3) Nano Machine concluído hoje usa updatedAt exato no mesmo dia; sem completedAt (Wistoria), fica na Camada 2 (ts === 0)
   const earlierToday = Math.floor(new Date(2026, 11, 22, 10, 0, 0).getTime() / 1000);
   const finishedLaterToday = Math.floor(new Date(2026, 11, 22, 14, 55, 0).getTime() / 1000);
   const wistoria = {
@@ -6821,16 +6821,16 @@ test('FILME · JELLYFIN, ptTitle no TMDB, ordenação de Nano Machine no mesmo d
     updatedAt: finishedLaterToday,
     completedAt: { year: 2026, month: 12, day: 22 },
   };
-  assert.ok(resolveEntryEffectiveDateTs(nanoMachine) > resolveEntryEffectiveDateTs(wistoria));
-
-  // Concluído em dia anterior continua respeitando completedAt mesmo com edição retroativa hoje
   const oldCompleted = {
     media_type: 'MANGA',
     anilist_id: 3,
     updatedAt: finishedLaterToday,
     completedAt: { year: 2025, month: 5, day: 10 },
   };
-  assert.ok(resolveEntryEffectiveDateTs(oldCompleted) < resolveEntryEffectiveDateTs(wistoria));
+  assert.equal(resolveEntryEffectiveDateTs(nanoMachine), finishedLaterToday);
+  assert.equal(resolveEntryEffectiveDateTs(wistoria), 0);
+  assert.ok(resolveEntryEffectiveDateTs(nanoMachine) > resolveEntryEffectiveDateTs(oldCompleted));
+  assert.ok(resolveEntryEffectiveDateTs(oldCompleted) > resolveEntryEffectiveDateTs(wistoria));
 
   // 4) Série com múltiplos episódios não é sequestrada por uma linha isolada marcada como 'movie'
   const mixedGroup = {
@@ -8493,18 +8493,46 @@ test('PLANNING/DROPPED/PAUSED e COMPLETED sem data real não sobem por updatedAt
   });
   assert.ok(streamingTs > 0, 'Streaming real deve contar mesmo em entrada PLANNING');
 
-  // CURRENT sem ListActivity ainda usa updatedAt como fallback inferior
+  // CURRENT sem ListActivity/completedAt também fica na Camada 2 (ts === 0), com updatedAt só como desempate interno
+  const { compareByActivityTimestampDesc, getEntryFallbackUpdatedTs, extractAnimeSearchQueries, findBestAnimeEntryForSeries } =
+    loadTsModule('src/lib/mediaHelpers.ts');
+  const { normalizeWatchRecord } = loadTsModule('src/lib/cloud.ts');
+
   const currentFallback = {
     media_type: 'ANIME',
     anilist_id: 1,
     status: 'CURRENT',
     progress: 5,
-    updatedAt: Math.floor(Date.parse('2026-11-01T12:00:00Z') / 1000),
+    updatedAt: Math.floor(Date.parse('2026-12-25T23:59:00Z') / 1000),
     media: { id: 1, type: 'ANIME', status: 'FINISHED', episodes: 26, title: { romaji: 'Cowboy Bebop', english: 'Cowboy Bebop' } },
   };
-  assert.equal(resolveEntryEffectiveDateTs(currentFallback), currentFallback.updatedAt);
+  const currentOlder = {
+    media_type: 'ANIME',
+    anilist_id: 6,
+    status: 'CURRENT',
+    progress: 2,
+    updatedAt: Math.floor(Date.parse('2026-11-01T12:00:00Z') / 1000),
+    media: { id: 6, type: 'ANIME', status: 'FINISHED', episodes: 26, title: { romaji: 'Trigun', english: 'Trigun' } },
+  };
+  assert.equal(resolveEntryEffectiveDateTs(currentFallback), 0);
+  assert.equal(getEntryFallbackUpdatedTs(currentFallback), currentFallback.updatedAt);
 
-  // Ordem renderizada em AnimeWorkspace (Mais recentes): Fool Night > Witch Hat Atelier > todos os parados/sem data real
+  // Camada 1 (streaming real mesmo antigo) vence Camada 2 (CURRENT com updatedAt sintético mais novo)
+  const crApr = Math.floor(Date.parse('2026-04-12T12:00:00Z') / 1000);
+  assert.ok(compareByActivityTimestampDesc(crApr, 0, 'sentenced', 1, 0, currentFallback.updatedAt) < 0);
+  // Dentro da Camada 2 (ambos 0), updatedAt serve apenas como desempate interno
+  assert.ok(compareByActivityTimestampDesc(0, 0, 1, 6, currentFallback.updatedAt, currentOlder.updatedAt) < 0);
+
+  // normalizeWatchRecord aceita true, "true", 1 e playhead_ms sem fabricar data
+  const recStrTrue = normalizeWatchRecord({ id: 'cr1', completed: 'true', date_played: '2026-12-18T20:00:00Z' });
+  const recNumOne = normalizeWatchRecord({ id: 'cr2', fully_watched: 1, date_played: '2026-06-01T20:00:00Z' });
+  const recPlayheadMs = normalizeWatchRecord({ id: 'cr3', completed: false, playhead_ms: 45000, date_played: null });
+  assert.equal(recStrTrue.completed, true);
+  assert.equal(recNumOne.completed, true);
+  assert.equal(recPlayheadMs.playhead, 45000);
+  assert.equal(recPlayheadMs.date, null);
+
+  // Ordem renderizada em AnimeWorkspace (Mais recentes): streaming real > Witch Hat Atelier > CURRENT sintético > parados
   const foolNightGroup = {
     id: 'jf-fool-night',
     title: 'Fool Night',
@@ -8533,9 +8561,39 @@ test('PLANNING/DROPPED/PAUSED e COMPLETED sem data real não sobem por updatedAt
     years: new Set(['2026']),
     latestDate: '2026-12-23T16:00:00Z',
   };
+  const placeFurtherGroup = {
+    id: 'cr-place-further',
+    title: 'A Place Further Than the Universe',
+    rows: [
+      {
+        id: 'cr-apf-ep1',
+        episode_id: '1',
+        series_total_episodes: 13,
+        series_id: 'cr-place-further',
+        series: 'A Place Further Than the Universe',
+        season: 1,
+        episode: 1,
+        title: 'One Million Yen for Youth',
+        date: '2026-12-18T20:00:00Z',
+        playhead: null,
+        duration_ms: 24 * 60 * 1000,
+        completed: true,
+        thumbnail: null,
+        metadata: true,
+        provider: 'crunchyroll',
+        media_kind: 'anime',
+      },
+    ],
+    completeCount: 1,
+    uniqueEpisodeCount: 1,
+    years: new Set(['2026']),
+    latestDate: '2026-12-18T20:00:00Z',
+  };
   const html = renderToStaticMarkup(
     React.createElement(AnimeWorkspace, {
       animeEntries: [
+        currentFallback,
+        currentOlder,
         japanSinks,
         airGearPlanning,
         bleachDropped,
@@ -8548,8 +8606,8 @@ test('PLANNING/DROPPED/PAUSED e COMPLETED sem data real não sobem por updatedAt
         witchHat,
       ],
       animeLastSync: '2026-12-25T23:59:59Z',
-      watchEvents: foolNightGroup.rows,
-      animeGroups: [foolNightGroup],
+      watchEvents: [...foolNightGroup.rows, ...placeFurtherGroup.rows],
+      animeGroups: [foolNightGroup, placeFurtherGroup],
       animeMetadata: {},
       animeCoverCache: {},
       aliases: {},
@@ -8562,8 +8620,13 @@ test('PLANNING/DROPPED/PAUSED e COMPLETED sem data real não sobem por updatedAt
     }),
   );
   const idxFool = html.indexOf('Fool Night');
+  const idxPlace = html.indexOf('A Place Further Than the Universe');
   const idxWitch = html.indexOf('Witch Hat Atelier');
-  assert.ok(idxFool > -1 && idxWitch > -1 && idxFool < idxWitch);
+  const idxBebop = html.indexOf('Cowboy Bebop');
+  assert.ok(idxFool > -1 && idxPlace > -1 && idxWitch > -1 && idxBebop > -1);
+  assert.ok(idxFool < idxPlace, 'Fool Night deve ficar acima de A Place Further Than the Universe');
+  assert.ok(idxPlace < idxWitch, 'Crunchyroll real (18/12) deve ficar acima de Witch Hat Atelier (10/12)');
+  assert.ok(idxWitch < idxBebop, 'Witch Hat Atelier (Camada 1) deve ficar acima de Cowboy Bebop CURRENT sintético (Camada 2)');
   for (const title of [
     'Japan Sinks: 2020',
     'Air Gear',
@@ -8578,6 +8641,47 @@ test('PLANNING/DROPPED/PAUSED e COMPLETED sem data real não sobem por updatedAt
     const idx = html.indexOf(title);
     assert.ok(idx > -1 && idxWitch < idx, `Witch Hat Atelier deve aparecer antes de ${title}`);
   }
+
+  // Regressão Bleach: Thousand-Year Blood War não pode colapsar no Bleach original (269)
+  const bleachTybwEntry = {
+    media_type: 'ANIME',
+    anilist_id: 116674,
+    status: 'CURRENT',
+    progress: 13,
+    score: 0,
+    media: {
+      id: 116674,
+      type: 'ANIME',
+      status: 'RELEASING',
+      format: 'TV',
+      episodes: 13,
+      title: { romaji: 'BLEACH: Sennen Kessen-hen', english: 'BLEACH: Thousand-Year Blood War' },
+    },
+  };
+  for (const variant of [
+    'Bleach: Thousand-Year Blood War',
+    'BLEACH: Thousand-Year Blood War - The Conflict',
+    'BLEACH: A Guerra Sangrenta de Mil Anos',
+  ]) {
+    assert.ok(
+      !extractAnimeSearchQueries(variant).some((q) => q.toLowerCase() === 'bleach'),
+      `extractAnimeSearchQueries("${variant}") não deve gerar "Bleach" puro`,
+    );
+    assert.notEqual(
+      findBestAnimeEntryForSeries(variant, [bleachDropped])?.anilist_id,
+      269,
+      `${variant} não deve casar no Bleach original (269)`,
+    );
+    assert.notEqual(
+      findBestAnimeEntryForSeries(variant, [bleachDropped, bleachTybwEntry])?.anilist_id,
+      269,
+      `${variant} não deve cair no Bleach original (269) quando TYBW está presente`,
+    );
+  }
+  assert.equal(
+    findBestAnimeEntryForSeries('Bleach: Thousand-Year Blood War', [bleachDropped, bleachTybwEntry])?.anilist_id,
+    116674,
+  );
 
   // Verifica que atlas-sync/mergeLibraryEntryRecords não grava mais Date.now() nem existing.updated_at
   const syncSrc = fs.readFileSync(path.join(process.cwd(), 'supabase/functions/atlas-sync/index.ts'), 'utf8');
