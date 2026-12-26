@@ -1785,6 +1785,47 @@ export function getGroupEffectiveActivityDate(
 }
 
 /**
+ * Timestamp (segundos Unix) específico para ordenação "Assistidos recentemente" na aba
+ * Séries/Filmes (e no diagnóstico correspondente). Mantém `getWatchEventActivityTimestamp`
+ * e a aba Animes intactos: prioriza atividade real (`completed === true` ou `playhead > 0`)
+ * e, somente quando nenhuma linha do grupo tiver esse sinal (`ts === 0`), usa a última data
+ * válida registrada no histórico do grupo via `pickLaterIsoDate`.
+ */
+export function getWatchGroupSortTimestamp(
+  group?: Pick<AnimeSeriesGroup, 'id' | 'rows' | 'latestDate'> | null,
+): number {
+  if (!group) return 0;
+  const strictTs = getEffectiveActivityTimestamp({ group });
+  if (strictTs > 0) return strictTs;
+  let latestDate = '';
+  for (const r of group.rows || []) {
+    if (r.date) {
+      latestDate = pickLaterIsoDate(latestDate, r.date);
+    }
+  }
+  if (!latestDate && group.latestDate) {
+    latestDate = group.latestDate;
+  }
+  return parseIsoActivitySeconds(latestDate);
+}
+
+/**
+ * Data ISO correspondente a `getWatchGroupSortTimestamp` para exibição alinhada no card.
+ */
+export function getWatchGroupSortDate(
+  group?: Pick<AnimeSeriesGroup, 'rows' | 'latestDate'> | null,
+): string {
+  if (!group) return '';
+  let latestRowDate = '';
+  for (const r of group.rows || []) {
+    if (r.date) {
+      latestRowDate = pickLaterIsoDate(latestRowDate, r.date);
+    }
+  }
+  return getGroupEffectiveActivityDate(group) || latestRowDate || group.latestDate || '';
+}
+
+/**
  * Timestamp real (segundos Unix) de um evento de streaming.
  * Só conta atividade quando há episódio/obra assistido (completed === true)
  * ou progresso avançado (playhead / playhead_ms > 0) com data válida.
@@ -2805,15 +2846,21 @@ export function extractLooseEpisodeDashCandidates(rawTitle: string): LooseEpisod
 
     const left = clean.slice(0, idx).trim();
     const right = clean.slice(idx + 1).trim();
-    if (left.length < 3 || right.length < 4) continue;
+    if (left.length < 3 || right.length < 3) continue;
 
     // Ignore splits that land inside unclosed parentheses (e.g. "(Foo-Bar) Baz")
     const openParensLeft = (left.match(/\(/g) || []).length;
     const closeParensLeft = (left.match(/\)/g) || []).length;
     if (openParensLeft > closeParensLeft) continue;
 
+    // Strip trailing punctuation (e.g. "A.L.F. (Pilot)-ALF:") and trailing "(YYYY)"
+    const showClean = right
+      .replace(/[\s:,;!?]+$/, '')
+      .replace(/\s*\(\d{4}\)\s*$/, '')
+      .replace(/[\s:,;!?]+$/, '')
+      .trim();
     const leftLower = left.toLowerCase();
-    const rightLower = right.toLowerCase();
+    const rightLower = showClean.toLowerCase();
     const leftLastWord = leftLower.split(/\s+/).pop() || '';
     if (
       PRIME_HYPHEN_BAD_PREFIXES.has(leftLower) ||
@@ -2822,9 +2869,10 @@ export function extractLooseEpisodeDashCandidates(rawTitle: string): LooseEpisod
     ) {
       continue;
     }
-    if (RUNTIME_SEQUEL_MOVIE_SUFFIX_RE.test(right)) continue;
-    const showClean = right.replace(/\s*\(\d{4}\)\s*$/, '').trim();
-    if (showClean.length < 4 || PRIME_HYPHEN_BAD_TAILS.has(showClean.toLowerCase())) continue;
+    if (RUNTIME_SEQUEL_MOVIE_SUFFIX_RE.test(showClean)) continue;
+    const isShortUppercaseAcronym = tightHyphen && /^[A-Z0-9]{3}$/.test(showClean);
+    if (showClean.length < 4 && !isShortUppercaseAcronym) continue;
+    if (PRIME_HYPHEN_BAD_TAILS.has(showClean.toLowerCase())) continue;
     if (/^\d+$/.test(showClean) || /^(?:the\s+movie|o\s+filme|part|parte|pt\.?)\b/i.test(showClean)) continue;
 
     const isParentheticalLeft = /^\([^()]{2,}\)$/.test(left);
@@ -2849,7 +2897,8 @@ export function extractLooseEpisodeDashCandidates(rawTitle: string): LooseEpisod
       rightStartsUpper &&
         !isNonWorkNoiseTitle(showClean) &&
         ((tightHyphen && rightHasColon && leftWords.length >= 2) ||
-          (tightHyphen && isParentheticalLeft && showClean.length >= 4) ||
+          (tightHyphen && isParentheticalLeft && (showClean.length >= 4 || isShortUppercaseAcronym)) ||
+          (isShortUppercaseAcronym && leftWords.length >= 2 && /\([^()]{2,}\)/.test(left)) ||
           (tightHyphen && leftWords.length >= 3 && (startsWithEllipsis || rightHasColon || showClean.split(/\s+/).length >= 2)) ||
           (tightHyphen && startsWithEllipsis && leftWords.length >= 2)),
     );
@@ -4365,6 +4414,246 @@ export function mergeWatchGroupsByResolvedIds(
   return out;
 }
 
+/**
+ * Consolida episódios soltos `<Episódio>-<Série>` sob a série-pai já existente no catálogo
+ * (ou agrupa múltiplos episódios soltos da mesma série / sinal forte) EXCLUSIVAMENTE na camada
+ * de exibição em memória — sem alterar `group.id` no banco e protegendo 100% dos grupos que
+ * possuem `savedMeta.tmdbId` ou `categoryOverrides[group.id]` próprios.
+ */
+export function consolidateLooseEpisodeWatchGroups(
+  groups: AnimeSeriesGroup[],
+  animeMetadata: Record<string, Pick<AnimeSeriesMetadata, 'tmdbId'> | undefined> = {},
+  categoryOverrides: Record<string, 'anime' | 'series' | 'movie' | undefined> = {},
+): AnimeSeriesGroup[] {
+  if (!Array.isArray(groups) || groups.length <= 1) return groups;
+
+  const isProtected = (g: AnimeSeriesGroup): boolean =>
+    Boolean(animeMetadata?.[g.id]?.tmdbId) || Boolean(categoryOverrides?.[g.id]);
+
+  // 1) Índice de séries-pai elegíveis já existentes no catálogo
+  const parentByNormKey = new Map<string, AnimeSeriesGroup>();
+  for (const g of groups) {
+    if (!g || isUnidentifiedWatchTitle(g.title) || isNonWorkNoiseTitle(g.title)) continue;
+    if (categoryOverrides?.[g.id] === 'movie' || isMovieWatchGroup(g)) continue;
+    const normKey = normalizeCrossPlatformTitleKey(g.title);
+    if (!normKey || normKey.length < 3) continue;
+    const hasLooseOwn = extractLooseEpisodeDashCandidates(g.title).some(
+      (c) => c.tightHyphen && c.isStrongSignal,
+    );
+    if (hasLooseOwn) continue;
+    const existing = parentByNormKey.get(normKey);
+    if (!existing) {
+      parentByNormKey.set(normKey, g);
+      continue;
+    }
+    const rankNew = Math.min(...g.rows.map((r) => providerPriorityRank(r.provider)));
+    const rankOld = Math.min(...existing.rows.map((r) => providerPriorityRank(r.provider)));
+    if (rankNew < rankOld || (rankNew === rankOld && g.rows.length > existing.rows.length)) {
+      parentByNormKey.set(normKey, g);
+    }
+  }
+
+  // 2) Pré-passa candidatos `<Episódio>-<Série>` para grupos desprotegidos
+  type LooseMatch = {
+    group: AnimeSeriesGroup;
+    showKey: string;
+    showTitle: string;
+    episodeTitle: string;
+    parent: AnimeSeriesGroup | null;
+    isStrongSignal: boolean;
+  };
+  const matchByGroupId = new Map<string, LooseMatch>();
+  const orphanBuckets = new Map<string, LooseMatch[]>();
+
+  for (const g of groups) {
+    if (!g || isProtected(g)) continue;
+    if (isUnidentifiedWatchTitle(g.title) || isNonWorkNoiseTitle(g.title)) continue;
+    if (!/[-–—]/.test(g.title)) continue;
+    const candidates = extractLooseEpisodeDashCandidates(g.title);
+    if (candidates.length === 0) continue;
+
+    // Prioriza match exato com série-pai existente no catálogo (lado direito mais longo primeiro)
+    let matched: LooseMatch | null = null;
+    const sortedByLen = [...candidates].sort((a, b) => b.showTitle.length - a.showTitle.length);
+    for (const c of sortedByLen) {
+      if (!c.tightHyphen && !c.isStrongSignal) continue;
+      const showKey = normalizeCrossPlatformTitleKey(c.showTitle);
+      if (!showKey || showKey.length < 3) continue;
+      const parent = parentByNormKey.get(showKey);
+      if (parent && parent.id !== g.id) {
+        matched = {
+          group: g,
+          showKey,
+          showTitle: c.showTitle,
+          episodeTitle: c.episodeTitle,
+          parent,
+          isStrongSignal: c.isStrongSignal,
+        };
+        break;
+      }
+    }
+
+    if (!matched) {
+      const strong = sortedByLen.find((c) => c.tightHyphen && (c.isStrongSignal || c.showTitle.split(/\s+/).length >= 2));
+      if (strong) {
+        const showKey = normalizeCrossPlatformTitleKey(strong.showTitle);
+        if (showKey && showKey.length >= 3) {
+          matched = {
+            group: g,
+            showKey,
+            showTitle: strong.showTitle,
+            episodeTitle: strong.episodeTitle,
+            parent: null,
+            isStrongSignal: strong.isStrongSignal,
+          };
+        }
+      }
+    }
+
+    if (!matched) continue;
+    matchByGroupId.set(g.id, matched);
+    if (!matched.parent) {
+      const list = orphanBuckets.get(matched.showKey) || [];
+      list.push(matched);
+      orphanBuckets.set(matched.showKey, list);
+    }
+  }
+
+  // 3) Monta absorções (para séries-pai existentes ou clusters órfãos com >= 2 episódios / sinal forte)
+  const absorbedIds = new Set<string>();
+  const extraRowsByParentId = new Map<string, WatchEvent[]>();
+  const synthesizedGroups = new Map<string, AnimeSeriesGroup>();
+
+  const toDisplayRow = (r: WatchEvent, episodeTitle: string): WatchEvent => {
+    const cleanTitle = String(r.title || '').trim();
+    const needsEpTitle =
+      !cleanTitle || /^(?:filme|movie|epis[oó]dio|episode)$/i.test(cleanTitle);
+    return needsEpTitle && episodeTitle
+      ? { ...r, title: episodeTitle, media_kind: r.media_kind === 'movie' ? 'series' : r.media_kind }
+      : r;
+  };
+
+  for (const m of matchByGroupId.values()) {
+    if (!m.parent) continue;
+    absorbedIds.add(m.group.id);
+    const list = extraRowsByParentId.get(m.parent.id) || [];
+    for (const r of m.group.rows) {
+      list.push(toDisplayRow(r, m.episodeTitle));
+    }
+    extraRowsByParentId.set(m.parent.id, list);
+  }
+
+  for (const list of orphanBuckets.values()) {
+    const shouldPromote = list.length >= 2 || list.some((m) => m.isStrongSignal);
+    if (!shouldPromote) continue;
+    const sorted = [...list].sort((a, b) => {
+      const pa = Math.min(...a.group.rows.map((r) => providerPriorityRank(r.provider)));
+      const pb = Math.min(...b.group.rows.map((r) => providerPriorityRank(r.provider)));
+      if (pa !== pb) return pa - pb;
+      return b.group.rows.length - a.group.rows.length;
+    });
+    const anchor = sorted[0];
+    const seenRowIds = new Set<string>();
+    const combinedRows: WatchEvent[] = [];
+    const combinedYears = new Set<string>();
+    let latestDate = '';
+    let completeCount = 0;
+
+    for (const m of sorted) {
+      if (m.group.id !== anchor.group.id) absorbedIds.add(m.group.id);
+      for (const rawRow of m.group.rows) {
+        if (seenRowIds.has(rawRow.id)) continue;
+        seenRowIds.add(rawRow.id);
+        const r = toDisplayRow(rawRow, m.episodeTitle);
+        combinedRows.push(r);
+        if (r.completed) completeCount++;
+        if (r.date) {
+          combinedYears.add(r.date.slice(0, 4));
+          latestDate = pickLaterIsoDate(latestDate, r.date);
+        }
+      }
+    }
+
+    synthesizedGroups.set(anchor.group.id, {
+      id: anchor.group.id,
+      title: anchor.showTitle,
+      rows: combinedRows,
+      completeCount,
+      uniqueEpisodeCount: countUniqueCompletedEpisodes(combinedRows).count,
+      years: combinedYears,
+      latestDate,
+    });
+  }
+
+  const result: AnimeSeriesGroup[] = [];
+  for (const g of groups) {
+    if (absorbedIds.has(g.id)) continue;
+    const synth = synthesizedGroups.get(g.id);
+    if (synth) {
+      const extra = extraRowsByParentId.get(g.id);
+      if (!extra?.length) {
+        result.push(synth);
+        continue;
+      }
+      const seen = new Set(synth.rows.map((r) => r.id));
+      const rows = [...synth.rows];
+      const years = new Set(synth.years);
+      let latestDate = synth.latestDate;
+      let completeCount = synth.completeCount;
+      for (const r of extra) {
+        if (seen.has(r.id)) continue;
+        seen.add(r.id);
+        rows.push(r);
+        if (r.completed) completeCount++;
+        if (r.date) {
+          years.add(r.date.slice(0, 4));
+          latestDate = pickLaterIsoDate(latestDate, r.date);
+        }
+      }
+      result.push({
+        ...synth,
+        rows,
+        completeCount,
+        uniqueEpisodeCount: countUniqueCompletedEpisodes(rows).count,
+        years,
+        latestDate,
+      });
+      continue;
+    }
+
+    const extra = extraRowsByParentId.get(g.id);
+    if (!extra?.length) {
+      result.push(g);
+      continue;
+    }
+    const seen = new Set(g.rows.map((r) => r.id));
+    const rows = [...g.rows];
+    const years = new Set(g.years);
+    let latestDate = g.latestDate;
+    let completeCount = g.completeCount;
+    for (const r of extra) {
+      if (seen.has(r.id)) continue;
+      seen.add(r.id);
+      rows.push(r);
+      if (r.completed) completeCount++;
+      if (r.date) {
+        years.add(r.date.slice(0, 4));
+        latestDate = pickLaterIsoDate(latestDate, r.date);
+      }
+    }
+    result.push({
+      ...g,
+      rows,
+      completeCount,
+      uniqueEpisodeCount: countUniqueCompletedEpisodes(rows).count,
+      years,
+      latestDate,
+    });
+  }
+
+  return result;
+}
+
 const WESTERN_ANIMATION_MOVIE_RE =
   /^(?:snow white(?: and the seven dwarfs)?|branca de neve(?: e os sete an[oõ]es)?|frozen|cars|carros|toy story|finding nemo|procurando nemo|finding dory|procurando dory|the lion king|o rei le[aã]o|aladdin|mulan|tangled|enrolados|moana|encanto|zootopia|inside out|divertida mente|up(?:\s+altas aventuras)?|wall[-\s]?e|ratatouille|brave|valente|coco|viva\s*-?\s*a vida [eé] uma festa|soul|luca|turning red|red:\s*crescer [eé] uma fera|elemental|elementos|monsters,?\s*inc\.?|monstros s\.?a\.?|monsters university|universidade monstros|the incredibles|os incr[ií]veis|a bug'?s life|vida de inseto|onward|dois irm[aã]os|lightyear|raya and the last dragon|raya e o [uú]ltimo drag[aã]o|big hero 6|operação big hero|wreck-it ralph|detona ralph|ralph breaks the internet|beauty and the beast|a bela e a fera|cinderella|cinderela|sleeping beauty|a bela adormecida|the little mermaid|a pequena sereia|pocahontas|hercules|h[eé]rcules|tarzan|lilo\s*(?:&|and|e)\s*stitch|peter pan|bambi|dumbo|pinocchio|pin[oó]quio|fantasia|robin hood|the aristocats|aristogatas|the jungle book|mogli|101 dalmatians|101 d[aá]lmatas|the hunchback of notre dame|the emperor'?s new groove|a nova onda do imperador|atlantis:\s*the lost empire|treasure planet|planeta do tesouro|brother bear|irm[aã]o urso|bolt|the princess and the frog|a princesa e o sapo|wish|strange world|mundo estranho|shrek|madagascar|kung fu panda|how to train your dragon|como treinar o seu drag[aã]o|despicable me|meu malvado favorito|minions|the secret life of pets|sing|ice age|a era do gelo|rio|spider-man:\s*(?:into|across|beyond) the spider-verse|puss in boots|gato de botas|megamind|megamente|trolls|the boss baby|o poderoso chefinho|hotel transylvania|hotel transilv[aâ]nia|the lego movie|uma aventura lego|wallace\s*(?:&|and)\s*gromit|chicken run|a fuga das galinhas)(?:\s*[:\-–]\s*.+)?(?:\s*\d+)?(?:\s*\(\d{4}\))?$/i;
 
@@ -4514,8 +4803,12 @@ export function classifyWatchGroupKind(
   if (isAnimeByTmdbMetadata(tmdbMeta)) {
     return 'anime';
   }
+  const hasMultiSeasonEvidence = group.rows.some((r) => (r.season ?? 0) > 1);
   if (tmdbMeta && !tmdbMeta.unmatched && tmdbMeta.mediaType === 'tv') {
     return 'series';
+  }
+  if (tmdbMeta && !tmdbMeta.unmatched && tmdbMeta.mediaType === 'movie' && !hasMultiSeasonEvidence) {
+    return 'movie';
   }
 
   if (isMovie) {
@@ -5742,6 +6035,18 @@ export interface WatchHistorySortDivergenceSample {
   latestRowDay: string;
 }
 
+export interface WatchHistoryLooseEpisodeSample {
+  id: string;
+  title: string;
+  showTitle: string;
+}
+
+export interface WatchHistoryMovieInSeriesSample {
+  id: string;
+  title: string;
+  tmdbId: number | null;
+}
+
 export interface WatchHistoryIntegritySummary {
   totalGroups: number;
   gapGroupsCount: number;
@@ -5749,6 +6054,10 @@ export interface WatchHistoryIntegritySummary {
   gapSamples: WatchHistoryGapSample[];
   sortDivergenceCount: number;
   sortDivergenceSamples: WatchHistorySortDivergenceSample[];
+  looseEpisodeCardsCount: number;
+  looseEpisodeSamples: WatchHistoryLooseEpisodeSample[];
+  moviesInSeriesCount: number;
+  moviesInSeriesSamples: WatchHistoryMovieInSeriesSample[];
 }
 
 function toIsoDayString(iso?: string | null): string {
@@ -5762,14 +6071,26 @@ function toIsoDayString(iso?: string | null): string {
 /**
  * Audita a integridade do histórico de episódios dos grupos de streaming:
  * - Lacunas intermediárias dentro da mesma temporada (ex.: EP 1 e EP 7 sem EP 2–6).
- * - Divergência entre o dia usado em `getEffectiveActivityTimestamp({ group })` (sortDate)
+ * - Divergência entre o dia usado em `getWatchGroupSortTimestamp(group)` (sortDate)
  *   e a data mais recente presente nas linhas do grupo.
+ * - (a) Episódios soltos `<Episódio>-<Série>` exibidos como cards em Séries.
+ * - (b) Filmes com `tmdbMeta.mediaType === 'movie'` aparecendo em Séries.
  */
 export function analyzeWatchHistoryIntegrity(
   groups: Array<Pick<AnimeSeriesGroup, 'id' | 'title' | 'rows' | 'latestDate'>> = [],
+  options?: {
+    seriesGroups?: Array<Pick<AnimeSeriesGroup, 'id' | 'title' | 'rows' | 'latestDate'>>;
+    tmdbCoverCache?: Record<
+      string,
+      { id?: number; mediaType?: string; unmatched?: boolean } | undefined
+    >;
+    categoryOverrides?: Record<string, 'anime' | 'series' | 'movie' | undefined>;
+  },
 ): WatchHistoryIntegritySummary {
   const gapAll: WatchHistoryGapSample[] = [];
   const divergenceAll: WatchHistorySortDivergenceSample[] = [];
+  const looseAll: WatchHistoryLooseEpisodeSample[] = [];
+  const moviesInSeriesAll: WatchHistoryMovieInSeriesSample[] = [];
   let totalMissingEpisodes = 0;
 
   for (const group of groups) {
@@ -5822,10 +6143,10 @@ export function analyzeWatchHistoryIntegrity(
       });
     }
 
-    // 2) Divergência sortDate (getEffectiveActivityTimestamp) vs. última row.date
+    // 2) Divergência sortDate (getWatchGroupSortTimestamp) vs. última row.date
     const latestRowDay = toIsoDayString(latestRowDate);
     if (latestRowDay) {
-      const sortTs = getEffectiveActivityTimestamp({ group });
+      const sortTs = getWatchGroupSortTimestamp(group);
       const sortDay = sortTs > 0 ? new Date(sortTs * 1000).toISOString().slice(0, 10) : '';
       if (sortDay !== latestRowDay) {
         divergenceAll.push({
@@ -5838,10 +6159,58 @@ export function analyzeWatchHistoryIntegrity(
     }
   }
 
+  // 3) Diagnósticos específicos da aba Séries
+  const seriesToScan = options?.seriesGroups ?? [];
+  const tmdbCache = options?.tmdbCoverCache ?? {};
+  const overrides = options?.categoryOverrides ?? {};
+  if (seriesToScan.length > 0) {
+    const parentKeys = new Set<string>();
+    for (const sg of seriesToScan) {
+      if (!sg || isUnidentifiedWatchTitle(sg.title) || isNonWorkNoiseTitle(sg.title)) continue;
+      if (extractLooseEpisodeDashCandidates(sg.title).some((c) => c.tightHyphen && c.isStrongSignal)) {
+        continue;
+      }
+      const k = normalizeCrossPlatformTitleKey(sg.title);
+      if (k && k.length >= 3) parentKeys.add(k);
+    }
+
+    for (const sg of seriesToScan) {
+      if (!sg) continue;
+      // (a) Episódios soltos exibidos como cards em Séries
+      if (!isUnidentifiedWatchTitle(sg.title) && !isNonWorkNoiseTitle(sg.title) && /[-–—]/.test(sg.title)) {
+        const candidates = extractLooseEpisodeDashCandidates(sg.title);
+        const loose = candidates.find(
+          (c) =>
+            c.isStrongSignal ||
+            (c.tightHyphen && parentKeys.has(normalizeCrossPlatformTitleKey(c.showTitle))),
+        );
+        if (loose) {
+          looseAll.push({
+            id: sg.id,
+            title: sg.title,
+            showTitle: loose.showTitle,
+          });
+        }
+      }
+
+      // (b) Filmes com mediaType === 'movie' aparecendo em Séries
+      const tmdb = tmdbCache[sg.id];
+      if (tmdb && !tmdb.unmatched && tmdb.mediaType === 'movie' && overrides[sg.id] !== 'series') {
+        moviesInSeriesAll.push({
+          id: sg.id,
+          title: sg.title || 'Título não identificado',
+          tmdbId: typeof tmdb.id === 'number' ? tmdb.id : null,
+        });
+      }
+    }
+  }
+
   gapAll.sort((a, b) => b.missingCount - a.missingCount || a.title.localeCompare(b.title, 'pt-BR'));
   divergenceAll.sort(
     (a, b) => b.latestRowDay.localeCompare(a.latestRowDay) || a.title.localeCompare(b.title, 'pt-BR'),
   );
+  looseAll.sort((a, b) => a.showTitle.localeCompare(b.showTitle, 'pt-BR') || a.title.localeCompare(b.title, 'pt-BR'));
+  moviesInSeriesAll.sort((a, b) => a.title.localeCompare(b.title, 'pt-BR'));
 
   return {
     totalGroups: groups.length,
@@ -5850,6 +6219,10 @@ export function analyzeWatchHistoryIntegrity(
     gapSamples: gapAll.slice(0, 5),
     sortDivergenceCount: divergenceAll.length,
     sortDivergenceSamples: divergenceAll.slice(0, 5),
+    looseEpisodeCardsCount: looseAll.length,
+    looseEpisodeSamples: looseAll.slice(0, 5),
+    moviesInSeriesCount: moviesInSeriesAll.length,
+    moviesInSeriesSamples: moviesInSeriesAll.slice(0, 5),
   };
 }
 

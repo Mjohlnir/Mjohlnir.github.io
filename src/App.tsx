@@ -106,6 +106,7 @@ import { normalizeReviewTitleKey } from '@/src/lib/reviews';
 import {
   aggregateWatchGroupMeta,
   classifyWatchGroupKind,
+  consolidateLooseEpisodeWatchGroups,
   getGroupLatestThumbnail,
   groupWatchEventsBySeries,
   isNonWorkNoiseTitle,
@@ -589,7 +590,7 @@ export default function App() {
         v.genres.length > 0 &&
         Boolean(v.originalLanguage || (Array.isArray(v.originCountries) && v.originCountries.length));
       if (!hasId && !hasAnimMeta) continue;
-      const mType = v.mediaType === 'tv' ? 'tv' : 'movie';
+      const mType = v.mediaType === 'tv' ? 'tv' : v.mediaType === 'movie' ? 'movie' : '';
       const lang = v.originalLanguage || '';
       const countries = (v.originCountries || []).join(',');
       const genres = (v.genres || []).join(',');
@@ -617,7 +618,7 @@ export default function App() {
       const id = Number(idStr);
       obj[key] = {
         ...(id > 0 ? { id } : {}),
-        mediaType,
+        ...(mediaType ? { mediaType } : {}),
         ...(lang ? { originalLanguage: lang } : {}),
         ...(countriesStr ? { originCountries: countriesStr.split(',').filter(Boolean) } : {}),
         ...(genresStr ? { genres: genresStr.split(',').filter(Boolean) } : {}),
@@ -626,11 +627,39 @@ export default function App() {
     return obj;
   }, [tmdbMatchedCacheSig]);
 
+  const manualTmdbIdsSig = useMemo(() => {
+    const entries: string[] = [];
+    for (const [k, v] of Object.entries(animeMetadata || {})) {
+      if (v && typeof v.tmdbId === 'number' && v.tmdbId > 0) {
+        entries.push(`${k}:${v.tmdbId}`);
+      }
+    }
+    entries.sort();
+    return entries.join('\n');
+  }, [animeMetadata]);
+
+  const stableManualTmdbMeta = useMemo(() => {
+    const obj: Record<string, { tmdbId?: number }> = {};
+    if (!manualTmdbIdsSig) return obj;
+    for (const line of manualTmdbIdsSig.split('\n')) {
+      const sep = line.lastIndexOf(':');
+      if (sep <= 0) continue;
+      const id = Number(line.slice(sep + 1));
+      if (id > 0) obj[line.slice(0, sep)] = { tmdbId: id };
+    }
+    return obj;
+  }, [manualTmdbIdsSig]);
+
   const watchGroupClassification = useMemo(() => {
-    const mergedGroups = mergeWatchGroupsByResolvedIds(
+    const mergedById = mergeWatchGroupsByResolvedIds(
       animeGroups,
       stableTmdbCoverCacheForMerge,
       stableAnimeCoverCacheForClassify,
+    );
+    const mergedGroups = consolidateLooseEpisodeWatchGroups(
+      mergedById,
+      stableManualTmdbMeta,
+      categoryOverrides,
     );
     const kindById: Record<string, WatchMediaKind> = {};
     const animeOnlyGroups: AnimeSeriesGroup[] = [];
@@ -659,6 +688,7 @@ export default function App() {
     animeEntries,
     stableTmdbCoverCacheForMerge,
     stableAnimeCoverCacheForClassify,
+    stableManualTmdbMeta,
     aliases,
     categoryOverrides,
   ]);
@@ -2583,11 +2613,12 @@ export default function App() {
     if (!sharedProfile) {
       return { kindById, animeOnlyGroups, seriesGroups, movieGroups, animeOnlyWatchEvents: [] as WatchEvent[] };
     }
-    const mergedShared = mergeWatchGroupsByResolvedIds(
+    const mergedSharedById = mergeWatchGroupsByResolvedIds(
       sharedWatchGroups,
       sharedProfile.tmdbCoverCache || {},
       sharedProfile.animeCoverCache || {},
     );
+    const mergedShared = consolidateLooseEpisodeWatchGroups(mergedSharedById, {}, {});
     for (const g of mergedShared) {
       const kind = classifyWatchGroupKind(
         g,

@@ -27,8 +27,9 @@ import {
   formatWatchEpisodeLabel,
   formatWatchProviderLabel,
   getEffectiveActivityTimestamp,
-  getGroupEffectiveActivityDate,
   getGroupLatestThumbnail,
+  getWatchGroupSortDate,
+  getWatchGroupSortTimestamp,
   isNonWorkNoiseTitle,
   isSafeHttpUrl,
   isUnidentifiedWatchTitle,
@@ -222,7 +223,7 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
           })
         : '';
 
-      const displayTitle = resolveWatchGroupTitle(
+      const baseDisplayTitle = resolveWatchGroupTitle(
         g,
         savedMeta,
         null,
@@ -236,8 +237,14 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
         {},
         ambiguousTitleKeys,
       );
-      const effectiveActivityTs = getEffectiveActivityTimestamp({ group: g });
-      const effectiveActivityDate = getGroupEffectiveActivityDate(g);
+      const tmdbHasOfficialYear =
+        !savedMeta?.customTitle?.trim() &&
+        Boolean(preferredTmdbTitle) &&
+        /\b(?:19\d{2}|20\d{2})\b/.test(preferredTmdbTitle) &&
+        !/\b(?:19\d{2}|20\d{2})\b/.test(baseDisplayTitle);
+      const displayTitle = tmdbHasOfficialYear ? preferredTmdbTitle : baseDisplayTitle;
+      const effectiveActivityTs = getWatchGroupSortTimestamp(g);
+      const effectiveActivityDate = getWatchGroupSortDate(g);
 
       return {
         group: g,

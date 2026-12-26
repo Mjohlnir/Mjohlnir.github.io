@@ -9738,6 +9738,177 @@ test('systemic catalog integrity: pagination tie-breaker, generic-slug ordinal g
   assert.match(html, /sort: 2026-12-20 · histórico: 2026-12-25/);
 });
 
+test('loose episode consolidation, movie routing with year, Series sort fallback preserving Animes, and expanded audit integrity', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const React = (await import('react')).default;
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const mh = await loadTsModule('src/lib/mediaHelpers.ts');
+
+  // 1) Trailing punctuation cleanup in extractLooseEpisodeDashCandidates ("A.L.F. (Pilot)-ALF:")
+  const alfCands = mh.extractLooseEpisodeDashCandidates('A.L.F. (Pilot)-ALF:');
+  assert.ok(alfCands.length >= 1);
+  assert.equal(alfCands[0].showTitle, 'ALF');
+  assert.equal(alfCands[0].isStrongSignal, true);
+
+  // 2) consolidateLooseEpisodeWatchGroups (display layer only; protects manual tmdbId & categoryOverrides)
+  const mkG = (id, title, rows) => ({
+    id,
+    title,
+    rows,
+    completeCount: rows.filter((r) => r.completed).length,
+    uniqueEpisodeCount: rows.length,
+    years: new Set(['2026']),
+    latestDate: rows[rows.length - 1]?.date || '',
+  });
+  const inputGroups = [
+    mkG('pv:series:supernatural', 'Supernatural', [
+      { id: 'spn-1', season: 1, episode: 1, title: 'Pilot', date: '2026-12-01T20:00:00Z', completed: true, provider: 'primevideo', media_kind: 'series' },
+    ]),
+    mkG('pv:ep:spn-fallen', 'Fallen Idols-Supernatural', [
+      { id: 'spn-fallen', season: 1, episode: 1, title: 'Filme', date: '2026-12-02T20:00:00Z', completed: true, provider: 'primevideo', media_kind: 'series' },
+    ]),
+    mkG('pv:ep:spn-family', 'Family Feud-Supernatural', [
+      { id: 'spn-family', season: 1, episode: 1, title: 'Episódio', date: '2026-12-03T20:00:00Z', completed: true, provider: 'primevideo', media_kind: 'series' },
+    ]),
+    mkG('pv:series:house', 'House M.D.', [
+      { id: 'house-1', season: 1, episode: 1, title: 'Pilot', date: '2026-12-01T20:00:00Z', completed: true, provider: 'primevideo', media_kind: 'series' },
+    ]),
+    mkG('pv:ep:house-fidelity', 'Fidelity-House M.D.', [
+      { id: 'house-fid', season: 1, episode: 7, title: 'Episódio', date: '2026-12-04T20:00:00Z', completed: true, provider: 'primevideo', media_kind: 'series' },
+    ]),
+    // Orphan strong signal loose episode (promoted to clean show name)
+    mkG('pv:ep:tvd-1', 'Fifty Shades of Grayson-The Vampire Diaries', [
+      { id: 'tvd-1', season: 1, episode: 1, title: 'Episódio', date: '2026-12-05T20:00:00Z', completed: true, provider: 'primevideo', media_kind: 'series' },
+    ]),
+    // Protected manual tmdbId group MUST remain standalone
+    mkG('pv:ep:spn-manual', 'Mystery Spot-Supernatural', [
+      { id: 'spn-man', season: 1, episode: 1, title: 'Mystery Spot', date: '2026-12-05T20:00:00Z', completed: true, provider: 'primevideo', media_kind: 'series' },
+    ]),
+    // Protected categoryOverride group MUST remain standalone
+    mkG('pv:ep:house-override', 'Three Stories-House M.D.', [
+      { id: 'house-ovr', season: 1, episode: 1, title: 'Three Stories', date: '2026-12-05T20:00:00Z', completed: true, provider: 'primevideo', media_kind: 'series' },
+    ]),
+  ];
+  const consolidated = mh.consolidateLooseEpisodeWatchGroups(
+    inputGroups,
+    { 'pv:ep:spn-manual': { tmdbId: 1622 } },
+    { 'pv:ep:house-override': 'series' },
+  );
+  const byId = new Map(consolidated.map((g) => [g.id, g]));
+  assert.equal(byId.get('pv:series:supernatural').rows.length, 3);
+  assert.equal(byId.get('pv:series:supernatural').title, 'Supernatural');
+  assert.ok(!byId.has('pv:ep:spn-fallen'));
+  assert.ok(!byId.has('pv:ep:spn-family'));
+  assert.equal(byId.get('pv:series:house').rows.length, 2);
+  assert.ok(!byId.has('pv:ep:house-fidelity'));
+  assert.equal(byId.get('pv:ep:tvd-1').title, 'The Vampire Diaries');
+  assert.ok(byId.has('pv:ep:spn-manual'));
+  assert.ok(byId.has('pv:ep:house-override'));
+
+  // 3) classifyWatchGroupKind movie routing (tmdbMeta.mediaType === 'movie') with override & multi-season guards
+  const fearStreetGroup = mkG('nf:series:rua-do-medo', 'Rua do Medo', [
+    { id: 'fs1', season: 1, episode: 1, title: 'Parte 1', date: '2026-12-01T20:00:00Z', completed: true, provider: 'netflix', media_kind: 'series' },
+    { id: 'fs2', season: 1, episode: 1, title: 'Parte 2', date: '2026-12-02T20:00:00Z', completed: true, provider: 'netflix', media_kind: 'series' },
+    { id: 'fs3', season: 1, episode: 1, title: 'Parte 3', date: '2026-12-03T20:00:00Z', completed: true, provider: 'netflix', media_kind: 'series' },
+  ]);
+  assert.equal(
+    mh.classifyWatchGroupKind(fearStreetGroup, [], {}, {}, {}, {
+      'nf:series:rua-do-medo': { id: 591273, mediaType: 'movie' },
+    }),
+    'movie',
+  );
+  // categoryOverrides beats tmdbMeta
+  assert.equal(
+    mh.classifyWatchGroupKind(fearStreetGroup, [], {}, {}, { 'nf:series:rua-do-medo': 'series' }, {
+      'nf:series:rua-do-medo': { id: 591273, mediaType: 'movie' },
+    }),
+    'series',
+  );
+  // Multi-season (season > 1) blocks automatic movie reclassification
+  const multiSeasonGroup = mkG('nf:series:multi', 'False Movie Match', [
+    { id: 'ms1', season: 1, episode: 1, title: 'Ep 1', date: '2026-12-01T20:00:00Z', completed: true, provider: 'netflix', media_kind: 'series' },
+    { id: 'ms2', season: 2, episode: 1, title: 'Ep 1', date: '2026-12-02T20:00:00Z', completed: true, provider: 'netflix', media_kind: 'series' },
+  ]);
+  assert.equal(
+    mh.classifyWatchGroupKind(multiSeasonGroup, [], {}, {}, {}, {
+      'nf:series:multi': { id: 111, mediaType: 'movie' },
+    }),
+    'series',
+  );
+
+  // 4) Series sort fallback preserves getWatchEventActivityTimestamp (Animes rule intact)
+  const bladeRunner = mkG('pv:series:blade-runner-2099', 'Blade Runner 2099', [
+    { id: 'br1', season: 1, episode: 1, title: 'Ep 1', date: '2026-12-06T20:00:00Z', completed: false, playhead: 0, provider: 'primevideo', media_kind: 'series' },
+  ]);
+  assert.equal(mh.getWatchEventActivityTimestamp(bladeRunner.rows[0]), 0);
+  assert.equal(mh.getEffectiveActivityTimestamp({ group: bladeRunner }), 0);
+  assert.equal(
+    mh.getWatchGroupSortTimestamp(bladeRunner),
+    Math.floor(Date.parse('2026-12-06T20:00:00Z') / 1000),
+  );
+  assert.equal(mh.getWatchGroupSortDate(bladeRunner), '2026-12-06T20:00:00Z');
+  const olderShow = mkG('nf:series:got', 'Game of Thrones', [
+    { id: 'got1', season: 1, episode: 1, title: 'Winter', date: '2025-05-01T20:00:00Z', completed: true, provider: 'max', media_kind: 'series' },
+  ]);
+  assert.ok(mh.getWatchGroupSortTimestamp(bladeRunner) > mh.getWatchGroupSortTimestamp(olderShow));
+
+  // 5) Official TMDB title with year wiring + App.tsx mediaType fix
+  const wsSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/SeriesMoviesWorkspace.tsx'), 'utf8');
+  const appSrc = fs.readFileSync(path.join(process.cwd(), 'src/App.tsx'), 'utf8');
+  assert.match(wsSrc, /tmdbHasOfficialYear/);
+  assert.match(wsSrc, /getWatchGroupSortTimestamp/);
+  assert.match(wsSrc, /getWatchGroupSortDate/);
+  assert.match(appSrc, /consolidateLooseEpisodeWatchGroups/);
+  assert.match(appSrc, /v\.mediaType === 'tv' \? 'tv' : v\.mediaType === 'movie' \? 'movie' : ''/);
+
+  // 6) Expanded analyzeWatchHistoryIntegrity & DataAuditView rendering
+  const summary = mh.analyzeWatchHistoryIntegrity([bladeRunner, fearStreetGroup, inputGroups[1]], {
+    seriesGroups: [fearStreetGroup, inputGroups[1]],
+    tmdbCoverCache: {
+      'nf:series:rua-do-medo': { id: 591273, mediaType: 'movie', unmatched: false },
+    },
+  });
+  assert.equal(summary.sortDivergenceCount, 0);
+  assert.equal(summary.looseEpisodeCardsCount, 0);
+  assert.equal(summary.moviesInSeriesCount, 1);
+
+  const summaryWithLoose = mh.analyzeWatchHistoryIntegrity([inputGroups[5], fearStreetGroup], {
+    seriesGroups: [inputGroups[5], fearStreetGroup],
+    tmdbCoverCache: {
+      'nf:series:rua-do-medo': { id: 591273, mediaType: 'movie', unmatched: false },
+    },
+  });
+  assert.equal(summaryWithLoose.looseEpisodeCardsCount, 1);
+  assert.equal(summaryWithLoose.looseEpisodeSamples[0].showTitle, 'The Vampire Diaries');
+  assert.equal(summaryWithLoose.moviesInSeriesCount, 1);
+
+  const { DataAuditView } = await loadTsModule('src/components/DataAuditView.tsx');
+  const html = renderToStaticMarkup(
+    React.createElement(DataAuditView, {
+      issues: [],
+      onRefreshMissingStaff: async () => {},
+      onRefreshChapterSources: async () => {},
+      onReprocessMissingTmdb: async () => {},
+      movieGroups: [],
+      seriesGroups: [inputGroups[5], fearStreetGroup],
+      animeMetadata: {},
+      tmdbCoverCache: {
+        'nf:series:rua-do-medo': { id: 591273, mediaType: 'movie', unmatched: false },
+      },
+      onOpenManga: () => {},
+      onOpenAnimeAniList: () => {},
+      onOpenAnimeSeries: () => {},
+      adminInvitesEnabled: false,
+      initialInvites: [],
+    }),
+  );
+  assert.match(html, /Episódios soltos em Séries/);
+  assert.match(html, /Filmes \(TMDB movie\) em Séries/);
+  assert.match(html, /série sugerida: The Vampire Diaries/);
+  assert.match(html, /TMDB movie #591273/);
+});
+
 
 
 

@@ -446,8 +446,12 @@ export function DataAuditView({
   }, [movieGroups, seriesGroups, animeMetadata, tmdbCoverCache, tmdbSnap.outcomes]);
 
   const historyIntegrity = useMemo(
-    () => analyzeWatchHistoryIntegrity([...movieGroups, ...seriesGroups]),
-    [movieGroups, seriesGroups],
+    () =>
+      analyzeWatchHistoryIntegrity([...movieGroups, ...seriesGroups], {
+        seriesGroups,
+        tmdbCoverCache,
+      }),
+    [movieGroups, seriesGroups, tmdbCoverCache],
   );
 
   const exceptionQueue = useMemo(() => {
@@ -1170,6 +1174,70 @@ export function DataAuditView({
                       <p className="truncate font-medium text-white">{sample.title}</p>
                       <p className="tabular-nums truncate text-[10px] text-[#8d9fb6]">
                         sort: {sample.sortDay} · histórico: {sample.latestRowDay}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => onOpenAnimeSeries(sample.id)}
+                      className="shrink-0 rounded-lg border border-white/10 bg-[#111824] px-2.5 py-1 text-[11px] font-medium text-[#e2e8f0] hover:border-violet-400/50"
+                    >
+                      Inspecionar
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="space-y-2.5 rounded-xl border border-white/[0.06] bg-[#0b1019] p-4">
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-xs font-semibold text-white">Episódios soltos em Séries</p>
+              <span className="tabular-nums rounded bg-amber-500/15 px-2 py-0.5 text-[11px] font-semibold text-amber-200">
+                {historyIntegrity.looseEpisodeCardsCount} card(s)
+              </span>
+            </div>
+            {historyIntegrity.looseEpisodeSamples.length === 0 ? (
+              <p className="text-[11px] text-[#7c8da5]">Nenhum episódio solto exibido como card.</p>
+            ) : (
+              <div className="divide-y divide-white/[0.06]">
+                {historyIntegrity.looseEpisodeSamples.map((sample) => (
+                  <div key={sample.id} className="flex items-center justify-between gap-2 py-2 text-xs">
+                    <div className="min-w-0">
+                      <p className="truncate font-medium text-white">{sample.title}</p>
+                      <p className="truncate text-[10px] text-[#8d9fb6]">
+                        série sugerida: {sample.showTitle}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => onOpenAnimeSeries(sample.id)}
+                      className="shrink-0 rounded-lg border border-white/10 bg-[#111824] px-2.5 py-1 text-[11px] font-medium text-[#e2e8f0] hover:border-violet-400/50"
+                    >
+                      Inspecionar
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="space-y-2.5 rounded-xl border border-white/[0.06] bg-[#0b1019] p-4">
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-xs font-semibold text-white">Filmes (TMDB movie) em Séries</p>
+              <span className="tabular-nums rounded bg-rose-500/15 px-2 py-0.5 text-[11px] font-semibold text-rose-200">
+                {historyIntegrity.moviesInSeriesCount} grupo(s)
+              </span>
+            </div>
+            {historyIntegrity.moviesInSeriesSamples.length === 0 ? (
+              <p className="text-[11px] text-[#7c8da5]">Nenhum filme com media_type movie em Séries.</p>
+            ) : (
+              <div className="divide-y divide-white/[0.06]">
+                {historyIntegrity.moviesInSeriesSamples.map((sample) => (
+                  <div key={sample.id} className="flex items-center justify-between gap-2 py-2 text-xs">
+                    <div className="min-w-0">
+                      <p className="truncate font-medium text-white">{sample.title}</p>
+                      <p className="tabular-nums truncate text-[10px] text-[#8d9fb6]">
+                        {sample.tmdbId ? `TMDB movie #${sample.tmdbId}` : 'TMDB movie'}
                       </p>
                     </div>
                     <button
