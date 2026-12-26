@@ -23,6 +23,7 @@ import {
   formatIsoDate,
   formatWatchProviderLabel,
   getGroupLatestThumbnail,
+  isNonWorkNoiseTitle,
   isSafeHttpUrl,
   isUnidentifiedWatchTitle,
   resolvePrimaryStreamingProvider,
@@ -145,6 +146,7 @@ interface DataAuditViewProps {
   onRefreshMissingStaff: () => Promise<void>;
   onRefreshChapterSources: () => Promise<void>;
   onReprocessMissingTmdb?: () => Promise<void>;
+  onRetestReviewItems?: () => Promise<void>;
   onCancelReprocessTmdb?: () => void;
   onQuickLinkTmdb?: (groupId: string, candidate: TmdbSummaryItem) => Promise<void>;
   movieGroups?: AnimeSeriesGroup[];
@@ -163,6 +165,7 @@ export function DataAuditView({
   onRefreshMissingStaff,
   onRefreshChapterSources,
   onReprocessMissingTmdb,
+  onRetestReviewItems,
   onCancelReprocessTmdb,
   onQuickLinkTmdb,
   movieGroups = [],
@@ -374,9 +377,11 @@ export function DataAuditView({
         } else if (manualId) {
           reason = 'manual_sem_capa';
           detail = `TMDB #${manualId} vinculado manualmente, mas o card está sem imagem`;
-        } else if (isUnidentifiedWatchTitle(group.title) && !cached?.id) {
+        } else if ((isUnidentifiedWatchTitle(group.title) || isNonWorkNoiseTitle(group.title)) && !cached?.id) {
           reason = 'titulo_invalido';
-          detail = 'Título não identificado na importação';
+          detail = isNonWorkNoiseTitle(group.title)
+            ? 'Ruído genérico ou transmissão não-obra (ignorado na revisão)'
+            : 'Título não identificado na importação';
         } else if (cached && !cached.unmatched && cached.id && !isSafeHttpUrl(cached.url)) {
           reason = 'tmdb_sem_poster';
           detail = `TMDB #${cached.id} (${cached.title || group.title}) sem URL de pôster`;
@@ -459,6 +464,7 @@ export function DataAuditView({
     for (const { group, kind, expectedType } of allGroups) {
       const savedMeta = animeMetadata[group.id];
       if (savedMeta?.tmdbId) continue; // Preserva 100% dos vínculos manuais já feitos
+      if (isNonWorkNoiseTitle(group.title)) continue; // Ignora ruído genérico/esportes/jornais
 
       const cached = tmdbCoverCache[group.id];
       const outcome = tmdbSnap.outcomes[group.id];
@@ -503,6 +509,38 @@ export function DataAuditView({
 
     return out.sort((a, b) => a.title.localeCompare(b.title, 'pt-BR'));
   }, [movieGroups, seriesGroups, animeMetadata, tmdbCoverCache, tmdbSnap.outcomes]);
+
+  const retestReviewCount = useMemo(() => {
+    const allGroups = [...movieGroups, ...seriesGroups];
+    let count = 0;
+    for (const group of allGroups) {
+      const savedMeta = animeMetadata[group.id];
+      if (savedMeta?.tmdbId) continue;
+      if (isUnidentifiedWatchTitle(group.title) || isNonWorkNoiseTitle(group.title)) continue;
+      const cached = tmdbCoverCache[group.id];
+      const hasPoster = Boolean(cached && !cached.unmatched && isSafeHttpUrl(cached.url));
+      const hasThumb = Boolean(getGroupLatestThumbnail(group.rows));
+      if (hasPoster || hasThumb) continue;
+      const cachedVer = cached?.matcherVersion ?? 1;
+      const titleUnchanged = Boolean(
+        !cached?.lastQueryRaw ||
+          cached.lastQueryRaw.trim().toLowerCase() === group.title.trim().toLowerCase(),
+      );
+      const alreadyConfirmedNoPoster = Boolean(
+        cached && cachedVer >= TMDB_MATCHER_VERSION && cached.id && !cached.url && titleUnchanged,
+      );
+      if (alreadyConfirmedNoPoster) continue;
+      if (
+        cached &&
+        (cached.unmatched ||
+          cached.reviewStatus === 'candidate_found' ||
+          cached.reviewStatus === 'ambiguous_review')
+      ) {
+        count++;
+      }
+    }
+    return count;
+  }, [movieGroups, seriesGroups, animeMetadata, tmdbCoverCache]);
 
   async function runQuickLinkSearch(
     group: AnimeSeriesGroup,
@@ -675,6 +713,27 @@ export function DataAuditView({
                   aria-hidden="true"
                 />
                 <span>Reprocessar somente faltantes</span>
+              </button>
+            )}
+            {onRetestReviewItems && (
+              <button
+                type="button"
+                disabled={busy !== null || tmdbSnap.status === 'running' || retestReviewCount === 0}
+                onClick={async () => {
+                  setBusy('tmdb-retest');
+                  try {
+                    await onRetestReviewItems();
+                  } finally {
+                    setBusy(null);
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-400/40 bg-cyan-400/15 px-3 py-1.5 text-xs font-semibold text-cyan-200 hover:bg-cyan-400/25 disabled:opacity-50"
+              >
+                <RefreshCw
+                  className={`h-3.5 w-3.5 ${busy === 'tmdb-retest' ? 'animate-spin' : ''}`}
+                  aria-hidden="true"
+                />
+                <span>Retestar revisão / sem resultado ({retestReviewCount})</span>
               </button>
             )}
             {onCancelReprocessTmdb && tmdbSnap.runStats?.active && (

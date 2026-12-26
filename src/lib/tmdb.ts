@@ -1,6 +1,8 @@
 import { invokeAtlasSyncEdge } from '@/src/lib/cloud';
 import {
+  extractLooseEpisodeDashCandidates,
   inferGroupSingleSeason,
+  isNonWorkNoiseTitle,
   parseStagedMediaTitle,
   resolveMediaTitle,
   stripMovieEditionNoise,
@@ -91,11 +93,111 @@ function stripLeadingTitleArticle(norm: string): string {
   return norm.replace(/^(?:the|a|an|o|os|as)\s+/i, '').trim();
 }
 
+function findTopLevelColonIndex(text: string): number {
+  let depth = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '(') depth++;
+    else if (ch === ')' && depth > 0) depth--;
+    else if (ch === ':' && depth === 0) return i;
+  }
+  return -1;
+}
+
+function splitTopLevelColons(text: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '(') depth++;
+    else if (ch === ')' && depth > 0) depth--;
+    else if (ch === ':' && depth === 0) {
+      const piece = text.slice(start, i).trim();
+      if (piece) parts.push(piece);
+      start = i + 1;
+    }
+  }
+  const tail = text.slice(start).trim();
+  if (tail) parts.push(tail);
+  return parts;
+}
+
+const REVIEW_RELEVANCE_STOPWORDS = new Set([
+  'the', 'and', 'for', 'with', 'from', 'that', 'this', 'into', 'over',
+  'los', 'las', 'del', 'con', 'por', 'para', 'una', 'uno', 'que',
+  'dos', 'das', 'uma', 'com', 'sem', 'sob', 'aos', 'nas', 'nos',
+]);
+
+function filterRelevantReviewCandidates(
+  candidates: TmdbSummaryItem[],
+  targetTitles: string[],
+  options: {
+    expectedYear?: number | null;
+    expectedType?: TmdbMediaType | null;
+    allowExactYearTypeSignal?: boolean;
+  } = {},
+): TmdbSummaryItem[] {
+  if (!candidates.length) return [];
+  const normalizedTargets = targetTitles
+    .map((raw) => String(raw || '').replace(/\([^()]*:[^()]*\)/g, ' ').trim())
+    .map((cleaned) => stripLeadingTitleArticle(normalizeTmdbComparisonText(cleaned)))
+    .filter((norm, idx, arr) => norm.length >= 2 && arr.indexOf(norm) === idx);
+  if (!normalizedTargets.length) return [];
+
+  return candidates.filter((cand) => {
+    // Allow localized cross-language candidates (e.g. PT query returning EN title) when
+    // exact release year, mediaType, and poster all match and we are not filtering a loose-episode suffix.
+    if (
+      options.allowExactYearTypeSignal &&
+      options.expectedYear &&
+      cand.year === options.expectedYear &&
+      options.expectedType &&
+      cand.mediaType === options.expectedType &&
+      Boolean(cand.posterUrl)
+    ) {
+      return true;
+    }
+    const names = [cand.title, cand.ptTitle, cand.originalTitle, cand.englishTitle].filter(
+      (n): n is string => Boolean(n && n.trim()),
+    );
+    if (!names.length) return false;
+    for (const target of normalizedTargets) {
+      const targetTokens = target
+        .split(/\s+/)
+        .filter((t) => t.length >= 2 && !REVIEW_RELEVANCE_STOPWORDS.has(t));
+      for (const name of names) {
+        const candNorm = stripLeadingTitleArticle(normalizeTmdbComparisonText(name));
+        if (!candNorm) continue;
+        if (candNorm === target) return true;
+        if (target.length >= 5 && candNorm.startsWith(`${target} `)) return true;
+        if (candNorm.length >= 5 && target.startsWith(`${candNorm} `)) return true;
+        if (scoreTitlePairSimilarity(target, name) >= 62) return true;
+
+        const candTokens = candNorm
+          .split(/\s+/)
+          .filter((t) => t.length >= 2 && !REVIEW_RELEVANCE_STOPWORDS.has(t));
+        if (!targetTokens.length || !candTokens.length) continue;
+        if (targetTokens.length === 1 && targetTokens[0].length >= 4) {
+          if (candTokens.includes(targetTokens[0])) return true;
+        } else {
+          const candSet = new Set(candTokens);
+          const shared = targetTokens.filter((t) => t.length >= 3 && candSet.has(t)).length;
+          const minLen = Math.min(targetTokens.length, candTokens.length);
+          if (shared >= 2 && minLen > 0 && shared / minLen >= 0.5) return true;
+        }
+      }
+    }
+    return false;
+  });
+}
+
 export function extractTmdbSearchQueries(
   rawTitle: string,
   explicitYear?: number | null,
   originalTitle?: string | null,
 ): Array<{ query: string; year: number | null }> {
+  const staged = parseStagedMediaTitle(rawTitle);
   const { clean, year: parsedYear } = stripTitleNoise(rawTitle);
   const year = explicitYear ?? parsedYear ?? null;
   const out: Array<{ query: string; year: number | null }> = [];
@@ -107,6 +209,9 @@ export function extractTmdbSearchQueries(
     }
   };
 
+  if (staged.hasStrongLooseEpisodeSignal && staged.looseEpisodeShowTitle) {
+    push(staged.looseEpisodeShowTitle, year);
+  }
   push(clean, year);
   if (originalTitle && originalTitle.trim()) {
     const cleanOrig = stripTitleNoise(originalTitle).clean;
@@ -146,11 +251,14 @@ export function extractTmdbSearchQueries(
     push(splitParts[0], year);
     push(splitParts[1], year);
   }
-  const colonIdx = clean.indexOf(':');
+  // Use top-level colon only so parenthetical citations like "(Ruth 1:16)-Hunters" are never split mid-citation
+  const colonIdx = findTopLevelColonIndex(clean);
   if (colonIdx >= 4) {
     const beforeColon = clean.slice(0, colonIdx).trim();
     const afterColon = clean.slice(colonIdx + 1).replace(/\s*[–—:-]\s*(?:parte|part|pt\.?)\s*(?:\d{1,2}|i{1,3}|iv)\s*$/iu, '').trim();
-    push(beforeColon, year);
+    if (!staged.hasStrongLooseEpisodeSignal) {
+      push(beforeColon, year);
+    }
     if (afterColon.length >= 4 && !/^\d{1,3}\s*[ªº°]\s*/i.test(afterColon)) {
       push(afterColon, year);
     }
@@ -161,6 +269,9 @@ export function extractTmdbSearchQueries(
     push(withoutSequelNum, year);
   }
   if (year !== null) {
+    if (staged.hasStrongLooseEpisodeSignal && staged.looseEpisodeShowTitle) {
+      push(staged.looseEpisodeShowTitle, null);
+    }
     push(clean, null);
     if (unnumberedColon && unnumberedColon !== clean) {
       push(unnumberedColon, null);
@@ -1290,8 +1401,9 @@ export async function runUnifiedTmdbSearchPipeline(options: {
     reviewStatus: TmdbReviewStatus,
     match: TmdbSummaryItem | null,
     configured: boolean,
+    overrideCandidates?: TmdbSummaryItem[],
   ): TmdbSearchPipelineResult => {
-    const candidates = [...candidatePool.values()];
+    const candidates = overrideCandidates ?? [...candidatePool.values()];
     const diagnostic: TmdbDiagnosticDetail = {
       query_raw: queryRaw,
       query_cleaned: queryCleaned,
@@ -1310,6 +1422,11 @@ export async function runUnifiedTmdbSearchPipeline(options: {
       ...(lastError ? { error: lastError } : {}),
     };
   };
+
+  if (mode === 'auto' && isNonWorkNoiseTitle(queryRaw)) {
+    trace('ignorado (ruído genérico/não-obra)');
+    return buildResult('unmatched', null, true, []);
+  }
 
   if (!first || first.query.length < 1 || (first.query.length < 2 && first.year === null)) {
     trace('pulado (título curto demais)');
@@ -1361,13 +1478,50 @@ export async function runUnifiedTmdbSearchPipeline(options: {
     return { configured: true, results: searchRes.results };
   };
 
+  // 0) Loose "<EpisodeTitle>-<ShowName>" with strong signal: prioritize TV lookup on the show name
+  // to the right of the hyphen before searching the full literal episode string.
+  const looseShowTitle =
+    staged.hasStrongLooseEpisodeSignal && staged.looseEpisodeShowTitle
+      ? staged.looseEpisodeShowTitle.trim()
+      : null;
+  const looseEpisodeMatchOpts = {
+    originalTitle: explicitOriginalTitle || null,
+    hasEpisodeSignal: true,
+  };
+  if (looseShowTitle) {
+    trace(`etapa 1b episódio solto: priorizando tv="${looseShowTitle}" (de "${queryRaw}")`);
+    const looseAttempts: Array<number | null> = effectiveYear !== null ? [effectiveYear, null] : [null];
+    for (const yAttempt of looseAttempts) {
+      const looseStep = await runEndpoint(looseShowTitle, 'tv', yAttempt);
+      if (!looseStep.configured) {
+        return buildResult('error', null, false);
+      }
+      if (looseStep.error && /\b429\b/.test(looseStep.error)) break;
+      if (mode === 'auto' && looseStep.results.length > 0) {
+        const looseBest = findBestTmdbCandidate(
+          looseShowTitle,
+          yAttempt,
+          'tv',
+          looseStep.results,
+          looseEpisodeMatchOpts,
+        );
+        if (looseBest) {
+          trace(
+            `MATCH episódio-série [tv] → ${looseBest.title} (${looseBest.year ?? '?'}) [tv #${looseBest.id}, capa=${looseBest.posterUrl ? 'sim' : 'NÃO'}]`,
+          );
+          return buildResult('matched', looseBest, true);
+        }
+      }
+    }
+  }
+
   // 1) Direct search using effectiveExpectedType (tv when episode signal detected) or 'multi'
   const firstNorm = normalizeTmdbComparisonText(first.query);
   const primaryEndpoint: TmdbMediaType | 'multi' =
-    mode === 'manual' ? 'multi' : effectiveExpectedType || 'multi';
+    mode === 'manual' ? 'multi' : looseShowTitle ? 'tv' : effectiveExpectedType || 'multi';
   const matchOpts = {
     originalTitle: explicitOriginalTitle || null,
-    hasEpisodeSignal: staged.isEpisodeLike,
+    hasEpisodeSignal: staged.isEpisodeLike || Boolean(looseShowTitle),
   };
 
   for (const q of queries.slice(0, 4)) {
@@ -1577,9 +1731,10 @@ export async function runUnifiedTmdbSearchPipeline(options: {
     }
   }
 
-  // 5) Unique long subtitle fallback on 'multi'
-  const colonParts = searchTitle.split(/:\s*/).map((p) => p.trim()).filter(Boolean);
+  // 5) Unique long subtitle fallback on 'multi' (top-level colons only, ignoring "(Ruth 1:16)")
+  const colonParts = splitTopLevelColons(searchTitle);
   if (
+    !looseShowTitle &&
     !Boolean(lastError && /\b429\b/.test(lastError)) &&
     colonParts.length >= 2 &&
     (mode === 'auto' || candidatePool.size === 0)
@@ -1610,13 +1765,45 @@ export async function runUnifiedTmdbSearchPipeline(options: {
     }
   }
 
+  // 5b) Ambiguous hyphen fallback: only when no strong loose-episode signal existed
+  // and full-title search failed, gently probe TV on right-hand side as a secondary hint.
+  if (
+    !looseShowTitle &&
+    mode === 'auto' &&
+    !Boolean(lastError && /\b429\b/.test(lastError)) &&
+    /[-–—]/.test(searchTitle)
+  ) {
+    const ambigLoose = extractLooseEpisodeDashCandidates(searchTitle).find((c) => c.tightHyphen && c.showTitle.length >= 5);
+    if (ambigLoose) {
+      const ambigStep = await runEndpoint(ambigLoose.showTitle, 'tv', effectiveYear);
+      if (!ambigStep.configured) {
+        return buildResult('error', null, false);
+      }
+      if (!ambigStep.error && ambigStep.results.length > 0) {
+        const ambigBest = findBestTmdbCandidate(
+          ambigLoose.showTitle,
+          effectiveYear,
+          'tv',
+          ambigStep.results,
+          { hasEpisodeSignal: true },
+        );
+        if (ambigBest && getBestCandidateTitleSimilarity(ambigLoose.showTitle, ambigBest) >= 92) {
+          trace(
+            `MATCH fallback episódio [tv] → ${ambigBest.title} (${ambigBest.year ?? '?'}) [tv #${ambigBest.id}]`,
+          );
+          return buildResult('matched', ambigBest, true);
+        }
+      }
+    }
+  }
+
   // 6) Final unified-pool check for parity between auto/batch and manual modal candidates
   const pooledCandidates = [...candidatePool.values()];
   if (mode === 'auto' && pooledCandidates.length > 0) {
     const pooledMatch = findBestTmdbCandidate(
-      searchTitle,
+      looseShowTitle || searchTitle,
       effectiveYear,
-      effectiveExpectedType,
+      looseShowTitle ? 'tv' : effectiveExpectedType,
       pooledCandidates,
       matchOpts,
     );
@@ -1628,23 +1815,47 @@ export async function runUnifiedTmdbSearchPipeline(options: {
     }
   }
 
-  // Acceptance rule: if 1+ plausible candidate was returned (same pool shown to the manual modal),
-  // NEVER return silent `unmatched` — surface as `candidate_found` or `ambiguous_review`.
-  const totalCandidates = candidatePool.size;
+  // Minimum relevance gate before surfacing candidate_found / ambiguous_review in auto mode
+  // so garbage hits (e.g. "(Ruth 1:16)-Hunters" -> "One More Step West Is The Sea: ruth weiss")
+  // never pollute the human review queue.
+  const relevanceTargets = looseShowTitle
+    ? [looseShowTitle, explicitOriginalTitle].filter(Boolean)
+    : [searchTitle, explicitOriginalTitle].filter(Boolean);
+  const finalCandidates =
+    mode === 'auto'
+      ? filterRelevantReviewCandidates(pooledCandidates, relevanceTargets, {
+          expectedYear: effectiveYear,
+          expectedType: effectiveExpectedType,
+          allowExactYearTypeSignal: !looseShowTitle,
+        })
+      : pooledCandidates;
+
+  if (mode === 'auto' && pooledCandidates.length > 0 && finalCandidates.length === 0) {
+    if (searchFailed) {
+      trace(`ERRO na busca TMDB: ${lastError || 'desconhecido'}`);
+      return buildResult('error', null, true, []);
+    }
+    trace(
+      `DESCARTADOS ${pooledCandidates.length} candidato(s) sem relevância mínima para "${looseShowTitle || searchTitle}"`,
+    );
+    return buildResult('unmatched', null, true, []);
+  }
+
+  const totalCandidates = finalCandidates.length;
   if (totalCandidates >= 2) {
-    trace(`REVISÃO AMBÍGUA (${totalCandidates} candidatos no pool unificado — não salvo como unmatched)`);
-    return buildResult('ambiguous_review', null, true);
+    trace(`REVISÃO AMBÍGUA (${totalCandidates} candidato(s) relevantes no pool unificado — não salvo como unmatched)`);
+    return buildResult('ambiguous_review', null, true, finalCandidates);
   }
   if (totalCandidates === 1) {
-    trace('CANDIDATO ENCONTRADO (1 resultado abaixo do corte automático — não salvo como unmatched)');
-    return buildResult('candidate_found', null, true);
+    trace('CANDIDATO ENCONTRADO (1 resultado relevante abaixo do corte automático — não salvo como unmatched)');
+    return buildResult('candidate_found', null, true, finalCandidates);
   }
   if (searchFailed) {
     trace(`ERRO na busca TMDB: ${lastError || 'desconhecido'}`);
-    return buildResult('error', null, true);
+    return buildResult('error', null, true, []);
   }
   trace(`SEM RESULTADOS após movie/tv/multi (query_cleaned="${queryCleaned}")`);
-  return buildResult('unmatched', null, true);
+  return buildResult('unmatched', null, true, []);
 }
 
 export async function searchTmdbBestMatchWithFallback(options: {

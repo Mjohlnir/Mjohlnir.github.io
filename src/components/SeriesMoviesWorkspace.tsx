@@ -27,6 +27,7 @@ import {
   formatWatchProviderLabel,
   getEffectiveActivityTimestamp,
   getGroupLatestThumbnail,
+  isNonWorkNoiseTitle,
   isSafeHttpUrl,
   isUnidentifiedWatchTitle,
   resolvePrimaryStreamingProvider,
@@ -508,7 +509,11 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
               skippedUnmatched++;
               continue;
             }
-            if (isUnidentifiedWatchTitle(g.title) && !manualTmdbId && !cached?.id) {
+            if (
+              (isUnidentifiedWatchTitle(g.title) || isNonWorkNoiseTitle(g.title)) &&
+              !manualTmdbId &&
+              !cached?.id
+            ) {
               continue;
             }
 

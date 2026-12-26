@@ -108,6 +108,7 @@ import {
   classifyWatchGroupKind,
   getGroupLatestThumbnail,
   groupWatchEventsBySeries,
+  isNonWorkNoiseTitle,
   isUnidentifiedWatchTitle,
   mergeAnimeCoverCaches,
   mergeWatchGroupsByResolvedIds,
@@ -1880,19 +1881,27 @@ export default function App() {
     appendTmdbLog('Auditoria: cancelamento solicitado — finalizando item atual e salvando progresso…');
   }
 
-  async function handleReprocessMissingTmdb() {
+  async function handleReprocessMissingTmdb(options?: {
+    scope?: 'missing' | 'review_and_unmatched';
+  }) {
     if (!user) return;
+    const scope = options?.scope ?? 'missing';
     tmdbAuditCancelRef.current = false;
     const runStartedAt = Date.now();
     setTmdbWorkerStatus('running', 'audit');
-    setTmdbWorkerProgress('levantando faltantes…');
+    setTmdbWorkerProgress(
+      scope === 'review_and_unmatched' ? 'levantando revisão/sem resultado…' : 'levantando faltantes…',
+    );
     setTmdbRunStats({
       total: 0,
       processed: 0,
       resolved: 0,
       skipped: 0,
       failed: 0,
-      currentLabel: 'Identificando apenas obras realmente sem capa…',
+      currentLabel:
+        scope === 'review_and_unmatched'
+          ? 'Selecionando apenas itens em revisão ou sem resultado…'
+          : 'Identificando apenas obras realmente sem capa…',
       active: true,
       startedAt: runStartedAt,
     });
@@ -1948,6 +1957,32 @@ export default function App() {
           manualId && !alreadyConfirmedNoPoster && (!hasPoster || cached?.id !== manualId),
         );
 
+        if (scope === 'review_and_unmatched') {
+          // Targeted retest: ONLY items currently in candidate_found / ambiguous_review / unmatched.
+          // Never touch manual links, valid covers, posterless v10 items, or non-work noise.
+          if (manualId || hasAnyCover || alreadyConfirmedNoPoster) {
+            if (hasAnyCover) ignoredWithCover++;
+            else ignoredAlreadyChecked++;
+            continue;
+          }
+          if (isUnidentifiedWatchTitle(group.title) || isNonWorkNoiseTitle(group.title)) {
+            ignoredAlreadyChecked++;
+            continue;
+          }
+          const isReviewOrUnmatched = Boolean(
+            cached &&
+              (cached.unmatched ||
+                cached.reviewStatus === 'candidate_found' ||
+                cached.reviewStatus === 'ambiguous_review'),
+          );
+          if (!isReviewOrUnmatched) {
+            ignoredAlreadyChecked++;
+            continue;
+          }
+          tasks.push({ ownerUserId, ownerLabel, isSelf, group, mediaType, savedMeta, cached });
+          continue;
+        }
+
         if (needsManualFix) {
           tasks.push({ ownerUserId, ownerLabel, isSelf, group, mediaType, savedMeta, cached });
           continue;
@@ -1957,8 +1992,8 @@ export default function App() {
           ignoredWithCover++;
           continue;
         }
-        // Skip unidentified titles without manual link
-        if (isUnidentifiedWatchTitle(group.title)) {
+        // Skip unidentified or non-work noise titles without manual link
+        if (isUnidentifiedWatchTitle(group.title) || isNonWorkNoiseTitle(group.title)) {
           ignoredAlreadyChecked++;
           continue;
         }
@@ -3496,7 +3531,8 @@ export default function App() {
               adminInvitesEnabled={userRole === 'admin'}
               onRefreshMissingStaff={handleRefreshMissingStaff}
               onRefreshChapterSources={handleRefreshChapters}
-              onReprocessMissingTmdb={handleReprocessMissingTmdb}
+              onReprocessMissingTmdb={() => handleReprocessMissingTmdb({ scope: 'missing' })}
+              onRetestReviewItems={() => handleReprocessMissingTmdb({ scope: 'review_and_unmatched' })}
               onCancelReprocessTmdb={handleCancelTmdbReprocess}
               onQuickLinkTmdb={handleQuickLinkTmdb}
               movieGroups={watchGroupClassification.movieGroups}

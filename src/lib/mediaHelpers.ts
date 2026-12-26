@@ -1973,6 +1973,40 @@ export function isUnidentifiedWatchTitle(title?: string | null): boolean {
   );
 }
 
+const NON_WORK_STANDALONE_SEASON_RE =
+  /^(?:(?:t|s)\s*\d{1,2}|\d{1,2}\s*[ªº°]?\s*(?:temporada|temp\.?|season|parte?|vol\.?|volume|ep\.?|epis[oó]dio|episode)|(?:temporada|temp\.?|season|parte?|vol\.?|volume|epis[oó]dio|episode)\s*\d{1,3})$/i;
+
+const NON_WORK_GENERIC_BROADCAST_RE =
+  /^(?:ao\s+vivo|live|transmiss[aã]o(?:\s+ao\s+vivo)?|melhores\s+momentos|highlights?|resumo(?:\s+da\s+rodada)?|pr[eé][\s-]?jogo|p[oó]s[\s-]?jogo|reprise|coletiva(?:\s+de\s+imprensa)?|abertura(?:\s+da\s+rodada)?|encerramento(?:\s+da\s+rodada)?)$/i;
+
+const NON_WORK_SPORTS_BROADCAST_RE =
+  /(?:\bbrasileir[aã]o\b|\bcampeonato\s+(?:brasileiro|paulista|carioca|ga[uú]cho|mineiro|paranaense|catarinense|baiano|pernambucano|cearense|goiano)\b|\bcopa\s+(?:do\s+brasil|libertadores|sul[\s-]?americana|am[eé]rica|do\s+mundo|do\s+rei|italia|da\s+liga|inglesa)\b|\b(?:ta[cç]a\s+)?libertadores\b|\bsul[\s-]?americana\b|\bchampions\s+league\b|\beuropa\s+league\b|\bconference\s+league\b|\bpremier\s+league\b|\bla\s+liga\b|\bserie\s+a\s+(?:tim|italiana|brasileira|betano)\b|\bbundesliga\b|\bligue\s+1\b|\bpaulist[aã]o\b|\bcarioc[aã]o\b|\bgauch[aã]o\b|\beliminat[oó]rias\b|\bamistoso\b|\bf[oó]rmula\s*1\b|^f1(?:\s+(?:20\d{2}|gp|grande\s+pr[eê]mio|ao\s+vivo|classifica[cç][aã]o|treino|corrida)|$)|\bmotogp\b|\bindycar\b|\bstock\s+car\b|\bufc(?:\s+\d+|\s+fight\s+night|\s+ao\s+vivo|$)|^nba(?:\s|$)|^nfl(?:\s|$)|^nhl(?:\s|$)|^mlb(?:\s|$)|\broland\s+garros\b|\bwimbledon\b|\bus\s+open\b|\baustralian\s+open\b|\bjogos\s+ol[ií]mpicos\b|\bolimp[ií]adas\b|\bgrande\s+pr[eê]mio\s+d[aeo]\b|\bfutebol\s+ao\s+vivo\b)/i;
+
+const NON_WORK_NEWS_PROGRAM_RE =
+  /^(?:jornal\s+(?:nacional|hoje|da\s+globo|da\s+band|da\s+record|da\s+cultura|do\s+sbt|das\s+dez|local|regional)|bom\s+dia\s+(?:brasil|sp|rio|minas|ga[uú]cho|sc|pr|ba|pe|ce|s[aã]o\s+paulo)|sbt\s+brasil|globo\s+esporte|esporte\s+espetacular|jogo\s+aberto|os\s+donos\s+da\s+bola|balan[cç]o\s+geral|cidade\s+alerta|brasil\s+urgente|hora\s+um|redaç[aã]o\s+sportv|t[aá]\s+na\s+[aá]rea|sele[cç][aã]o\s+sportv|troca\s+de\s+passes|sportv\s+news|fant[aá]stico|domingo\s+espetacular)\b/i;
+
+const NON_WORK_KNOWN_DOC_EXCEPTIONS_RE =
+  /(?:drive\s+to\s+survive|dirigir\s+para\s+sobreviver|the\s+last\s+dance|arremesso\s+final|welcome\s+to\s+wrexham)/i;
+
+/**
+ * Identifies generic non-work noise titles (standalone season markers, sports
+ * broadcasts, live TV news) so they are kept out of TMDB lookup and human
+ * review queues. Leaves isUnidentifiedWatchTitle untouched for UI display logic.
+ */
+export function isNonWorkNoiseTitle(title?: string | null): boolean {
+  const clean = String(title || '')
+    .replace(/\s*\(\d{4}\)\s*$/, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!clean) return false;
+  if (NON_WORK_KNOWN_DOC_EXCEPTIONS_RE.test(clean)) return false;
+  if (NON_WORK_STANDALONE_SEASON_RE.test(clean)) return true;
+  if (NON_WORK_GENERIC_BROADCAST_RE.test(clean)) return true;
+  if (NON_WORK_SPORTS_BROADCAST_RE.test(clean)) return true;
+  if (NON_WORK_NEWS_PROGRAM_RE.test(clean)) return true;
+  return false;
+}
+
 export function resolveWatchGroupTitle(
   group: Pick<AnimeSeriesGroup, 'id' | 'title'>,
   metadata?: AnimeSeriesMetadata | null,
@@ -2327,6 +2361,9 @@ export interface ParsedStagedMediaTitle {
   year: number | null;
   isEpisodeLike: boolean;
   hadReleaseNoise: boolean;
+  looseEpisodeShowTitle?: string | null;
+  looseEpisodeTitle?: string | null;
+  hasStrongLooseEpisodeSignal?: boolean;
 }
 
 export function stripMovieEditionNoise(rawTitle: string): string {
@@ -2494,6 +2531,22 @@ export function parseStagedMediaTitle(rawTitle: string): ParsedStagedMediaTitle 
   const cleanedSeries = stripMovieEditionNoise(seriesPart);
   const finalSeries = (cleanedSeries || seriesPart || text).replace(/[\s\-–—:,]+$/, '').trim();
 
+  // Non-destructively detect loose "<EpisodeTitle>-<ShowName>" streaming entries
+  // without altering seriesTitle so hyphenated movie titles stay intact on primary search.
+  let looseEpisodeShowTitle: string | null = null;
+  let looseEpisodeTitle: string | null = null;
+  let hasStrongLooseEpisodeSignal = false;
+  if (!isEpisodeLike && /[-–—]/.test(finalSeries)) {
+    const looseCandidates = extractLooseEpisodeDashCandidates(finalSeries);
+    const preferred =
+      looseCandidates.find((c) => c.isStrongSignal) ?? null;
+    if (preferred) {
+      looseEpisodeShowTitle = preferred.showTitle;
+      looseEpisodeTitle = preferred.episodeTitle;
+      hasStrongLooseEpisodeSignal = true;
+    }
+  }
+
   return {
     raw,
     seriesTitle: finalSeries,
@@ -2503,6 +2556,13 @@ export function parseStagedMediaTitle(rawTitle: string): ParsedStagedMediaTitle 
     year,
     isEpisodeLike,
     hadReleaseNoise,
+    ...(looseEpisodeShowTitle
+      ? {
+          looseEpisodeShowTitle,
+          looseEpisodeTitle,
+          hasStrongLooseEpisodeSignal,
+        }
+      : {}),
   };
 }
 
@@ -2566,6 +2626,110 @@ const PRIME_HYPHEN_BAD_PREFIXES = new Set([
   'spider', 'x', 'iron', 'ant', 'bat', 'super', 'kick', 'sci', 'blu', 'web', 'step',
   'ex', 'co', 're', 'pre', 'non', 'sub', 'anti', 'semi', 'self', 'shang', 'pac', 'bi',
 ]);
+
+const LOOSE_EPISODE_EXTRA_BAD_PREFIXES = new Set([
+  'all', 'off', 'scooby', 'half', 'well', 'long', 'short', 'full', 'high', 'low',
+  'old', 'new', 'post', 'mid', 'pro', 'multi', 'star', 'zero', 'dead', 'two', 'three',
+  'four', 'no', 'one', 'big', 'top', 'red', 'blue', 'black', 'white', 'first', 'last',
+  'real', 'free', 'open', 'auto', 'self', 'co', 're', 'ex', 'pre', 'non', 'sub', 'anti',
+  'pissed',
+]);
+
+export interface LooseEpisodeDashCandidate {
+  episodeTitle: string;
+  showTitle: string;
+  isStrongSignal: boolean;
+  tightHyphen: boolean;
+}
+
+/**
+ * Extracts right-to-left "<EpisodeTitle>-<ShowName>" candidates for loose single
+ * episodes (without changing group.id). Marks isStrongSignal only when the split
+ * is clearly an episode suffix (e.g. tight hyphen with ":" on the show name,
+ * parenthetical episode ref like "(Ruth 1:16)-Hunters", or long left episode title)
+ * so real hyphenated movies ("Spider-Man", "X-Men", "All-Star Superman",
+ * "Mission: Impossible - Dead Reckoning") keep their full title on primary search.
+ */
+export function extractLooseEpisodeDashCandidates(rawTitle: string): LooseEpisodeDashCandidate[] {
+  const clean = String(rawTitle || '').replace(/\s+/g, ' ').trim();
+  if (!clean || !/[-–—]/.test(clean)) return [];
+
+  const hasMeaningfulColon = (text: string): boolean => {
+    const idx = text.indexOf(':');
+    if (idx < 2) return false;
+    const before = text.slice(0, idx).trim();
+    const after = text.slice(idx + 1).trim();
+    return before.length >= 2 && after.length >= 2 && !/^\d+$/.test(after);
+  };
+
+  const results: LooseEpisodeDashCandidate[] = [];
+  for (let idx = clean.length - 1; idx >= 0; idx--) {
+    const ch = clean[idx];
+    if (ch !== '-' && ch !== '–' && ch !== '—') continue;
+    const prevCh = idx > 0 ? clean[idx - 1] : '';
+    const nextCh = idx + 1 < clean.length ? clean[idx + 1] : '';
+    const tightHyphen = prevCh !== ' ' && nextCh !== ' ';
+
+    const left = clean.slice(0, idx).trim();
+    const right = clean.slice(idx + 1).trim();
+    if (left.length < 3 || right.length < 4) continue;
+
+    // Ignore splits that land inside unclosed parentheses (e.g. "(Foo-Bar) Baz")
+    const openParensLeft = (left.match(/\(/g) || []).length;
+    const closeParensLeft = (left.match(/\)/g) || []).length;
+    if (openParensLeft > closeParensLeft) continue;
+
+    const leftLower = left.toLowerCase();
+    const rightLower = right.toLowerCase();
+    const leftLastWord = leftLower.split(/\s+/).pop() || '';
+    if (
+      PRIME_HYPHEN_BAD_PREFIXES.has(leftLower) ||
+      LOOSE_EPISODE_EXTRA_BAD_PREFIXES.has(leftLower) ||
+      PRIME_HYPHEN_BAD_TAILS.has(rightLower)
+    ) {
+      continue;
+    }
+    if (RUNTIME_SEQUEL_MOVIE_SUFFIX_RE.test(right)) continue;
+    const showClean = right.replace(/\s*\(\d{4}\)\s*$/, '').trim();
+    if (showClean.length < 4 || PRIME_HYPHEN_BAD_TAILS.has(showClean.toLowerCase())) continue;
+    if (/^\d+$/.test(showClean) || /^(?:the\s+movie|o\s+filme|part|parte|pt\.?)\b/i.test(showClean)) continue;
+
+    const isParentheticalLeft = /^\([^()]{2,}\)$/.test(left);
+    const leftHasColon = left.includes(':') && !isParentheticalLeft;
+    // Movie franchise subtitles like "Mission: Impossible - Dead Reckoning" have ":" on the left
+    if (leftHasColon) continue;
+
+    const rightHasColon = hasMeaningfulColon(showClean);
+    const leftWords = left.split(/\s+/).filter(Boolean);
+    const startsWithEllipsis = /^(?:…|\.{3}|["“])/.test(left);
+    const rightStartsUpper = /^[A-ZÁÀÂÃÉÊÍÓÔÕÚÇ0-9]/.test(showClean);
+
+    // Avoid splitting inside hyphenated adjectives like "Pissed-Off Supes"
+    if (tightHyphen && LOOSE_EPISODE_EXTRA_BAD_PREFIXES.has(leftLastWord) && !rightHasColon && !isParentheticalLeft) {
+      continue;
+    }
+    // Avoid splitting compound words ending in lowercase hyphen continuation like "Off-screen"
+    const rightFirstWord = showClean.split(/\s+/)[0] || '';
+    if (tightHyphen && !rightHasColon && /^[a-z]/.test(rightFirstWord)) continue;
+
+    const isStrongSignal = Boolean(
+      rightStartsUpper &&
+        !isNonWorkNoiseTitle(showClean) &&
+        ((tightHyphen && rightHasColon && leftWords.length >= 2) ||
+          (tightHyphen && isParentheticalLeft && showClean.length >= 4) ||
+          (tightHyphen && leftWords.length >= 3 && (startsWithEllipsis || rightHasColon || showClean.split(/\s+/).length >= 2)) ||
+          (tightHyphen && startsWithEllipsis && leftWords.length >= 2)),
+    );
+
+    results.push({
+      episodeTitle: left,
+      showTitle: showClean,
+      isStrongSignal,
+      tightHyphen,
+    });
+  }
+  return results;
+}
 
 function extractPrimeDashSuffixCandidates(rawTitle: string): Array<{ episodeTitle: string; showTitle: string }> {
   const clean = String(rawTitle || '').replace(/\s+/g, ' ').trim();

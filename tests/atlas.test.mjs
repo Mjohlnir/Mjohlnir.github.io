@@ -7545,7 +7545,7 @@ test('TMDB v10 bloqueia falsos positivos de franquia (Resident Evil/Drácula), d
   // 5) Painel Log TMDB centralizado em Auditoria de dados (sem poluir Filmes/Séries)
   const appSrc = fs.readFileSync(path.join(process.cwd(), 'src/App.tsx'), 'utf8');
   assert.match(appSrc, /mergeTmdbCoverCaches\(prev, patch, \{ preferPatch: true \}\)/);
-  assert.match(appSrc, /onReprocessMissingTmdb=\{handleReprocessMissingTmdb\}/);
+  assert.match(appSrc, /onReprocessMissingTmdb=\{\(\) => handleReprocessMissingTmdb\(\{ scope: 'missing' \}\)\}/);
   const auditSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/DataAuditView.tsx'), 'utf8');
   assert.match(auditSrc, /Autodiagnóstico e Log TMDB/);
   assert.match(auditSrc, /Reprocessar faltantes/);
@@ -8027,7 +8027,7 @@ test('TMDB unified pipeline: tries movie/tv/multi, records structured diagnostic
     return { configured: true, results: [] };
   };
   const autoMulti = await searchTmdbBestMatchWithFallback({
-    title: 'Completely Different Title',
+    title: 'Alpha Project',
     year: null,
     expectedType: 'movie',
     searchFn: multiSearchFn,
@@ -8039,8 +8039,16 @@ test('TMDB unified pipeline: tries movie/tv/multi, records structured diagnostic
     mode: 'manual',
     searchFn: multiSearchFn,
   });
+  const autoGarbage = await searchTmdbBestMatchWithFallback({
+    title: 'Completely Different Title',
+    year: null,
+    expectedType: 'movie',
+    searchFn: multiSearchFn,
+  });
   assert.equal(autoMulti.reviewStatus, 'ambiguous_review');
   assert.equal(autoMulti.diagnostic.candidates_count, 2);
+  assert.equal(autoGarbage.reviewStatus, 'unmatched');
+  assert.equal(autoGarbage.diagnostic.candidates_count, 0);
   assert.equal(manualMulti.candidates.length, 2);
 
   // 4) Zero candidates across movie/tv/multi -> unmatched with full structured diagnostic
@@ -9260,6 +9268,250 @@ test('Auditoria de Dados: trava de loop TMDB sem imagem, conflito real de stream
   assert.match(wsSrc, /alreadyConfirmedNoPoster/);
   assert.match(wsSrc, /titleUnchanged/);
   assert.match(wsSrc, /lastQueryRaw: g\.title/);
+});
+
+test('Episódios soltos <Ep>-<Série>, ruído genérico/esportes, corte de relevância anti-lixo e ação Retestar revisão/sem resultado', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const React = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const {
+    isNonWorkNoiseTitle,
+    isUnidentifiedWatchTitle,
+    parseStagedMediaTitle,
+  } = loadTsModule('src/lib/mediaHelpers.ts');
+  const {
+    TMDB_MATCHER_VERSION,
+    extractTmdbSearchQueries,
+    runUnifiedTmdbSearchPipeline,
+  } = loadTsModule('src/lib/tmdb.ts');
+  const { DataAuditView } = loadTsModule('src/components/DataAuditView.tsx');
+
+  assert.equal(TMDB_MATCHER_VERSION, 10);
+
+  // 1) isUnidentifiedWatchTitle permanece intacta; isNonWorkNoiseTitle filtra apenas ruído genérico/esportes/jornais
+  assert.equal(isUnidentifiedWatchTitle('1ª Temporada'), false);
+  assert.equal(isUnidentifiedWatchTitle('Brasileirão'), false);
+  assert.equal(isUnidentifiedWatchTitle('Sem título'), true);
+
+  for (const noise of [
+    '1ª Temporada',
+    'Season 2',
+    'Temporada 1',
+    'Brasileirão',
+    'Brasileirão 2026',
+    'Copa do Brasil',
+    'Champions League',
+    'UFC 300',
+    'Fórmula 1',
+    'Jornal Nacional',
+    'Globo Esporte',
+    'Transmissão ao vivo',
+  ]) {
+    assert.equal(isNonWorkNoiseTitle(noise), true, `Esperava ruído para: ${noise}`);
+  }
+  for (const realWork of [
+    'Supernatural',
+    'Hunters',
+    'Hunter x Hunter',
+    'Spy x Family',
+    'A Morte Sussurra 2',
+    'The Last Dance',
+    'Formula 1: Drive to Survive',
+    'Spider-Man',
+    'Fargo',
+  ]) {
+    assert.equal(isNonWorkNoiseTitle(realWork), false, `Não esperava ruído para: ${realWork}`);
+  }
+
+  // 2) Episódios soltos <Episódio>-<Série> com sinal forte (da direita para a esquerda, preservando Pissed-Off)
+  const ep1 = parseStagedMediaTitle('Above Suspicion-Law & Order: Special Victims Unit');
+  assert.equal(ep1.hasStrongLooseEpisodeSignal, true);
+  assert.equal(ep1.looseEpisodeShowTitle, 'Law & Order: Special Victims Unit');
+
+  const ep2 = parseStagedMediaTitle('…And Be A Villain-Batman: Caped Crusader');
+  assert.equal(ep2.hasStrongLooseEpisodeSignal, true);
+  assert.equal(ep2.looseEpisodeShowTitle, 'Batman: Caped Crusader');
+
+  const ep3 = parseStagedMediaTitle(
+    'An Animated Short Where Pissed-Off Supes Kill Their Parents-The Boys Presents: Diabolical',
+  );
+  assert.equal(ep3.hasStrongLooseEpisodeSignal, true);
+  assert.equal(ep3.looseEpisodeShowTitle, 'The Boys Presents: Diabolical');
+
+  const ep4 = parseStagedMediaTitle('(Ruth 1:16)-Hunters');
+  assert.equal(ep4.hasStrongLooseEpisodeSignal, true);
+  assert.equal(ep4.looseEpisodeShowTitle, 'Hunters');
+
+  // Filmes reais com hífen NÃO recebem split forte (buscam título inteiro primeiro)
+  for (const realHyphen of [
+    'Spider-Man',
+    'X-Men',
+    'Shang-Chi',
+    'Ant-Man',
+    'Kick-Ass',
+    'Wall-E',
+    'Scooby-Doo',
+    'All-Star Superman',
+    'Mission: Impossible - Dead Reckoning',
+    'Oppenheimer - Parte 1',
+  ]) {
+    const parsed = parseStagedMediaTitle(realHyphen);
+    assert.equal(
+      Boolean(parsed.hasStrongLooseEpisodeSignal),
+      false,
+      `Filme real com hífen não deve acionar split forte: ${realHyphen}`,
+    );
+  }
+
+  // 3) "(Ruth 1:16)-Hunters" não fatia ":" dentro de parênteses e rejeita candidato lixo ("ruth weiss")
+  const ruthQueries = extractTmdbSearchQueries('(Ruth 1:16)-Hunters');
+  assert.equal(ruthQueries[0]?.query, 'Hunters');
+  assert.ok(!ruthQueries.some((q) => q.query === '(Ruth 1' || q.query === '16)-Hunters'));
+
+  const ruthCalls = [];
+  const garbageRuthResult = {
+    id: 999001,
+    mediaType: 'movie',
+    title: 'One More Step West Is The Sea: ruth weiss',
+    originalTitle: 'One More Step West Is The Sea: ruth weiss',
+    year: 2021,
+    posterUrl: 'https://image.tmdb.org/t/p/w500/ruth.jpg',
+    voteCount: 3,
+    popularity: 1.2,
+  };
+  const ruthRejected = await runUnifiedTmdbSearchPipeline({
+    title: '(Ruth 1:16)-Hunters',
+    expectedType: 'movie',
+    mode: 'auto',
+    searchFn: async (query, mediaType) => {
+      ruthCalls.push({ query, mediaType });
+      return { configured: true, results: [garbageRuthResult] };
+    },
+  });
+  assert.equal(ruthCalls[0]?.query, 'Hunters');
+  assert.equal(ruthCalls[0]?.mediaType, 'tv');
+  assert.equal(ruthRejected.match, null);
+  assert.equal(ruthRejected.reviewStatus, 'unmatched');
+  assert.equal(ruthRejected.candidates.length, 0);
+
+  // 4) Episódio solto busca "tv" pelo nome da série à direita primeiro e faz match direto
+  const svuCalls = [];
+  const svuMatch = await runUnifiedTmdbSearchPipeline({
+    title: 'Above Suspicion-Law & Order: Special Victims Unit',
+    expectedType: 'movie',
+    mode: 'auto',
+    searchFn: async (query, mediaType) => {
+      svuCalls.push({ query, mediaType });
+      if (query === 'Law & Order: Special Victims Unit' && mediaType === 'tv') {
+        return {
+          configured: true,
+          results: [
+            {
+              id: 2734,
+              mediaType: 'tv',
+              title: 'Law & Order: Special Victims Unit',
+              originalTitle: 'Law & Order: Special Victims Unit',
+              year: 1999,
+              posterUrl: 'https://image.tmdb.org/t/p/w500/svu.jpg',
+              voteCount: 4100,
+              popularity: 120,
+            },
+          ],
+        };
+      }
+      return { configured: true, results: [] };
+    },
+  });
+  assert.equal(svuCalls[0]?.query, 'Law & Order: Special Victims Unit');
+  assert.equal(svuCalls[0]?.mediaType, 'tv');
+  assert.equal(svuMatch.match?.id, 2734);
+  assert.equal(svuMatch.match?.mediaType, 'tv');
+
+  // 5) Ruído genérico/esportes retorna unmatched com 0 chamadas ao TMDB
+  let noiseCalls = 0;
+  const noiseRes1 = await runUnifiedTmdbSearchPipeline({
+    title: '1ª Temporada',
+    expectedType: 'tv',
+    mode: 'auto',
+    searchFn: async () => {
+      noiseCalls++;
+      return { configured: true, results: [] };
+    },
+  });
+  const noiseRes2 = await runUnifiedTmdbSearchPipeline({
+    title: 'Brasileirão',
+    expectedType: 'tv',
+    mode: 'auto',
+    searchFn: async () => {
+      noiseCalls++;
+      return { configured: true, results: [] };
+    },
+  });
+  assert.equal(noiseCalls, 0);
+  assert.equal(noiseRes1.reviewStatus, 'unmatched');
+  assert.equal(noiseRes2.reviewStatus, 'unmatched');
+
+  // 6) DataAuditView: mantém ruído fora da Fila de exceções curtas e exibe Retestar revisão / sem resultado (N)
+  const mkGroup = (id, title, provider = 'primevideo', media_kind = 'series') => ({
+    id,
+    title,
+    rows: [{ id: `r-${id}`, provider, media_kind, production_year: null }],
+    episodeCount: 1,
+    latestWatchedAt: '2026-12-20T12:00:00Z',
+  });
+  const html = renderToStaticMarkup(
+    React.createElement(DataAuditView, {
+      issues: [],
+      onRefreshMissingStaff: async () => {},
+      onRefreshChapterSources: async () => {},
+      onReprocessMissingTmdb: async () => {},
+      onRetestReviewItems: async () => {},
+      movieGroups: [mkGroup('g-noise-1', '1ª Temporada'), mkGroup('g-noise-2', 'Brasileirão')],
+      seriesGroups: [
+        mkGroup('g-rev-1', '(Ruth 1:16)-Hunters'),
+        mkGroup('g-unm-1', 'Above Suspicion-Law & Order: Special Victims Unit'),
+        mkGroup('g-manual', 'Manual Noise Ignored'),
+        mkGroup('g-noposter', 'Posterless v10'),
+      ],
+      animeMetadata: {
+        'g-manual': { tmdbId: 777, tmdbMediaType: 'tv' },
+      },
+      tmdbCoverCache: {
+        'g-noise-1': { reviewStatus: 'candidate_found', matcherVersion: 10, unmatched: true },
+        'g-noise-2': { reviewStatus: 'ambiguous_review', matcherVersion: 10, unmatched: true },
+        'g-rev-1': { reviewStatus: 'candidate_found', candidatesCount: 1, matcherVersion: 10, unmatched: true },
+        'g-unm-1': { reviewStatus: 'unmatched', candidatesCount: 0, matcherVersion: 10, unmatched: true },
+        'g-manual': { reviewStatus: 'candidate_found', matcherVersion: 10, unmatched: true },
+        'g-noposter': { id: 42, mediaType: 'tv', url: '', matcherVersion: 10, lastQueryRaw: 'Posterless v10' },
+      },
+      onOpenManga: () => {},
+      onOpenAnimeAniList: () => {},
+      onOpenAnimeSeries: () => {},
+      adminInvitesEnabled: false,
+      initialInvites: [],
+    }),
+  );
+
+  // Apenas g-rev-1 e g-unm-1 entram na contagem de Retestar revisão / sem resultado (exclui ruído, manual e sem imagem v10)
+  assert.match(html, /Retestar revisão \/ sem resultado \(2\)/);
+  assert.match(html, /Fila de exceções curtas \(1\)/);
+  const qStart = html.indexOf('Fila de exceções curtas (1)');
+  const qEnd = html.indexOf('Todos (', qStart);
+  assert.ok(qStart >= 0 && qEnd > qStart);
+  const qSlice = html.slice(qStart, qEnd);
+  assert.match(qSlice, /Hunters/);
+  assert.doesNotMatch(qSlice, /1ª Temporada/);
+  assert.doesNotMatch(qSlice, /Brasileirão/);
+  assert.match(html, /Ruído genérico ou transmissão não-obra/);
+
+  // 7) Preservação de isolamento estrito user.id e escopo review_and_unmatched em App.tsx
+  const appSrc = fs.readFileSync(path.join(process.cwd(), 'src/App.tsx'), 'utf8');
+  const wsSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/SeriesMoviesWorkspace.tsx'), 'utf8');
+  assert.match(appSrc, /scope === 'review_and_unmatched'/);
+  assert.match(appSrc, /onRetestReviewItems=\{\(\) => handleReprocessMissingTmdb\(\{ scope: 'review_and_unmatched' \}\)\}/);
+  assert.match(appSrc, /isNonWorkNoiseTitle\(group\.title\)/);
+  assert.match(wsSrc, /isNonWorkNoiseTitle\(g\.title\)/);
 });
 
 
