@@ -66,54 +66,18 @@ async function fetchAllRows<T = Record<string, unknown>>(
   userId: string,
   orderColumn?: string,
   tieBreakerColumn?: string,
+  options?: { columns?: string; pageSize?: number },
 ): Promise<T[]> {
   const db = getSupabase();
-  let firstQuery = db
-    .from(table)
-    .select('*', { count: 'exact' })
-    .eq('user_id', userId)
-    .range(0, 999);
-  if (orderColumn) {
-    firstQuery = firstQuery.order(orderColumn, { ascending: false, nullsFirst: false });
-  }
-  if (tieBreakerColumn) {
-    firstQuery = firstQuery.order(tieBreakerColumn, { ascending: true });
-  }
-  const { data: firstData, error: firstError, count } = await firstQuery;
-  if (firstError) throw firstError;
-  const firstRows = (firstData || []) as T[];
-  if (firstRows.length < 1000) return firstRows;
-
-  const total =
-    typeof count === 'number' && Number.isFinite(count) && count > firstRows.length
-      ? Math.min(count, 50000)
-      : null;
-
-  if (total !== null) {
-    const offsets: number[] = [];
-    for (let offset = 1000; offset < total; offset += 1000) {
-      offsets.push(offset);
-    }
-    const pages = await Promise.all(
-      offsets.map(async (offset) => {
-        let q = db.from(table).select('*').eq('user_id', userId).range(offset, offset + 999);
-        if (orderColumn) {
-          q = q.order(orderColumn, { ascending: false, nullsFirst: false });
-        }
-        if (tieBreakerColumn) {
-          q = q.order(tieBreakerColumn, { ascending: true });
-        }
-        const { data, error } = await q;
-        if (error) throw error;
-        return (data || []) as T[];
-      }),
-    );
-    return [...firstRows, ...pages.flat()];
-  }
-
-  const result: T[] = [...firstRows];
-  for (let offset = 1000; offset < 50000; offset += 1000) {
-    let query = db.from(table).select('*').eq('user_id', userId).range(offset, offset + 999);
+  const columns = options?.columns || '*';
+  const pageSize = Math.max(100, Math.min(options?.pageSize ?? 500, 1000));
+  const result: T[] = [];
+  for (let offset = 0; offset < 50000; offset += pageSize) {
+    let query = db
+      .from(table)
+      .select(columns)
+      .eq('user_id', userId)
+      .range(offset, offset + pageSize - 1);
     if (orderColumn) {
       query = query.order(orderColumn, { ascending: false, nullsFirst: false });
     }
@@ -124,7 +88,7 @@ async function fetchAllRows<T = Record<string, unknown>>(
     if (error) throw error;
     const rows = (data || []) as T[];
     result.push(...rows);
-    if (rows.length < 1000) return result;
+    if (rows.length < pageSize) return result;
   }
   return result;
 }
@@ -146,6 +110,32 @@ async function upsertBatched(
   }
 }
 
+const preferenceFingerprints = new Map<string, string>();
+
+function prefFingerprintKey(userId: string, key: string): string {
+  return `${userId}\0${key}`;
+}
+
+function serializePreferenceValue(value: unknown): string | null {
+  try {
+    const raw = JSON.stringify(value);
+    return typeof raw === 'string' ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+export function clearPreferenceFingerprintCache(userId?: string): void {
+  if (!userId) {
+    preferenceFingerprints.clear();
+    return;
+  }
+  const prefix = `${userId}\0`;
+  for (const k of preferenceFingerprints.keys()) {
+    if (k.startsWith(prefix)) preferenceFingerprints.delete(k);
+  }
+}
+
 export async function getPreference<T = unknown>(
   userId: string,
   key: string,
@@ -159,6 +149,10 @@ export async function getPreference<T = unknown>(
     .eq('preference_key', key)
     .maybeSingle();
   if (error) throw error;
+  if (data && data.value !== undefined) {
+    const fp = serializePreferenceValue(data.value);
+    if (fp !== null) preferenceFingerprints.set(prefFingerprintKey(userId, key), fp);
+  }
   return (data?.value as T) ?? fallback;
 }
 
@@ -177,6 +171,8 @@ export async function getPreferencesBatch(
   const out: Record<string, unknown> = {};
   for (const row of (data || []) as Array<{ preference_key: string; value: unknown }>) {
     out[row.preference_key] = row.value;
+    const fp = serializePreferenceValue(row.value);
+    if (fp !== null) preferenceFingerprints.set(prefFingerprintKey(userId, row.preference_key), fp);
   }
   return out;
 }
@@ -185,7 +181,13 @@ export async function setPreference(
   userId: string,
   key: string,
   value: unknown,
+  options?: { force?: boolean },
 ): Promise<void> {
+  const fpKey = prefFingerprintKey(userId, key);
+  const nextFp = serializePreferenceValue(value);
+  if (!options?.force && nextFp !== null && preferenceFingerprints.get(fpKey) === nextFp) {
+    return;
+  }
   const db = getSupabase();
   const { error } = await db.from('user_preferences').upsert(
     {
@@ -197,6 +199,9 @@ export async function setPreference(
     { onConflict: 'user_id,preference_key' },
   );
   if (error) throw error;
+  if (nextFp !== null) {
+    preferenceFingerprints.set(fpKey, nextFp);
+  }
 }
 
 export async function loadSavedAniListUsername(userId: string): Promise<string> {
@@ -235,7 +240,10 @@ export async function loadLibraryEntries(userId: string): Promise<{
 }> {
   const db = getSupabase();
   const [rows, syncRes, hiddenPref] = await Promise.all([
-    fetchAllRows<RawDbLibraryRow>('library_entries', userId),
+    fetchAllRows<RawDbLibraryRow>('library_entries', userId, undefined, undefined, {
+      columns: 'media_type,anilist_id,status,progress,personal_score,payload',
+      pageSize: 500,
+    }),
     db
       .from('sync_state')
       .select('last_success')
@@ -424,7 +432,17 @@ interface RawDbWatchRow {
 }
 
 export async function loadWatchEvents(userId: string): Promise<WatchEvent[]> {
-  const rows = await fetchAllRows<RawDbWatchRow>('watch_events', userId, 'watched_at', 'source_event_id');
+  const rows = await fetchAllRows<RawDbWatchRow>(
+    'watch_events',
+    userId,
+    'watched_at',
+    'source_event_id',
+    {
+      columns:
+        'source,source_event_id,crunchyroll_series_id,watched_at,completed,playhead_seconds,duration_ms,payload',
+      pageSize: 500,
+    },
+  );
   const seen = new Set<string>();
   const normalized: WatchEvent[] = [];
   for (const w of rows) {

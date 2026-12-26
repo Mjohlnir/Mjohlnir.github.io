@@ -9526,7 +9526,7 @@ test('systemic catalog integrity: pagination tie-breaker, generic-slug ordinal g
   assert.match(cloudSrc, /nullsFirst:\s*false/);
   assert.match(cloudSrc, /source_event_id/);
   assert.match(cloudSrc, /const dedupKey = `\$\{String\(w\.source \|\| event\.provider \|\| 'crunchyroll'\)\.toLowerCase\(\)\}::\$\{event\.id\}`/);
-  assert.match(cloudSrc, /fetchAllRows<RawDbWatchRow>\('watch_events',\s*userId,\s*'watched_at',\s*'source_event_id'\)/);
+  assert.match(cloudSrc, /fetchAllRows<RawDbWatchRow>\(\s*'watch_events',\s*userId,\s*'watched_at',\s*'source_event_id'/);
 
   // 2) streamingImport.ts ordinal suffix ONLY on real same-day generic-slug collisions
   const streamingImport = await loadTsModule('src/lib/streamingImport.ts');
@@ -10544,6 +10544,43 @@ test('Loose episode dash/colon consolidation covers Justified, Secret Level (blo
   assert.match(appSrc, /buildNonAnimeSeriesParentKeys\(/);
   assert.match(appSrc, /sharedSeriesParentKeys = buildNonAnimeSeriesParentKeys\(/);
   assert.match(appSrc, /<GlobalSearchBar[\s\S]*?seriesGroups=\{watchGroupClassification\.seriesGroups\}/);
+});
+
+test('105. Supabase Nano I/O optimization: atlas_media_cache circuit breaker, pagination without exact count, preference dedup and cover cache debounce', async () => {
+  const fs = await import('node:fs');
+  const edgeSrc = fs.readFileSync(path.join(process.cwd(), 'supabase/functions/atlas-sync/index.ts'), 'utf8');
+  assert.match(edgeSrc, /const ATLAS_MEDIA_CACHE_COOLDOWN_MS = 10 \* 60 \* 1000;/);
+  assert.match(edgeSrc, /async function readAtlasCacheSafe\(/);
+  assert.match(edgeSrc, /async function upsertAtlasCacheSafe\(/);
+  assert.match(edgeSrc, /async function deleteAtlasCacheSafe\(/);
+  const directCacheCalls = edgeSrc.match(/\.from\(['"]atlas_media_cache['"]\)/g) || [];
+  assert.equal(directCacheCalls.length, 3, 'all atlas_media_cache accesses must go through the 3 safe circuit-breaker helpers');
+
+  const cloudSrc = fs.readFileSync(path.join(process.cwd(), 'src/lib/cloud.ts'), 'utf8');
+  const fetchAllBlock = cloudSrc.slice(
+    cloudSrc.indexOf('async function fetchAllRows'),
+    cloudSrc.indexOf('async function upsertBatched'),
+  );
+  assert.doesNotMatch(fetchAllBlock, /count:\s*['"]exact['"]/);
+  assert.match(fetchAllBlock, /options\?\.pageSize \?\? 500/);
+  assert.match(cloudSrc, /export function clearPreferenceFingerprintCache\(/);
+  assert.match(cloudSrc, /if \(!options\?\.force && nextFp !== null && preferenceFingerprints\.get\(fpKey\) === nextFp\) \{\s*return;\s*\}/);
+  assert.match(cloudSrc, /fetchAllRows<RawDbLibraryRow>\('library_entries'[\s\S]*?columns:\s*'media_type,anilist_id,status,progress,personal_score,payload'[\s\S]*?pageSize:\s*500/);
+  assert.match(cloudSrc, /fetchAllRows<RawDbWatchRow>\(\s*'watch_events'[\s\S]*?columns:\s*'source,source_event_id,crunchyroll_series_id,watched_at,completed,playhead_seconds,duration_ms,payload'[\s\S]*?pageSize:\s*500/);
+
+  // Standing invariants preserved
+  assert.match(cloudSrc, /saveAnimeSeriesMetadata/);
+  assert.match(cloudSrc, /ACTIVITY_DATE_OVERRIDES_KEY = 'activity-date-overrides'/);
+
+  const appSrc = fs.readFileSync(path.join(process.cwd(), 'src/App.tsx'), 'utf8');
+  assert.match(appSrc, /clearPreferenceFingerprintCache\(\)/);
+  assert.match(appSrc, /const isPersistableTmdb =/);
+  assert.match(appSrc, /if \(mergedPersistableTmdbCount > savedPersistableTmdbCount\)/);
+  assert.match(appSrc, /saveSyncedAnimeCoverCache[\s\S]{0,120}15000/);
+  assert.match(appSrc, /saveSyncedTmdbCoverCache[\s\S]{0,120}15000/);
+
+  const tmdbSrc = fs.readFileSync(path.join(process.cwd(), 'src/lib/tmdb.ts'), 'utf8');
+  assert.match(tmdbSrc, /TMDB_MATCHER_VERSION = 10/);
 });
 
 

@@ -1058,6 +1058,105 @@ function isMissingTableError(err: { code?: string; message?: string } | null | u
   );
 }
 
+const ATLAS_MEDIA_CACHE_COOLDOWN_MS = 10 * 60 * 1000;
+let atlasMediaCacheMissingUntil = 0;
+
+function isAtlasMediaCacheDisabled(): boolean {
+  return Date.now() < atlasMediaCacheMissingUntil;
+}
+
+function tripAtlasMediaCacheBreaker(
+  err: { code?: string; message?: string; status?: number } | null | undefined,
+): boolean {
+  if (!err) return false;
+  if (err.status === 404 || isMissingTableError(err)) {
+    atlasMediaCacheMissingUntil = Date.now() + ATLAS_MEDIA_CACHE_COOLDOWN_MS;
+    return true;
+  }
+  return false;
+}
+
+async function readAtlasCacheSafe(
+  // deno-lint-ignore no-explicit-any
+  admin: any,
+  cacheKey: string,
+  columns = 'payload,expires_at',
+): Promise<{
+  data: { payload?: unknown; expires_at?: unknown } | null;
+  error: { code?: string; message?: string; status?: number } | null;
+  skipped: boolean;
+}> {
+  if (isAtlasMediaCacheDisabled()) {
+    return { data: null, error: null, skipped: true };
+  }
+  try {
+    const res = await admin
+      .from('atlas_media_cache')
+      .select(columns)
+      .eq('cache_key', cacheKey)
+      .maybeSingle();
+    const err = res?.error || (res?.status === 404 ? { status: 404, code: 'PGRST205', message: 'Not Found' } : null);
+    if (err && tripAtlasMediaCacheBreaker(err)) {
+      return { data: null, error: err, skipped: true };
+    }
+    return { data: res?.data ?? null, error: err, skipped: false };
+  } catch (e) {
+    const err = { message: e instanceof Error ? e.message : String(e) };
+    tripAtlasMediaCacheBreaker(err);
+    return { data: null, error: err, skipped: false };
+  }
+}
+
+async function upsertAtlasCacheSafe(
+  // deno-lint-ignore no-explicit-any
+  admin: any,
+  row: Record<string, unknown>,
+): Promise<{
+  error: { code?: string; message?: string; status?: number } | null;
+  skipped: boolean;
+}> {
+  if (isAtlasMediaCacheDisabled()) {
+    return { error: null, skipped: true };
+  }
+  try {
+    const res = await admin.from('atlas_media_cache').upsert(row, { onConflict: 'cache_key' });
+    const err = res?.error || (res?.status === 404 ? { status: 404, code: 'PGRST205', message: 'Not Found' } : null);
+    if (err && tripAtlasMediaCacheBreaker(err)) {
+      return { error: err, skipped: true };
+    }
+    return { error: err, skipped: false };
+  } catch (e) {
+    const err = { message: e instanceof Error ? e.message : String(e) };
+    tripAtlasMediaCacheBreaker(err);
+    return { error: err, skipped: false };
+  }
+}
+
+async function deleteAtlasCacheSafe(
+  // deno-lint-ignore no-explicit-any
+  admin: any,
+  cacheKey: string,
+): Promise<{
+  error: { code?: string; message?: string; status?: number } | null;
+  skipped: boolean;
+}> {
+  if (isAtlasMediaCacheDisabled()) {
+    return { error: null, skipped: true };
+  }
+  try {
+    const res = await admin.from('atlas_media_cache').delete().eq('cache_key', cacheKey);
+    const err = res?.error || (res?.status === 404 ? { status: 404, code: 'PGRST205', message: 'Not Found' } : null);
+    if (err && tripAtlasMediaCacheBreaker(err)) {
+      return { error: err, skipped: true };
+    }
+    return { error: err, skipped: false };
+  } catch (e) {
+    const err = { message: e instanceof Error ? e.message : String(e) };
+    tripAtlasMediaCacheBreaker(err);
+    return { error: err, skipped: false };
+  }
+}
+
 const COMMUNITY_REVIEWS_PREF_KEY = '__atlas_community_reviews_v1__';
 
 async function resolveCommunityAnchorUserId(
@@ -1088,18 +1187,14 @@ async function readCommunityReviewsResilient(
   admin: any,
   fallbackUserId?: string,
 ): Promise<Array<Record<string, unknown>>> {
-  const { data, error } = await admin
-    .from('atlas_media_cache')
-    .select('payload')
-    .eq('cache_key', 'reviews:index:v1')
-    .maybeSingle();
+  const { data, error, skipped } = await readAtlasCacheSafe(admin, 'reviews:index:v1', 'payload');
 
-  if (!error) {
+  if (!error && !skipped) {
     const arr = (data?.payload as { reviews?: unknown[] } | null)?.reviews;
     if (Array.isArray(arr) && arr.length > 0) {
       return arr as Array<Record<string, unknown>>;
     }
-  } else if (!isMissingTableError(error)) {
+  } else if (error && !isMissingTableError(error)) {
     throw new Error(`Não foi possível carregar o índice de críticas: ${error.message}`);
   }
 
@@ -1132,27 +1227,25 @@ async function writeCommunityReviewsResilient(
   const nowIso = new Date().toISOString();
   const capped = reviews.slice(0, 2500);
   const attempt = async (mediaTypeLabel: string) =>
-    admin.from('atlas_media_cache').upsert(
-      {
-        cache_key: 'reviews:index:v1',
-        media_type: mediaTypeLabel,
-        anilist_id: 0,
-        payload: { reviews: capped },
-        expires_at: '2099-12-31T23:59:59.000Z',
-        updated_at: nowIso,
-      },
-      { onConflict: 'cache_key' },
-    );
+    upsertAtlasCacheSafe(admin, {
+      cache_key: 'reviews:index:v1',
+      media_type: mediaTypeLabel,
+      anilist_id: 0,
+      payload: { reviews: capped },
+      expires_at: '2099-12-31T23:59:59.000Z',
+      updated_at: nowIso,
+    });
 
-  let { error } = await attempt('REVIEW');
-  if (error && (error.code === '23514' || /media_type.*check/i.test(error.message || ''))) {
+  let { error, skipped } = await attempt('REVIEW');
+  if (!skipped && error && (error.code === '23514' || /media_type.*check/i.test(error.message || ''))) {
     const retry = await attempt('ANIME');
     error = retry.error;
+    skipped = retry.skipped;
   }
 
-  if (!error) return;
+  if (!skipped && !error) return;
 
-  if (!isMissingTableError(error)) {
+  if (!skipped && error && !isMissingTableError(error)) {
     throw new Error(`Não foi possível salvar a crítica no banco de dados: ${error.message}`);
   }
 
@@ -1628,11 +1721,7 @@ async function fetchAndCacheDossier(
   mediaType: 'MANGA' | 'ANIME',
 ): Promise<Record<string, unknown> | null> {
   const cacheKey = `dossier:${mediaType}:${mediaId}`;
-  const { data: cached } = await admin
-    .from('atlas_media_cache')
-    .select('payload,expires_at')
-    .eq('cache_key', cacheKey)
-    .maybeSingle();
+  const { data: cached } = await readAtlasCacheSafe(admin, cacheKey, 'payload,expires_at');
 
   if (cached?.payload && cached.expires_at && Date.parse(String(cached.expires_at)) > Date.now()) {
     return cached.payload as Record<string, unknown>;
@@ -1663,17 +1752,14 @@ async function fetchAndCacheDossier(
   if (!res.Media) return null;
   const nowIso = new Date().toISOString();
   const expiresAt = new Date(Date.now() + DAILY_TTL_MS).toISOString();
-  await admin.from('atlas_media_cache').upsert(
-    {
-      cache_key: cacheKey,
-      media_type: mediaType,
-      anilist_id: mediaId,
-      payload: res.Media,
-      expires_at: expiresAt,
-      updated_at: nowIso,
-    },
-    { onConflict: 'cache_key' },
-  );
+  await upsertAtlasCacheSafe(admin, {
+    cache_key: cacheKey,
+    media_type: mediaType,
+    anilist_id: mediaId,
+    payload: res.Media,
+    expires_at: expiresAt,
+    updated_at: nowIso,
+  });
   return res.Media;
 }
 
@@ -1688,11 +1774,7 @@ async function fetchAndCacheFranchiseRelations(
   if (!cleanIds.length) return [];
 
   const cacheKey = `franchise:v1:${cleanIds.join(',')}`;
-  const { data: cached } = await admin
-    .from('atlas_media_cache')
-    .select('payload,expires_at')
-    .eq('cache_key', cacheKey)
-    .maybeSingle();
+  const { data: cached } = await readAtlasCacheSafe(admin, cacheKey, 'payload,expires_at');
 
   if (cached?.payload && cached.expires_at && Date.parse(String(cached.expires_at)) > Date.now()) {
     return Array.isArray(cached.payload) ? (cached.payload as Array<Record<string, unknown>>) : [];
@@ -1709,17 +1791,14 @@ async function fetchAndCacheFranchiseRelations(
 
   const nowIso = new Date().toISOString();
   const expiresAt = new Date(Date.now() + 7 * DAILY_TTL_MS).toISOString();
-  await admin.from('atlas_media_cache').upsert(
-    {
-      cache_key: cacheKey,
-      media_type: 'ANIME',
-      anilist_id: cleanIds[0],
-      payload: list,
-      expires_at: expiresAt,
-      updated_at: nowIso,
-    },
-    { onConflict: 'cache_key' },
-  );
+  await upsertAtlasCacheSafe(admin, {
+    cache_key: cacheKey,
+    media_type: 'ANIME',
+    anilist_id: cleanIds[0],
+    payload: list,
+    expires_at: expiresAt,
+    updated_at: nowIso,
+  });
   return list;
 }
 
@@ -1920,22 +1999,14 @@ async function searchTmdbCatalog(
   const safeYear = year && Number.isInteger(year) && year >= 1900 && year <= 2100 ? year : null;
   const cacheKey = `tmdb:search:v6:${mediaType}:${safeYear ?? 'any'}:${normQuery}`.slice(0, 180);
 
-  try {
-    const { data: cached } = await admin
-      .from('atlas_media_cache')
-      .select('payload,expires_at')
-      .eq('cache_key', cacheKey)
-      .maybeSingle();
-    if (
-      cached?.payload &&
-      Array.isArray((cached.payload as { results?: unknown[] }).results) &&
-      cached.expires_at &&
-      Date.parse(String(cached.expires_at)) > Date.now()
-    ) {
-      return (cached.payload as { results: Array<Record<string, unknown>> }).results;
-    }
-  } catch {
-    // non-fatal cache read miss
+  const { data: cached } = await readAtlasCacheSafe(admin, cacheKey, 'payload,expires_at');
+  if (
+    cached?.payload &&
+    Array.isArray((cached.payload as { results?: unknown[] }).results) &&
+    cached.expires_at &&
+    Date.parse(String(cached.expires_at)) > Date.now()
+  ) {
+    return (cached.payload as { results: Array<Record<string, unknown>> }).results;
   }
 
   const path =
@@ -2020,23 +2091,16 @@ async function searchTmdbCatalog(
   }
 
   const finalResults = merged.slice(0, 15);
-  try {
-    const ttlMs = finalResults.length > 0 ? 30 * 24 * 60 * 60 * 1000 : DAILY_TTL_MS;
-    const nowIso = new Date().toISOString();
-    await admin.from('atlas_media_cache').upsert(
-      {
-        cache_key: cacheKey,
-        media_type: 'ANIME',
-        anilist_id: 0,
-        payload: { results: finalResults },
-        expires_at: new Date(Date.now() + ttlMs).toISOString(),
-        updated_at: nowIso,
-      },
-      { onConflict: 'cache_key' },
-    );
-  } catch {
-    // non-fatal cache write error
-  }
+  const ttlMs = finalResults.length > 0 ? 30 * 24 * 60 * 60 * 1000 : DAILY_TTL_MS;
+  const nowIso = new Date().toISOString();
+  await upsertAtlasCacheSafe(admin, {
+    cache_key: cacheKey,
+    media_type: 'ANIME',
+    anilist_id: 0,
+    payload: { results: finalResults },
+    expires_at: new Date(Date.now() + ttlMs).toISOString(),
+    updated_at: nowIso,
+  });
 
   return finalResults;
 }
@@ -2117,18 +2181,9 @@ async function fetchAndCacheTmdbDossier(
   mediaType: 'movie' | 'tv',
 ): Promise<Record<string, unknown>> {
   const cacheKey = `tmdb:v5:${mediaType}:${tmdbId}`;
-  try {
-    const { data: cached } = await admin
-      .from('atlas_media_cache')
-      .select('payload,expires_at')
-      .eq('cache_key', cacheKey)
-      .maybeSingle();
-
-    if (cached?.payload && cached.expires_at && Date.parse(String(cached.expires_at)) > Date.now()) {
-      return cached.payload as Record<string, unknown>;
-    }
-  } catch {
-    // non-fatal cache read miss
+  const { data: cached } = await readAtlasCacheSafe(admin, cacheKey, 'payload,expires_at');
+  if (cached?.payload && cached.expires_at && Date.parse(String(cached.expires_at)) > Date.now()) {
+    return cached.payload as Record<string, unknown>;
   }
 
   const append =
@@ -2514,23 +2569,16 @@ async function fetchAndCacheTmdbDossier(
     similar: sim,
   };
 
-  try {
-    const nowIso = new Date().toISOString();
-    const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
-    await admin.from('atlas_media_cache').upsert(
-      {
-        cache_key: cacheKey,
-        media_type: 'ANIME',
-        anilist_id: tmdbId,
-        payload: dossier,
-        expires_at: expiresAt,
-        updated_at: nowIso,
-      },
-      { onConflict: 'cache_key' },
-    );
-  } catch {
-    // non-fatal cache write error
-  }
+  const nowIso = new Date().toISOString();
+  const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+  await upsertAtlasCacheSafe(admin, {
+    cache_key: cacheKey,
+    media_type: 'ANIME',
+    anilist_id: tmdbId,
+    payload: dossier,
+    expires_at: expiresAt,
+    updated_at: nowIso,
+  });
 
   return dossier;
 }
@@ -2609,11 +2657,11 @@ Deno.serve(async (req: Request) => {
     if (!/^[a-z0-9-]{4,48}$/.test(rawSlug)) {
       return Response.json({ error: 'Link de compartilhamento inválido.' }, { status: 400, headers });
     }
-    const { data: slugRow } = await admin
-      .from('atlas_media_cache')
-      .select('payload')
-      .eq('cache_key', `share_slug:${rawSlug}`)
-      .maybeSingle();
+    const { data: slugRow } = await readAtlasCacheSafe(
+      admin,
+      `share_slug:${rawSlug}`,
+      'payload',
+    );
     let slugMeta = (slugRow?.payload || null) as {
       userId?: string;
       enabled?: boolean;
@@ -3984,12 +4032,9 @@ Deno.serve(async (req: Request) => {
 
       // Check slug collision with other users (atlas_media_cache + user_preferences fallback)
       let existingOwner: string | undefined;
-      const { data: existingSlug, error: existingSlugErr } = await admin
-        .from('atlas_media_cache')
-        .select('payload')
-        .eq('cache_key', `share_slug:${rawSlug}`)
-        .maybeSingle();
-      if (!existingSlugErr) {
+      const { data: existingSlug, error: existingSlugErr, skipped: existingSlugSkipped } =
+        await readAtlasCacheSafe(admin, `share_slug:${rawSlug}`, 'payload');
+      if (!existingSlugErr && !existingSlugSkipped) {
         existingOwner = (existingSlug?.payload as { userId?: string } | null)?.userId;
       }
       if (!existingOwner) {
@@ -4023,7 +4068,7 @@ Deno.serve(async (req: Request) => {
         .maybeSingle();
       const prevSlug = String((prevPref?.value as { slug?: string } | null)?.slug || '').toLowerCase();
       if (prevSlug && prevSlug !== rawSlug) {
-        await admin.from('atlas_media_cache').delete().eq('cache_key', `share_slug:${prevSlug}`);
+        await deleteAtlasCacheSafe(admin, `share_slug:${prevSlug}`);
       }
 
       const nowIso = new Date().toISOString();
@@ -4042,20 +4087,17 @@ Deno.serve(async (req: Request) => {
       }
 
       const upsertShareRow = async (mediaTypeLabel: string) =>
-        admin.from('atlas_media_cache').upsert(
-          {
-            cache_key: `share_slug:${rawSlug}`,
-            media_type: mediaTypeLabel,
-            anilist_id: 0,
-            payload: { userId: user.id, slug: rawSlug, enabled, sections },
-            expires_at: '2099-12-31T23:59:59.000Z',
-            updated_at: nowIso,
-          },
-          { onConflict: 'cache_key' },
-        );
+        upsertAtlasCacheSafe(admin, {
+          cache_key: `share_slug:${rawSlug}`,
+          media_type: mediaTypeLabel,
+          anilist_id: 0,
+          payload: { userId: user.id, slug: rawSlug, enabled, sections },
+          expires_at: '2099-12-31T23:59:59.000Z',
+          updated_at: nowIso,
+        });
 
-      let { error: slugErr } = await upsertShareRow('SHARE');
-      if (slugErr && (slugErr.code === '23514' || /media_type.*check/i.test(slugErr.message || ''))) {
+      let { error: slugErr, skipped: slugSkipped } = await upsertShareRow('SHARE');
+      if (!slugSkipped && slugErr && (slugErr.code === '23514' || /media_type.*check/i.test(slugErr.message || ''))) {
         const retry = await upsertShareRow('ANIME');
         slugErr = retry.error;
       }

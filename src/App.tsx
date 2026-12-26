@@ -40,6 +40,7 @@ import {
 } from '@/src/lib/anilist';
 import {
   batchImportReviewsCloud,
+  clearPreferenceFingerprintCache,
   exportFullAccountBackup,
   fetchAtlasAccessProfile,
   fetchChapterReferencesFromEdge,
@@ -460,7 +461,7 @@ export default function App() {
         coverSaveTimerRef.current = window.setTimeout(() => {
           coverSaveTimerRef.current = null;
           void saveSyncedAnimeCoverCache(uid, animeCoverCacheRef.current).catch(() => {});
-        }, 2500);
+        }, 15000);
       }
     },
     [user?.id, scheduleWriteAnimeCoverLocal],
@@ -482,7 +483,7 @@ export default function App() {
         tmdbCoverSaveTimerRef.current = window.setTimeout(() => {
           tmdbCoverSaveTimerRef.current = null;
           void saveSyncedTmdbCoverCache(uid, tmdbCoverCacheRef.current).catch(() => {});
-        }, 2500);
+        }, 15000);
       }
     },
     [user?.id, scheduleWriteTmdbCoverLocal],
@@ -1017,7 +1018,15 @@ export default function App() {
               scheduleWriteTmdbCoverLocal();
               setTmdbCoverCache(mergedTmdbCovers);
             }
-            if (mergedTmdbCount > Object.keys(savedTmdbCoverCache).length) {
+            const isPersistableTmdb = (v?: TmdbCoverCacheItem) =>
+              Boolean(v && !v.unmatched && (Boolean(v.id && v.id > 0) || Boolean(v.url)));
+            const savedPersistableTmdbCount = Object.values(savedTmdbCoverCache).filter(
+              isPersistableTmdb,
+            ).length;
+            const mergedPersistableTmdbCount = Object.values(mergedTmdbCovers).filter(
+              isPersistableTmdb,
+            ).length;
+            if (mergedPersistableTmdbCount > savedPersistableTmdbCount) {
               void saveSyncedTmdbCoverCache(uid, mergedTmdbCovers).catch(() => {});
             }
 
@@ -1260,6 +1269,7 @@ export default function App() {
         setWatchEvents([]);
         setCategoryOverrides({});
         setActivityDateOverrides({});
+        clearPreferenceFingerprintCache();
         setActivities([]);
         setActivityLastSyncedAt(null);
         setActivityPartial(false);
