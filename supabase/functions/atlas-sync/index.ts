@@ -255,7 +255,7 @@ function mergeLibraryEntryRecords(opts: {
           progress: incoming.progress,
           progressVolumes: incoming.progressVolumes ?? 0,
           score: incoming.score ?? 0,
-          updatedAt: incoming.updatedAt ?? Math.floor(Date.now() / 1000),
+          updatedAt: incoming.updatedAt ?? null,
           notes: incoming.notes ?? null,
           startedAt: incoming.startedAt ?? null,
           completedAt: incoming.completedAt ?? null,
@@ -279,7 +279,7 @@ function mergeLibraryEntryRecords(opts: {
   const inScoreRaw = Number(incoming.score ?? 0);
   const inScore = Number.isFinite(inScoreRaw) && inScoreRaw > 0 ? inScoreRaw : null;
 
-  const exUpdated = Number(exPayload.updatedAt) || (existing.updated_at ? Math.floor(Date.parse(existing.updated_at) / 1000) : 0);
+  const exUpdated = Number(exPayload.updatedAt) || 0;
   const inUpdated = Number(incoming.updatedAt) || 0;
   const incomingIsNewer = inUpdated > 0 && inUpdated >= exUpdated;
 
@@ -317,7 +317,8 @@ function mergeLibraryEntryRecords(opts: {
         : null;
   const chosenStartedAt = mergeFuzzyDates(exPayload.startedAt as FuzzyDateLike, incoming.startedAt);
   const chosenCompletedAt = mergeFuzzyDates(exPayload.completedAt as FuzzyDateLike, incoming.completedAt);
-  const chosenUpdatedAt = Math.max(exUpdated, inUpdated) || Math.floor(Date.now() / 1000);
+  const maxUpdated = Math.max(exUpdated, inUpdated);
+  const chosenUpdatedAt = maxUpdated > 0 ? maxUpdated : null;
   const sources = [
     ...new Set([
       ...extractSourceList(exPayload, 'anilist'),

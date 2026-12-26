@@ -8365,6 +8365,230 @@ test('getEffectiveActivityTimestamp: ignora datas de sync, remove data sintétic
   }
 });
 
+test('PLANNING/DROPPED/PAUSED e COMPLETED sem data real não sobem por updatedAt sintético; atlas-sync grava null', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const React = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { getEffectiveActivityTimestamp, resolveEntryEffectiveDateTs } = loadTsModule('src/lib/mediaHelpers.ts');
+  const { AnimeWorkspace } = loadTsModule('src/components/AnimeWorkspace.tsx');
+
+  const fakeSyncTs = Math.floor(Date.parse('2026-12-25T23:55:00Z') / 1000);
+  const witchHatCompletedAt = { year: 2026, month: 12, day: 10 };
+
+  const japanSinks = {
+    media_type: 'ANIME',
+    anilist_id: 112300,
+    status: 'PLANNING',
+    progress: 0,
+    score: 10,
+    updatedAt: fakeSyncTs,
+    media: { id: 112300, type: 'ANIME', status: 'FINISHED', episodes: 10, title: { romaji: 'Japan Sinks: 2020', english: 'Japan Sinks: 2020' } },
+  };
+  const airGearPlanning = {
+    media_type: 'ANIME',
+    anilist_id: 857,
+    status: 'PLANNING',
+    progress: 0,
+    score: 0,
+    updatedAt: fakeSyncTs,
+    media: { id: 857, type: 'ANIME', status: 'FINISHED', episodes: 25, title: { romaji: 'Air Gear', english: 'Air Gear' } },
+  };
+  const bleachDropped = {
+    media_type: 'ANIME',
+    anilist_id: 269,
+    status: 'DROPPED',
+    progress: 255,
+    score: 1,
+    updatedAt: fakeSyncTs,
+    media: { id: 269, type: 'ANIME', status: 'FINISHED', episodes: 366, title: { romaji: 'Bleach', english: 'Bleach' } },
+  };
+  const sagradaReset = {
+    media_type: 'ANIME',
+    anilist_id: 97660,
+    status: 'PLANNING',
+    progress: 0,
+    score: 0,
+    updatedAt: fakeSyncTs,
+    media: { id: 97660, type: 'ANIME', status: 'FINISHED', episodes: 24, title: { romaji: 'Sagrada Reset', english: 'Sagrada Reset' } },
+  };
+  const darkerPlanning = {
+    media_type: 'ANIME',
+    anilist_id: 2025,
+    status: 'PLANNING',
+    progress: 0,
+    score: 0,
+    updatedAt: fakeSyncTs,
+    media: { id: 2025, type: 'ANIME', status: 'FINISHED', episodes: 25, title: { romaji: 'Darker than Black', english: 'Darker than Black' } },
+  };
+  const bookwormPlanning = {
+    media_type: 'ANIME',
+    anilist_id: 113693,
+    status: 'PLANNING',
+    progress: 0,
+    score: 0,
+    updatedAt: fakeSyncTs,
+    media: { id: 113693, type: 'ANIME', status: 'FINISHED', episodes: 12, title: { romaji: 'Ascendance of a Bookworm Part 2', english: 'Ascendance of a Bookworm Part 2' } },
+  };
+  const grimgarNoDate = {
+    media_type: 'ANIME',
+    anilist_id: 21428,
+    status: 'COMPLETED',
+    progress: 12,
+    score: 7,
+    updatedAt: fakeSyncTs,
+    completedAt: null,
+    media: { id: 21428, type: 'ANIME', status: 'FINISHED', episodes: 12, title: { romaji: 'Grimgar of Fantasy and Ash', english: 'Grimgar of Fantasy and Ash' } },
+  };
+  const dmcNoDate = {
+    media_type: 'ANIME',
+    anilist_id: 1726,
+    status: 'COMPLETED',
+    progress: 12,
+    score: 0,
+    updatedAt: fakeSyncTs,
+    completedAt: null,
+    media: { id: 1726, type: 'ANIME', status: 'FINISHED', episodes: 12, title: { romaji: 'Devil May Cry', english: 'Devil May Cry' } },
+  };
+  const yugiohNoDate = {
+    media_type: 'ANIME',
+    anilist_id: 481,
+    status: 'COMPLETED',
+    progress: 224,
+    score: 0,
+    updatedAt: fakeSyncTs,
+    completedAt: null,
+    media: { id: 481, type: 'ANIME', status: 'FINISHED', episodes: 224, title: { romaji: 'Yu-Gi-Oh!', english: 'Yu-Gi-Oh!' } },
+  };
+  const pausedFake = {
+    media_type: 'ANIME',
+    anilist_id: 19,
+    status: 'PAUSED',
+    progress: 10,
+    score: 9,
+    updatedAt: fakeSyncTs,
+    media: { id: 19, type: 'ANIME', status: 'FINISHED', episodes: 74, title: { romaji: 'Monster', english: 'Monster' } },
+  };
+  const witchHat = {
+    media_type: 'ANIME',
+    anilist_id: 147105,
+    status: 'COMPLETED',
+    progress: 13,
+    score: 9,
+    updatedAt: Math.floor(Date.parse('2026-12-10T18:00:00Z') / 1000),
+    completedAt: witchHatCompletedAt,
+    media: { id: 147105, type: 'ANIME', status: 'FINISHED', episodes: 13, title: { romaji: 'Tongari Boushi no Atelier', english: 'Witch Hat Atelier' } },
+  };
+
+  // Todos sem atividade real zeram o timestamp isolado de updatedAt
+  for (const e of [japanSinks, airGearPlanning, bleachDropped, sagradaReset, darkerPlanning, bookwormPlanning, pausedFake, grimgarNoDate, dmcNoDate, yugiohNoDate]) {
+    assert.equal(resolveEntryEffectiveDateTs(e), 0, `${e.media.title.english} não deve promover por updatedAt isolado`);
+  }
+  assert.ok(resolveEntryEffectiveDateTs(witchHat) > 0, 'Witch Hat Atelier com completedAt real deve manter timestamp > 0');
+
+  // Mas se houver streaming real (playhead > 0 ou completed === true), o streaming ainda conta
+  const streamingTs = getEffectiveActivityTimestamp({
+    entry: japanSinks,
+    rows: [{ completed: false, playhead: 60000, date: '2026-12-20T12:00:00Z' }],
+  });
+  assert.ok(streamingTs > 0, 'Streaming real deve contar mesmo em entrada PLANNING');
+
+  // CURRENT sem ListActivity ainda usa updatedAt como fallback inferior
+  const currentFallback = {
+    media_type: 'ANIME',
+    anilist_id: 1,
+    status: 'CURRENT',
+    progress: 5,
+    updatedAt: Math.floor(Date.parse('2026-11-01T12:00:00Z') / 1000),
+    media: { id: 1, type: 'ANIME', status: 'FINISHED', episodes: 26, title: { romaji: 'Cowboy Bebop', english: 'Cowboy Bebop' } },
+  };
+  assert.equal(resolveEntryEffectiveDateTs(currentFallback), currentFallback.updatedAt);
+
+  // Ordem renderizada em AnimeWorkspace (Mais recentes): Fool Night > Witch Hat Atelier > todos os parados/sem data real
+  const foolNightGroup = {
+    id: 'jf-fool-night',
+    title: 'Fool Night',
+    rows: [
+      {
+        id: 'jf-fn-ep1',
+        episode_id: '1',
+        series_total_episodes: 12,
+        series_id: 'jf-fool-night',
+        series: 'Fool Night',
+        season: 1,
+        episode: 1,
+        title: 'Transfloration',
+        date: '2026-12-23T16:00:00Z',
+        playhead: 12 * 60 * 1000,
+        duration_ms: 24 * 60 * 1000,
+        completed: false,
+        thumbnail: null,
+        metadata: true,
+        provider: 'jellyfin',
+        media_kind: 'anime',
+      },
+    ],
+    completeCount: 0,
+    uniqueEpisodeCount: 0,
+    years: new Set(['2026']),
+    latestDate: '2026-12-23T16:00:00Z',
+  };
+  const html = renderToStaticMarkup(
+    React.createElement(AnimeWorkspace, {
+      animeEntries: [
+        japanSinks,
+        airGearPlanning,
+        bleachDropped,
+        grimgarNoDate,
+        sagradaReset,
+        darkerPlanning,
+        dmcNoDate,
+        yugiohNoDate,
+        bookwormPlanning,
+        witchHat,
+      ],
+      animeLastSync: '2026-12-25T23:59:59Z',
+      watchEvents: foolNightGroup.rows,
+      animeGroups: [foolNightGroup],
+      animeMetadata: {},
+      animeCoverCache: {},
+      aliases: {},
+      bannerPref: { mode: 'automatic' },
+      onSaveBanner: async () => {},
+      onUploadBanner: async () => {},
+      onOpenAnimeSeries: () => {},
+      onOpenAnimeAniList: () => {},
+      activities: [],
+    }),
+  );
+  const idxFool = html.indexOf('Fool Night');
+  const idxWitch = html.indexOf('Witch Hat Atelier');
+  assert.ok(idxFool > -1 && idxWitch > -1 && idxFool < idxWitch);
+  for (const title of [
+    'Japan Sinks: 2020',
+    'Air Gear',
+    'Bleach',
+    'Grimgar of Fantasy and Ash',
+    'Sagrada Reset',
+    'Darker than Black',
+    'Devil May Cry',
+    'Yu-Gi-Oh!',
+    'Ascendance of a Bookworm Part 2',
+  ]) {
+    const idx = html.indexOf(title);
+    assert.ok(idx > -1 && idxWitch < idx, `Witch Hat Atelier deve aparecer antes de ${title}`);
+  }
+
+  // Verifica que atlas-sync/mergeLibraryEntryRecords não grava mais Date.now() nem existing.updated_at
+  const syncSrc = fs.readFileSync(path.join(process.cwd(), 'supabase/functions/atlas-sync/index.ts'), 'utf8');
+  assert.doesNotMatch(syncSrc, /incoming\.updatedAt \?\? Math\.floor\(Date\.now\(\) \/ 1000\)/);
+  assert.doesNotMatch(syncSrc, /existing\.updated_at \? Math\.floor\(Date\.parse\(existing\.updated_at\) \/ 1000\)/);
+  assert.doesNotMatch(syncSrc, /Math\.max\(exUpdated, inUpdated\) \|\| Math\.floor\(Date\.now\(\) \/ 1000\)/);
+  assert.match(syncSrc, /updatedAt: incoming\.updatedAt \?\? null,/);
+  assert.match(syncSrc, /const exUpdated = Number\(exPayload\.updatedAt\) \|\| 0;/);
+  assert.match(syncSrc, /const chosenUpdatedAt = maxUpdated > 0 \? maxUpdated : null;/);
+});
+
 
 
 

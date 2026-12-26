@@ -1607,10 +1607,10 @@ function resolveAniListEntryActivityTs(
     }
   }
 
-  // Fallback preservado conforme arquitetura: completedAt (com horário no mesmo dia) > mediaList.updatedAt
+  const status = String(entry.status || '').trim().toUpperCase();
   const updatedTs = toUnixSeconds(entry.updatedAt);
   const completed = fuzzyToDate(entry.completedAt);
-  let entryDateTs = updatedTs;
+  let completedTs = 0;
   if (completed && Number.isFinite(completed.getTime())) {
     if (updatedTs > 0) {
       const updatedDate = new Date(updatedTs * 1000);
@@ -1618,19 +1618,34 @@ function resolveAniListEntryActivityTs(
         updatedDate.getFullYear() === completed.getFullYear() &&
         updatedDate.getMonth() === completed.getMonth() &&
         updatedDate.getDate() === completed.getDate();
-      entryDateTs = sameDay ? updatedTs : Math.floor(completed.getTime() / 1000);
+      completedTs = sameDay ? updatedTs : Math.floor(completed.getTime() / 1000);
     } else {
-      entryDateTs = Math.floor(completed.getTime() / 1000);
+      completedTs = Math.floor(completed.getTime() / 1000);
     }
   }
 
-  return Math.max(best, entryDateTs);
+  const realTs = Math.max(best, completedTs);
+
+  // PLANNING, DROPPED e PAUSED nunca usam entry.updatedAt isolado:
+  // evita que timestamps sintéticos de sync/importação promovam itens parados.
+  if (status === 'PLANNING' || status === 'DROPPED' || status === 'PAUSED') {
+    return realTs;
+  }
+
+  // COMPLETED exige ListActivity ou completedAt para não promover importações sem data real.
+  if (status === 'COMPLETED') {
+    return realTs;
+  }
+
+  // CURRENT/REPEATING (ou status ausente): prioriza atividade real e usa updatedAt só como fallback inferior.
+  return realTs > 0 ? realTs : updatedTs;
 }
 
 /**
  * Helper único de timestamp efetivo de atividade (segundos Unix) para ordenação "Mais recentes".
  * - Ignora sempre `syncedAt`, `importedAt`, `fetchedAt`, `createdAt` de cache e `updated_at` do banco.
- * - AniList: `ListActivity.createdAt` (quando disponível) > `completedAt` > `mediaList.updatedAt`.
+ * - AniList: prioriza `ListActivity.createdAt` e `completedAt`; `mediaList.updatedAt` isolado só serve
+ *   como fallback inferior para `CURRENT`/`REPEATING` (nunca promove `PLANNING`/`DROPPED`/`PAUSED` ou `COMPLETED` sem data real).
  * - Streaming: apenas linhas com `completed === true` ou `playhead > 0` e `date` válida.
  */
 export function getEffectiveActivityTimestamp(item: EffectiveActivityInput): number {
