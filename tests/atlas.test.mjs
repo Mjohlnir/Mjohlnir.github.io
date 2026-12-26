@@ -10393,6 +10393,159 @@ test('Jellyfin bulk-watched batch detection and universal manual activity date o
   assert.match(cloudSrc, /await setPreference\(userId, ACTIVITY_DATE_OVERRIDES_KEY, clean\);/);
 });
 
+test('Loose episode dash/colon consolidation covers Justified, Secret Level (blocks ANIME leak), Fresh Prince:, Originals, colon patterns, and GlobalSearchBar', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const mh = await loadTsModule('src/lib/mediaHelpers.ts');
+  const { TMDB_MATCHER_VERSION } = await loadTsModule('src/lib/tmdb.ts');
+
+  assert.equal(TMDB_MATCHER_VERSION, 10);
+
+  const mkGroup = (id, title, rowCount = 1, extra = {}) => ({
+    id,
+    title,
+    completeCount: rowCount,
+    uniqueEpisodeCount: rowCount,
+    years: new Set(['2024']),
+    latestDate: '2026-12-20T18:00:00Z',
+    rows: Array.from({ length: rowCount }, (_, i) => ({
+      id: `${id}-r${i + 1}`,
+      series_id: id,
+      series: title,
+      season: extra.season ?? 1,
+      episode: i + 1,
+      title: extra.rowTitle ?? 'Filme',
+      date: `2026-12-20T18:0${i}:00Z`,
+      provider: extra.provider ?? 'primevideo',
+      media_kind: extra.media_kind ?? (rowCount >= 2 ? 'series' : undefined),
+      completed: true,
+    })),
+  });
+
+  // 1) Spaced hyphen with leftHasColon stays blocked (movie subtitle)
+  assert.equal(
+    mh.extractLooseEpisodeDashCandidates('Mission: Impossible - Dead Reckoning').length,
+    0,
+  );
+  // 2) Tight hyphen with leftHasColon IS extracted for exact catalog parent matching
+  const secretCand = mh.extractLooseEpisodeDashCandidates('Honor of Kings: The Way of All Things-Secret Level');
+  assert.ok(secretCand.some((c) => c.showTitle === 'Secret Level' && c.tightHyphen === true));
+  // 3) Trailing colon stripped cleanly
+  const freshCand = mh.extractLooseEpisodeDashCandidates('Striptease For Two-The Fresh Prince of Bel-Air:');
+  assert.ok(freshCand.some((c) => c.showTitle === 'The Fresh Prince of Bel-Air'));
+
+  // 4) Colon parser supports explicit Inside wrapper + short episode patterns
+  const voxCand = mh.extractLooseEpisodeColonCandidates('Inside The Legend of Vox Machina: S4 Ep1–6');
+  assert.ok(voxCand.some((c) => c.showTitle === 'The Legend of Vox Machina' && c.hasExplicitEpisodeSuffix && c.isInsideWrapper));
+
+  const catalog = [
+    // Parent series
+    mkGroup('p-justified', 'Justified (2010)', 5, { media_kind: 'series' }),
+    mkGroup('p-secret', 'Secret Level (2024)', 4, { media_kind: 'series' }),
+    mkGroup('p-fresh', 'The Fresh Prince of Bel-Air (1990)', 5, { media_kind: 'series' }),
+    mkGroup('p-orig', 'The Originals (2013)', 5, { media_kind: 'series' }),
+    mkGroup('p-vox', 'The Legend of Vox Machina', 4, { media_kind: 'series' }),
+    mkGroup('p-hemlock', 'Hemlock Grove', 3, { media_kind: 'series' }),
+    mkGroup('p-penny', 'Penny Dreadful', 3, { media_kind: 'series' }),
+    mkGroup('p-planet', 'Planeta Terra', 3, { media_kind: 'series' }),
+    mkGroup('p-starwars', 'Star Wars', 4, { media_kind: 'series' }),
+    // Loose dash episodes (Justified)
+    mkGroup('l-just-1', 'Season 3, Episode 6: When the Guns Come Out-Justified', 1),
+    mkGroup('l-just-2', 'The Moonshine War-Justified', 1),
+    mkGroup('l-just-3', 'The Spoil-Justified', 1),
+    mkGroup('l-just-4', 'Thick As Mud-Justified', 1),
+    // Loose dash episodes (Secret Level, incl. Honor of Kings anime-trap)
+    mkGroup('l-sl-1', 'Armored Core: Asset Management-Secret Level', 1),
+    mkGroup('l-sl-2', 'Spelunky: Tally-Secret Level', 1),
+    mkGroup('l-sl-3', 'The Outer Worlds: The Company We Keep-Secret Level', 1),
+    mkGroup('l-sl-4', 'Unreal Tournament: Xan-Secret Level', 1),
+    mkGroup('l-sl-hok', 'Honor of Kings: The Way of All Things-Secret Level', 1),
+    // Trailing colon + Originals
+    mkGroup('l-fresh-1', 'Striptease For Two-The Fresh Prince of Bel-Air:', 1),
+    mkGroup('l-orig-1', 'Tangled Up in Blue-The Originals', 1),
+    // Colon episodes
+    mkGroup('l-vox-1', 'Inside The Legend of Vox Machina: S4 Ep1–6', 1),
+    mkGroup('l-hemlock-1', 'Hemlock Grove: Água-viva no céu', 1),
+    mkGroup('l-penny-1', 'Penny Dreadful: Grand Guignol', 1),
+    mkGroup('l-planet-1', 'Planeta Terra: From Pole to Pole', 1),
+    // Real distinct spin-off (>= 3 rows, multi-season, no explicit episode marker) MUST NOT merge
+    mkGroup('spinoff-tcw', 'Star Wars: The Clone Wars', 5, { media_kind: 'series', season: 2 }),
+    // Protected groups with manual tmdbId / categoryOverride MUST NOT merge
+    mkGroup('prot-tmdb', 'Custom Ep-Justified', 1),
+    mkGroup('prot-override', 'Override Ep-The Originals', 1),
+  ];
+
+  const consolidated = mh.consolidateLooseEpisodeWatchGroups(
+    catalog,
+    { 'prot-tmdb': { tmdbId: 999999 } },
+    { 'prot-override': 'series' },
+  );
+  const ids = new Set(consolidated.map((g) => g.id));
+
+  // Parents preserved with original group.id
+  assert.ok(ids.has('p-justified'));
+  assert.ok(ids.has('p-secret'));
+  assert.ok(ids.has('p-fresh'));
+  assert.ok(ids.has('p-orig'));
+  assert.ok(ids.has('p-vox'));
+  assert.ok(ids.has('p-hemlock'));
+  assert.ok(ids.has('p-penny'));
+  assert.ok(ids.has('p-planet'));
+
+  // All loose episodes consolidated out of top-level cards (and GlobalSearchBar index)
+  for (const absorbedId of [
+    'l-just-1', 'l-just-2', 'l-just-3', 'l-just-4',
+    'l-sl-1', 'l-sl-2', 'l-sl-3', 'l-sl-4', 'l-sl-hok',
+    'l-fresh-1', 'l-orig-1',
+    'l-vox-1', 'l-hemlock-1', 'l-penny-1', 'l-planet-1',
+  ]) {
+    assert.equal(ids.has(absorbedId), false, `expected ${absorbedId} to be consolidated`);
+  }
+
+  // Distinct multi-season spin-off and protected groups MUST stay separate
+  assert.ok(ids.has('spinoff-tcw'));
+  assert.ok(ids.has('prot-tmdb'));
+  assert.ok(ids.has('prot-override'));
+
+  // Parent rows absorbed cleanly
+  assert.equal(consolidated.find((g) => g.id === 'p-justified').rows.length, 9);
+  assert.equal(consolidated.find((g) => g.id === 'p-secret').rows.length, 9);
+  assert.equal(consolidated.find((g) => g.id === 'p-fresh').rows.length, 6);
+  assert.equal(consolidated.find((g) => g.id === 'p-orig').rows.length, 6);
+  assert.equal(consolidated.find((g) => g.id === 'p-vox').rows.length, 5);
+
+  // Even if an orphan "Honor of Kings: ...-Secret Level" remains separate, anime guard blocks it
+  const animeEntries = [
+    {
+      media_type: 'ANIME',
+      anilist_id: 141911,
+      media: {
+        id: 141911,
+        type: 'ANIME',
+        title: { english: 'Honor of Kings', romaji: 'Wangzhe Rongyao' },
+      },
+    },
+  ];
+  const parentKeys = mh.buildNonAnimeSeriesParentKeys(consolidated, animeEntries, {}, {}, {}, {});
+  assert.ok(parentKeys.has('secret level'));
+  const kindOrphanHok = mh.classifyWatchGroupKind(
+    mkGroup('orphan-hok', 'Honor of Kings: The Way of All Things-Secret Level', 1),
+    animeEntries,
+    {},
+    {},
+    {},
+    {},
+    parentKeys,
+  );
+  assert.equal(kindOrphanHok, 'series');
+
+  // App.tsx passes consolidated arrays + seriesParentKeys to both watchGroupClassification and sharedClassification / GlobalSearchBar
+  const appSrc = fs.readFileSync(path.join(process.cwd(), 'src/App.tsx'), 'utf8');
+  assert.match(appSrc, /buildNonAnimeSeriesParentKeys\(/);
+  assert.match(appSrc, /sharedSeriesParentKeys = buildNonAnimeSeriesParentKeys\(/);
+  assert.match(appSrc, /<GlobalSearchBar[\s\S]*?seriesGroups=\{watchGroupClassification\.seriesGroups\}/);
+});
+
 
 
 

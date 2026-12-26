@@ -107,6 +107,7 @@ import { buildLocalReviewCatalog } from '@/src/lib/reviewCatalog';
 import { normalizeReviewTitleKey } from '@/src/lib/reviews';
 import {
   aggregateWatchGroupMeta,
+  buildNonAnimeSeriesParentKeys,
   classifyWatchGroupKind,
   consolidateLooseEpisodeWatchGroups,
   getGroupLatestThumbnail,
@@ -666,6 +667,14 @@ export default function App() {
       stableManualTmdbMeta,
       categoryOverrides,
     );
+    const seriesParentKeys = buildNonAnimeSeriesParentKeys(
+      mergedGroups,
+      animeEntries,
+      stableAnimeCoverCacheForClassify,
+      aliases,
+      categoryOverrides,
+      stableTmdbCoverCacheForMerge,
+    );
     const kindById: Record<string, WatchMediaKind> = {};
     const animeOnlyGroups: AnimeSeriesGroup[] = [];
     const seriesGroups: AnimeSeriesGroup[] = [];
@@ -679,6 +688,7 @@ export default function App() {
         aliases,
         categoryOverrides,
         stableTmdbCoverCacheForMerge,
+        seriesParentKeys,
       );
       kindById[g.id] = kind;
       if (kind === 'series') seriesGroups.push(g);
@@ -2641,7 +2651,19 @@ export default function App() {
       sharedProfile.tmdbCoverCache || {},
       sharedProfile.animeCoverCache || {},
     );
-    const mergedShared = consolidateLooseEpisodeWatchGroups(mergedSharedById, {}, {});
+    const mergedShared = consolidateLooseEpisodeWatchGroups(
+      mergedSharedById,
+      sharedProfile.animeMetadata || {},
+      {},
+    );
+    const sharedSeriesParentKeys = buildNonAnimeSeriesParentKeys(
+      mergedShared,
+      sharedProfile.animes || [],
+      sharedProfile.animeCoverCache || {},
+      sharedProfile.aliases || {},
+      {},
+      sharedProfile.tmdbCoverCache || {},
+    );
     for (const g of mergedShared) {
       const kind = classifyWatchGroupKind(
         g,
@@ -2650,6 +2672,7 @@ export default function App() {
         sharedProfile.aliases || {},
         {},
         sharedProfile.tmdbCoverCache || {},
+        sharedSeriesParentKeys,
       );
       kindById[g.id] = kind;
       if (kind === 'series') seriesGroups.push(g);

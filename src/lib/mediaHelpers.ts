@@ -3106,6 +3106,76 @@ export interface LooseEpisodeDashCandidate {
  * so real hyphenated movies ("Spider-Man", "X-Men", "All-Star Superman",
  * "Mission: Impossible - Dead Reckoning") keep their full title on primary search.
  */
+function stripTrailingLoosePunctuation(text: string): string {
+  return String(text || '')
+    .replace(/[\s:,.;!?–—-]+$/, '')
+    .replace(/\s*\(\d{4}\)\s*$/, '')
+    .replace(/[\s:,.;!?–—-]+$/, '')
+    .trim();
+}
+
+export interface LooseEpisodeColonCandidate {
+  episodeTitle: string;
+  showTitle: string;
+  hasExplicitEpisodeSuffix: boolean;
+  isInsideWrapper: boolean;
+}
+
+const COLON_EXPLICIT_EPISODE_SUFFIX_RE =
+  /\b(?:s\d{1,2}\s*ep?\.?\s*\d{1,3}|temporada\s*\d{1,2}|season\s*\d{1,2}|ep\.?\s*\d{1,3}\s*[–-]\s*\d{1,3}|epis[oó]dio\s*\d{1,3}|episode\s*\d{1,3})\b/i;
+
+const COLON_SPINOFF_OR_FRANCHISE_SUFFIX_RE =
+  /^(?:a\s+s[eé]rie|the\s+series|next\s+passage|shippuden|brotherhood|nova\s+gera[cç][aã]o|o\s+filme|the\s+movie|part(?:e)?\s*\d|pt\.?\s*\d)\b/i;
+
+/**
+ * Extracts "<ShowName>: <EpisodeOrSeason>" candidates (and "Inside <ShowName>: S4 Ep1-6").
+ * Used exclusively by display-layer consolidation when matching an existing non-movie catalog parent
+ * (or explicit season/episode marker) without altering group.id.
+ */
+export function extractLooseEpisodeColonCandidates(rawTitle: string): LooseEpisodeColonCandidate[] {
+  const clean = String(rawTitle || '').replace(/\s+/g, ' ').trim();
+  if (!clean || !clean.includes(':')) return [];
+
+  const results: LooseEpisodeColonCandidate[] = [];
+  const seenKeys = new Set<string>();
+  const pushCandidate = (
+    showRaw: string,
+    suffixRaw: string,
+    hasExplicitEpisodeSuffix: boolean,
+    isInsideWrapper: boolean,
+  ) => {
+    const showTitle = stripTrailingLoosePunctuation(showRaw);
+    const episodeTitle = suffixRaw.trim();
+    if (showTitle.length < 4 || episodeTitle.length < 2) return;
+    if (isNonWorkNoiseTitle(showTitle)) return;
+    if (!hasExplicitEpisodeSuffix && COLON_SPINOFF_OR_FRANCHISE_SUFFIX_RE.test(episodeTitle)) {
+      return;
+    }
+    const dedupeKey = `${showTitle.toLowerCase()}::${episodeTitle.toLowerCase()}`;
+    if (seenKeys.has(dedupeKey)) return;
+    seenKeys.add(dedupeKey);
+    results.push({
+      showTitle,
+      episodeTitle,
+      hasExplicitEpisodeSuffix,
+      isInsideWrapper,
+    });
+  };
+
+  for (let idx = clean.indexOf(':'); idx >= 0; idx = clean.indexOf(':', idx + 1)) {
+    const prefix = clean.slice(0, idx).trim();
+    const suffix = clean.slice(idx + 1).trim();
+    if (prefix.length < 4 || suffix.length < 2) continue;
+    const hasExplicitEpisodeSuffix = COLON_EXPLICIT_EPISODE_SUFFIX_RE.test(suffix);
+    pushCandidate(prefix, suffix, hasExplicitEpisodeSuffix, false);
+    if (hasExplicitEpisodeSuffix && /^inside\s+/i.test(prefix)) {
+      const unwrapped = prefix.replace(/^inside\s+/i, '').trim();
+      pushCandidate(unwrapped, suffix, true, true);
+    }
+  }
+  return results;
+}
+
 export function extractLooseEpisodeDashCandidates(rawTitle: string): LooseEpisodeDashCandidate[] {
   const clean = String(rawTitle || '').replace(/\s+/g, ' ').trim();
   if (!clean || !/[-–—]/.test(clean)) return [];
@@ -3135,12 +3205,8 @@ export function extractLooseEpisodeDashCandidates(rawTitle: string): LooseEpisod
     const closeParensLeft = (left.match(/\)/g) || []).length;
     if (openParensLeft > closeParensLeft) continue;
 
-    // Strip trailing punctuation (e.g. "A.L.F. (Pilot)-ALF:") and trailing "(YYYY)"
-    const showClean = right
-      .replace(/[\s:,;!?]+$/, '')
-      .replace(/\s*\(\d{4}\)\s*$/, '')
-      .replace(/[\s:,;!?]+$/, '')
-      .trim();
+    // Strip trailing punctuation (e.g. "Striptease For Two-The Fresh Prince of Bel-Air:") and trailing "(YYYY)"
+    const showClean = stripTrailingLoosePunctuation(right);
     const leftLower = left.toLowerCase();
     const rightLower = showClean.toLowerCase();
     const leftLastWord = leftLower.split(/\s+/).pop() || '';
@@ -3159,16 +3225,32 @@ export function extractLooseEpisodeDashCandidates(rawTitle: string): LooseEpisod
 
     const isParentheticalLeft = /^\([^()]{2,}\)$/.test(left);
     const leftHasColon = left.includes(':') && !isParentheticalLeft;
-    // Movie franchise subtitles like "Mission: Impossible - Dead Reckoning" have ":" on the left
-    if (leftHasColon) continue;
+    // Movie franchise subtitles like "Mission: Impossible - Dead Reckoning" use spaced hyphens;
+    // only allow leftHasColon when tightHyphen === true (e.g. "Armored Core: Asset Management-Secret Level").
+    if (leftHasColon && !tightHyphen) continue;
 
     const rightHasColon = hasMeaningfulColon(showClean);
     const leftWords = left.split(/\s+/).filter(Boolean);
     const startsWithEllipsis = /^(?:…|\.{3}|["“])/.test(left);
     const rightStartsUpper = /^[A-ZÁÀÂÃÉÊÍÓÔÕÚÇ0-9]/.test(showClean);
+    const leftHasExplicitSeasonEp = /\b(?:season|temporada)\s*\d+\b|\bepisode\s*\d+\b|\bs\d{1,2}e\d{1,3}\b/i.test(left);
 
-    // Avoid splitting inside hyphenated adjectives like "Pissed-Off Supes"
-    if (tightHyphen && LOOSE_EPISODE_EXTRA_BAD_PREFIXES.has(leftLastWord) && !rightHasColon && !isParentheticalLeft) {
+    // Avoid splitting inside hyphenated adjectives like "Pissed-Off Supes" or "All-Star Superman",
+    // while still allowing multi-word episode titles ending in words like "Two" or "Blue" before a full
+    // show title (e.g. "Striptease For Two-The Fresh Prince of Bel-Air:", "Tangled Up in Blue-The Originals").
+    const rightWordCount = showClean.split(/\s+/).filter(Boolean).length;
+    const rightStartsWithArticle = /^(?:the|a|an|o|os|as)\s+/i.test(showClean);
+    const isLikelyCompoundAdjective =
+      leftWords.length === 1 ||
+      !rightStartsUpper ||
+      (rightWordCount < 3 && !(rightWordCount >= 2 && rightStartsWithArticle));
+    if (
+      tightHyphen &&
+      LOOSE_EPISODE_EXTRA_BAD_PREFIXES.has(leftLastWord) &&
+      !rightHasColon &&
+      !isParentheticalLeft &&
+      isLikelyCompoundAdjective
+    ) {
       continue;
     }
     // Avoid splitting compound words ending in lowercase hyphen continuation like "Off-screen"
@@ -3181,8 +3263,12 @@ export function extractLooseEpisodeDashCandidates(rawTitle: string): LooseEpisod
         ((tightHyphen && rightHasColon && leftWords.length >= 2) ||
           (tightHyphen && isParentheticalLeft && (showClean.length >= 4 || isShortUppercaseAcronym)) ||
           (isShortUppercaseAcronym && leftWords.length >= 2 && /\([^()]{2,}\)/.test(left)) ||
-          (tightHyphen && leftWords.length >= 3 && (startsWithEllipsis || rightHasColon || showClean.split(/\s+/).length >= 2)) ||
-          (tightHyphen && startsWithEllipsis && leftWords.length >= 2)),
+          (tightHyphen && leftHasColon && leftHasExplicitSeasonEp) ||
+          (tightHyphen &&
+            !leftHasColon &&
+            leftWords.length >= 3 &&
+            (startsWithEllipsis || rightHasColon || showClean.split(/\s+/).length >= 2)) ||
+          (tightHyphen && !leftHasColon && startsWithEllipsis && leftWords.length >= 2)),
     );
 
     results.push({
@@ -4712,12 +4798,12 @@ export function consolidateLooseEpisodeWatchGroups(
   const isProtected = (g: AnimeSeriesGroup): boolean =>
     Boolean(animeMetadata?.[g.id]?.tmdbId) || Boolean(categoryOverrides?.[g.id]);
 
-  // 1) Índice de séries-pai elegíveis já existentes no catálogo
+  // 1) Índice de séries-pai elegíveis já existentes no catálogo (ignora pontuação final e sufixo "(AAAA)")
   const parentByNormKey = new Map<string, AnimeSeriesGroup>();
   for (const g of groups) {
     if (!g || isUnidentifiedWatchTitle(g.title) || isNonWorkNoiseTitle(g.title)) continue;
     if (categoryOverrides?.[g.id] === 'movie' || isMovieWatchGroup(g)) continue;
-    const normKey = normalizeCrossPlatformTitleKey(g.title);
+    const normKey = normalizeCrossPlatformTitleKey(stripTrailingLoosePunctuation(g.title));
     if (!normKey || normKey.length < 3) continue;
     const hasLooseOwn = extractLooseEpisodeDashCandidates(g.title).some(
       (c) => c.tightHyphen && c.isStrongSignal,
@@ -4735,7 +4821,7 @@ export function consolidateLooseEpisodeWatchGroups(
     }
   }
 
-  // 2) Pré-passa candidatos `<Episódio>-<Série>` para grupos desprotegidos
+  // 2) Pré-passa candidatos `<Episódio>-<Série>` e `<Série>: <Episódio>` para grupos desprotegidos
   type LooseMatch = {
     group: AnimeSeriesGroup;
     showKey: string;
@@ -4750,44 +4836,81 @@ export function consolidateLooseEpisodeWatchGroups(
   for (const g of groups) {
     if (!g || isProtected(g)) continue;
     if (isUnidentifiedWatchTitle(g.title) || isNonWorkNoiseTitle(g.title)) continue;
-    if (!/[-–—]/.test(g.title)) continue;
-    const candidates = extractLooseEpisodeDashCandidates(g.title);
-    if (candidates.length === 0) continue;
 
-    // Prioriza match exato com série-pai existente no catálogo (lado direito mais longo primeiro)
     let matched: LooseMatch | null = null;
-    const sortedByLen = [...candidates].sort((a, b) => b.showTitle.length - a.showTitle.length);
-    for (const c of sortedByLen) {
-      if (!c.tightHyphen && !c.isStrongSignal) continue;
-      const showKey = normalizeCrossPlatformTitleKey(c.showTitle);
-      if (!showKey || showKey.length < 3) continue;
-      const parent = parentByNormKey.get(showKey);
-      if (parent && parent.id !== g.id) {
-        matched = {
-          group: g,
-          showKey,
-          showTitle: c.showTitle,
-          episodeTitle: c.episodeTitle,
-          parent,
-          isStrongSignal: c.isStrongSignal,
-        };
-        break;
+
+    // 2a) Separador por hífen (`<Episódio>-<Série>`)
+    if (/[-–—]/.test(g.title)) {
+      const candidates = extractLooseEpisodeDashCandidates(g.title);
+      if (candidates.length > 0) {
+        // Prioriza match exato com série-pai existente no catálogo (lado direito mais longo primeiro)
+        const sortedByLen = [...candidates].sort((a, b) => b.showTitle.length - a.showTitle.length);
+        for (const c of sortedByLen) {
+          if (!c.tightHyphen && !c.isStrongSignal) continue;
+          const showKey = normalizeCrossPlatformTitleKey(stripTrailingLoosePunctuation(c.showTitle));
+          if (!showKey || showKey.length < 3) continue;
+          const parent = parentByNormKey.get(showKey);
+          if (parent && parent.id !== g.id) {
+            matched = {
+              group: g,
+              showKey,
+              showTitle: c.showTitle,
+              episodeTitle: c.episodeTitle,
+              parent,
+              isStrongSignal: c.isStrongSignal,
+            };
+            break;
+          }
+        }
+
+        if (!matched) {
+          const strong = sortedByLen.find(
+            (c) => c.tightHyphen && (c.isStrongSignal || (!c.episodeTitle.includes(':') && c.showTitle.split(/\s+/).length >= 2)),
+          );
+          if (strong) {
+            const showKey = normalizeCrossPlatformTitleKey(stripTrailingLoosePunctuation(strong.showTitle));
+            if (showKey && showKey.length >= 3) {
+              matched = {
+                group: g,
+                showKey,
+                showTitle: strong.showTitle,
+                episodeTitle: strong.episodeTitle,
+                parent: null,
+                isStrongSignal: strong.isStrongSignal,
+              };
+            }
+          }
+        }
       }
     }
 
-    if (!matched) {
-      const strong = sortedByLen.find((c) => c.tightHyphen && (c.isStrongSignal || c.showTitle.split(/\s+/).length >= 2));
-      if (strong) {
-        const showKey = normalizeCrossPlatformTitleKey(strong.showTitle);
-        if (showKey && showKey.length >= 3) {
+    // 2b) Separador por dois-pontos (`<Série>: <Episódio>` ou `Inside <Série>: S4 Ep1–6`)
+    if (!matched && g.title.includes(':')) {
+      const colonCandidates = extractLooseEpisodeColonCandidates(g.title);
+      const hasMultiSeasonOwn = g.rows.some((r) => (r.season ?? 0) > 1);
+      const isShortGroup = g.rows.length <= 2 && !hasMultiSeasonOwn;
+      // Prioriza prefixo mais longo / Inside-wrapper com marcador explícito
+      const sortedColon = [...colonCandidates].sort(
+        (a, b) =>
+          Number(b.hasExplicitEpisodeSuffix) - Number(a.hasExplicitEpisodeSuffix) ||
+          Number(b.isInsideWrapper) - Number(a.isInsideWrapper) ||
+          b.showTitle.length - a.showTitle.length,
+      );
+      for (const c of sortedColon) {
+        if (!c.hasExplicitEpisodeSuffix && !isShortGroup) continue;
+        const showKey = normalizeCrossPlatformTitleKey(stripTrailingLoosePunctuation(c.showTitle));
+        if (!showKey || showKey.length < 4) continue;
+        const parent = parentByNormKey.get(showKey);
+        if (parent && parent.id !== g.id) {
           matched = {
             group: g,
             showKey,
-            showTitle: strong.showTitle,
-            episodeTitle: strong.episodeTitle,
-            parent: null,
-            isStrongSignal: strong.isStrongSignal,
+            showTitle: c.showTitle,
+            episodeTitle: c.episodeTitle,
+            parent,
+            isStrongSignal: c.hasExplicitEpisodeSuffix,
           };
+          break;
         }
       }
     }
@@ -5011,6 +5134,48 @@ export function isAnimeByTmdbMetadata(
   });
 }
 
+export function buildNonAnimeSeriesParentKeys(
+  groups: AnimeSeriesGroup[],
+  animeEntries: LibraryEntry[],
+  animeCoverCache: Record<string, AnimeCoverCacheItem> = {},
+  aliases: Record<string, string> = {},
+  categoryOverrides: Record<string, 'anime' | 'series' | 'movie'> = {},
+  tmdbCoverCache: Record<
+    string,
+    {
+      id?: number;
+      mediaType?: string;
+      genres?: string[];
+      originalLanguage?: string | null;
+      originCountries?: string[];
+      unmatched?: boolean;
+    }
+  > = {},
+): Set<string> {
+  const keys = new Set<string>();
+  for (const g of groups || []) {
+    if (!g || isUnidentifiedWatchTitle(g.title) || isNonWorkNoiseTitle(g.title)) continue;
+    if (categoryOverrides?.[g.id] === 'movie' || isMovieWatchGroup(g)) continue;
+    const isLooseDash = extractLooseEpisodeDashCandidates(g.title).some(
+      (c) => c.tightHyphen && c.isStrongSignal,
+    );
+    if (isLooseDash) continue;
+    const kind = classifyWatchGroupKind(
+      g,
+      animeEntries,
+      animeCoverCache,
+      aliases,
+      categoryOverrides,
+      tmdbCoverCache,
+    );
+    if (kind === 'series') {
+      const key = normalizeCrossPlatformTitleKey(stripTrailingLoosePunctuation(g.title));
+      if (key && key.length >= 4) keys.add(key);
+    }
+  }
+  return keys;
+}
+
 export function classifyWatchGroupKind(
   group: AnimeSeriesGroup,
   animeEntries: LibraryEntry[],
@@ -5028,6 +5193,7 @@ export function classifyWatchGroupKind(
       unmatched?: boolean;
     }
   > = {},
+  existingSeriesParentKeys?: Set<string>,
 ): 'anime' | 'series' | 'movie' {
   const override = categoryOverrides?.[group.id];
   if (override === 'anime' || override === 'series' || override === 'movie') {
@@ -5050,6 +5216,19 @@ export function classifyWatchGroupKind(
   // Live-action adaptations (e.g. "ONE PIECE: A Série") always stay in Séries, never Animes
   if (NON_ANIME_LIVE_ACTION_RE.test(group.title)) {
     return 'series';
+  }
+
+  // Loose "<Episode>-<Series>" belonging to an existing non-anime series parent in the catalog
+  // (e.g. "Honor of Kings: The Way of All Things-Secret Level") must never leak into Animes.
+  if (existingSeriesParentKeys && existingSeriesParentKeys.size > 0 && /[-–—]/.test(group.title)) {
+    const dashMatches = extractLooseEpisodeDashCandidates(group.title);
+    for (const c of dashMatches) {
+      if (!c.tightHyphen) continue;
+      const key = normalizeCrossPlatformTitleKey(stripTrailingLoosePunctuation(c.showTitle));
+      if (key && existingSeriesParentKeys.has(key)) {
+        return 'series';
+      }
+    }
   }
 
   const strongSeries = hasStrongSeriesEvidence(group);
