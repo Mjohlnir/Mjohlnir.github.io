@@ -123,6 +123,7 @@ import {
 import { computeMangaProgress, publishedAnimeCount } from '@/src/lib/progress';
 import { getSupabase } from '@/src/lib/supabase';
 import {
+  buildCandidateSummary,
   buildTmdbCoverCacheItem,
   fetchTmdbDossierCloud,
   mergeTmdbCoverCaches,
@@ -133,11 +134,13 @@ import {
 } from '@/src/lib/tmdb';
 import {
   appendTmdbLog,
+  formatTmdbDiagnosticLine,
   getTmdbLogSnapshot,
   recordTmdbGroupOutcome,
   setTmdbRunStats,
   setTmdbWorkerProgress,
   setTmdbWorkerStatus,
+  type TmdbDiagnosticDetail,
 } from '@/src/lib/tmdbLog';
 import type {
   ActivityItem,
@@ -1947,12 +1950,15 @@ export default function App() {
           ignoredAlreadyChecked++;
           continue;
         }
-        // Skip items already confirmed unmatched or posterless at the current matcher version
+        // Skip items already confirmed unmatched, awaiting candidate review, or posterless at the current matcher version
         const cachedVer = cached?.matcherVersion ?? 1;
         const alreadyConfirmedMissing = Boolean(
           cached &&
             cachedVer >= TMDB_MATCHER_VERSION &&
-            (cached.unmatched || (cached.id && !cached.url)),
+            (cached.unmatched ||
+              cached.reviewStatus === 'candidate_found' ||
+              cached.reviewStatus === 'ambiguous_review' ||
+              (cached.id && !cached.url)),
         );
         if (alreadyConfirmedMissing) {
           ignoredAlreadyChecked++;
@@ -2090,7 +2096,12 @@ export default function App() {
       const runMatchCache = new Map<string, TmdbCoverCacheItem>();
       const inFlightMatchMap = new Map<
         string,
-        Promise<{ item?: TmdbCoverCacheItem; error?: string; unavailable?: boolean }>
+        Promise<{
+          item?: TmdbCoverCacheItem;
+          error?: string;
+          unavailable?: boolean;
+          diagnostic?: TmdbDiagnosticDetail;
+        }>
       >();
       let resolved = 0;
       let skipped = 0;
@@ -2129,10 +2140,16 @@ export default function App() {
         targetIdInit: number | undefined,
         resolvedTypeInit: 'movie' | 'tv',
         year: number | null,
-      ): Promise<{ item?: TmdbCoverCacheItem; error?: string; unavailable?: boolean }> =>
+      ): Promise<{
+        item?: TmdbCoverCacheItem;
+        error?: string;
+        unavailable?: boolean;
+        diagnostic?: TmdbDiagnosticDetail;
+      }> =>
         (async () => {
           let targetId = targetIdInit;
           let resolvedType = resolvedTypeInit;
+          let lastDiag: TmdbDiagnosticDetail | undefined;
           if (!targetId) {
             const res = await searchTmdbBestMatchWithFallback({
               title: task.group.title,
@@ -2140,17 +2157,34 @@ export default function App() {
               expectedType: task.mediaType,
               onTrace: (msg) => appendTmdbLog(`  ${msg}`),
             });
+            lastDiag = res.diagnostic;
             if (!res.configured) {
-              return { unavailable: true };
+              return { unavailable: true, diagnostic: res.diagnostic };
             }
             if (res.searchFailed) {
-              return { error: res.error || 'falha transitória na busca TMDB' };
+              return {
+                error: `${res.diagnostic.http_status_or_error || res.error || 'falha transitória na busca TMDB'} (${formatTmdbDiagnosticLine(res.diagnostic)})`,
+                diagnostic: res.diagnostic,
+              };
             }
             if (!res.match) {
+              const itemReviewStatus: 'candidate_found' | 'ambiguous_review' | 'unmatched' =
+                res.reviewStatus === 'candidate_found' || res.reviewStatus === 'ambiguous_review'
+                  ? res.reviewStatus
+                  : 'unmatched';
+              const isReviewState = itemReviewStatus !== 'unmatched';
               return {
+                diagnostic: res.diagnostic,
                 item: {
                   url: task.cached?.url ?? null,
-                  unmatched: true,
+                  unmatched: !isReviewState,
+                  reviewStatus: itemReviewStatus,
+                  candidatesCount: res.diagnostic.candidates_count,
+                  candidateSummary: buildCandidateSummary(res.candidates),
+                  lastQueryRaw: res.diagnostic.query_raw,
+                  lastQueryCleaned: res.diagnostic.query_cleaned,
+                  endpointsTried: res.diagnostic.endpoints_tried,
+                  lastError: res.diagnostic.http_status_or_error,
                   matcherVersion: TMDB_MATCHER_VERSION,
                 },
               };
@@ -2161,15 +2195,15 @@ export default function App() {
 
           const dossierRes = await fetchTmdbDossierCloud(targetId, resolvedType);
           if (!dossierRes.configured) {
-            return { unavailable: true };
+            return { unavailable: true, diagnostic: lastDiag };
           }
           if (dossierRes.error) {
-            return { error: `Erro no dossiê #${targetId}: ${dossierRes.error}` };
+            return { error: `Erro no dossiê #${targetId}: ${dossierRes.error}`, diagnostic: lastDiag };
           }
           if (dossierRes.dossier) {
-            return { item: buildTmdbCoverCacheItem(dossierRes.dossier) };
+            return { item: buildTmdbCoverCacheItem(dossierRes.dossier), diagnostic: lastDiag };
           }
-          return { error: `Dossiê #${targetId} retornou vazio` };
+          return { error: `Dossiê #${targetId} retornou vazio`, diagnostic: lastDiag };
         })();
 
       const runWorker = async () => {
@@ -2208,13 +2242,36 @@ export default function App() {
             } else {
               skipped++;
               if (task.isSelf) {
-                recordTmdbGroupOutcome(
-                  group.id,
-                  cachedInRun.unmatched ? 'unmatched' : 'saved',
-                  cachedInRun.unmatched
-                    ? `Sem correspondência na busca v${TMDB_MATCHER_VERSION}`
-                    : `TMDB retornou #${cachedInRun.id} (${cachedInRun.title}) sem imagem de pôster`,
-                );
+                const cachedDiag: TmdbDiagnosticDetail | undefined =
+                  cachedInRun.lastQueryRaw || cachedInRun.endpointsTried
+                    ? {
+                        query_raw: cachedInRun.lastQueryRaw || group.title,
+                        query_cleaned: cachedInRun.lastQueryCleaned || group.title,
+                        endpoints_tried: cachedInRun.endpointsTried || [],
+                        candidates_count: cachedInRun.candidatesCount ?? 0,
+                        http_status_or_error: cachedInRun.lastError ?? null,
+                        review_status:
+                          cachedInRun.reviewStatus ||
+                          (cachedInRun.unmatched ? 'unmatched' : 'matched'),
+                      }
+                    : undefined;
+                const outcomeStatus =
+                  cachedInRun.reviewStatus === 'ambiguous_review'
+                    ? 'ambiguous_review'
+                    : cachedInRun.reviewStatus === 'candidate_found'
+                      ? 'candidate_found'
+                      : cachedInRun.unmatched
+                        ? 'unmatched'
+                        : 'saved';
+                const outcomeDetail =
+                  outcomeStatus === 'ambiguous_review'
+                    ? `Revisão ambígua (${cachedInRun.candidatesCount ?? 0} candidatos)${cachedInRun.candidateSummary ? `: ${cachedInRun.candidateSummary}` : ''}`
+                    : outcomeStatus === 'candidate_found'
+                      ? `Candidato encontrado para revisão${cachedInRun.candidateSummary ? `: ${cachedInRun.candidateSummary}` : ''}`
+                      : cachedInRun.unmatched
+                        ? `Sem resultados após movie/tv/multi${cachedDiag ? ` · ${formatTmdbDiagnosticLine(cachedDiag)}` : ''}`
+                        : `TMDB retornou #${cachedInRun.id} (${cachedInRun.title}) sem imagem de pôster`;
+                recordTmdbGroupOutcome(group.id, outcomeStatus, outcomeDetail, cachedDiag);
               }
             }
           } else {
@@ -2241,7 +2298,7 @@ export default function App() {
               }
               if (result.error) {
                 failed++;
-                if (task.isSelf) recordTmdbGroupOutcome(group.id, 'error', result.error);
+                if (task.isSelf) recordTmdbGroupOutcome(group.id, 'error', result.error, result.diagnostic);
                 appendTmdbLog(`  ERRO: ${result.error}`);
               } else if (result.item) {
                 runMatchCache.set(dedupKey, result.item);
@@ -2252,25 +2309,39 @@ export default function App() {
                 if (result.item.url) {
                   resolved++;
                   if (task.isSelf) {
-                    recordTmdbGroupOutcome(group.id, 'saved', `Capa salva (#${result.item.id} ${result.item.title})`);
+                    recordTmdbGroupOutcome(
+                      group.id,
+                      'saved',
+                      `Capa salva (#${result.item.id} ${result.item.title})`,
+                      result.diagnostic,
+                    );
                   }
                   appendTmdbLog(`  SALVO #${result.item.id} [${result.item.mediaType}] "${result.item.title}" capa=OK`);
                 } else {
                   skipped++;
+                  const outcomeStatus =
+                    result.item.reviewStatus === 'ambiguous_review'
+                      ? 'ambiguous_review'
+                      : result.item.reviewStatus === 'candidate_found'
+                        ? 'candidate_found'
+                        : result.item.unmatched
+                          ? 'unmatched'
+                          : 'saved';
+                  const diagSuffix = result.diagnostic
+                    ? ` · ${formatTmdbDiagnosticLine(result.diagnostic)}`
+                    : '';
+                  const outcomeDetail =
+                    outcomeStatus === 'ambiguous_review'
+                      ? `Revisão ambígua (${result.item.candidatesCount ?? 0} candidatos)${result.item.candidateSummary ? `: ${result.item.candidateSummary}` : ''}${diagSuffix}`
+                      : outcomeStatus === 'candidate_found'
+                        ? `Candidato encontrado para revisão${result.item.candidateSummary ? `: ${result.item.candidateSummary}` : ''}${diagSuffix}`
+                        : result.item.unmatched
+                          ? `Sem resultados após movie/tv/multi${diagSuffix}`
+                          : `TMDB retornou #${result.item.id} (${result.item.title}) sem imagem de pôster`;
                   if (task.isSelf) {
-                    recordTmdbGroupOutcome(
-                      group.id,
-                      result.item.unmatched ? 'unmatched' : 'saved',
-                      result.item.unmatched
-                        ? `Sem correspondência na busca v${TMDB_MATCHER_VERSION}`
-                        : `TMDB retornou #${result.item.id} (${result.item.title}) sem imagem de pôster`,
-                    );
+                    recordTmdbGroupOutcome(group.id, outcomeStatus, outcomeDetail, result.diagnostic);
                   }
-                  appendTmdbLog(
-                    result.item.unmatched
-                      ? `  salvo como unmatched (v${TMDB_MATCHER_VERSION})`
-                      : `  SALVO #${result.item.id} "${result.item.title}" capa=VAZIA`,
-                  );
+                  appendTmdbLog(`  [${outcomeStatus}] ${outcomeDetail}`);
                 }
               }
             } catch (err) {
@@ -3219,6 +3290,7 @@ export default function App() {
               onOpenManga={(id) => openMangaDossier(id)}
               onOpenAnimeAniList={(id) => openAnimeAniListDossier(id)}
               onOpenAnimeSeries={openAnimeSeriesDossier}
+              activities={activities}
             />
           ) : section === 'mangas' ? (
             <MangaWorkspace
@@ -3261,6 +3333,7 @@ export default function App() {
               }}
               onOpenAnimeSeries={openAnimeSeriesDossier}
               onOpenAnimeAniList={(id) => openAnimeAniListDossier(id)}
+              activities={activities}
             />
           ) : section === 'series' ? (
             <SeriesMoviesWorkspace

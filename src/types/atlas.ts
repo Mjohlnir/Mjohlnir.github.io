@@ -382,6 +382,13 @@ export interface TmdbCoverCacheItem {
   nextAiredSeason?: number | null;
   nextAiredEpisode?: number | null;
   unmatched?: boolean;
+  reviewStatus?: 'matched' | 'candidate_found' | 'ambiguous_review' | 'unmatched';
+  candidatesCount?: number;
+  candidateSummary?: string;
+  lastQueryRaw?: string;
+  lastQueryCleaned?: string;
+  endpointsTried?: string[];
+  lastError?: string | null;
   matcherVersion?: number;
 }
 

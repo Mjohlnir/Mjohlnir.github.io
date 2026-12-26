@@ -1,5 +1,6 @@
 import { countUniqueCompletedEpisodes, normalizeSearchText, publishedAnimeCount } from '@/src/lib/progress';
 import type {
+  ActivityItem,
   AniListMedia,
   AnimeCoverCacheItem,
   AnimeSeriesGroup,
@@ -1499,15 +1500,117 @@ export function fuzzyToDate(d?: FuzzyDate | null): Date | null {
   return new Date(d.year, (d.month || 1) - 1, d.day || 1);
 }
 
+export type EffectiveActivityInput =
+  | {
+      entry?: Partial<LibraryEntry> | null;
+      rows?: Array<Partial<WatchEvent> & { playhead_ms?: number | null }> | null;
+      group?: Pick<AnimeSeriesGroup, 'id' | 'rows' | 'latestDate'> | null;
+      activities?: ActivityItem[] | null;
+      latestActivityByMediaId?: Map<number, number> | null;
+      activityCreatedAt?: number | null;
+      syncedAt?: string | number | null;
+      importedAt?: string | number | null;
+      fetchedAt?: string | number | null;
+      createdAt?: string | number | null;
+      updated_at?: string | number | null;
+    }
+  | Partial<LibraryEntry>
+  | (Partial<WatchEvent> & { playhead_ms?: number | null })
+  | Pick<AnimeSeriesGroup, 'id' | 'rows' | 'latestDate'>
+  | null
+  | undefined;
+
+function toUnixSeconds(raw?: number | null): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  // Normalize milliseconds to seconds if an epoch-ms number slips in
+  return n > 1e12 ? Math.floor(n / 1000) : Math.floor(n);
+}
+
+function parseIsoActivitySeconds(iso?: string | null): number {
+  if (!iso || typeof iso !== 'string') return 0;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) && ms > 0 ? Math.floor(ms / 1000) : 0;
+}
+
 /**
- * Timestamp efetivo (segundos Unix) para ordenação por "Mais recentes".
- * Prioriza a data de conclusão informada pelo usuário (completedAt) em vez de
- * updatedAt (que muda sempre que a entrada é editada ou marcada retroativamente).
+ * Timestamp real (segundos Unix) de um evento de streaming.
+ * Só conta atividade quando há episódio/obra assistido (completed === true)
+ * ou progresso avançado (playhead / playhead_ms > 0) com data válida.
+ * Ignora syncedAt, importedAt, fetchedAt, createdAt de cache e updated_at do banco.
  */
-export function resolveEntryEffectiveDateTs(entry?: Partial<LibraryEntry> | null): number {
-  if (!entry) return 0;
-  const updatedTs = Number(entry.updatedAt) || 0;
+export function getWatchEventActivityTimestamp(
+  row?: (Partial<WatchEvent> & { playhead_ms?: number | null }) | null,
+): number {
+  if (!row) return 0;
+  const playheadVal = Number(row.playhead ?? row.playhead_ms ?? 0);
+  const hasProgress = Number.isFinite(playheadVal) && playheadVal > 0;
+  const isCompleted = row.completed === true;
+  if (!isCompleted && !hasProgress) return 0;
+  return parseIsoActivitySeconds(row.date);
+}
+
+/**
+ * Mapeia o timestamp mais recente (segundos Unix) de ListActivity real do AniList por media.id.
+ * Ignora entradas sem data válida ou sem status/progresso.
+ */
+export function buildLatestActivityByMediaId(
+  activities?: ActivityItem[] | null,
+): Map<number, number> {
+  const map = new Map<number, number>();
+  if (!Array.isArray(activities) || activities.length === 0) return map;
+  for (const act of activities) {
+    if (!act) continue;
+    const mediaId = Number(act.media?.id);
+    if (!Number.isFinite(mediaId) || mediaId <= 0) continue;
+    const hasRealChange = Boolean(
+      (typeof act.status === 'string' && act.status.trim()) ||
+        (act.progress !== null && act.progress !== undefined && String(act.progress).trim() !== ''),
+    );
+    if (!hasRealChange) continue;
+    const ts = toUnixSeconds(act.createdAt);
+    if (ts <= 0) continue;
+    const prev = map.get(mediaId) ?? 0;
+    if (ts > prev) map.set(mediaId, ts);
+  }
+  return map;
+}
+
+function resolveAniListEntryActivityTs(
+  entry?: Partial<LibraryEntry> | null,
+  explicitActivityTs?: number | null,
+  latestActivityByMediaId?: Map<number, number> | null,
+  activities?: ActivityItem[] | null,
+): number {
+  let best = 0;
+  const directActTs = toUnixSeconds(explicitActivityTs);
+  if (directActTs > best) best = directActTs;
+
+  if (!entry) return best;
+
+  const mediaId = Number(entry.media?.id ?? entry.anilist_id);
+  if (Number.isFinite(mediaId) && mediaId > 0) {
+    if (latestActivityByMediaId) {
+      const fromMap = toUnixSeconds(latestActivityByMediaId.get(mediaId));
+      if (fromMap > best) best = fromMap;
+    } else if (Array.isArray(activities) && activities.length > 0) {
+      for (const act of activities) {
+        if (!act || Number(act.media?.id) !== mediaId) continue;
+        const hasRealChange = Boolean(
+          (typeof act.status === 'string' && act.status.trim()) ||
+            (act.progress !== null && act.progress !== undefined && String(act.progress).trim() !== ''),
+        );
+        if (!hasRealChange) continue;
+        const ts = toUnixSeconds(act.createdAt);
+        if (ts > best) best = ts;
+      }
+    }
+  }
+
+  // Fallback preservado conforme arquitetura: completedAt (com horário no mesmo dia) > mediaList.updatedAt
+  const updatedTs = toUnixSeconds(entry.updatedAt);
   const completed = fuzzyToDate(entry.completedAt);
+  let entryDateTs = updatedTs;
   if (completed && Number.isFinite(completed.getTime())) {
     if (updatedTs > 0) {
       const updatedDate = new Date(updatedTs * 1000);
@@ -1515,13 +1618,100 @@ export function resolveEntryEffectiveDateTs(entry?: Partial<LibraryEntry> | null
         updatedDate.getFullYear() === completed.getFullYear() &&
         updatedDate.getMonth() === completed.getMonth() &&
         updatedDate.getDate() === completed.getDate();
-      // Quando a obra foi concluída no mesmo dia do updatedAt, usa o horário exato
-      // (evita que completedAt à meia-noite fique atrás de leituras mais cedo no mesmo dia).
-      if (sameDay) return updatedTs;
+      entryDateTs = sameDay ? updatedTs : Math.floor(completed.getTime() / 1000);
+    } else {
+      entryDateTs = Math.floor(completed.getTime() / 1000);
     }
-    return Math.floor(completed.getTime() / 1000);
   }
-  return updatedTs;
+
+  return Math.max(best, entryDateTs);
+}
+
+/**
+ * Helper único de timestamp efetivo de atividade (segundos Unix) para ordenação "Mais recentes".
+ * - Ignora sempre `syncedAt`, `importedAt`, `fetchedAt`, `createdAt` de cache e `updated_at` do banco.
+ * - AniList: `ListActivity.createdAt` (quando disponível) > `completedAt` > `mediaList.updatedAt`.
+ * - Streaming: apenas linhas com `completed === true` ou `playhead > 0` e `date` válida.
+ */
+export function getEffectiveActivityTimestamp(item: EffectiveActivityInput): number {
+  if (!item || typeof item !== 'object') return 0;
+
+  // Envelope unificado { entry?, group?, rows?, activities?, latestActivityByMediaId?, activityCreatedAt? }
+  if (
+    'entry' in item ||
+    'group' in item ||
+    'activities' in item ||
+    'latestActivityByMediaId' in item ||
+    'activityCreatedAt' in item ||
+    ('rows' in item && !('id' in item))
+  ) {
+    const bag = item as {
+      entry?: Partial<LibraryEntry> | null;
+      rows?: Array<Partial<WatchEvent> & { playhead_ms?: number | null }> | null;
+      group?: Pick<AnimeSeriesGroup, 'id' | 'rows' | 'latestDate'> | null;
+      activities?: ActivityItem[] | null;
+      latestActivityByMediaId?: Map<number, number> | null;
+      activityCreatedAt?: number | null;
+    };
+    const anilistTs = resolveAniListEntryActivityTs(
+      bag.entry,
+      bag.activityCreatedAt,
+      bag.latestActivityByMediaId,
+      bag.activities,
+    );
+    let streamingTs = 0;
+    const rows = Array.isArray(bag.rows)
+      ? bag.rows
+      : Array.isArray(bag.group?.rows)
+        ? bag.group!.rows
+        : [];
+    for (const r of rows) {
+      const ts = getWatchEventActivityTimestamp(r);
+      if (ts > streamingTs) streamingTs = ts;
+    }
+    return Math.max(anilistTs, streamingTs);
+  }
+
+  // AnimeSeriesGroup direto (usa apenas rows reais; ignora latestDate bruto)
+  if ('rows' in item && Array.isArray((item as AnimeSeriesGroup).rows)) {
+    let streamingTs = 0;
+    for (const r of (item as AnimeSeriesGroup).rows) {
+      const ts = getWatchEventActivityTimestamp(r);
+      if (ts > streamingTs) streamingTs = ts;
+    }
+    return streamingTs;
+  }
+
+  // WatchEvent individual
+  if ('completed' in item || 'playhead' in item || 'playhead_ms' in item) {
+    return getWatchEventActivityTimestamp(
+      item as Partial<WatchEvent> & { playhead_ms?: number | null },
+    );
+  }
+
+  // LibraryEntry individual (AniList)
+  return resolveAniListEntryActivityTs(item as Partial<LibraryEntry>);
+}
+
+/**
+ * Comparador decrescente de atividade efetiva com desempate determinístico por ID.
+ */
+export function compareByActivityTimestampDesc(
+  tsA: number,
+  tsB: number,
+  idA: string | number,
+  idB: string | number,
+): number {
+  const diff = (Number.isFinite(tsB) ? tsB : 0) - (Number.isFinite(tsA) ? tsA : 0);
+  if (diff !== 0) return diff;
+  return String(idA).localeCompare(String(idB), 'en', { numeric: true });
+}
+
+/**
+ * Alias retrocompatível que delega para getEffectiveActivityTimestamp.
+ */
+export function resolveEntryEffectiveDateTs(entry?: Partial<LibraryEntry> | null): number {
+  return getEffectiveActivityTimestamp({ entry });
 }
 
 export function formatFuzzyDate(d?: FuzzyDate | null): string {

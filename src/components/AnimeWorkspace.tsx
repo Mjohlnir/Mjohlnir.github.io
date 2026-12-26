@@ -37,12 +37,15 @@ import {
   buildWatchGroupExternalLinks,
   compareWatchEventsByDayAndEpisode,
   computeWatchStatus,
+  buildLatestActivityByMediaId,
+  compareByActivityTimestampDesc,
   findBestAniListCandidate,
   findJellyfinCatalogMatch,
   formatIsoDate,
   formatMediaFormatLabel,
   formatWatchEpisodeLabel,
   formatWatchProviderLabel,
+  getEffectiveActivityTimestamp,
   getGroupLatestThumbnail,
   inferGroupSingleSeason,
   isCompatibleCachedAnimeMatch,
@@ -53,7 +56,6 @@ import {
   readAnimeCoverCache,
   resolveCoverUrl,
   resolveEffectiveAnimeMetadata,
-  resolveEntryEffectiveDateTs,
   resolveMatchedAnimeEntryForGroup,
   resolveMediaTitle,
   resolveWatchGroupTitle,
@@ -70,6 +72,7 @@ import {
   publishedAnimeCount,
 } from '@/src/lib/progress';
 import type {
+  ActivityItem,
   AnimeCoverCacheItem,
   AnimeSeriesGroup,
   AnimeSeriesMetadata,
@@ -94,6 +97,7 @@ interface AnimeWorkspaceProps {
   onUploadBanner: (file: File) => Promise<void>;
   onOpenAnimeSeries: (seriesId: string) => void;
   onOpenAnimeAniList: (id: number) => void;
+  activities?: ActivityItem[];
 }
 
 export const AnimeWorkspace = memo(function AnimeWorkspace({
@@ -110,7 +114,12 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
   onUploadBanner,
   onOpenAnimeSeries,
   onOpenAnimeAniList,
+  activities = [],
 }: AnimeWorkspaceProps) {
+  const latestActivityByMediaId = useMemo(
+    () => buildLatestActivityByMediaId(activities),
+    [activities],
+  );
   const [sourceTab, setSourceTab] = useState<'all' | 'anilist' | 'crunchyroll'>('all');
   const [layout, setLayout] = useState<LayoutMode>(() => {
     try {
@@ -223,8 +232,7 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
       for (const g of groupsList) {
         if (g.latestDate && g.latestDate > latestDate) latestDate = g.latestDate;
       }
-      const parsedMs = latestDate ? Date.parse(latestDate) : NaN;
-      const latestDateTs = Number.isFinite(parsedMs) ? Math.floor(parsedMs / 1000) : 0;
+      const latestDateTs = getEffectiveActivityTimestamp({ rows });
       map.set(id, {
         watchedCount: countUniqueCompletedEpisodes(rows).count,
         providers,
@@ -570,9 +578,13 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
   };
 
   const resolveAnimeRecentTs = (entry: LibraryEntry): number => {
-    const streamingTs = streamingByAniListId.get(entry.anilist_id)?.latestDateTs || 0;
-    const entryTs = resolveEntryEffectiveDateTs(entry);
-    return Math.max(streamingTs, entryTs);
+    const matchedGroups = streamingByAniListId.get(entry.anilist_id)?.groups;
+    const rows = matchedGroups ? matchedGroups.flatMap((g) => g.rows) : undefined;
+    return getEffectiveActivityTimestamp({
+      entry,
+      rows,
+      latestActivityByMediaId,
+    });
   };
 
   const filteredCrunchyGroups = useMemo(() => {
@@ -606,7 +618,14 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
       })
       .sort((a, b) => {
         if (sort === 'score') return scoreOf(b) - scoreOf(a) || collator.compare(titleOf(a), titleOf(b));
-        if (sort === 'recent') return b.latestDate.localeCompare(a.latestDate) || collator.compare(titleOf(a), titleOf(b));
+        if (sort === 'recent') {
+          return compareByActivityTimestampDesc(
+            getEffectiveActivityTimestamp({ group: a }),
+            getEffectiveActivityTimestamp({ group: b }),
+            a.id,
+            b.id,
+          );
+        }
         if (sort === 'count') return b.rows.length - a.rows.length || collator.compare(titleOf(a), titleOf(b));
         return collator.compare(titleOf(a), titleOf(b));
       });
@@ -643,7 +662,14 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
         const statusOk = statusFilter === 'all' || statusFilter === effStatus;
         return yearOk && genreOk && platformOk && queryOk && statusOk;
       })
-      .sort((a, b) => b.latestDate.localeCompare(a.latestDate) || collator.compare(titleOf(a), titleOf(b)));
+      .sort((a, b) =>
+        compareByActivityTimestampDesc(
+          getEffectiveActivityTimestamp({ group: a }),
+          getEffectiveActivityTimestamp({ group: b }),
+          a.id,
+          b.id,
+        ),
+      );
   }, [
     unmatchedStreamingAll,
     coverCache,
@@ -727,9 +753,11 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
         if (sort === 'public') return (b.media.averageScore || 0) - (a.media.averageScore || 0);
         if (sort === 'popular') return (b.media.popularity || 0) - (a.media.popularity || 0);
         if (sort === 'recent') {
-          return (
-            resolveAnimeRecentTs(b) - resolveAnimeRecentTs(a) ||
-            collator.compare(resolveMediaTitle(a.media, aliases), resolveMediaTitle(b.media, aliases))
+          return compareByActivityTimestampDesc(
+            resolveAnimeRecentTs(a),
+            resolveAnimeRecentTs(b),
+            a.anilist_id,
+            b.anilist_id,
           );
         }
         if (sort === 'count') {
@@ -762,6 +790,7 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
     ratingFilter,
     platformFilter,
     sort,
+    latestActivityByMediaId,
   ]);
 
   type UnifiedAnimeItem =
@@ -812,8 +841,7 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
     }
     for (const group of unmatchedStreamingGroups) {
       const cached = coverCache[group.id];
-      const parsedMs = group.latestDate ? Date.parse(group.latestDate) : NaN;
-      const recentTs = Number.isFinite(parsedMs) ? Math.floor(parsedMs / 1000) : 0;
+      const recentTs = getEffectiveActivityTimestamp({ group });
       const yearsArr = [...group.years].map(Number).filter((y) => Number.isFinite(y));
       items.push({
         kind: 'streaming',
@@ -832,12 +860,16 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
       if (sort === 'score') return b.personalScore - a.personalScore || b.publicScore - a.publicScore || collator.compare(a.sortTitle, b.sortTitle);
       if (sort === 'public') return b.publicScore - a.publicScore || collator.compare(a.sortTitle, b.sortTitle);
       if (sort === 'popular') return b.popularity - a.popularity || collator.compare(a.sortTitle, b.sortTitle);
-      if (sort === 'recent') return b.recentTs - a.recentTs || collator.compare(a.sortTitle, b.sortTitle);
+      if (sort === 'recent') {
+        const idA = a.kind === 'anilist' ? a.entry.anilist_id : a.group.id;
+        const idB = b.kind === 'anilist' ? b.entry.anilist_id : b.group.id;
+        return compareByActivityTimestampDesc(a.recentTs, b.recentTs, idA, idB);
+      }
       if (sort === 'count') return b.progressCount - a.progressCount || collator.compare(a.sortTitle, b.sortTitle);
       if (sort === 'year') return b.yearNum - a.yearNum || collator.compare(a.sortTitle, b.sortTitle);
       return collator.compare(a.sortTitle, b.sortTitle);
     });
-  }, [filteredAniListAnimes, unmatchedStreamingGroups, aliases, streamingByAniListId, coverCache, animeMetadata, sort]);
+  }, [filteredAniListAnimes, unmatchedStreamingGroups, aliases, streamingByAniListId, coverCache, animeMetadata, sort, latestActivityByMediaId]);
 
   const bannerOptions: BannerOption[] = useMemo(() => {
     const fromAniList: BannerOption[] = animeEntries.slice(0, 25).map((e) => ({

@@ -64,6 +64,7 @@ import {
   writeAnimeCoverCache,
 } from '@/src/lib/mediaHelpers';
 import {
+  buildCandidateSummary,
   buildTmdbCoverCacheItem,
   extractTmdbSearchQueries,
   fetchTmdbDossierCloud,
@@ -71,8 +72,8 @@ import {
   readTmdbCoverCache,
   resolveEffectiveSeriesMetadata,
   resolvePreferredTmdbTitle,
+  runUnifiedTmdbSearchPipeline,
   searchTmdbBestMatchWithFallback,
-  searchTmdbCloud,
   TMDB_MATCHER_VERSION,
   translateTmdbJob,
   translateTmdbStatus,
@@ -628,9 +629,21 @@ export function MediaDossier({
               if (res.searchFailed) {
                 setError(res.error || 'Falha temporária ao buscar esta obra no TMDB.');
               } else if (!readOnly) {
+                const itemReviewStatus: 'candidate_found' | 'ambiguous_review' | 'unmatched' =
+                  res.reviewStatus === 'candidate_found' || res.reviewStatus === 'ambiguous_review'
+                    ? res.reviewStatus
+                    : 'unmatched';
+                const isReviewState = itemReviewStatus !== 'unmatched';
                 saveTmdbCoverPatch(target.group.id, {
                   url: null,
-                  unmatched: true,
+                  unmatched: !isReviewState,
+                  reviewStatus: itemReviewStatus,
+                  candidatesCount: res.diagnostic.candidates_count,
+                  candidateSummary: buildCandidateSummary(res.candidates),
+                  lastQueryRaw: res.diagnostic.query_raw,
+                  lastQueryCleaned: res.diagnostic.query_cleaned,
+                  endpointsTried: res.diagnostic.endpoints_tried,
+                  lastError: res.diagnostic.http_status_or_error,
                   matcherVersion: TMDB_MATCHER_VERSION,
                 });
               }
@@ -927,14 +940,19 @@ export function MediaDossier({
     setTmdbSearchOpen(true);
     setError('');
     try {
-      const res = await searchTmdbCloud(clean, 'multi', watchMeta?.year ?? null);
+      const res = await runUnifiedTmdbSearchPipeline({
+        title: clean,
+        year: watchMeta?.year ?? null,
+        expectedType: expectedTmdbType,
+        mode: 'manual',
+      });
       if (!res.configured) {
         setTmdbNotConfigured(true);
         setTmdbCandidates([]);
-      } else if (res.error) {
-        setError(res.error);
+      } else if (res.searchFailed && res.candidates.length === 0) {
+        setError(res.diagnostic.http_status_or_error || res.error || 'Erro ao buscar no TMDB.');
       } else {
-        setTmdbCandidates(res.results);
+        setTmdbCandidates(res.candidates);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Erro ao buscar no TMDB.');

@@ -19,11 +19,13 @@ import { loadSavedPlexSession } from '@/src/lib/plex';
 import {
   aggregateWatchGroupMeta,
   buildWatchGroupExternalLinks,
+  compareByActivityTimestampDesc,
   compareWatchEventsByDayAndEpisode,
   computeWatchStatus,
   formatIsoDate,
   formatWatchEpisodeLabel,
   formatWatchProviderLabel,
+  getEffectiveActivityTimestamp,
   getGroupLatestThumbnail,
   isSafeHttpUrl,
   isUnidentifiedWatchTitle,
@@ -33,6 +35,7 @@ import {
 } from '@/src/lib/mediaHelpers';
 import { collator, computeAnimeWatchProgress, matchesSearch } from '@/src/lib/progress';
 import {
+  buildCandidateSummary,
   buildTmdbCoverCacheItem,
   fetchTmdbDossierCloud,
   hasTmdbSeriesEpisodeMeta,
@@ -44,6 +47,7 @@ import {
 } from '@/src/lib/tmdb';
 import {
   appendTmdbLog,
+  formatTmdbDiagnosticLine,
   recordTmdbGroupOutcome,
   setTmdbWorkerProgress,
   setTmdbWorkerStatus,
@@ -341,8 +345,12 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
         if (sort === 'rating') {
           return (
             (b.meta.communityRating ?? -1) - (a.meta.communityRating ?? -1) ||
-            b.group.latestDate.localeCompare(a.group.latestDate) ||
-            collator.compare(a.displayTitle, b.displayTitle)
+            compareByActivityTimestampDesc(
+              getEffectiveActivityTimestamp({ group: a.group }),
+              getEffectiveActivityTimestamp({ group: b.group }),
+              a.group.id,
+              b.group.id,
+            )
           );
         }
         if (sort === 'count') {
@@ -353,16 +361,22 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
         if (sort === 'year') {
           return (
             (b.meta.year ?? 0) - (a.meta.year ?? 0) ||
-            b.group.latestDate.localeCompare(a.group.latestDate) ||
-            collator.compare(a.displayTitle, b.displayTitle)
+            compareByActivityTimestampDesc(
+              getEffectiveActivityTimestamp({ group: a.group }),
+              getEffectiveActivityTimestamp({ group: b.group }),
+              a.group.id,
+              b.group.id,
+            )
           );
         }
         if (sort === 'alpha') {
           return collator.compare(a.displayTitle, b.displayTitle);
         }
-        return (
-          b.group.latestDate.localeCompare(a.group.latestDate) ||
-          collator.compare(a.displayTitle, b.displayTitle)
+        return compareByActivityTimestampDesc(
+          getEffectiveActivityTimestamp({ group: a.group }),
+          getEffectiveActivityTimestamp({ group: b.group }),
+          a.group.id,
+          b.group.id,
         );
       });
   }, [enriched, statusFilter, isSeries, genreFilter, libraryFilter, platformFilter, yearFilter, query, sort]);
@@ -440,7 +454,7 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
             group: AnimeSeriesGroup;
             tier: number;
             visRank: number;
-            latestDate: string;
+            activityTs: number;
             reason: string;
           }> = [];
           let skippedUnmatched = 0;
@@ -464,7 +478,13 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
               skippedAttempted++;
               continue;
             }
-            if (!manualTmdbId && cached?.unmatched && (cached.matcherVersion ?? 1) >= TMDB_MATCHER_VERSION) {
+            if (
+              !manualTmdbId &&
+              (cached?.matcherVersion ?? 1) >= TMDB_MATCHER_VERSION &&
+              (cached?.unmatched ||
+                cached?.reviewStatus === 'candidate_found' ||
+                cached?.reviewStatus === 'ambiguous_review')
+            ) {
               skippedUnmatched++;
               continue;
             }
@@ -518,7 +538,7 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
               group: g,
               tier,
               visRank,
-              latestDate: String(g.latestDate || ''),
+              activityTs: getEffectiveActivityTimestamp({ group: g }),
               reason,
             });
           }
@@ -526,7 +546,12 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
           scoredCandidates.sort((a, b) => {
             if (a.tier !== b.tier) return a.tier - b.tier;
             if (a.visRank !== b.visRank) return a.visRank - b.visRank;
-            return b.latestDate.localeCompare(a.latestDate);
+            return compareByActivityTimestampDesc(
+              a.activityTs,
+              b.activityTs,
+              a.group.id,
+              b.group.id,
+            );
           });
 
           const batch = scoredCandidates.slice(0, 8);
@@ -611,8 +636,8 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
                   sawTransientError = true;
                   const tries = (transientRetriesRef.current.get(g.id) ?? 0) + 1;
                   transientRetriesRef.current.set(g.id, tries);
-                  const errMsg = fallbackRes.error || 'falha transitória na busca TMDB';
-                  recordTmdbGroupOutcome(g.id, 'error', errMsg);
+                  const errMsg = `${fallbackRes.diagnostic.http_status_or_error || fallbackRes.error || 'falha transitória na busca TMDB'} · ${formatTmdbDiagnosticLine(fallbackRes.diagnostic)}`;
+                  recordTmdbGroupOutcome(g.id, 'error', errMsg, fallbackRes.diagnostic);
                   appendTmdbLog(`  ERRO transitório (tentativa ${tries}/2): ${errMsg}`);
                   if (tries < 2) {
                     attemptedTmdbRef.current.delete(g.id);
@@ -620,15 +645,36 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
                   continue;
                 }
                 if (!fallbackRes.match) {
+                  const outcomeStatus: 'candidate_found' | 'ambiguous_review' | 'unmatched' =
+                    fallbackRes.reviewStatus === 'candidate_found' ||
+                    fallbackRes.reviewStatus === 'ambiguous_review'
+                      ? fallbackRes.reviewStatus
+                      : 'unmatched';
+                  const isReviewState = outcomeStatus !== 'unmatched';
+                  const candidateSummary = buildCandidateSummary(fallbackRes.candidates);
                   onUpdateTmdbRef.current?.({
                     [g.id]: {
                       url: hasPoster ? (cached?.url ?? null) : null,
-                      unmatched: true,
+                      unmatched: !isReviewState,
+                      reviewStatus: outcomeStatus,
+                      candidatesCount: fallbackRes.diagnostic.candidates_count,
+                      candidateSummary,
+                      lastQueryRaw: fallbackRes.diagnostic.query_raw,
+                      lastQueryCleaned: fallbackRes.diagnostic.query_cleaned,
+                      endpointsTried: fallbackRes.diagnostic.endpoints_tried,
+                      lastError: fallbackRes.diagnostic.http_status_or_error,
                       matcherVersion: TMDB_MATCHER_VERSION,
                     },
                   });
-                  recordTmdbGroupOutcome(g.id, 'unmatched', `Sem correspondência na busca v${TMDB_MATCHER_VERSION}`);
-                  appendTmdbLog(`  salvo como unmatched (v${TMDB_MATCHER_VERSION})`);
+                  const diagLine = formatTmdbDiagnosticLine(fallbackRes.diagnostic);
+                  const outcomeDetail =
+                    outcomeStatus === 'ambiguous_review'
+                      ? `Revisão ambígua (${fallbackRes.diagnostic.candidates_count} candidatos)${candidateSummary ? `: ${candidateSummary}` : ''} · ${diagLine}`
+                      : outcomeStatus === 'candidate_found'
+                        ? `Candidato encontrado para revisão${candidateSummary ? `: ${candidateSummary}` : ''} · ${diagLine}`
+                        : `Sem resultados após movie/tv/multi · ${diagLine}`;
+                  recordTmdbGroupOutcome(g.id, outcomeStatus, outcomeDetail, fallbackRes.diagnostic);
+                  appendTmdbLog(`  [${outcomeStatus}] ${outcomeDetail}`);
                   continue;
                 }
                 targetId = fallbackRes.match.id;

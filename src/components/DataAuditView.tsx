@@ -27,6 +27,7 @@ import {
 import { TMDB_MATCHER_VERSION } from '@/src/lib/tmdb';
 import {
   clearTmdbLogs,
+  formatTmdbDiagnosticLine,
   getTmdbLogSnapshot,
   subscribeTmdbLog,
 } from '@/src/lib/tmdbLog';
@@ -42,6 +43,7 @@ type CoverDiagnosisReason =
   | 'erro_busca'
   | 'manual_sem_capa'
   | 'tmdb_sem_poster'
+  | 'revisao_candidatos'
   | 'sem_match_atual'
   | 'unmatched_antigo'
   | 'revalidar_versao'
@@ -67,9 +69,14 @@ const COVER_REASON_META: Record<
     shortLabel: 'TMDB sem imagem',
     badgeClass: 'bg-amber-500/15 text-amber-200 border-amber-500/30',
   },
+  revisao_candidatos: {
+    label: `Candidatos encontrados no TMDB aguardando revisão manual (não marcados como unmatched)`,
+    shortLabel: 'Candidato p/ revisão',
+    badgeClass: 'bg-cyan-500/15 text-cyan-200 border-cyan-500/30',
+  },
   sem_match_atual: {
-    label: `Buscou na v${TMDB_MATCHER_VERSION} e não encontrou correspondência`,
-    shortLabel: `Sem match (v${TMDB_MATCHER_VERSION})`,
+    label: `Buscou em movie/tv/multi na v${TMDB_MATCHER_VERSION} e retornou 0 candidatos`,
+    shortLabel: `Sem resultado (v${TMDB_MATCHER_VERSION})`,
     badgeClass: 'bg-rose-500/15 text-rose-200 border-rose-500/30',
   },
   unmatched_antigo: {
@@ -257,6 +264,7 @@ export function DataAuditView({
       erro_busca: 0,
       manual_sem_capa: 0,
       tmdb_sem_poster: 0,
+      revisao_candidatos: 0,
       sem_match_atual: 0,
       unmatched_antigo: 0,
       revalidar_versao: 0,
@@ -293,13 +301,29 @@ export function DataAuditView({
         }
       } else {
         missingCover++;
+        const cachedDiagLine =
+          outcome?.diagnostic
+            ? formatTmdbDiagnosticLine(outcome.diagnostic)
+            : cached?.lastQueryRaw || (Array.isArray(cached?.endpointsTried) && cached.endpointsTried.length > 0)
+              ? formatTmdbDiagnosticLine({
+                  query_raw: cached.lastQueryRaw || group.title,
+                  query_cleaned: cached.lastQueryCleaned || group.title,
+                  endpoints_tried: cached.endpointsTried || [],
+                  candidates_count: cached.candidatesCount ?? 0,
+                  http_status_or_error: cached.lastError ?? null,
+                  review_status:
+                    cached.reviewStatus || (cached.unmatched ? 'unmatched' : 'matched'),
+                })
+              : '';
         if (
           outcome &&
           (outcome.status === 'error' || outcome.status === 'unavailable') &&
           !outcome.detail.includes('sem imagem de pôster')
         ) {
           reason = 'erro_busca';
-          detail = outcome.detail;
+          detail = cachedDiagLine && !outcome.detail.includes('query_raw=')
+            ? `${outcome.detail} · ${cachedDiagLine}`
+            : outcome.detail;
         } else if (manualId) {
           reason = 'manual_sem_capa';
           detail = `TMDB #${manualId} vinculado manualmente, mas o card está sem imagem`;
@@ -309,9 +333,26 @@ export function DataAuditView({
         } else if (cached && !cached.unmatched && cached.id && !isSafeHttpUrl(cached.url)) {
           reason = 'tmdb_sem_poster';
           detail = `TMDB #${cached.id} (${cached.title || group.title}) sem URL de pôster`;
+        } else if (
+          cached?.reviewStatus === 'candidate_found' ||
+          cached?.reviewStatus === 'ambiguous_review' ||
+          outcome?.status === 'candidate_found' ||
+          outcome?.status === 'ambiguous_review'
+        ) {
+          reason = 'revisao_candidatos';
+          const statusTag =
+            cached?.reviewStatus === 'ambiguous_review' || outcome?.status === 'ambiguous_review'
+              ? 'ambiguous_review'
+              : 'candidate_found';
+          const summaryPart = cached?.candidateSummary ? ` · ${cached.candidateSummary}` : '';
+          detail = outcome?.detail || `${statusTag} (${cached?.candidatesCount ?? 0} candidato(s))${summaryPart}${cachedDiagLine ? ` · ${cachedDiagLine}` : ''}`;
         } else if (cached?.unmatched && (cached.matcherVersion ?? 1) >= TMDB_MATCHER_VERSION) {
           reason = 'sem_match_atual';
-          detail = outcome?.detail || `Nenhuma correspondência encontrada na busca v${TMDB_MATCHER_VERSION}`;
+          detail =
+            outcome?.detail ||
+            (cachedDiagLine
+              ? `0 candidatos após movie/tv/multi · ${cachedDiagLine}`
+              : `0 candidatos retornados na busca v${TMDB_MATCHER_VERSION}`);
         } else if (cached?.unmatched && (cached.matcherVersion ?? 1) < TMDB_MATCHER_VERSION) {
           reason = 'unmatched_antigo';
           detail = `Salvo como sem match na v${cached.matcherVersion ?? 1} — pronto para reprocessar`;
@@ -331,6 +372,7 @@ export function DataAuditView({
       'erro_busca',
       'manual_sem_capa',
       'tmdb_sem_poster',
+      'revisao_candidatos',
       'sem_match_atual',
       'unmatched_antigo',
       'nunca_buscado',

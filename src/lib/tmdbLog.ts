@@ -1,9 +1,32 @@
 export type TmdbWorkerStatus = 'idle' | 'running' | 'unavailable';
 
+export type TmdbReviewStatus =
+  | 'matched'
+  | 'candidate_found'
+  | 'ambiguous_review'
+  | 'unmatched'
+  | 'error';
+
+export interface TmdbDiagnosticDetail {
+  query_raw: string;
+  query_cleaned: string;
+  endpoints_tried: string[];
+  candidates_count: number;
+  http_status_or_error: string | null;
+  review_status: TmdbReviewStatus;
+}
+
 export interface TmdbGroupOutcome {
-  status: 'saved' | 'unmatched' | 'error' | 'unavailable';
+  status: 'saved' | 'candidate_found' | 'ambiguous_review' | 'unmatched' | 'error' | 'unavailable';
   detail: string;
+  diagnostic?: TmdbDiagnosticDetail;
   at: number;
+}
+
+export function formatTmdbDiagnosticLine(diag: TmdbDiagnosticDetail): string {
+  const endpoints = diag.endpoints_tried.length > 0 ? diag.endpoints_tried.join(',') : 'nenhum';
+  const errPart = diag.http_status_or_error ?? 'none';
+  return `query_raw="${diag.query_raw}" | query_cleaned="${diag.query_cleaned}" | endpoints_tried=[${endpoints}] | candidates_count=${diag.candidates_count} | http_status_or_error=${errPart}`;
 }
 
 export interface TmdbRunStats {
@@ -62,10 +85,16 @@ export function recordTmdbGroupOutcome(
   groupId: string,
   status: TmdbGroupOutcome['status'],
   detail: string,
+  diagnostic?: TmdbDiagnosticDetail,
 ): void {
   groupOutcomes = {
     ...groupOutcomes,
-    [groupId]: { status, detail, at: Date.now() },
+    [groupId]: {
+      status,
+      detail,
+      ...(diagnostic ? { diagnostic } : {}),
+      at: Date.now(),
+    },
   };
   emit();
 }

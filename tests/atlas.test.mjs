@@ -7881,6 +7881,7 @@ test('Reprocessar somente faltantes + timers, Prime Video Episode-Show/Complete 
       episode: 1,
       title: 'Episódio 1',
       completed: false,
+      playhead: 12 * 60 * 1000,
       metadata: true,
       date: '2026-12-23T18:00:00Z',
       provider: 'jellyfin',
@@ -7943,5 +7944,427 @@ test('Reprocessar somente faltantes + timers, Prime Video Episode-Show/Complete 
   assert.match(animeSrc, /Pendentes \(/);
   assert.doesNotMatch(animeSrc, /Metadados ausentes/);
 });
+
+test('TMDB unified pipeline: tries movie/tv/multi, records structured diagnostics, and never silently marks plausible candidates as unmatched', async () => {
+  const { runUnifiedTmdbSearchPipeline, searchTmdbBestMatchWithFallback, mergeTmdbCoverCaches } = tmdb;
+  const { formatTmdbDiagnosticLine, recordTmdbGroupOutcome, getTmdbLogSnapshot, clearTmdbLogs } =
+    loadTsModule('src/lib/tmdbLog.ts');
+
+  // 1) Shared pipeline used by both MediaDossier (manual) and App/SeriesMoviesWorkspace (auto)
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const dossierSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/MediaDossier.tsx'), 'utf8');
+  const appSrc = fs.readFileSync(path.join(process.cwd(), 'src/App.tsx'), 'utf8');
+  const auditSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/DataAuditView.tsx'), 'utf8');
+  assert.match(dossierSrc, /runUnifiedTmdbSearchPipeline\(/);
+  assert.match(appSrc, /searchTmdbBestMatchWithFallback\(/);
+  assert.match(appSrc, /formatTmdbDiagnosticLine\(/);
+  assert.match(auditSrc, /revisao_candidatos/);
+  assert.match(auditSrc, /formatTmdbDiagnosticLine/);
+
+  // 2) Single candidate below auto-match threshold -> candidate_found (NOT unmatched)
+  const triedSingle = [];
+  const singleRes = await searchTmdbBestMatchWithFallback({
+    title: 'O Confronto Ninja da Neve',
+    year: 2004,
+    expectedType: 'movie',
+    searchFn: async (q, mediaType) => {
+      triedSingle.push(`${mediaType}:${q}`);
+      if (mediaType === 'multi') {
+        return {
+          configured: true,
+          results: [
+            {
+              id: 16991,
+              mediaType: 'movie',
+              title: 'Naruto the Movie: Ninja Clash in the Land of Snow',
+              year: 2004,
+              posterUrl: 'https://image.tmdb.org/t/p/w500/naruto.jpg',
+              tmdbUrl: 'https://www.themoviedb.org/movie/16991',
+            },
+          ],
+        };
+      }
+      return { configured: true, results: [] };
+    },
+  });
+  assert.equal(singleRes.reviewStatus, 'candidate_found');
+  assert.equal(singleRes.match, null);
+  assert.equal(singleRes.diagnostic.candidates_count, 1);
+  assert.equal(singleRes.diagnostic.query_raw, 'O Confronto Ninja da Neve');
+  assert.ok(singleRes.diagnostic.endpoints_tried.some((e) => e.startsWith('movie(')));
+  assert.ok(singleRes.diagnostic.endpoints_tried.some((e) => e.startsWith('tv(')));
+  assert.ok(singleRes.diagnostic.endpoints_tried.some((e) => e.startsWith('multi(')));
+  assert.equal(singleRes.diagnostic.http_status_or_error, null);
+
+  // 3) Multiple candidates below threshold -> ambiguous_review (NOT unmatched) and manual mode sees the same pool
+  const multiSearchFn = async (_q, mediaType) => {
+    if (mediaType === 'movie') {
+      return {
+        configured: true,
+        results: [
+          {
+            id: 101,
+            mediaType: 'movie',
+            title: 'Alpha Project Zero',
+            year: 2019,
+            tmdbUrl: 'https://www.themoviedb.org/movie/101',
+          },
+          {
+            id: 102,
+            mediaType: 'movie',
+            title: 'Alpha Project Origins',
+            year: 2021,
+            tmdbUrl: 'https://www.themoviedb.org/movie/102',
+          },
+        ],
+      };
+    }
+    return { configured: true, results: [] };
+  };
+  const autoMulti = await searchTmdbBestMatchWithFallback({
+    title: 'Completely Different Title',
+    year: null,
+    expectedType: 'movie',
+    searchFn: multiSearchFn,
+  });
+  const manualMulti = await runUnifiedTmdbSearchPipeline({
+    title: 'Completely Different Title',
+    year: null,
+    expectedType: 'movie',
+    mode: 'manual',
+    searchFn: multiSearchFn,
+  });
+  assert.equal(autoMulti.reviewStatus, 'ambiguous_review');
+  assert.equal(autoMulti.diagnostic.candidates_count, 2);
+  assert.equal(manualMulti.candidates.length, 2);
+
+  // 4) Zero candidates across movie/tv/multi -> unmatched with full structured diagnostic
+  const emptyRes = await searchTmdbBestMatchWithFallback({
+    title: 'Inexistente XYZ 9999',
+    year: 2024,
+    expectedType: 'movie',
+    searchFn: async () => ({ configured: true, results: [] }),
+  });
+  assert.equal(emptyRes.reviewStatus, 'unmatched');
+  assert.equal(emptyRes.diagnostic.candidates_count, 0);
+  const diagLine = formatTmdbDiagnosticLine(emptyRes.diagnostic);
+  assert.match(diagLine, /query_raw="Inexistente XYZ 9999"/);
+  assert.match(diagLine, /query_cleaned="Inexistente XYZ 9999"/);
+  assert.match(diagLine, /endpoints_tried=\[/);
+  assert.match(diagLine, /candidates_count=0/);
+  assert.match(diagLine, /http_status_or_error=none/);
+
+  // 5) Rate limit 429 stops redundant endpoint calls and reports HTTP 429
+  let callCount429 = 0;
+  const errRes = await searchTmdbBestMatchWithFallback({
+    title: 'Qualquer Filme',
+    year: 2020,
+    expectedType: 'movie',
+    searchFn: async () => {
+      callCount429++;
+      return { configured: true, results: [], httpStatus: 429, error: 'Too Many Requests' };
+    },
+  });
+  assert.equal(errRes.reviewStatus, 'error');
+  assert.equal(errRes.searchFailed, true);
+  assert.equal(callCount429, 1);
+  assert.match(errRes.diagnostic.http_status_or_error || '', /HTTP 429/);
+
+  // 6) Log outcome stores structured diagnostic & merge prefers candidate_found over silent unmatched
+  clearTmdbLogs();
+  recordTmdbGroupOutcome('g-test', 'candidate_found', 'Candidato para revisão', singleRes.diagnostic);
+  const snap = getTmdbLogSnapshot();
+  assert.equal(snap.outcomes['g-test'].diagnostic.candidates_count, 1);
+
+  const merged = mergeTmdbCoverCaches(
+    { g1: { url: null, unmatched: true, reviewStatus: 'unmatched', matcherVersion: 10 } },
+    { g1: { url: null, unmatched: false, reviewStatus: 'candidate_found', candidatesCount: 1, matcherVersion: 10 } },
+  );
+  assert.equal(merged.g1.unmatched, false);
+  assert.equal(merged.g1.reviewStatus, 'candidate_found');
+});
+
+test('getEffectiveActivityTimestamp: ignora datas de sync, remove data sintética do Jellyfin, filtra streaming real, desempata por ID e mantém âncoras (Fool Night, Witch Hat Atelier, Monster, Air Gear, Darker than Black, Devil May Cry)', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const React = (await import('react')).default;
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const {
+    getEffectiveActivityTimestamp,
+    getWatchEventActivityTimestamp,
+    buildLatestActivityByMediaId,
+    compareByActivityTimestampDesc,
+    resolveEntryEffectiveDateTs,
+  } = loadTsModule('src/lib/mediaHelpers.ts');
+  const { mapJellyfinItemToWatchRow } = loadTsModule('src/lib/jellyfin.ts');
+  const { TrackingHubView } = loadTsModule('src/components/TrackingHubView.tsx');
+  const { AnimeWorkspace } = loadTsModule('src/components/AnimeWorkspace.tsx');
+
+  // 1) Jellyfin: sem LastPlayedDate NÃO inventa new Date().toISOString()
+  const jfWithoutDate = mapJellyfinItemToWatchRow(
+    {
+      Id: 'jf-nodate-1',
+      Name: 'Episódio 2',
+      Type: 'Episode',
+      SeriesName: 'Old Paused Series',
+      SeriesId: 'jf-old-paused',
+      ParentIndexNumber: 1,
+      IndexNumber: 2,
+      UserData: {
+        Played: false,
+        PlaybackPositionTicks: 300 * 10000000,
+      },
+    },
+    'https://jf.example.com',
+    { name: 'Animes', collectionType: 'tvshows' },
+  );
+  assert.equal(jfWithoutDate.date, null);
+
+  // 2) Streaming: só conta quando completed === true ou playhead > 0 com data válida
+  assert.equal(
+    getWatchEventActivityTimestamp({
+      completed: false,
+      playhead: 0,
+      date: '2026-12-25T20:00:00Z',
+    }),
+    0,
+  );
+  assert.equal(
+    getWatchEventActivityTimestamp({
+      completed: false,
+      playhead: null,
+      date: '2026-12-25T20:00:00Z',
+    }),
+    0,
+  );
+  assert.ok(
+    getWatchEventActivityTimestamp({
+      completed: false,
+      playhead: 60000,
+      date: '2026-12-25T18:00:00Z',
+    }) > 0,
+  );
+  assert.ok(
+    getWatchEventActivityTimestamp({
+      completed: true,
+      playhead: null,
+      date: '2026-12-20T18:00:00Z',
+    }) > 0,
+  );
+
+  // 3) Ignora syncedAt, importedAt, fetchedAt, createdAt de cache e updated_at do banco
+  const monsterOld = {
+    media_type: 'ANIME',
+    anilist_id: 19,
+    status: 'PAUSED',
+    progress: 10,
+    score: 9,
+    updatedAt: Math.floor(Date.parse('2018-03-01T10:00:00Z') / 1000),
+    media: { id: 19, type: 'ANIME', status: 'FINISHED', episodes: 74, title: { romaji: 'Monster', english: 'Monster' } },
+  };
+  const airGearOld = {
+    media_type: 'ANIME',
+    anilist_id: 857,
+    status: 'PAUSED',
+    progress: 5,
+    score: 7,
+    updatedAt: Math.floor(Date.parse('2017-01-10T10:00:00Z') / 1000),
+    media: { id: 857, type: 'ANIME', status: 'FINISHED', episodes: 25, title: { romaji: 'Air Gear', english: 'Air Gear' } },
+  };
+  const darkerOld = {
+    media_type: 'ANIME',
+    anilist_id: 2025,
+    status: 'PAUSED',
+    progress: 3,
+    score: 8,
+    updatedAt: Math.floor(Date.parse('2016-06-15T10:00:00Z') / 1000),
+    media: { id: 2025, type: 'ANIME', status: 'FINISHED', episodes: 25, title: { romaji: 'Darker than Black', english: 'Darker than Black' } },
+  };
+  const dmcOld = {
+    media_type: 'ANIME',
+    anilist_id: 1726,
+    status: 'PAUSED',
+    progress: 2,
+    score: 7,
+    updatedAt: Math.floor(Date.parse('2015-08-20T10:00:00Z') / 1000),
+    media: { id: 1726, type: 'ANIME', status: 'FINISHED', episodes: 12, title: { romaji: 'Devil May Cry', english: 'Devil May Cry' } },
+  };
+  const witchHat = {
+    media_type: 'ANIME',
+    anilist_id: 147105,
+    status: 'CURRENT',
+    progress: 4,
+    score: 9,
+    updatedAt: Math.floor(Date.parse('2026-11-10T12:00:00Z') / 1000),
+    media: { id: 147105, type: 'ANIME', status: 'RELEASING', episodes: 13, title: { romaji: 'Tongari Boushi no Atelier', english: 'Witch Hat Atelier' } },
+  };
+  const withFakeSync = getEffectiveActivityTimestamp({
+    entry: monsterOld,
+    syncedAt: '2026-12-25T23:59:59Z',
+    importedAt: '2026-12-25T23:59:59Z',
+    fetchedAt: '2026-12-25T23:59:59Z',
+    createdAt: '2026-12-25T23:59:59Z',
+    updated_at: '2026-12-25T23:59:59Z',
+  });
+  assert.equal(withFakeSync, resolveEntryEffectiveDateTs(monsterOld));
+
+  // ListActivity.createdAt prevalece sobre updatedAt/completedAt
+  const witchHatActivityTs = Math.floor(Date.parse('2026-12-24T19:00:00Z') / 1000);
+  const activities = [
+    {
+      id: 9001,
+      createdAt: witchHatActivityTs,
+      status: 'watched episode',
+      progress: '4',
+      media: witchHat.media,
+    },
+    {
+      id: 9002,
+      createdAt: Math.floor(Date.parse('2026-12-25T23:00:00Z') / 1000),
+      status: null,
+      progress: null,
+      media: monsterOld.media,
+    },
+  ];
+  const latestMap = buildLatestActivityByMediaId(activities);
+  assert.equal(latestMap.get(147105), witchHatActivityTs);
+  assert.equal(latestMap.has(19), false);
+
+  // Desempate determinístico por ID
+  assert.ok(compareByActivityTimestampDesc(1000, 1000, '19', '857') < 0);
+  assert.ok(compareByActivityTimestampDesc(1000, 1000, 'b-id', 'a-id') > 0);
+
+  // 4) Âncoras em AnimeWorkspace (Fool Night no topo, Witch Hat Atelier acima de Monster/Air Gear/Darker than Black/Devil May Cry)
+  const foolNightGroup = {
+    id: 'jf-fool-night',
+    title: 'Fool Night',
+    rows: [
+      {
+        id: 'jf-fn-ep1',
+        episode_id: '1',
+        series_total_episodes: 12,
+        series_id: 'jf-fool-night',
+        series: 'Fool Night',
+        season: 1,
+        episode: 1,
+        title: 'Transfloration',
+        date: '2026-12-25T16:00:00Z',
+        playhead: 12 * 60 * 1000,
+        duration_ms: 24 * 60 * 1000,
+        completed: false,
+        thumbnail: null,
+        metadata: true,
+        provider: 'jellyfin',
+        media_kind: 'anime',
+      },
+    ],
+    completeCount: 0,
+    uniqueEpisodeCount: 0,
+    years: new Set(['2026']),
+    latestDate: '2026-12-25T16:00:00Z',
+  };
+  const fakeUnplayedGroup = {
+    id: 'jf-unplayed-ghost',
+    title: 'Ghost Metadata Only',
+    rows: [
+      {
+        id: 'jf-ghost-1',
+        episode_id: '1',
+        series_total_episodes: 12,
+        series_id: 'jf-unplayed-ghost',
+        series: 'Ghost Metadata Only',
+        season: 1,
+        episode: 1,
+        title: 'Unplayed',
+        date: '2026-12-25T23:59:00Z',
+        playhead: 0,
+        duration_ms: 24 * 60 * 1000,
+        completed: false,
+        thumbnail: null,
+        metadata: true,
+        provider: 'jellyfin',
+        media_kind: 'anime',
+      },
+    ],
+    completeCount: 0,
+    uniqueEpisodeCount: 0,
+    years: new Set(['2026']),
+    latestDate: '2026-12-25T23:59:00Z',
+  };
+  const animeHtml = renderToStaticMarkup(
+    React.createElement(AnimeWorkspace, {
+      animeEntries: [dmcOld, darkerOld, airGearOld, monsterOld, witchHat],
+      animeLastSync: '2026-12-25T23:59:59Z',
+      watchEvents: [...foolNightGroup.rows, ...fakeUnplayedGroup.rows],
+      animeGroups: [fakeUnplayedGroup, foolNightGroup],
+      animeMetadata: {},
+      animeCoverCache: {},
+      aliases: {},
+      bannerPref: { mode: 'automatic' },
+      onSaveBanner: async () => {},
+      onUploadBanner: async () => {},
+      onOpenAnimeSeries: () => {},
+      onOpenAnimeAniList: () => {},
+      activities,
+    }),
+  );
+  const idxFool = animeHtml.indexOf('Fool Night');
+  const idxWitch = animeHtml.indexOf('Witch Hat Atelier');
+  const idxMonster = animeHtml.indexOf('Monster');
+  const idxAirGear = animeHtml.indexOf('Air Gear');
+  const idxDarker = animeHtml.indexOf('Darker than Black');
+  const idxDmc = animeHtml.indexOf('Devil May Cry');
+  const idxGhost = animeHtml.indexOf('Ghost Metadata Only');
+  assert.ok(idxFool > -1 && idxWitch > -1 && idxMonster > -1 && idxAirGear > -1 && idxDarker > -1 && idxDmc > -1);
+  assert.ok(idxFool < idxWitch, 'Fool Night deve ficar no topo acima de Witch Hat Atelier');
+  assert.ok(idxWitch < idxMonster, 'Witch Hat Atelier deve ficar acima de Monster');
+  assert.ok(idxWitch < idxAirGear, 'Witch Hat Atelier deve ficar acima de Air Gear');
+  assert.ok(idxWitch < idxDarker, 'Witch Hat Atelier deve ficar acima de Darker than Black');
+  assert.ok(idxWitch < idxDmc, 'Witch Hat Atelier deve ficar acima de Devil May Cry');
+  assert.ok(idxFool < idxGhost, 'Linha sem completed e sem playhead não pode ultrapassar Fool Night');
+
+  // 5) Âncoras em TrackingHubView
+  const trackingHtml = renderToStaticMarkup(
+    React.createElement(TrackingHubView, {
+      mangaEntries: [],
+      animeEntries: [dmcOld, darkerOld, airGearOld, monsterOld, witchHat],
+      animeGroups: [fakeUnplayedGroup, foolNightGroup],
+      animeMetadata: {},
+      animeCoverCache: {},
+      aliases: {},
+      chapterRefs: {},
+      chapterSources: {},
+      onRefreshChapterSources: async () => {},
+      onSaveChapterRef: async () => {},
+      onOpenManga: () => {},
+      onOpenAnimeAniList: () => {},
+      onOpenAnimeSeries: () => {},
+      activities,
+    }),
+  );
+  const tFool = trackingHtml.indexOf('Fool Night');
+  const tWitch = trackingHtml.indexOf('Witch Hat Atelier');
+  const tMonster = trackingHtml.indexOf('Monster');
+  const tGhost = trackingHtml.indexOf('Ghost Metadata Only');
+  assert.ok(tFool > -1 && tWitch > -1);
+  assert.ok(tFool < tWitch, 'TrackingHubView: Fool Night no topo acima de Witch Hat Atelier');
+  assert.ok(tMonster === -1 || tWitch < tMonster, 'TrackingHubView: Witch Hat Atelier acima de Monster');
+  assert.ok(tGhost === -1 || tFool < tGhost, 'TrackingHubView: linha fantasma sem playhead não ultrapassa Fool Night');
+
+  // 6) Zero localeCompare(latestDate) remanescente nos 3 componentes alvo
+  for (const rel of [
+    'src/components/TrackingHubView.tsx',
+    'src/components/AnimeWorkspace.tsx',
+    'src/components/SeriesMoviesWorkspace.tsx',
+  ]) {
+    const src = fs.readFileSync(path.join(process.cwd(), rel), 'utf8');
+    assert.doesNotMatch(src, /latestDate\.localeCompare\(/, `${rel} não deve mais ordenar com latestDate.localeCompare`);
+    assert.match(src, /getEffectiveActivityTimestamp/);
+    assert.match(src, /compareByActivityTimestampDesc/);
+  }
+});
+
+
 
 

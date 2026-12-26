@@ -443,7 +443,7 @@ export function mapJellyfinItemToWatchRow(
   const isPlayed =
     item.UserData?.Played === true ||
     (item.UserData?.Played !== false && playheadMs === null);
-  const lastPlayed = item.UserData?.LastPlayedDate || (!isPlayed ? new Date().toISOString() : null);
+  const lastPlayed = item.UserData?.LastPlayedDate || null;
   const durationMs =
     typeof item.RunTimeTicks === 'number' && Number.isFinite(item.RunTimeTicks) && item.RunTimeTicks > 0
       ? Math.round(item.RunTimeTicks / 10000)

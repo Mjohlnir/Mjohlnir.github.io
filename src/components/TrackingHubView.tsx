@@ -6,11 +6,14 @@ import { batchLookupAnimeCovers, fetchMainlineSeriesEpisodes } from '@/src/lib/a
 import {
   ANIME_MATCHER_VERSION,
   ANIME_STATUS_LABELS,
+  buildLatestActivityByMediaId,
   classifyMangaOrigin,
+  compareByActivityTimestampDesc,
   findBestAniListCandidate,
   findBestAnimeEntryForSeries,
   formatIsoDate,
   formatWatchProviderLabel,
+  getEffectiveActivityTimestamp,
   getGroupLatestThumbnail,
   inferGroupSingleSeason,
   isSafeHttpUrl,
@@ -21,7 +24,6 @@ import {
   resolveCreators,
   resolveEffectiveAnimeMetadata,
   resolveEffectivePublicationStatus,
-  resolveEntryEffectiveDateTs,
   resolveMediaTitle,
   resolveWatchGroupTitle,
 } from '@/src/lib/mediaHelpers';
@@ -36,6 +38,7 @@ import {
   publishedAnimeCount,
 } from '@/src/lib/progress';
 import type {
+  ActivityItem,
   AnimeCoverCacheItem,
   AnimeSeriesGroup,
   AnimeSeriesMetadata,
@@ -59,6 +62,7 @@ interface TrackingHubViewProps {
   onOpenManga: (id: number) => void;
   onOpenAnimeAniList: (id: number) => void;
   onOpenAnimeSeries?: (seriesId: string) => void;
+  activities?: ActivityItem[];
 }
 
 type MediaScope = 'all' | 'anime' | 'manga';
@@ -103,12 +107,6 @@ interface AnimeTrackingRow {
   isMissingRef: boolean;
 }
 
-function parseWatchTs(iso?: string | null): number {
-  if (!iso) return 0;
-  const ms = Date.parse(iso);
-  return Number.isFinite(ms) ? Math.floor(ms / 1000) : 0;
-}
-
 export function TrackingHubView({
   mangaEntries,
   animeEntries,
@@ -124,7 +122,12 @@ export function TrackingHubView({
   onOpenManga,
   onOpenAnimeAniList,
   onOpenAnimeSeries,
+  activities = [],
 }: TrackingHubViewProps) {
+  const latestActivityByMediaId = useMemo(
+    () => buildLatestActivityByMediaId(activities),
+    [activities],
+  );
   const [mediaScope, setMediaScope] = useState<MediaScope>('all');
   const [filter, setFilter] = useState<HubFilter>('pending');
   const [sortBy, setSortBy] = useState<HubSort>('updated');
@@ -316,10 +319,10 @@ export function TrackingHubView({
           model,
           pendingCount,
           source,
-          lastUpdatedTs: resolveEntryEffectiveDateTs(entry),
+          lastUpdatedTs: getEffectiveActivityTimestamp({ entry, latestActivityByMediaId }),
         };
       });
-  }, [mangaEntries, aliases, chapterRefs, chapterSources]);
+  }, [mangaEntries, aliases, chapterRefs, chapterSources, latestActivityByMediaId]);
 
   const animeTrackingRows = useMemo<AnimeTrackingRow[]>(() => {
     const groupsByAniListId = new Map<number, AnimeSeriesGroup[]>();
@@ -355,10 +358,8 @@ export function TrackingHubView({
         : 0;
       const effectiveProgress = Math.max(entry.progress || 0, watchedFromStreaming);
 
-      let latestStreamingTs = 0;
       const providers = new Set<string>(['AniList']);
       for (const r of streamingRows) {
-        latestStreamingTs = Math.max(latestStreamingTs, parseWatchTs(r.date));
         providers.add(formatWatchProviderLabel(r.provider));
       }
 
@@ -382,7 +383,11 @@ export function TrackingHubView({
         coverUrl: resolveCoverUrl(entry.media),
         model,
         pending,
-        lastActivityTs: Math.max(resolveEntryEffectiveDateTs(entry), latestStreamingTs),
+        lastActivityTs: getEffectiveActivityTimestamp({
+          entry,
+          rows: streamingRows,
+          latestActivityByMediaId,
+        }),
         sourceTags: [...providers],
         subtitle: `${ANIME_STATUS_LABELS[entry.status || ''] || entry.status} · ${publicationLabel(entry.media.status)}${nextEp}`,
         score: entry.score || 0,
@@ -424,7 +429,7 @@ export function TrackingHubView({
         coverUrl,
         model,
         pending,
-        lastActivityTs: parseWatchTs(g.latestDate),
+        lastActivityTs: getEffectiveActivityTimestamp({ group: g }),
         sourceTags: [...providers],
         subtitle: `${[...providers].join(' & ')} · ${g.rows.length} reproduções registradas`,
         score: cached?.averageScore ? cached.averageScore / 10 : 0,
@@ -438,7 +443,7 @@ export function TrackingHubView({
     }
 
     return rows;
-  }, [animeEntries, animeGroups, matchedEntryByGroupId, animeMetadata, animeCoverCache, aliases]);
+  }, [animeEntries, animeGroups, matchedEntryByGroupId, animeMetadata, animeCoverCache, aliases, latestActivityByMediaId]);
 
   const stats = useMemo(() => {
     let mangaWithPending = 0;
@@ -549,10 +554,11 @@ export function TrackingHubView({
 
     out.sort((a, b) => {
       if (sortBy === 'updated') {
-        return (
-          b.lastActivityTs - a.lastActivityTs ||
-          b.pending - a.pending ||
-          collator.compare(a.title, b.title)
+        return compareByActivityTimestampDesc(
+          a.lastActivityTs,
+          b.lastActivityTs,
+          a.entry?.anilist_id ?? a.group?.id ?? a.key,
+          b.entry?.anilist_id ?? b.group?.id ?? b.key,
         );
       }
       if (sortBy === 'pending_desc') {
@@ -598,10 +604,11 @@ export function TrackingHubView({
 
     out.sort((a, b) => {
       if (sortBy === 'updated') {
-        return (
-          b.lastUpdatedTs - a.lastUpdatedTs ||
-          b.pendingCount - a.pendingCount ||
-          collator.compare(a.title, b.title)
+        return compareByActivityTimestampDesc(
+          a.lastUpdatedTs,
+          b.lastUpdatedTs,
+          a.entry.anilist_id,
+          b.entry.anilist_id,
         );
       }
       if (sortBy === 'pending_desc') {
