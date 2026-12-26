@@ -2204,23 +2204,144 @@ function parseStreamingCompoundShow(rawSeries: string): {
 }
 
 const MOVIE_EDITION_PAREN_RE =
-  /\s*\((?:(?:extended|theatrical|special|ultimate|collector'?s|anniversary|complete|deluxe|limited|bonus|diamond|platinum|signature|unrated|imax|remastered|restored|uncut|final)\s*(?:edition|cut|version|re-?release)?|director'?s\s+cut|vers[aã]o\s+(?:estendida|do\s+diretor)|edi[cç][aã]o\s+(?:estendida|especial|definitiva)|sem\s+cortes|dublado|legendado|dual(?:\s+audio)?|4k(?:\s+uhd)?|uhd|hdr\d*\+?|dolby\s+vision|3d|full\s*hd|1080p|bluray|blu-ray|bdrip|web-dl|pt-?br|br|original|bonus)\)\s*/gi;
+  /\s*\((?:(?:extended|theatrical|special|ultimate|collector'?s|anniversary|complete|deluxe|limited|bonus|diamond|platinum|signature|unrated|imax|remastered|restored|uncut|final)\s*(?:edition|cut|version|re-?release)?|director'?s\s+cut|vers[aã]o\s+(?:estendida|do\s+diretor)|edi[cç][aã]o\s+(?:estendida|especial|definitiva)|sem\s+cortes|dublado|legendado|dub(?:bed)?|leg|sub(?:bed|s)?|dual(?:\s*audio)?|multi(?:\s*(?:audio|sub|subs|lang))?|pt[\s._-]?br|br|eng(?:lish)?\s+(?:sub|dub|audio)|eng|4k(?:\s+uhd)?|uhd|fhd|hd|sd|hdr\d*\+?|dolby\s+vision|dv|3d|full\s*hd|2160p|1080p|720p|480p|bluray|blu-ray|bdrip|brrip|dvdrip|hdrip|web-?dl|web-?rip|hdtv|remux|x264|x265|h\.?264|h\.?265|hevc|av1|xvid|divx|10bit|8bit|aac(?:\d\.\d)?|ac3|eac3|ddp?(?:5\.1|2\.0|7\.1)?|atmos|truehd|dts(?:-hd)?|flac|mp3|opus|original|bonus)\)\s*/gi;
 
 const MOVIE_EDITION_SUFFIX_RE =
-  /(?:\s*[-–—:,]\s*|\s+\(|\s+)(?:extended\s+(?:edition|cut|version)|theatrical\s+(?:edition|cut|version)|director'?s\s+cut|special\s+edition|ultimate\s+(?:edition|cut)|collector'?s\s+edition|anniversary\s+edition|complete\s+edition|deluxe\s+edition|limited\s+edition|bonus\s+edition|diamond\s+edition|platinum\s+edition|signature\s+edition|unrated(?:\s+edition|\s+cut)?|uncut|remastered|restored|final\s+cut|redux|imax(?:\s+edition)?|4k(?:\s+uhd|\s+remaster(?:ed)?)?|uhd|hdr\d*\+?|dolby\s+vision|3d|full\s*hd|1080p|hd|bdrip|web-dl|bluray|blu-ray|dublado|legendado|dual\s+audio|vers[aã]o\s+estendida|edi[cç][aã]o\s+estendida|vers[aã]o\s+do\s+diretor|edi[cç][aã]o\s+especial|edi[cç][aã]o\s+definitiva|sem\s+cortes|bonus\s+feature)(?:\))?\s*$/gi;
+  /(?:\s*[-–—:,]\s*|\s+\(|\s+)(?:extended\s+(?:edition|cut|version)|theatrical\s+(?:edition|cut|version)|director'?s\s+cut|special\s+edition|ultimate\s+(?:edition|cut)|collector'?s\s+edition|anniversary\s+edition|complete\s+edition|deluxe\s+edition|limited\s+edition|bonus\s+edition|diamond\s+edition|platinum\s+edition|signature\s+edition|unrated(?:\s+edition|\s+cut)?|uncut|remastered|restored|final\s+cut|redux|imax(?:\s+edition)?|4k(?:\s+uhd|\s+remaster(?:ed)?)?|uhd|fhd|hdr\d*\+?|dolby\s+vision|dv|sdr|3d|full\s*hd|2160p|1080p|720p|480p|hd|sd|bdrip|brrip|dvdrip|hdrip|web-?dl|web-?rip|hdtv|remux|proper|repack|internal|amzn|nf|dsnp|hmax|atvp|pcok|hulu|bluray|blu-ray|x264|x265|h\.?264|h\.?265|hevc|av1|xvid|divx|10bit|8bit|aac(?:\d\.\d)?|ac3|eac3|ddp?(?:5\.1|2\.0|7\.1)?|atmos|truehd|dts(?:-hd)?|flac|mp3|opus|dublado|legendado|dubbed|subbed|dual(?:\s+audio)?|multi(?:\s+(?:audio|sub|subs|lang))?|pt[\s._-]?br|dub|leg|subs?|eng|vers[aã]o\s+estendida|edi[cç][aã]o\s+estendida|vers[aã]o\s+do\s+diretor|edi[cç][aã]o\s+especial|edi[cç][aã]o\s+definitiva|sem\s+cortes|bonus\s+feature)(?:\))?\s*$/gi;
+
+const RELEASE_TECH_TOKEN_RE =
+  /\b(?:2160p|1080p|720p|480p|4k|uhd|fhd|hdr\d*\+?|dolby\s+vision|web-?dl|web-?rip|hdtv|blu-?ray|bd-?rip|br-?rip|dvd-?rip|hd-?rip|remux|proper|repack|x264|x265|h\.?264|h\.?265|hevc|av1|xvid|divx|10bit|8bit|aac(?:\d\.\d)?|ac3|eac3|ddp?(?:5\.1|2\.0|7\.1)?|atmos|truehd|dts(?:-hd)?|flac|dual[\s._-]?audio|multi[\s._-]?(?:audio|sub|subs|lang)|pt[\s._-]?br|dublado|legendado|subbed|dubbed)\b/i;
+
+const RELEASE_TRAILING_TECH_CUT_RE =
+  /\s+(?:2160p|1080p|720p|480p|4k|uhd|fhd|hdr\d*\+?|dolby\s+vision|web-?dl|web-?rip|hdtv|blu-?ray|bd-?rip|br-?rip|dvd-?rip|hd-?rip|remux|proper|repack|internal|amzn|nf|dsnp|hmax|atvp|pcok|hulu|x264|x265|h\.?264|h\.?265|hevc|av1|xvid|divx|10bit|8bit|aac(?:\d\.\d)?|ac3|eac3|ddp?(?:5\.1|2\.0|7\.1)?|atmos|truehd|dts(?:-hd)?|flac|mp3|opus|dual(?:[\s._-]+audio)?|multi(?:[\s._-]+(?:audio|sub|subs|lang))?|pt[\s._-]+br|dublado|legendado|dubbed|subbed|eng(?:lish)?\s+(?:sub|dub|audio))\b.*$/i;
+
+const RELEASE_KNOWN_GROUP_SUFFIX_RE =
+  /\s*-(?:rarbg|yts|yify|eztv|ettv|tgx|ntb|flux|sparks|dimension|killers|lol|deflate|cmrg|nogrp|psa|megusta|ion10|minx|kogi|fgt|evo|geckos|grym|vxt|amiable|cakes|peculate|syncopy|glhf|SuccessfulCrab|NTG)\b\s*$/i;
+
+const RELEASE_BRACKET_TAG_RE =
+  /\s*\[[^\]]{1,40}\]\s*/g;
+
+const STAGED_YEAR_PAREN_RE = /\((19\d{2}|20\d{2}|2100)\)/;
+const STAGED_YEAR_RELEASE_RE = /(?:^|[\s._(\-])(19\d{2}|20\d{2}|2100)(?=[\s._)\-]|$)/;
+
+const STAGED_EPISODE_S_E_RE =
+  /(?:^|[\s._\-–—:|(])s(?:eason)?[\s._-]*(\d{1,2})[\s._-]*e(?:p(?:isode)?)?[\s._-]*(\d{1,3})(?:\s*[-–—]\s*e?(\d{1,3}))?(?=$|[\s._\-–—:|)\]])/i;
+const STAGED_EPISODE_T_E_RE =
+  /(?:^|[\s._\-–—:|(])t(?:emp(?:orada)?)?[\s._-]*(\d{1,2})[\s._·-]*e(?:p(?:is[oó]dio)?)?[\s._-]*(\d{1,3})(?=$|[\s._\-–—:|)\]])/i;
+const STAGED_EPISODE_X_RE =
+  /(?:^|[\s._\-–—:|(])(\d{1,2})x(\d{1,3})(?=$|[\s._\-–—:|)\]])/i;
+const STAGED_EPISODE_WORD_RE =
+  /(?:[\s._\-–—:|(]+)(?:season|temporada|temp\.?)\s*(\d{1,2})[\s._\-–—:|,]+(?:episode|epis[oó]dio|ep\.?)\s*(\d{1,3})(?=$|[\s._\-–—:|)\]])/i;
+const STAGED_STANDALONE_EP_RE =
+  /(?:[\s\-–—:|]+)(?:episode|epis[oó]dio|ep\.?)\s*(\d{1,3})(?=$|[\s._\-–—:|)\]])/i;
+
+function normalizeReleaseSeparators(raw: string): { text: string; hadNoise: boolean } {
+  let text = String(raw || '').trim();
+  if (!text) return { text: '', hadNoise: false };
+  let hadNoise = false;
+
+  const withoutBrackets = text.replace(RELEASE_BRACKET_TAG_RE, ' ');
+  if (withoutBrackets !== text) {
+    text = withoutBrackets;
+    hadNoise = true;
+  }
+
+  // Convert dot/underscore-separated release filenames only when filename cues are present
+  const dotCount = (text.match(/\./g) || []).length;
+  const underscoreCount = (text.match(/_/g) || []).length;
+  const hasTechOrEp =
+    RELEASE_TECH_TOKEN_RE.test(text) ||
+    STAGED_EPISODE_S_E_RE.test(text) ||
+    STAGED_EPISODE_T_E_RE.test(text) ||
+    STAGED_EPISODE_X_RE.test(text);
+  const looksLikeDottedRelease =
+    (dotCount >= 2 && !/\s/.test(text)) ||
+    (dotCount >= 2 && hasTechOrEp) ||
+    (underscoreCount >= 2 && hasTechOrEp);
+
+  if (looksLikeDottedRelease) {
+    // Keep common dotted acronyms/codes intact temporarily (e.g. H.264, H.265, 5.1, 7.1, 2.0)
+    text = text
+      .replace(/\b(h)\.(26[45])\b/gi, '$1__DOT__$2')
+      .replace(/\b(\d)\.(\d)\b/g, '$1__DOT__$2')
+      .replace(/[._]+/g, ' ')
+      .replace(/__DOT__/g, '.');
+    hadNoise = true;
+  }
+
+  text = text.replace(/\s+/g, ' ').trim();
+  return { text, hadNoise };
+}
+
+function stripReleaseAndAudioNoise(raw: string): { text: string; hadNoise: boolean } {
+  const sep = normalizeReleaseSeparators(raw);
+  let text = sep.text;
+  let hadNoise = sep.hadNoise;
+  const hadTechMarker = RELEASE_TECH_TOKEN_RE.test(text);
+
+  if (hadTechMarker) {
+    const cut = text.replace(RELEASE_TRAILING_TECH_CUT_RE, '').trim();
+    if (cut && cut !== text) {
+      text = cut;
+      hadNoise = true;
+    }
+  }
+
+  const groupStripped = text.replace(RELEASE_KNOWN_GROUP_SUFFIX_RE, '').trim();
+  if (groupStripped && groupStripped !== text) {
+    text = groupStripped;
+    hadNoise = true;
+  }
+
+  // Strip generic "-GROUP" suffix only when the string already looked like a release filename
+  if (hadNoise && hadTechMarker) {
+    const genericGroup = text.replace(/\s*-[A-Za-z0-9]{2,12}\s*$/, '').trim();
+    if (genericGroup && genericGroup.length >= 2 && genericGroup !== text) {
+      text = genericGroup;
+    }
+  }
+
+  // Strip trailing standalone file audio/subtitle markers (never touching start of title)
+  for (let i = 0; i < 3; i++) {
+    const next = text
+      .replace(
+        /(?:\s+[-–—:,]?\s*|\s*\()(?:pt[\s._-]?br|dual(?:\s*audio)?|multi(?:\s*(?:audio|sub|subs|lang))?|dub(?:lado|bed)?|leg(?:endado)?|sub(?:bed|s)?|eng)(?:\))?\s*$/i,
+        '',
+      )
+      .trim();
+    if (!next || next === text) break;
+    text = next;
+    hadNoise = true;
+  }
+
+  text = text.replace(/[\s\-–—:,]+$/, '').trim();
+  return { text: text || sep.text, hadNoise };
+}
+
+export interface ParsedStagedMediaTitle {
+  raw: string;
+  seriesTitle: string;
+  season: number | null;
+  episode: number | null;
+  episodeTitle: string | null;
+  year: number | null;
+  isEpisodeLike: boolean;
+  hadReleaseNoise: boolean;
+}
 
 export function stripMovieEditionNoise(rawTitle: string): string {
-  let text = String(rawTitle || '').replace(/\s+/g, ' ').trim();
+  const { text: preCleaned } = stripReleaseAndAudioNoise(rawTitle);
+  let text = preCleaned.replace(/\s+/g, ' ').trim();
   // Strip trailing year e.g. "(2001)"
   text = text.replace(/\s*\(\d{4}\)\s*$/, '').trim();
-  // Strip parenthetical / bracketed quality, edition and language tags
+  // Strip parenthetical / bracketed quality, edition and file audio/subtitle tags
   text = text
     .replace(MOVIE_EDITION_PAREN_RE, ' ')
-    .replace(/\s*\[[^\]]{1,32}\]\s*/g, ' ')
+    .replace(RELEASE_BRACKET_TAG_RE, ' ')
     .replace(/\s+/g, ' ')
     .trim();
-  // Iteratively strip trailing edition/cut suffixes
-  for (let i = 0; i < 4; i++) {
+  // Iteratively strip trailing edition/cut/codec/release suffixes
+  for (let i = 0; i < 5; i++) {
     const next = text.replace(MOVIE_EDITION_SUFFIX_RE, '').trim();
     if (next === text) break;
     text = next;
@@ -2230,6 +2351,159 @@ export function stripMovieEditionNoise(rawTitle: string): string {
   // Collapse franchise index "1:" before subtitle (e.g. "The Lord of the Rings 1: The Fellowship of the Ring")
   text = text.replace(/^(.{4,}?)\s+1\s*[:\-–—]\s+(.+)$/, '$1: $2').trim();
   return text;
+}
+
+/**
+ * Staged title parser for TMDB search, classification, and matching ONLY.
+ * Does NOT alter group.id generation in groupWatchEventsBySeries so manual links stay intact.
+ * Cleans file/release noise (codecs, sources, groups, file audio/subtitle tags) while
+ * preserving original-language title words and separating series name, SxxExx / Tx Ex,
+ * episode title, and release year.
+ */
+export function parseStagedMediaTitle(rawTitle: string): ParsedStagedMediaTitle {
+  const raw = String(rawTitle || '').replace(/\s+/g, ' ').trim();
+  if (!raw) {
+    return {
+      raw: '',
+      seriesTitle: '',
+      season: null,
+      episode: null,
+      episodeTitle: null,
+      year: null,
+      isEpisodeLike: false,
+      hadReleaseNoise: false,
+    };
+  }
+
+  const releaseCleaned = stripReleaseAndAudioNoise(raw);
+  let text = releaseCleaned.text;
+  let hadReleaseNoise = releaseCleaned.hadNoise;
+
+  // Strip trailing parenthetical edition/audio tags before scanning episode markers
+  const parenCleaned = text.replace(MOVIE_EDITION_PAREN_RE, ' ').replace(/\s+/g, ' ').trim();
+  if (parenCleaned !== text) {
+    text = parenCleaned;
+    hadReleaseNoise = true;
+  }
+
+  // Extract explicit trailing or parenthetical year first
+  let year: number | null = null;
+  const trailingYearMatch = text.match(/\((\d{4})\)\s*$/);
+  if (trailingYearMatch) {
+    const y = Number(trailingYearMatch[1]);
+    if (y >= 1900 && y <= 2100) {
+      year = y;
+      text = text.slice(0, trailingYearMatch.index).trim();
+    }
+  } else {
+    const anyParenYear = text.match(STAGED_YEAR_PAREN_RE);
+    if (anyParenYear) {
+      const y = Number(anyParenYear[1]);
+      if (y >= 1900 && y <= 2100) {
+        year = y;
+      }
+    }
+  }
+
+  // Detect S01E02 / T1 E2 / Season 1 Episode 2 / 1x02 / standalone Ep. 02
+  const episodePatterns: Array<{
+    re: RegExp;
+    kind: 'season_ep' | 'ep_only';
+  }> = [
+    { re: STAGED_EPISODE_S_E_RE, kind: 'season_ep' },
+    { re: STAGED_EPISODE_T_E_RE, kind: 'season_ep' },
+    { re: STAGED_EPISODE_WORD_RE, kind: 'season_ep' },
+    { re: STAGED_EPISODE_X_RE, kind: 'season_ep' },
+    { re: STAGED_STANDALONE_EP_RE, kind: 'ep_only' },
+  ];
+
+  let season: number | null = null;
+  let episode: number | null = null;
+  let episodeTitle: string | null = null;
+  let isEpisodeLike = false;
+  let seriesPart = text;
+
+  for (const pat of episodePatterns) {
+    const m = text.match(pat.re);
+    if (!m || m.index === undefined) continue;
+
+    if (pat.kind === 'season_ep') {
+      const sNum = Number(m[1]);
+      const eNum = Number(m[2]);
+      if (!Number.isInteger(sNum) || sNum < 0 || sNum > 60) continue;
+      if (!Number.isInteger(eNum) || eNum < 1 || eNum > 999) continue;
+      const before = text.slice(0, m.index).replace(/[\s\-–—:|.,(]+$/, '').trim();
+      if (before.length < 2) continue;
+      season = sNum;
+      episode = eNum;
+      isEpisodeLike = true;
+      seriesPart = before;
+      const after = text
+        .slice(m.index + m[0].length)
+        .replace(/^[\s\-–—:|.,)]+/, '')
+        .trim();
+      if (after) {
+        const cleanEp = stripMovieEditionNoise(after);
+        episodeTitle = cleanEp || null;
+      }
+      break;
+    } else {
+      const eNum = Number(m[1]);
+      if (!Number.isInteger(eNum) || eNum < 1 || eNum > 2000) continue;
+      const before = text.slice(0, m.index).replace(/[\s\-–—:|.,(]+$/, '').trim();
+      if (before.length < 2) continue;
+      season = 1;
+      episode = eNum;
+      isEpisodeLike = true;
+      seriesPart = before;
+      const after = text
+        .slice(m.index + m[0].length)
+        .replace(/^[\s\-–—:|.,)]+/, '')
+        .trim();
+      if (after) {
+        const cleanEp = stripMovieEditionNoise(after);
+        episodeTitle = cleanEp || null;
+      }
+      break;
+    }
+  }
+
+  // If year appeared embedded before S01E01 (e.g. "Supernatural 2005 S01E01"), extract it cleanly
+  if (isEpisodeLike && year === null) {
+    const embeddedYear = seriesPart.match(/\s+(19\d{2}|20\d{2}|2100)\s*$/);
+    if (embeddedYear) {
+      const y = Number(embeddedYear[1]);
+      if (y >= 1900 && y <= 2100) {
+        year = y;
+        seriesPart = seriesPart.slice(0, embeddedYear.index).trim();
+      }
+    }
+  } else if (year === null && hadReleaseNoise) {
+    const releaseYear = seriesPart.match(STAGED_YEAR_RELEASE_RE);
+    if (releaseYear && releaseYear.index !== undefined) {
+      const candidatePrefix = seriesPart.slice(0, releaseYear.index).trim();
+      const y = Number(releaseYear[1]);
+      if (candidatePrefix.length >= 2 && y >= 1900 && y <= 2100) {
+        year = y;
+        seriesPart = candidatePrefix;
+      }
+    }
+  }
+
+  // Final edition/noise cleanup on the extracted series/movie title
+  const cleanedSeries = stripMovieEditionNoise(seriesPart);
+  const finalSeries = (cleanedSeries || seriesPart || text).replace(/[\s\-–—:,]+$/, '').trim();
+
+  return {
+    raw,
+    seriesTitle: finalSeries,
+    season,
+    episode,
+    episodeTitle,
+    year,
+    isEpisodeLike,
+    hadReleaseNoise,
+  };
 }
 
 export function canonicalizeMovieDedupKey(rawTitle: string): string {
@@ -3807,6 +4081,16 @@ export function isKnownWesternAnimationTitle(rawTitle?: string | null): boolean 
 }
 
 function hasStrongSeriesEvidence(group: AnimeSeriesGroup): boolean {
+  if (parseStagedMediaTitle(group.title).isEpisodeLike) return true;
+  if (
+    group.rows.some(
+      (r) =>
+        (r.series && parseStagedMediaTitle(r.series).isEpisodeLike) ||
+        (r.title && parseStagedMediaTitle(r.title).isEpisodeLike),
+    )
+  ) {
+    return true;
+  }
   const seriesRows = group.rows.filter((r) => r.media_kind === 'series');
   if (seriesRows.length === 0) return false;
   if (seriesRows.some((r) => (r.season ?? 0) > 1 || (r.episode ?? 0) > 1)) return true;

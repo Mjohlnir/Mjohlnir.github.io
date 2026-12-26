@@ -41,7 +41,6 @@ import {
 import {
   batchImportReviewsCloud,
   exportFullAccountBackup,
-  fetchAdminUserLibrary,
   fetchAtlasAccessProfile,
   fetchChapterReferencesFromEdge,
   fetchPublicSharedProfile,
@@ -54,7 +53,6 @@ import {
   importLetterboxdRowsToCloud,
   importPlexRowsToCloud,
   importStreamingRowsToCloud,
-  listAdminUsers,
   loadAllAnimeSeriesMetadata,
   loadComicsLibrary,
   loadCriticalRatings,
@@ -68,7 +66,6 @@ import {
   removeSingleLibraryEntry,
   resolveBannerPreference,
   restoreAccountBackup,
-  saveAdminUserTmdbCache,
   saveAnimeSeriesMetadata,
   saveAniListUsername,
   saveBanner,
@@ -1979,99 +1976,8 @@ export default function App() {
       tmdbCoverCacheRef.current,
     );
 
-    const otherUserPendingPatches = new Map<string, Record<string, TmdbCoverCacheItem>>();
-    const otherUserLabels = new Map<string, string>();
-    let remoteSaveUnsupportedWarned = false;
-
-    const flushRemotePatch = async (targetUserId: string, force = false) => {
-      const patch = otherUserPendingPatches.get(targetUserId);
-      if (!patch || !Object.keys(patch).length) return;
-      if (!force && Object.keys(patch).length < 10) return;
-      if (remoteSaveUnsupportedWarned) {
-        otherUserPendingPatches.delete(targetUserId);
-        return;
-      }
-      const snapshot = { ...patch };
-      otherUserPendingPatches.delete(targetUserId);
-      const res = await saveAdminUserTmdbCache(targetUserId, snapshot);
-      const label = otherUserLabels.get(targetUserId) || targetUserId;
-      if (!res.ok) {
-        if (res.unsupported) {
-          remoteSaveUnsupportedWarned = true;
-          appendTmdbLog(
-            `AVISO: ${res.error || 'atlas-sync desatualizado no Supabase — capas de outros usuários não puderam ser gravadas.'}`,
-          );
-          pushToast(
-            'Faça o deploy da função atlas-sync atualizada para gravar capas na conta de outros usuários.',
-            'info',
-          );
-        } else {
-          appendTmdbLog(`ERRO ao salvar capas de ${label}: ${res.error || 'falha desconhecida'}`);
-        }
-      } else {
-        appendTmdbLog(`  [${label}] ${res.saved ?? Object.keys(snapshot).length} capa(s) gravada(s) no perfil`);
-      }
-    };
-
     try {
-      if (userRole === 'admin') {
-        try {
-          const usersRes = await listAdminUsers({ force: true });
-          const others = (usersRes.users || []).filter(
-            (u) => u.user_id !== user.id && u.status !== 'suspended',
-          );
-          for (const other of others) {
-            if (tmdbAuditCancelRef.current) break;
-            const otherName = other.display_name?.trim() || other.email || 'Usuário';
-            otherUserLabels.set(other.user_id, otherName);
-            setTmdbRunStats({
-              total: tasks.length,
-              processed: 0,
-              resolved: 0,
-              skipped: 0,
-              failed: 0,
-              currentLabel: `Lendo faltantes de ${otherName}…`,
-              active: true,
-              startedAt: runStartedAt,
-            });
-            try {
-              const lib = await fetchAdminUserLibrary(other.user_id);
-              const groups = groupWatchEventsBySeries(lib.watchEvents || []);
-              const otherMeta = lib.animeMetadata || {};
-              const otherCache = lib.tmdbCoverCache || {};
-              const movieGroups: AnimeSeriesGroup[] = [];
-              const seriesGroups: AnimeSeriesGroup[] = [];
-              for (const g of groups) {
-                const kind = classifyWatchGroupKind(
-                  g,
-                  lib.animes || [],
-                  {},
-                  {},
-                  {},
-                  otherCache,
-                );
-                if (kind === 'movie') movieGroups.push(g);
-                else if (kind === 'series') seriesGroups.push(g);
-              }
-              const beforeCount = tasks.length;
-              enqueueLibrary(other.user_id, otherName, false, movieGroups, seriesGroups, otherMeta, otherCache);
-              const added = tasks.length - beforeCount;
-              appendTmdbLog(
-                `Auditoria [${otherName}]: ${movieGroups.length} filmes, ${seriesGroups.length} séries → ${added} realmente sem capa`,
-              );
-            } catch (err) {
-              appendTmdbLog(
-                `AVISO: não foi possível ler biblioteca de ${otherName}: ${err instanceof Error ? err.message : String(err)}`,
-              );
-            }
-          }
-        } catch (err) {
-          appendTmdbLog(
-            `AVISO: falha ao listar outros usuários (processando apenas sua biblioteca): ${err instanceof Error ? err.message : String(err)}`,
-          );
-        }
-      }
-
+      // Strict profile isolation: audit and batch TMDB lookup ALWAYS operate exclusively on user.id.
       if (!tasks.length) {
         const finishedAt = Date.now();
         setTmdbRunStats({
@@ -2126,13 +2032,8 @@ export default function App() {
       });
 
       const queuePatch = (task: AuditTmdbTask, item: TmdbCoverCacheItem) => {
-        if (task.isSelf) {
-          handleUpdateTmdbCoverCache({ [task.group.id]: item });
-        } else {
-          const cur = otherUserPendingPatches.get(task.ownerUserId) || {};
-          cur[task.group.id] = item;
-          otherUserPendingPatches.set(task.ownerUserId, cur);
-        }
+        if (!task.isSelf || task.ownerUserId !== user.id) return;
+        handleUpdateTmdbCoverCache({ [task.group.id]: item });
       };
 
       const fetchSingleDedup = (
@@ -2155,6 +2056,8 @@ export default function App() {
               title: task.group.title,
               year,
               expectedType: task.mediaType,
+              originalTitle: task.cached?.originalTitle ?? null,
+              originalLanguage: task.cached?.originalLanguage ?? null,
               onTrace: (msg) => appendTmdbLog(`  ${msg}`),
             });
             lastDiag = res.diagnostic;
@@ -2365,7 +2268,6 @@ export default function App() {
             active: true,
             startedAt: workStartedAt,
           });
-          if (!task.isSelf) await flushRemotePatch(task.ownerUserId, false);
         }
       };
 
@@ -2373,10 +2275,6 @@ export default function App() {
       await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
 
       if (serverUnavailable) return;
-
-      for (const targetUserId of [...otherUserPendingPatches.keys()]) {
-        await flushRemotePatch(targetUserId, true);
-      }
 
       const wasCancelled = tmdbAuditCancelRef.current;
       const finishedAt = Date.now();

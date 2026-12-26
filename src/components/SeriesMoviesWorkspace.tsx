@@ -623,6 +623,8 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
                   title: g.title,
                   year: baseMeta.year ?? null,
                   expectedType: targetMediaType,
+                  originalTitle: cached?.originalTitle ?? null,
+                  originalLanguage: cached?.originalLanguage ?? null,
                   onTrace: (msg) => appendTmdbLog(`  ${msg}`),
                 });
                 if (!mountedRef.current) break;

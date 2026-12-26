@@ -615,6 +615,8 @@ export function MediaDossier({
             title: initialWatchTitle,
             year: watchMeta?.year ?? null,
             expectedType: expectedTmdbType,
+            originalTitle: cachedTmdbCover?.originalTitle ?? null,
+            originalLanguage: cachedTmdbCover?.originalLanguage ?? null,
           }),
           searchTimeout,
         ])
@@ -946,6 +948,8 @@ export function MediaDossier({
         title: clean,
         year: watchMeta?.year ?? null,
         expectedType: expectedTmdbType,
+        originalTitle: cachedTmdbCover?.originalTitle ?? null,
+        originalLanguage: cachedTmdbCover?.originalLanguage ?? null,
         mode: 'manual',
       });
       if (!res.configured) {

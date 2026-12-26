@@ -7713,11 +7713,12 @@ test('The Menu (Letterboxd sem Buscar no CR, Nota TMDB, year), progresso ao vivo
   assert.match(dossierSrc, /Nota TMDB/);
   assert.match(dossierSrc, /else if \(!readOnly\)/);
 
-  // 5) Admin multi-usuário no App.tsx e atlas-sync
+  // 5) Isolamento estrito de perfil no App.tsx (sem leitura/gravação cruzada no lote) e Edge Function intacta
   const appSrc = fs.readFileSync(path.join(process.cwd(), 'src/App.tsx'), 'utf8');
-  assert.match(appSrc, /listAdminUsers\(\{ force: true \}\)/);
-  assert.match(appSrc, /fetchAdminUserLibrary\(other\.user_id\)/);
-  assert.match(appSrc, /saveAdminUserTmdbCache/);
+  assert.doesNotMatch(appSrc, /listAdminUsers\(\{ force: true \}\)/);
+  assert.doesNotMatch(appSrc, /fetchAdminUserLibrary\(other\.user_id\)/);
+  assert.doesNotMatch(appSrc, /saveAdminUserTmdbCache/);
+  assert.match(appSrc, /task\.ownerUserId !== user\.id/);
   assert.match(appSrc, /setTmdbRunStats/);
 
   const edgeSrc = fs.readFileSync(path.join(process.cwd(), 'supabase/functions/atlas-sync/index.ts'), 'utf8');
@@ -8936,6 +8937,161 @@ test('completedAt vence ListActivity.createdAt recente (Beyblade 2005) e Hunter 
   assert.ok(workspaceHtml.includes('Hunter x Hunter (2011)'), 'Deve exibir Hunter x Hunter (2011)');
   assert.ok(!workspaceHtml.includes('284/62'), 'Não deve fundir episódios de HxH 2011 na entrada de 1999 (62 eps)');
 });
+
+test('TMDB em etapas: limpa ruído de release, separa S01E01/T1 E2 (Supernatural/TVD), mantém group.id/v10, usa 3ª tentativa no título original e isola perfis', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const {
+    classifyWatchGroupKind,
+    groupWatchEventsBySeries,
+    parseStagedMediaTitle,
+    stripMovieEditionNoise,
+  } = loadTsModule('src/lib/mediaHelpers.ts');
+  const {
+    extractTmdbSearchQueries,
+    runUnifiedTmdbSearchPipeline,
+    searchTmdbBestMatchWithFallback,
+    TMDB_MATCHER_VERSION,
+  } = loadTsModule('src/lib/tmdb.ts');
+
+  // 1) TMDB_MATCHER_VERSION permanece 10 (não invalida matches automáticos já válidos)
+  assert.equal(TMDB_MATCHER_VERSION, 10);
+
+  // 2) Quebra em etapas e limpeza de ruído de arquivo/release
+  const spn = parseStagedMediaTitle('Supernatural.S01E02.Wendigo.1080p.WEB-DL.x264-RARBG');
+  assert.equal(spn.seriesTitle, 'Supernatural');
+  assert.equal(spn.season, 1);
+  assert.equal(spn.episode, 2);
+  assert.equal(spn.episodeTitle, 'Wendigo');
+  assert.equal(spn.isEpisodeLike, true);
+  assert.equal(spn.hadReleaseNoise, true);
+
+  const tvd = parseStagedMediaTitle('The Vampire Diaries T1 E2 - The Night of the Comet [1080p][PT-BR] DUAL HEVC');
+  assert.equal(tvd.seriesTitle, 'The Vampire Diaries');
+  assert.equal(tvd.season, 1);
+  assert.equal(tvd.episode, 2);
+  assert.equal(tvd.episodeTitle, 'The Night of the Comet');
+  assert.equal(tvd.isEpisodeLike, true);
+
+  const tvdX = parseStagedMediaTitle('The Vampire Diaries - 1x02 - The Night of the Comet');
+  assert.equal(tvdX.seriesTitle, 'The Vampire Diaries');
+  assert.equal(tvdX.season, 1);
+  assert.equal(tvdX.episode, 2);
+  assert.equal(tvdX.isEpisodeLike, true);
+
+  const deathWhisper = parseStagedMediaTitle('A Morte Sussurra 2 (2024) DUAL 1080p WEB-DL x265-EZTV');
+  assert.equal(deathWhisper.seriesTitle, 'A Morte Sussurra 2');
+  assert.equal(deathWhisper.year, 2024);
+  assert.equal(deathWhisper.isEpisodeLike, false);
+
+  // Preserva títulos legítimos com hífen e idiomas originais
+  assert.equal(stripMovieEditionNoise('Spider-Man: No Way Home (2021) [4K] PT-BR'), 'Spider-Man: No Way Home');
+  assert.equal(stripMovieEditionNoise('X-Men: Days of Future Past DUAL 1080p'), 'X-Men: Days of Future Past');
+  assert.equal(stripMovieEditionNoise('ธี่หยด 2'), 'ธี่หยด 2');
+
+  // 3) Não altera group.id de grupos existentes em groupWatchEventsBySeries (preserva vínculos manuais)
+  const spnRow = {
+    id: 'jf-spn-1',
+    series_id: 'jf-series:supernatural-raw',
+    series: 'Supernatural.S01E02.Wendigo.1080p.WEB-DL.x264-RARBG',
+    season: null,
+    episode: null,
+    title: 'Supernatural.S01E02.Wendigo.1080p.WEB-DL.x264-RARBG',
+    date: '2026-12-20T20:00:00Z',
+    completed: true,
+    playhead: null,
+    metadata: true,
+    provider: 'jellyfin',
+  };
+  const spnGroups = groupWatchEventsBySeries([spnRow]);
+  assert.equal(spnGroups.length, 1);
+  assert.equal(spnGroups[0].id, 'jf-series:supernatural-raw', 'group.id existente não deve mudar');
+  // Classificação identifica episódio solto como série (nunca filme)
+  assert.equal(classifyWatchGroupKind(spnGroups[0], []), 'series');
+
+  // 4) Paridade lote vs. manual: episódio solto mesmo com expectedType='movie' acha a série de TV
+  const spnTvCandidate = {
+    id: 1622,
+    mediaType: 'tv',
+    title: 'Supernatural',
+    englishTitle: 'Supernatural',
+    originalTitle: 'Supernatural',
+    originalLanguage: 'en',
+    year: 2005,
+    posterUrl: 'https://image.tmdb.org/t/p/w500/spn.jpg',
+    voteCount: 7500,
+    popularity: 120,
+  };
+  const spnQueriesSeen = [];
+  const fakeSpnSearch = async (query, mediaType) => {
+    spnQueriesSeen.push({ query, mediaType });
+    if (query.toLowerCase() === 'supernatural' && (mediaType === 'tv' || mediaType === 'multi')) {
+      return { configured: true, results: [spnTvCandidate] };
+    }
+    return { configured: true, results: [] };
+  };
+  const autoSpn = await searchTmdbBestMatchWithFallback({
+    title: 'Supernatural.S01E02.Wendigo.1080p.WEB-DL.x264-RARBG',
+    expectedType: 'movie',
+    searchFn: fakeSpnSearch,
+  });
+  const manualSpn = await runUnifiedTmdbSearchPipeline({
+    title: 'Supernatural.S01E02.Wendigo.1080p.WEB-DL.x264-RARBG',
+    expectedType: 'movie',
+    mode: 'manual',
+    searchFn: fakeSpnSearch,
+  });
+  assert.equal(autoSpn.match?.id, 1622);
+  assert.equal(autoSpn.match?.mediaType, 'tv');
+  assert.ok(manualSpn.candidates.some((c) => c.id === 1622));
+  assert.ok(spnQueriesSeen.every((q) => !/1080p|web-dl|x264|rarbg|s01e02/i.test(q.query)));
+
+  // 5) 3ª tentativa por título/idioma original (filme tailandês "A Morte Sussurra 2" -> "ธี่หยด 2")
+  const thaiMovieCandidate = {
+    id: 1218925,
+    mediaType: 'movie',
+    title: 'Death Whisperer 2',
+    ptTitle: 'A Morte Sussurra 2',
+    originalTitle: 'ธี่หยด 2',
+    originalLanguage: 'th',
+    originCountries: ['TH'],
+    year: 2024,
+    posterUrl: 'https://image.tmdb.org/t/p/w500/teeyod2.jpg',
+    voteCount: 180,
+    popularity: 45,
+  };
+  const thaiCalls = [];
+  const thaiRes = await searchTmdbBestMatchWithFallback({
+    title: 'A Morte Sussurra 2 (2024) DUAL 1080p PT-BR',
+    expectedType: 'movie',
+    originalTitle: 'ธี่หยด 2',
+    originalLanguage: 'th',
+    searchFn: async (query, mediaType) => {
+      thaiCalls.push({ query, mediaType });
+      if (query === 'ธี่หยด 2') {
+        return { configured: true, results: [thaiMovieCandidate] };
+      }
+      return { configured: true, results: [] };
+    },
+  });
+  assert.equal(thaiRes.match?.id, 1218925);
+  assert.equal(thaiRes.match?.originalLanguage, 'th');
+  assert.equal(thaiRes.match?.originalTitle, 'ธี่หยด 2');
+  assert.ok(
+    thaiRes.diagnostic.endpoints_tried.some((ep) => ep.includes('orig:th')),
+    'Deve registrar a 3ª tentativa no idioma original (orig:th)',
+  );
+  assert.ok(thaiCalls.some((c) => c.query === 'ธี่หยด 2'));
+  assert.ok(extractTmdbSearchQueries('A Morte Sussurra 2 (2024)', 2024, 'ธี่หยด 2').some((q) => q.query === 'ธี่หยด 2'));
+
+  // 6) Isolamento estrito de perfil no frontend (sem leitura/gravação cruzada no lote)
+  const appSrc = fs.readFileSync(path.join(process.cwd(), 'src/App.tsx'), 'utf8');
+  assert.doesNotMatch(appSrc, /listAdminUsers/);
+  assert.doesNotMatch(appSrc, /fetchAdminUserLibrary/);
+  assert.doesNotMatch(appSrc, /saveAdminUserTmdbCache/);
+  assert.match(appSrc, /if \(!task\.isSelf \|\| task\.ownerUserId !== user\.id\) return;/);
+});
+
 
 
 
