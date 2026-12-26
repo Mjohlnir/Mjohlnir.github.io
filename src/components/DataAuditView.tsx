@@ -6,7 +6,9 @@ import {
   CheckCircle2,
   Copy,
   Info,
+  Link2,
   RefreshCw,
+  Search,
   Terminal,
   Trash2,
   UserPlus,
@@ -17,6 +19,7 @@ import {
   revokeAdminInvite,
 } from '@/src/lib/cloud';
 import {
+  aggregateWatchGroupMeta,
   formatIsoDate,
   formatWatchProviderLabel,
   getGroupLatestThumbnail,
@@ -24,7 +27,7 @@ import {
   isUnidentifiedWatchTitle,
   resolvePrimaryStreamingProvider,
 } from '@/src/lib/mediaHelpers';
-import { TMDB_MATCHER_VERSION } from '@/src/lib/tmdb';
+import { runUnifiedTmdbSearchPipeline, TMDB_MATCHER_VERSION } from '@/src/lib/tmdb';
 import {
   clearTmdbLogs,
   formatTmdbDiagnosticLine,
@@ -37,7 +40,43 @@ import type {
   AtlasInviteRecord,
   AuditIssue,
   TmdbCoverCacheItem,
+  TmdbSummaryItem,
 } from '@/src/types/atlas';
+
+export function detectMultiStreamingConflict(group: AnimeSeriesGroup): string | null {
+  const providers = new Set<string>();
+  const years = new Set<number>();
+  const kinds = new Set<'movie' | 'series'>();
+
+  for (const r of group.rows || []) {
+    const prov = String(r.provider || 'crunchyroll').trim().toLowerCase() || 'crunchyroll';
+    providers.add(prov);
+    if (r.production_year != null && Number.isInteger(r.production_year)) {
+      years.add(Number(r.production_year));
+    }
+    if (r.media_kind === 'movie' || r.media_kind === 'series') {
+      kinds.add(r.media_kind);
+    }
+  }
+
+  if (providers.size < 2) return null;
+
+  const reasons: string[] = [];
+  if (kinds.has('movie') && kinds.has('series')) {
+    reasons.push('media_kind conflitante (movie vs. series)');
+  }
+  if (years.size >= 2) {
+    const sorted = [...years].sort((a, b) => a - b);
+    const diff = sorted[sorted.length - 1] - sorted[0];
+    if (diff >= 2) {
+      reasons.push(`anos divergentes (${sorted[0]} vs. ${sorted[sorted.length - 1]})`);
+    }
+  }
+
+  if (!reasons.length) return null;
+  const provList = [...providers].map((p) => formatWatchProviderLabel(p)).join(' + ');
+  return `Conflito em ${provList}: ${reasons.join(' · ')}`;
+}
 
 type CoverDiagnosisReason =
   | 'erro_busca'
@@ -107,6 +146,7 @@ interface DataAuditViewProps {
   onRefreshChapterSources: () => Promise<void>;
   onReprocessMissingTmdb?: () => Promise<void>;
   onCancelReprocessTmdb?: () => void;
+  onQuickLinkTmdb?: (groupId: string, candidate: TmdbSummaryItem) => Promise<void>;
   movieGroups?: AnimeSeriesGroup[];
   seriesGroups?: AnimeSeriesGroup[];
   animeMetadata?: Record<string, AnimeSeriesMetadata>;
@@ -124,6 +164,7 @@ export function DataAuditView({
   onRefreshChapterSources,
   onReprocessMissingTmdb,
   onCancelReprocessTmdb,
+  onQuickLinkTmdb,
   movieGroups = [],
   seriesGroups = [],
   animeMetadata = {},
@@ -151,6 +192,12 @@ export function DataAuditView({
   const [tmdbSnap, setTmdbSnap] = useState(() => getTmdbLogSnapshot());
   const [copiedTmdbLog, setCopiedTmdbLog] = useState(false);
   const [timerNowMs, setTimerNowMs] = useState(() => Date.now());
+  const [activeQuickLinkId, setActiveQuickLinkId] = useState<string | null>(null);
+  const [quickLinkQuery, setQuickLinkQuery] = useState('');
+  const [quickLinkCandidates, setQuickLinkCandidates] = useState<TmdbSummaryItem[]>([]);
+  const [quickLinkLoading, setQuickLinkLoading] = useState(false);
+  const [quickLinkError, setQuickLinkError] = useState('');
+  const [quickLinkSavingId, setQuickLinkSavingId] = useState<number | null>(null);
 
   useEffect(() => {
     setTmdbSnap(getTmdbLogSnapshot());
@@ -392,6 +439,110 @@ export function DataAuditView({
     };
   }, [movieGroups, seriesGroups, animeMetadata, tmdbCoverCache, tmdbSnap.outcomes]);
 
+  const exceptionQueue = useMemo(() => {
+    const allGroups: Array<{ group: AnimeSeriesGroup; kind: 'Filme' | 'Série'; expectedType: 'movie' | 'tv' }> = [
+      ...movieGroups.map((group) => ({ group, kind: 'Filme' as const, expectedType: 'movie' as const })),
+      ...seriesGroups.map((group) => ({ group, kind: 'Série' as const, expectedType: 'tv' as const })),
+    ];
+    const out: Array<{
+      id: string;
+      group: AnimeSeriesGroup;
+      title: string;
+      kind: 'Filme' | 'Série';
+      expectedType: 'movie' | 'tv';
+      provider: string;
+      tag: 'Ambíguo' | 'Candidato' | 'Conflito streaming';
+      badgeClass: string;
+      detail: string;
+    }> = [];
+
+    for (const { group, kind, expectedType } of allGroups) {
+      const savedMeta = animeMetadata[group.id];
+      if (savedMeta?.tmdbId) continue; // Preserva 100% dos vínculos manuais já feitos
+
+      const cached = tmdbCoverCache[group.id];
+      const outcome = tmdbSnap.outcomes[group.id];
+      const provider = formatWatchProviderLabel(resolvePrimaryStreamingProvider(group.rows));
+      const conflictMsg = detectMultiStreamingConflict(group);
+      const isAmbiguous =
+        cached?.reviewStatus === 'ambiguous_review' || outcome?.status === 'ambiguous_review';
+      const isCandidate =
+        cached?.reviewStatus === 'candidate_found' || outcome?.status === 'candidate_found';
+      const hasTmdbPoster = Boolean(cached && !cached.unmatched && isSafeHttpUrl(cached.url));
+      const hasThumb = Boolean(getGroupLatestThumbnail(group.rows));
+      const hasAnyCover = hasTmdbPoster || hasThumb;
+
+      if (conflictMsg) {
+        out.push({
+          id: group.id,
+          group,
+          title: group.title,
+          kind,
+          expectedType,
+          provider,
+          tag: 'Conflito streaming',
+          badgeClass: 'bg-rose-500/15 text-rose-200 border-rose-500/35',
+          detail: conflictMsg,
+        });
+      } else if (!hasAnyCover && (isAmbiguous || isCandidate)) {
+        out.push({
+          id: group.id,
+          group,
+          title: group.title,
+          kind,
+          expectedType,
+          provider,
+          tag: isAmbiguous ? 'Ambíguo' : 'Candidato',
+          badgeClass: 'bg-cyan-500/15 text-cyan-200 border-cyan-500/35',
+          detail:
+            outcome?.detail ||
+            `${cached?.candidatesCount ?? 0} candidato(s) no TMDB aguardando escolha${cached?.candidateSummary ? `: ${cached.candidateSummary}` : ''}`,
+        });
+      }
+    }
+
+    return out.sort((a, b) => a.title.localeCompare(b.title, 'pt-BR'));
+  }, [movieGroups, seriesGroups, animeMetadata, tmdbCoverCache, tmdbSnap.outcomes]);
+
+  async function runQuickLinkSearch(
+    group: AnimeSeriesGroup,
+    expectedType: 'movie' | 'tv',
+    queryText: string,
+  ) {
+    const clean = queryText.trim();
+    if (clean.length < 2) return;
+    setQuickLinkLoading(true);
+    setQuickLinkError('');
+    try {
+      const baseMeta = aggregateWatchGroupMeta(group);
+      const cached = tmdbCoverCache[group.id];
+      const res = await runUnifiedTmdbSearchPipeline({
+        title: clean,
+        year: baseMeta.year ?? null,
+        expectedType,
+        originalTitle: cached?.originalTitle ?? null,
+        originalLanguage: cached?.originalLanguage ?? null,
+        mode: 'manual',
+      });
+      if (!res.configured) {
+        setQuickLinkCandidates([]);
+        setQuickLinkError('TMDB não configurado no servidor.');
+      } else if (res.searchFailed && res.candidates.length === 0) {
+        setQuickLinkCandidates([]);
+        setQuickLinkError(res.diagnostic.http_status_or_error || res.error || 'Erro ao buscar no TMDB.');
+      } else {
+        setQuickLinkCandidates(res.candidates.slice(0, 6));
+        if (res.candidates.length === 0) {
+          setQuickLinkError('Nenhum candidato encontrado para este título.');
+        }
+      }
+    } catch (err) {
+      setQuickLinkError(err instanceof Error ? err.message : 'Falha ao buscar no TMDB.');
+    } finally {
+      setQuickLinkLoading(false);
+    }
+  }
+
   const filteredCoverItems = useMemo(
     () =>
       coverReasonFilter === 'all'
@@ -603,14 +754,28 @@ export function DataAuditView({
                   />
                 </div>
               )}
-              <div className="grid grid-cols-2 gap-2 text-[11px] sm:grid-cols-6">
+              <div className="grid grid-cols-2 gap-2 text-[11px] sm:grid-cols-7">
                 <div className="rounded-lg border border-emerald-500/20 bg-emerald-500/10 px-2.5 py-1.5">
-                  <span className="text-emerald-200/80">Resolvidas: </span>
+                  <span className="text-emerald-200/80">Resolvidas auto: </span>
                   <strong className="tabular-nums text-emerald-300">{stats.resolved}</strong>
                 </div>
+                <div className="rounded-lg border border-sky-500/20 bg-sky-500/10 px-2.5 py-1.5">
+                  <span className="text-sky-200/80">Auto-pendentes: </span>
+                  <strong className="tabular-nums text-sky-200">
+                    {stats.autoPendingCount ?? 0}
+                  </strong>
+                </div>
+                <div className="rounded-lg border border-cyan-500/20 bg-cyan-500/10 px-2.5 py-1.5">
+                  <span className="text-cyan-200/80">Exceções humanas: </span>
+                  <strong className="tabular-nums text-cyan-200">
+                    {stats.exceptionsCount ?? exceptionQueue.length}
+                  </strong>
+                </div>
                 <div className="rounded-lg border border-amber-500/20 bg-amber-500/10 px-2.5 py-1.5">
-                  <span className="text-amber-200/80">Sem capa/match: </span>
-                  <strong className="tabular-nums text-amber-300">{stats.skipped}</strong>
+                  <span className="text-amber-200/80">Sem imagem: </span>
+                  <strong className="tabular-nums text-amber-300">
+                    {stats.noPosterCount ?? 0}
+                  </strong>
                 </div>
                 <div className="rounded-lg border border-rose-500/20 bg-rose-500/10 px-2.5 py-1.5">
                   <span className="text-rose-200/80">Erros: </span>
@@ -620,20 +785,11 @@ export function DataAuditView({
                   <span className="text-[#9eb0c7]">Faltam: </span>
                   <strong className="tabular-nums text-white">{remaining}</strong>
                 </div>
-                <div className="rounded-lg border border-sky-500/20 bg-sky-500/10 px-2.5 py-1.5">
-                  <span className="text-sky-200/80">Decorrido: </span>
-                  <strong className="tabular-nums text-sky-200">
-                    {startedAt > 0 ? formatTimerDuration(elapsedMs) : '0s'}
-                  </strong>
-                </div>
                 <div className="rounded-lg border border-violet-400/25 bg-violet-500/10 px-2.5 py-1.5">
-                  <span className="text-violet-200/80">Restante: </span>
+                  <span className="text-violet-200/80">Tempo: </span>
                   <strong className="tabular-nums text-violet-200">
-                    {!stats.active
-                      ? '0s'
-                      : etaMs !== null
-                        ? `~${formatTimerDuration(etaMs)}`
-                        : 'calculando…'}
+                    {startedAt > 0 ? formatTimerDuration(elapsedMs) : '0s'}
+                    {stats.active && etaMs !== null ? ` (~${formatTimerDuration(etaMs)})` : ''}
                   </strong>
                 </div>
               </div>
@@ -668,6 +824,147 @@ export function DataAuditView({
             </div>
           </div>
         )}
+
+        {/* Short Human Exceptions Queue (conflicts & ambiguous/candidate items only) */}
+        <div className="space-y-2.5 rounded-xl border border-cyan-400/25 bg-[#0b1019] p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="space-y-0.5">
+              <h3 className="text-xs font-semibold text-white">
+                Fila de exceções curtas ({exceptionQueue.length})
+              </h3>
+              <p className="text-[11px] text-[#8d9fb6]">
+                Apenas conflitos reais de múltiplos streamings ou itens ambíguos que exigem decisão manual.
+              </p>
+            </div>
+          </div>
+
+          {exceptionQueue.length === 0 ? (
+            <p className="text-[11px] text-emerald-300/90">
+              Nenhuma exceção humana pendente agora.
+            </p>
+          ) : (
+            <div className="max-h-80 divide-y divide-white/[0.06] overflow-y-auto rounded-lg border border-white/[0.06] bg-[#070b11]">
+              {exceptionQueue.map((exc) => {
+                const isOpen = activeQuickLinkId === exc.id;
+                return (
+                  <div key={exc.id} className="space-y-2 px-3.5 py-2.5 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2.5">
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="truncate font-semibold text-white">{exc.title}</span>
+                          <span className="text-[10px] font-medium text-[#7c8da5]">
+                            {exc.kind} · {exc.provider}
+                          </span>
+                          <span
+                            className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${exc.badgeClass}`}
+                          >
+                            {exc.tag}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-[#8d9fb6]">{exc.detail}</p>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        {onQuickLinkTmdb && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (isOpen) {
+                                setActiveQuickLinkId(null);
+                                return;
+                              }
+                              setActiveQuickLinkId(exc.id);
+                              setQuickLinkQuery(exc.title);
+                              setQuickLinkCandidates([]);
+                              setQuickLinkError('');
+                              void runQuickLinkSearch(exc.group, exc.expectedType, exc.title);
+                            }}
+                            className="inline-flex items-center gap-1 rounded-lg border border-violet-400/40 bg-violet-400/15 px-2.5 py-1 text-[11px] font-semibold text-violet-200 hover:bg-violet-400/25"
+                          >
+                            <Link2 className="h-3 w-3" aria-hidden="true" />
+                            <span>{isOpen ? 'Fechar' : 'Vincular TMDB'}</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => onOpenAnimeSeries(exc.id)}
+                          className="rounded-lg border border-white/10 bg-[#111824] px-2.5 py-1 text-[11px] font-medium text-[#e2e8f0] hover:border-violet-400/50"
+                        >
+                          Inspecionar
+                        </button>
+                      </div>
+                    </div>
+
+                    {isOpen && onQuickLinkTmdb && (
+                      <div className="space-y-2 rounded-lg border border-white/10 bg-[#0b1019] p-2.5">
+                        <form
+                          className="flex flex-wrap gap-2"
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            void runQuickLinkSearch(exc.group, exc.expectedType, quickLinkQuery);
+                          }}
+                        >
+                          <input
+                            type="text"
+                            value={quickLinkQuery}
+                            onChange={(e) => setQuickLinkQuery(e.target.value)}
+                            placeholder="Buscar título no TMDB…"
+                            className="min-w-0 flex-1 rounded-md border border-white/10 bg-[#070b11] px-2.5 py-1 text-[11px] text-white"
+                          />
+                          <button
+                            type="submit"
+                            disabled={quickLinkLoading}
+                            className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-[#111824] px-2.5 py-1 text-[11px] font-semibold text-[#e2e8f0] hover:border-violet-400/50 disabled:opacity-50"
+                          >
+                            <Search className="h-3 w-3" aria-hidden="true" />
+                            <span>{quickLinkLoading ? 'Buscando…' : 'Buscar'}</span>
+                          </button>
+                        </form>
+                        {quickLinkError && (
+                          <p className="text-[11px] text-amber-200">{quickLinkError}</p>
+                        )}
+                        {quickLinkCandidates.length > 0 && (
+                          <div className="divide-y divide-white/[0.06] rounded-md border border-white/[0.06]">
+                            {quickLinkCandidates.map((cand) => (
+                              <div
+                                key={`${cand.mediaType}:${cand.id}`}
+                                className="flex items-center justify-between gap-2 px-2.5 py-1.5 text-[11px]"
+                              >
+                                <div className="min-w-0 flex-1 truncate">
+                                  <span className="font-semibold text-white">{cand.title}</span>
+                                  {cand.year ? <span className="text-[#8d9fb6]"> ({cand.year})</span> : null}
+                                  <span className="ml-1.5 text-[10px] text-[#7c8da5]">
+                                    [{cand.mediaType} #{cand.id}]
+                                  </span>
+                                </div>
+                                <button
+                                  type="button"
+                                  disabled={quickLinkSavingId !== null}
+                                  onClick={async () => {
+                                    setQuickLinkSavingId(cand.id);
+                                    try {
+                                      await onQuickLinkTmdb(exc.id, cand);
+                                      setActiveQuickLinkId(null);
+                                      setQuickLinkCandidates([]);
+                                    } finally {
+                                      setQuickLinkSavingId(null);
+                                    }
+                                  }}
+                                  className="shrink-0 rounded-md bg-violet-400 px-2 py-0.5 text-[10px] font-bold text-[#120b24] hover:brightness-105 disabled:opacity-50"
+                                >
+                                  {quickLinkSavingId === cand.id ? 'Salvando…' : 'Vincular'}
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
 
         {/* Reason Breakdown Chips */}
         {coverDiagnosis.items.length > 0 && (

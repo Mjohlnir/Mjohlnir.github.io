@@ -468,19 +468,39 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
             const hasPoster = Boolean(
               (cached && !cached.unmatched && isSafeHttpUrl(cached.url)) || getGroupLatestThumbnail(g.rows),
             );
+            const cachedVer = cached?.matcherVersion ?? 1;
+            const titleUnchanged = Boolean(
+              !cached?.lastQueryRaw ||
+                cached.lastQueryRaw.trim().toLowerCase() === g.title.trim().toLowerCase(),
+            );
+            const alreadyConfirmedNoPoster = Boolean(
+              cached &&
+                cachedVer >= TMDB_MATCHER_VERSION &&
+                cached.id &&
+                !cached.url &&
+                titleUnchanged &&
+                (!manualTmdbId || cached.id === manualTmdbId),
+            );
             const manualAlreadyTried = Boolean(
               manualTmdbId && attemptedManualIdRef.current.get(g.id) === manualTmdbId,
             );
             const manualMismatch = Boolean(
-              manualTmdbId && !manualAlreadyTried && (!hasPoster || cached?.id !== manualTmdbId),
+              manualTmdbId &&
+                !manualAlreadyTried &&
+                !alreadyConfirmedNoPoster &&
+                (!hasPoster || cached?.id !== manualTmdbId),
             );
             if (!manualMismatch && attemptedTmdbRef.current.has(g.id)) {
               skippedAttempted++;
               continue;
             }
+            if (alreadyConfirmedNoPoster) {
+              skippedUnmatched++;
+              continue;
+            }
             if (
               !manualTmdbId &&
-              (cached?.matcherVersion ?? 1) >= TMDB_MATCHER_VERSION &&
+              cachedVer >= TMDB_MATCHER_VERSION &&
               (cached?.unmatched ||
                 cached?.reviewStatus === 'candidate_found' ||
                 cached?.reviewStatus === 'ambiguous_review')
@@ -705,7 +725,8 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
                 continue;
               }
               if (dossierRes.dossier) {
-                const item = buildTmdbCoverCacheItem(dossierRes.dossier);
+                const built = buildTmdbCoverCacheItem(dossierRes.dossier);
+                const item = built.url ? built : { ...built, lastQueryRaw: g.title };
                 onUpdateTmdbRef.current?.({ [g.id]: item });
                 recordTmdbGroupOutcome(
                   g.id,

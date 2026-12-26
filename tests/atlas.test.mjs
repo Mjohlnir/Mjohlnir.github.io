@@ -7701,8 +7701,10 @@ test('The Menu (Letterboxd sem Buscar no CR, Nota TMDB, year), progresso ao vivo
   // 3) DataAuditView exibe barra e contadores ao vivo + botão Parar
   const auditSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/DataAuditView.tsx'), 'utf8');
   assert.match(auditSrc, /Reprocessar somente faltantes/);
-  assert.match(auditSrc, /Resolvidas:/);
-  assert.match(auditSrc, /Sem capa\/match:/);
+  assert.match(auditSrc, /Resolvidas auto:/);
+  assert.match(auditSrc, /Auto-pendentes:/);
+  assert.match(auditSrc, /Exceções humanas:/);
+  assert.match(auditSrc, /Sem imagem:/);
   assert.match(auditSrc, /Erros:/);
   assert.match(auditSrc, /Faltam:/);
   assert.match(auditSrc, /onCancelReprocessTmdb/);
@@ -7925,8 +7927,9 @@ test('Reprocessar somente faltantes + timers, Prime Video Episode-Show/Complete 
   assert.match(appSrc, /syncStatusLabel/);
 
   const auditSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/DataAuditView.tsx'), 'utf8');
-  assert.match(auditSrc, /Decorrido/);
-  assert.match(auditSrc, /Restante/);
+  assert.match(auditSrc, /Tempo:/);
+  assert.match(auditSrc, /elapsedMs/);
+  assert.match(auditSrc, /etaMs/);
   assert.match(auditSrc, /formatTimerDuration/);
 
   // 6) Padronização cross-page: todas as abas usam grade compacta de 6 colunas e ampla de 4 colunas
@@ -9090,6 +9093,173 @@ test('TMDB em etapas: limpa ruído de release, separa S01E01/T1 E2 (Supernatural
   assert.doesNotMatch(appSrc, /fetchAdminUserLibrary/);
   assert.doesNotMatch(appSrc, /saveAdminUserTmdbCache/);
   assert.match(appSrc, /if \(!task\.isSelf \|\| task\.ownerUserId !== user\.id\) return;/);
+});
+
+test('Auditoria de Dados: trava de loop TMDB sem imagem, conflito real de streaming, fila de exceções curtas e resumo separado', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const React = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { DataAuditView, detectMultiStreamingConflict } = loadTsModule('src/components/DataAuditView.tsx');
+  const tmdbLog = loadTsModule('src/lib/tmdbLog.ts');
+  const { TMDB_MATCHER_VERSION } = loadTsModule('src/lib/tmdb.ts');
+
+  assert.equal(TMDB_MATCHER_VERSION, 10);
+
+  const mkGroup = (id, title, rows) => ({
+    id,
+    title,
+    rows,
+    episodeCount: rows.length,
+    latestWatchedAt: '2026-12-20T12:00:00Z',
+  });
+
+  // 1) detectMultiStreamingConflict: exige >= 2 streamings E divergência real (ano >= 2 ou media_kind conflitante)
+  const singleProv = mkGroup('g-single', 'Only One', [
+    { id: 'r1', provider: 'netflix', media_kind: 'movie', production_year: 2020 },
+    { id: 'r2', provider: 'netflix', media_kind: 'series', production_year: 2024 },
+  ]);
+  assert.equal(detectMultiStreamingConflict(singleProv), null);
+
+  const twoProvMinorYear = mkGroup('g-ok', 'Same Work', [
+    { id: 'r1', provider: 'netflix', media_kind: 'movie', production_year: 2022 },
+    { id: 'r2', provider: 'primevideo', media_kind: 'movie', production_year: 2023 },
+  ]);
+  assert.equal(detectMultiStreamingConflict(twoProvMinorYear), null);
+
+  const twoProvYearConflict = mkGroup('g-year', 'Remake Conflict', [
+    { id: 'r1', provider: 'netflix', media_kind: 'movie', production_year: 2005 },
+    { id: 'r2', provider: 'max', media_kind: 'movie', production_year: 2024 },
+  ]);
+  const yearMsg = detectMultiStreamingConflict(twoProvYearConflict);
+  assert.ok(yearMsg && /anos divergentes \(2005 vs\. 2024\)/.test(yearMsg));
+
+  const twoProvKindConflict = mkGroup('g-kind', 'Kind Conflict', [
+    { id: 'r1', provider: 'disney', media_kind: 'movie', production_year: 2021 },
+    { id: 'r2', provider: 'primevideo', media_kind: 'series', production_year: 2021 },
+  ]);
+  const kindMsg = detectMultiStreamingConflict(twoProvKindConflict);
+  assert.ok(kindMsg && /media_kind conflitante/.test(kindMsg));
+
+  // 2) Render estático da Fila de exceções curtas e do resumo pós-execução separado
+  const manualConflict = mkGroup('g-manual-conflict', 'Already Linked Conflict', [
+    { id: 'm1', provider: 'netflix', media_kind: 'movie', production_year: 2000 },
+    { id: 'm2', provider: 'max', media_kind: 'series', production_year: 2024 },
+  ]);
+  const ambiguousGroup = mkGroup('g-ambig', 'Homonym Mystery', [
+    { id: 'a1', provider: 'netflix', media_kind: 'movie', production_year: null },
+  ]);
+  const candidateGroup = mkGroup('g-cand', 'Candidate Needed', [
+    { id: 'c1', provider: 'primevideo', media_kind: 'series', production_year: null },
+  ]);
+  const simpleUnmatched = mkGroup('g-unmatched', 'Simple Unmatched', [
+    { id: 'u1', provider: 'netflix', media_kind: 'movie', production_year: 2021 },
+  ]);
+  const neverSearched = mkGroup('g-never', 'Never Searched', [
+    { id: 'n1', provider: 'netflix', media_kind: 'movie', production_year: 2023 },
+  ]);
+
+  tmdbLog.setTmdbRunStats({
+    total: 10,
+    processed: 10,
+    resolved: 4,
+    autoPendingCount: 1,
+    exceptionsCount: 3,
+    noPosterCount: 2,
+    skipped: 2,
+    failed: 0,
+    active: false,
+    startedAt: Date.now() - 12_000,
+    finishedAt: Date.now(),
+  });
+  let html = '';
+  try {
+    html = renderToStaticMarkup(
+      React.createElement(DataAuditView, {
+        issues: [],
+        onRefreshMissingStaff: async () => {},
+        onRefreshChapterSources: async () => {},
+        onReprocessMissingTmdb: async () => {},
+        onQuickLinkTmdb: async () => {},
+        movieGroups: [twoProvYearConflict, manualConflict, ambiguousGroup, simpleUnmatched, neverSearched],
+        seriesGroups: [candidateGroup],
+        animeMetadata: {
+          'g-manual-conflict': { tmdbId: 555, tmdbMediaType: 'movie' },
+        },
+        tmdbCoverCache: {
+          'g-ambig': { reviewStatus: 'ambiguous_review', candidatesCount: 3, matcherVersion: 10, unmatched: true },
+          'g-cand': { reviewStatus: 'candidate_found', candidatesCount: 2, matcherVersion: 10, unmatched: true },
+          'g-unmatched': { reviewStatus: 'unmatched', candidatesCount: 0, matcherVersion: 10, unmatched: true },
+        },
+        onOpenManga: () => {},
+        onOpenAnimeAniList: () => {},
+        onOpenAnimeSeries: () => {},
+        adminInvitesEnabled: false,
+        initialInvites: [],
+      }),
+    );
+  } finally {
+    tmdbLog.clearTmdbLogs();
+  }
+
+  // Fila de exceções curtas: contém apenas conflito real + ambíguo + candidato (exclui manual, unmatched e nunca_buscado)
+  assert.match(html, /Fila de exceções curtas \(3\)/);
+  assert.match(html, /Vincular TMDB/);
+  const queueStart = html.indexOf('Fila de exceções curtas (3)');
+  const queueEnd = html.indexOf('Todos (6)', queueStart);
+  assert.ok(queueStart >= 0 && queueEnd > queueStart, 'Delimitadores da fila de exceções curtas não encontrados');
+  const queueSlice = html.slice(queueStart, queueEnd);
+  assert.match(queueSlice, /Remake Conflict/);
+  assert.match(queueSlice, /Homonym Mystery/);
+  assert.match(queueSlice, /Candidate Needed/);
+  assert.doesNotMatch(queueSlice, /Already Linked Conflict/);
+  assert.doesNotMatch(queueSlice, /Simple Unmatched/);
+  assert.doesNotMatch(queueSlice, /Never Searched/);
+
+  // Resumo pós-execução separado (estado tmdbLog + template DataAuditView)
+  tmdbLog.setTmdbRunStats({
+    total: 10,
+    processed: 10,
+    resolved: 4,
+    autoPendingCount: 1,
+    exceptionsCount: 3,
+    noPosterCount: 2,
+    skipped: 2,
+    failed: 0,
+    active: false,
+    startedAt: Date.now() - 12_000,
+    finishedAt: Date.now(),
+  });
+  const statsSnap = tmdbLog.getTmdbLogSnapshot().runStats;
+  assert.equal(statsSnap?.resolved, 4);
+  assert.equal(statsSnap?.autoPendingCount, 1);
+  assert.equal(statsSnap?.exceptionsCount, 3);
+  assert.equal(statsSnap?.noPosterCount, 2);
+  tmdbLog.clearTmdbLogs();
+
+  const auditSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/DataAuditView.tsx'), 'utf8');
+  assert.match(auditSrc, /Resolvidas auto:/);
+  assert.match(auditSrc, /Auto-pendentes:/);
+  assert.match(auditSrc, /Exceções humanas:/);
+  assert.match(auditSrc, /Sem imagem:/);
+  assert.match(auditSrc, /Erros:/);
+  assert.match(auditSrc, /Faltam:/);
+  assert.match(auditSrc, /Tempo:/);
+
+  // 3) Trava de loop "TMDB sem imagem" nos dois fluxos (App.tsx e SeriesMoviesWorkspace.tsx) + isolamento user.id
+  const appSrc = fs.readFileSync(path.join(process.cwd(), 'src/App.tsx'), 'utf8');
+  const wsSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/SeriesMoviesWorkspace.tsx'), 'utf8');
+  assert.match(appSrc, /alreadyConfirmedNoPoster/);
+  assert.match(appSrc, /titleUnchanged/);
+  assert.match(appSrc, /lastQueryRaw: task\.group\.title/);
+  assert.match(appSrc, /handleQuickLinkTmdb/);
+  assert.match(appSrc, /saveAnimeSeriesMetadata\(user\.id, groupId/);
+  assert.doesNotMatch(appSrc, /listAdminUsers/);
+  assert.doesNotMatch(appSrc, /fetchAdminUserLibrary/);
+  assert.doesNotMatch(appSrc, /saveAdminUserTmdbCache/);
+  assert.match(wsSrc, /alreadyConfirmedNoPoster/);
+  assert.match(wsSrc, /titleUnchanged/);
+  assert.match(wsSrc, /lastQueryRaw: g\.title/);
 });
 
 

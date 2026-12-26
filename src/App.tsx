@@ -1931,7 +1931,22 @@ export default function App() {
         const hasPoster = Boolean(cached && !cached.unmatched && cached.url && /^https?:\/\//i.test(cached.url));
         const hasThumb = Boolean(getGroupLatestThumbnail(group.rows));
         const hasAnyCover = hasPoster || hasThumb;
-        const needsManualFix = Boolean(manualId && (!hasPoster || cached?.id !== manualId));
+        const cachedVer = cached?.matcherVersion ?? 1;
+        const titleUnchanged = Boolean(
+          !cached?.lastQueryRaw ||
+            cached.lastQueryRaw.trim().toLowerCase() === group.title.trim().toLowerCase(),
+        );
+        const alreadyConfirmedNoPoster = Boolean(
+          cached &&
+            cachedVer >= TMDB_MATCHER_VERSION &&
+            cached.id &&
+            !cached.url &&
+            titleUnchanged &&
+            (!manualId || cached.id === manualId),
+        );
+        const needsManualFix = Boolean(
+          manualId && !alreadyConfirmedNoPoster && (!hasPoster || cached?.id !== manualId),
+        );
 
         if (needsManualFix) {
           tasks.push({ ownerUserId, ownerLabel, isSelf, group, mediaType, savedMeta, cached });
@@ -1948,14 +1963,13 @@ export default function App() {
           continue;
         }
         // Skip items already confirmed unmatched, awaiting candidate review, or posterless at the current matcher version
-        const cachedVer = cached?.matcherVersion ?? 1;
         const alreadyConfirmedMissing = Boolean(
-          cached &&
-            cachedVer >= TMDB_MATCHER_VERSION &&
-            (cached.unmatched ||
-              cached.reviewStatus === 'candidate_found' ||
-              cached.reviewStatus === 'ambiguous_review' ||
-              (cached.id && !cached.url)),
+          alreadyConfirmedNoPoster ||
+            (cached &&
+              cachedVer >= TMDB_MATCHER_VERSION &&
+              (cached.unmatched ||
+                cached.reviewStatus === 'candidate_found' ||
+                cached.reviewStatus === 'ambiguous_review')),
         );
         if (alreadyConfirmedMissing) {
           ignoredAlreadyChecked++;
@@ -1986,6 +2000,9 @@ export default function App() {
           resolved: 0,
           skipped: 0,
           failed: 0,
+          autoPendingCount: 0,
+          exceptionsCount: 0,
+          noPosterCount: 0,
           currentLabel: `Nenhuma capa pendente (${ignoredWithCover} já com capa ignoradas).`,
           active: false,
           startedAt: runStartedAt,
@@ -2011,6 +2028,9 @@ export default function App() {
       >();
       let resolved = 0;
       let skipped = 0;
+      let autoPendingCount = 0;
+      let exceptionsCount = 0;
+      let noPosterCount = 0;
       let failed = 0;
       let processed = 0;
       let serverUnavailable = false;
@@ -2026,6 +2046,9 @@ export default function App() {
         resolved: 0,
         skipped: 0,
         failed: 0,
+        autoPendingCount: 0,
+        exceptionsCount: 0,
+        noPosterCount: 0,
         currentLabel: `${tasks[0].ownerLabel} · ${tasks[0].group.title}`,
         active: true,
         startedAt: workStartedAt,
@@ -2104,7 +2127,11 @@ export default function App() {
             return { error: `Erro no dossiê #${targetId}: ${dossierRes.error}`, diagnostic: lastDiag };
           }
           if (dossierRes.dossier) {
-            return { item: buildTmdbCoverCacheItem(dossierRes.dossier), diagnostic: lastDiag };
+            const built = buildTmdbCoverCacheItem(dossierRes.dossier);
+            return {
+              item: built.url ? built : { ...built, lastQueryRaw: task.group.title },
+              diagnostic: lastDiag,
+            };
           }
           return { error: `Dossiê #${targetId} retornou vazio`, diagnostic: lastDiag };
         })();
@@ -2144,6 +2171,12 @@ export default function App() {
               }
             } else {
               skipped++;
+              const isException =
+                cachedInRun.reviewStatus === 'ambiguous_review' ||
+                cachedInRun.reviewStatus === 'candidate_found';
+              if (isException) exceptionsCount++;
+              else if (cachedInRun.unmatched) autoPendingCount++;
+              else noPosterCount++;
               if (task.isSelf) {
                 const cachedDiag: TmdbDiagnosticDetail | undefined =
                   cachedInRun.lastQueryRaw || cachedInRun.endpointsTried
@@ -2230,6 +2263,13 @@ export default function App() {
                         : result.item.unmatched
                           ? 'unmatched'
                           : 'saved';
+                  if (outcomeStatus === 'ambiguous_review' || outcomeStatus === 'candidate_found') {
+                    exceptionsCount++;
+                  } else if (result.item.unmatched) {
+                    autoPendingCount++;
+                  } else {
+                    noPosterCount++;
+                  }
                   const diagSuffix = result.diagnostic
                     ? ` · ${formatTmdbDiagnosticLine(result.diagnostic)}`
                     : '';
@@ -2264,6 +2304,9 @@ export default function App() {
             resolved,
             skipped,
             failed,
+            autoPendingCount,
+            exceptionsCount,
+            noPosterCount,
             currentLabel: label,
             active: true,
             startedAt: workStartedAt,
@@ -2278,14 +2321,18 @@ export default function App() {
 
       const wasCancelled = tmdbAuditCancelRef.current;
       const finishedAt = Date.now();
+      const remainingCount = Math.max(0, tasks.length - processed);
       setTmdbRunStats({
         total: tasks.length,
         processed,
         resolved,
         skipped,
         failed,
+        autoPendingCount: autoPendingCount + remainingCount,
+        exceptionsCount,
+        noPosterCount,
         currentLabel: wasCancelled
-          ? `Interrompido (${tasks.length - processed} restante(s)).`
+          ? `Interrompido (${remainingCount} restante(s)).`
           : 'Concluído.',
         active: false,
         cancelled: wasCancelled,
@@ -2293,12 +2340,12 @@ export default function App() {
         finishedAt,
       });
       appendTmdbLog(
-        `Auditoria ${wasCancelled ? 'interrompida' : 'concluída'}: ${resolved} resolvida(s), ${skipped} sem capa/match, ${failed} erro(s), ${tasks.length - processed} restante(s).`,
+        `Auditoria ${wasCancelled ? 'interrompida' : 'concluída'}: ${resolved} resolvida(s), ${autoPendingCount + remainingCount} auto-pendente(s), ${exceptionsCount} exceção(ões) humana(s), ${noPosterCount} sem imagem (paus.), ${failed} erro(s).`,
       );
       pushToast(
         wasCancelled
-          ? `Reprocessamento pausado: ${resolved} resolvida(s), ${tasks.length - processed} restante(s).`
-          : `Reprocessamento TMDB concluído: ${resolved} capa(s) resolvida(s), ${skipped} sem imagem/match, ${failed} erro(s).`,
+          ? `Reprocessamento pausado: ${resolved} resolvida(s), ${remainingCount} restante(s).`
+          : `Auditoria concluída: ${resolved} resolvida(s), ${exceptionsCount} exceção(ões), ${failed} erro(s).`,
         failed > 0 ? 'info' : 'success',
       );
     } finally {
@@ -2311,6 +2358,51 @@ export default function App() {
         setTmdbWorkerStatus('idle', 'audit');
       }
     }
+  }
+
+  async function handleQuickLinkTmdb(groupId: string, candidate: TmdbSummaryItem) {
+    if (!user) return;
+    const curMeta = animeMetadata[groupId] || { userStatus: null };
+    const saved = await saveAnimeSeriesMetadata(user.id, groupId, {
+      ...curMeta,
+      tmdbId: candidate.id,
+      tmdbMediaType: candidate.mediaType,
+    });
+    setAnimeMetadata((prev) => ({ ...prev, [groupId]: saved }));
+
+    const dossierRes = await fetchTmdbDossierCloud(candidate.id, candidate.mediaType);
+    if (dossierRes.dossier) {
+      const built = buildTmdbCoverCacheItem(dossierRes.dossier);
+      const groupObj =
+        watchGroupClassification.movieGroups.find((g) => g.id === groupId) ||
+        watchGroupClassification.seriesGroups.find((g) => g.id === groupId);
+      const nextItem =
+        built.url || !groupObj ? built : { ...built, lastQueryRaw: groupObj.title };
+      handleUpdateTmdbCoverCache({ [groupId]: nextItem });
+      recordTmdbGroupOutcome(
+        groupId,
+        'saved',
+        nextItem.url
+          ? `Vínculo manual salvo (#${nextItem.id} ${nextItem.title})`
+          : `Vínculo manual salvo (#${nextItem.id} ${nextItem.title}) sem imagem de pôster`,
+      );
+    } else {
+      handleUpdateTmdbCoverCache({
+        [groupId]: {
+          id: candidate.id,
+          mediaType: candidate.mediaType,
+          url: candidate.posterUrl ?? null,
+          title: candidate.title,
+          ptTitle: candidate.ptTitle ?? null,
+          originalTitle: candidate.originalTitle ?? null,
+          englishTitle: candidate.englishTitle ?? null,
+          originalLanguage: candidate.originalLanguage ?? null,
+          year: candidate.year ?? null,
+          matcherVersion: TMDB_MATCHER_VERSION,
+        },
+      });
+    }
+    pushToast(`Vinculado manualmente ao TMDB: ${candidate.title}.`, 'success');
   }
 
   async function handleSaveChapterRef(id: number, count: number | null) {
@@ -3406,6 +3498,7 @@ export default function App() {
               onRefreshChapterSources={handleRefreshChapters}
               onReprocessMissingTmdb={handleReprocessMissingTmdb}
               onCancelReprocessTmdb={handleCancelTmdbReprocess}
+              onQuickLinkTmdb={handleQuickLinkTmdb}
               movieGroups={watchGroupClassification.movieGroups}
               seriesGroups={watchGroupClassification.seriesGroups}
               animeMetadata={animeMetadata}

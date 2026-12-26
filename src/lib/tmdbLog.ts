@@ -35,6 +35,9 @@ export interface TmdbRunStats {
   resolved: number;
   skipped: number;
   failed: number;
+  autoPendingCount?: number;
+  exceptionsCount?: number;
+  noPosterCount?: number;
   currentLabel: string | null;
   active: boolean;
   cancelled?: boolean;
