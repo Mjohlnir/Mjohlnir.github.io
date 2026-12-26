@@ -9514,6 +9514,230 @@ test('Episódios soltos <Ep>-<Série>, ruído genérico/esportes, corte de relev
   assert.match(wsSrc, /isNonWorkNoiseTitle\(g\.title\)/);
 });
 
+test('systemic catalog integrity: pagination tie-breaker, generic-slug ordinal guard, timestamp sort/date, disambiguation, and audit summary', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const React = (await import('react')).default;
+  const { renderToStaticMarkup } = await import('react-dom/server');
+
+  // 1) cloud.ts pagination tie-breaker & dedup source assertions
+  const cloudSrc = fs.readFileSync(path.join(process.cwd(), 'src/lib/cloud.ts'), 'utf8');
+  assert.match(cloudSrc, /tieBreakerColumn/);
+  assert.match(cloudSrc, /nullsFirst:\s*false/);
+  assert.match(cloudSrc, /source_event_id/);
+  assert.match(cloudSrc, /const dedupKey = `\$\{String\(w\.source \|\| event\.provider \|\| 'crunchyroll'\)\.toLowerCase\(\)\}::\$\{event\.id\}`/);
+  assert.match(cloudSrc, /fetchAllRows<RawDbWatchRow>\('watch_events',\s*userId,\s*'watched_at',\s*'source_event_id'\)/);
+
+  // 2) streamingImport.ts ordinal suffix ONLY on real same-day generic-slug collisions
+  const streamingImport = await loadTsModule('src/lib/streamingImport.ts');
+  const importRows = streamingImport.convertStreamingRecordsToWatchRows(
+    [
+      {
+        seriesTitle: 'Série Sem Código',
+        episodeTitle: 'Episódio',
+        season: null,
+        episode: null,
+        date: '2026-06-27T18:00:00Z',
+        kind: 'series',
+        hasStructuredEpisode: false,
+      },
+      {
+        seriesTitle: 'Série Sem Código',
+        episodeTitle: 'Episódio',
+        season: null,
+        episode: null,
+        date: '2026-06-27T19:00:00Z',
+        kind: 'series',
+        hasStructuredEpisode: false,
+      },
+      {
+        seriesTitle: 'Série Com Código',
+        episodeTitle: 'Piloto',
+        season: 1,
+        episode: 1,
+        date: '2026-06-27T18:00:00Z',
+        kind: 'series',
+        hasStructuredEpisode: true,
+      },
+      {
+        seriesTitle: 'Série Com Código',
+        episodeTitle: 'Segundo Episódio',
+        season: null,
+        episode: null,
+        date: '2026-06-27T20:00:00Z',
+        kind: 'series',
+        hasStructuredEpisode: false,
+      },
+    ],
+    'netflix',
+  );
+  const importIds = importRows.map((r) => r.id);
+  assert.equal(importIds.length, 4);
+  assert.ok(importIds.some((id) => String(id).endsWith(':episodio:2026-06-27')));
+  assert.ok(importIds.some((id) => String(id).endsWith(':episodio:2026-06-27:2')));
+  assert.ok(importIds.some((id) => String(id).endsWith(':s1e1')));
+  assert.ok(importIds.some((id) => String(id).endsWith(':segundo-episodio:2026-06-27')));
+
+  // 3) pickLaterIsoDate + groupWatchEventsBySeries / mergeWatchGroupsByResolvedIds preserving ep 1..7
+  const mediaHelpers = await loadTsModule('src/lib/mediaHelpers.ts');
+  assert.equal(
+    mediaHelpers.pickLaterIsoDate('2026-06-28T01:00:00Z', '2026-06-27T23:30:00-03:00'),
+    '2026-06-27T23:30:00-03:00',
+  );
+  const epRows = Array.from({ length: 7 }, (_, i) => ({
+    id: `wb-${i + 1}`,
+    series_id: 'jellyfin:series:widows-bay',
+    series: "Widow's Bay",
+    season: 1,
+    episode: i + 1,
+    title: `Capítulo ${i + 1}`,
+    date: `2026-12-${String(10 + i).padStart(2, '0')}T20:00:00Z`,
+    completed: true,
+    provider: 'appletv',
+    media_kind: 'series',
+  }));
+  const grouped = mediaHelpers.groupWatchEventsBySeries(epRows);
+  assert.equal(grouped.length, 1);
+  assert.equal(grouped[0].rows.length, 7);
+  assert.deepEqual(
+    grouped[0].rows.map((r) => r.episode).sort((a, b) => a - b),
+    [1, 2, 3, 4, 5, 6, 7],
+  );
+  const merged = mediaHelpers.mergeWatchGroupsByResolvedIds(
+    grouped,
+    { [grouped[0].id]: { id: 999001, mediaType: 'tv', unmatched: false } },
+    {},
+  );
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].rows.length, 7);
+
+  // 4) effectiveActivityDate matches real activity row (ignores unstarted/incomplete newer date unless ts === 0)
+  const mixedGroup = {
+    id: 'g-mixed',
+    title: 'Blade Runner 2099',
+    latestDate: '2026-12-25T10:00:00Z',
+    rows: [
+      { id: 'r1', season: 1, episode: 1, date: '2026-12-20T21:00:00Z', completed: true },
+      { id: 'r2', season: 1, episode: 2, date: '2026-12-25T10:00:00Z', completed: false, playhead: 0 },
+    ],
+  };
+  assert.equal(mediaHelpers.getGroupEffectiveActivityDate(mixedGroup), '2026-12-20T21:00:00Z');
+  const layer2Group = {
+    id: 'g-l2',
+    title: 'Planned Show',
+    latestDate: '2026-12-22T10:00:00Z',
+    rows: [{ id: 'r3', season: 1, episode: 1, date: '2026-12-22T10:00:00Z', completed: false, playhead: 0 }],
+  };
+  assert.equal(mediaHelpers.getGroupEffectiveActivityDate(layer2Group), '2026-12-22T10:00:00Z');
+
+  // 5) Layer 1 vs Layer 2 AniList fallback isolation (preserving completedAt priority)
+  const oldCompletedEntry = {
+    anilist_id: 288,
+    status: 'COMPLETED',
+    completedAt: { year: 2005, month: 2, day: 1 },
+    updatedAt: Math.floor(Date.parse('2026-12-25T12:00:00Z') / 1000),
+    media: { id: 288, title: { romaji: 'Bakuten Shoot Beyblade' } },
+  };
+  const layer2AniListEntry = {
+    anilist_id: 304,
+    status: 'CURRENT',
+    updatedAt: Math.floor(Date.parse('2026-12-25T23:00:00Z') / 1000),
+    media: { id: 304, title: { romaji: 'Air Gear' } },
+  };
+  const recentStreamTs = mediaHelpers.getEffectiveActivityTimestamp({ group: mixedGroup });
+  const oldCompletedTs = mediaHelpers.getEffectiveActivityTimestamp({
+    entry: oldCompletedEntry,
+    activityCreatedAt: Math.floor(Date.parse('2026-12-25T22:00:00Z') / 1000),
+  });
+  const layer2Ts = mediaHelpers.getEffectiveActivityTimestamp({ entry: layer2AniListEntry });
+  assert.equal(layer2Ts, 0);
+  const orderedIds = [
+    { id: 'layer2', ts: layer2Ts, fb: mediaHelpers.getEntryFallbackUpdatedTs(layer2AniListEntry) },
+    { id: 'old-2005', ts: oldCompletedTs, fb: mediaHelpers.getEntryFallbackUpdatedTs(oldCompletedEntry) },
+    { id: 'stream-2026', ts: recentStreamTs, fb: 0 },
+  ]
+    .sort((a, b) => mediaHelpers.compareByActivityTimestampDesc(a.ts, b.ts, a.id, b.id, a.fb, b.fb))
+    .map((x) => x.id);
+  assert.deepEqual(orderedIds, ['stream-2026', 'old-2005', 'layer2']);
+
+  // 6) buildAmbiguousWatchGroupTitleKeys + SeriesMoviesWorkspace / TrackingHubView wiring
+  const ambKeys = mediaHelpers.buildAmbiguousWatchGroupTitleKeys(
+    [
+      { id: 's-1999', title: 'Hunter x Hunter', rows: [{ id: 'a', production_year: 1999 }] },
+      { id: 's-2011', title: 'Hunter x Hunter', rows: [{ id: 'b', production_year: 2011 }] },
+      { id: 's-uniq', title: 'Chernobyl', rows: [{ id: 'c', production_year: 2019 }] },
+    ],
+    {},
+    {},
+  );
+  assert.ok(ambKeys.has('hunter x hunter'));
+  assert.ok(!ambKeys.has('chernobyl'));
+  const wsSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/SeriesMoviesWorkspace.tsx'), 'utf8');
+  const thSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/TrackingHubView.tsx'), 'utf8');
+  assert.match(wsSrc, /buildAmbiguousWatchGroupTitleKeys/);
+  assert.match(wsSrc, /effectiveActivityDate/);
+  assert.ok(wsSrc.indexOf('a.effectiveActivityTs') < wsSrc.indexOf('filtered.slice(0, visibleLimit)'));
+  assert.match(thSrc, /buildAmbiguousWatchGroupTitleKeys/);
+
+  // 7) analyzeWatchHistoryIntegrity & DataAuditView rendering
+  const integrity = mediaHelpers.analyzeWatchHistoryIntegrity([
+    {
+      id: 'g-gap',
+      title: "Widow's Bay",
+      latestDate: '2026-12-16T20:00:00Z',
+      rows: [
+        { id: 'w1', season: 1, episode: 1, date: '2026-12-10T20:00:00Z', completed: true },
+        { id: 'w7', season: 1, episode: 7, date: '2026-12-16T20:00:00Z', completed: true },
+      ],
+    },
+    mixedGroup,
+  ]);
+  assert.equal(integrity.gapGroupsCount, 1);
+  assert.equal(integrity.totalMissingEpisodes, 5);
+  assert.equal(integrity.gapSamples[0].ranges[0], 'T1: EP 2–6');
+  assert.equal(integrity.sortDivergenceCount, 1);
+  assert.equal(integrity.sortDivergenceSamples[0].sortDay, '2026-12-20');
+  assert.equal(integrity.sortDivergenceSamples[0].latestRowDay, '2026-12-25');
+
+  const { DataAuditView } = await loadTsModule('src/components/DataAuditView.tsx');
+  const html = renderToStaticMarkup(
+    React.createElement(DataAuditView, {
+      issues: [],
+      onRefreshMissingStaff: async () => {},
+      onRefreshChapterSources: async () => {},
+      onReprocessMissingTmdb: async () => {},
+      movieGroups: [],
+      seriesGroups: [
+        {
+          id: 'g-gap',
+          title: "Widow's Bay",
+          latestDate: '2026-12-16T20:00:00Z',
+          completeCount: 2,
+          uniqueEpisodeCount: 2,
+          years: new Set(['2026']),
+          rows: [
+            { id: 'w1', season: 1, episode: 1, date: '2026-12-10T20:00:00Z', completed: true, provider: 'appletv' },
+            { id: 'w7', season: 1, episode: 7, date: '2026-12-16T20:00:00Z', completed: true, provider: 'appletv' },
+          ],
+        },
+        { ...mixedGroup, completeCount: 1, uniqueEpisodeCount: 1, years: new Set(['2026']) },
+      ],
+      animeMetadata: {},
+      tmdbCoverCache: {},
+      onOpenManga: () => {},
+      onOpenAnimeAniList: () => {},
+      onOpenAnimeSeries: () => {},
+      adminInvitesEnabled: false,
+      initialInvites: [],
+    }),
+  );
+  assert.match(html, /Integridade do histórico de episódios/);
+  assert.match(html, /Grupos com lacunas de episódios/);
+  assert.match(html, /1 grupo\(s\) · 5 ep\. faltante\(s\)/);
+  assert.match(html, /Divergência sortDate vs\. última data/);
+  assert.match(html, /sort: 2026-12-20 · histórico: 2026-12-25/);
+});
+
 
 
 

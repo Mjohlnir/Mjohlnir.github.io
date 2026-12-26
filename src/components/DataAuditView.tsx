@@ -20,6 +20,7 @@ import {
 } from '@/src/lib/cloud';
 import {
   aggregateWatchGroupMeta,
+  analyzeWatchHistoryIntegrity,
   formatIsoDate,
   formatWatchProviderLabel,
   getGroupLatestThumbnail,
@@ -443,6 +444,11 @@ export function DataAuditView({
       items,
     };
   }, [movieGroups, seriesGroups, animeMetadata, tmdbCoverCache, tmdbSnap.outcomes]);
+
+  const historyIntegrity = useMemo(
+    () => analyzeWatchHistoryIntegrity([...movieGroups, ...seriesGroups]),
+    [movieGroups, seriesGroups],
+  );
 
   const exceptionQueue = useMemo(() => {
     const allGroups: Array<{ group: AnimeSeriesGroup; kind: 'Filme' | 'Série'; expectedType: 'movie' | 'tv' }> = [
@@ -1096,6 +1102,89 @@ export function DataAuditView({
             ? tmdbSnap.lines.join('\n')
             : 'Nenhuma busca registrada ainda nesta sessão. Abra Filmes/Séries ou clique em "Reprocessar faltantes" para executar a verificação agora.'}
         </pre>
+      </section>
+
+      {/* Compact Episode History Integrity Block */}
+      <section className="space-y-4 rounded-2xl border border-white/[0.07] bg-[#111824] p-5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="space-y-0.5">
+            <h2 className="font-display text-base font-semibold text-white">
+              Integridade do histórico de episódios
+            </h2>
+            <p className="text-xs text-[#9eb0c7]">
+              Verifica lacunas intermediárias na mesma temporada e divergências entre data de ordenação e última data registrada.
+            </p>
+          </div>
+          <span className="tabular-nums text-[11px] font-medium text-[#7c8da5]">
+            {historyIntegrity.totalGroups} grupos verificados
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+          <div className="space-y-2.5 rounded-xl border border-white/[0.06] bg-[#0b1019] p-4">
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-xs font-semibold text-white">Grupos com lacunas de episódios</p>
+              <span className="tabular-nums rounded bg-amber-500/15 px-2 py-0.5 text-[11px] font-semibold text-amber-200">
+                {historyIntegrity.gapGroupsCount} grupo(s) · {historyIntegrity.totalMissingEpisodes} ep. faltante(s)
+              </span>
+            </div>
+            {historyIntegrity.gapSamples.length === 0 ? (
+              <p className="text-[11px] text-[#7c8da5]">Nenhuma lacuna intermediária detectada.</p>
+            ) : (
+              <div className="divide-y divide-white/[0.06]">
+                {historyIntegrity.gapSamples.map((sample) => (
+                  <div key={sample.id} className="flex items-center justify-between gap-2 py-2 text-xs">
+                    <div className="min-w-0">
+                      <p className="truncate font-medium text-white">{sample.title}</p>
+                      <p className="truncate text-[10px] text-[#8d9fb6]">
+                        {sample.missingCount} faltante(s) · {sample.ranges.join(', ')}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => onOpenAnimeSeries(sample.id)}
+                      className="shrink-0 rounded-lg border border-white/10 bg-[#111824] px-2.5 py-1 text-[11px] font-medium text-[#e2e8f0] hover:border-violet-400/50"
+                    >
+                      Inspecionar
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="space-y-2.5 rounded-xl border border-white/[0.06] bg-[#0b1019] p-4">
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-xs font-semibold text-white">Divergência sortDate vs. última data</p>
+              <span className="tabular-nums rounded bg-rose-500/15 px-2 py-0.5 text-[11px] font-semibold text-rose-200">
+                {historyIntegrity.sortDivergenceCount} grupo(s)
+              </span>
+            </div>
+            {historyIntegrity.sortDivergenceSamples.length === 0 ? (
+              <p className="text-[11px] text-[#7c8da5]">Datas de ordenação alinhadas ao histórico.</p>
+            ) : (
+              <div className="divide-y divide-white/[0.06]">
+                {historyIntegrity.sortDivergenceSamples.map((sample) => (
+                  <div key={sample.id} className="flex items-center justify-between gap-2 py-2 text-xs">
+                    <div className="min-w-0">
+                      <p className="truncate font-medium text-white">{sample.title}</p>
+                      <p className="tabular-nums truncate text-[10px] text-[#8d9fb6]">
+                        sort: {sample.sortDay} · histórico: {sample.latestRowDay}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => onOpenAnimeSeries(sample.id)}
+                      className="shrink-0 rounded-lg border border-white/10 bg-[#111824] px-2.5 py-1 text-[11px] font-medium text-[#e2e8f0] hover:border-violet-400/50"
+                    >
+                      Inspecionar
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
       </section>
 
       {/* Admin Invite Management Panel */}

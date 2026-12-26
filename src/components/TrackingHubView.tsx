@@ -7,6 +7,7 @@ import {
   ANIME_MATCHER_VERSION,
   ANIME_STATUS_LABELS,
   buildAmbiguousMediaTitleKeys,
+  buildAmbiguousWatchGroupTitleKeys,
   buildLatestActivityByMediaId,
   classifyMangaOrigin,
   compareByActivityTimestampDesc,
@@ -327,10 +328,18 @@ export function TrackingHubView({
       });
   }, [mangaEntries, aliases, chapterRefs, chapterSources, latestActivityByMediaId]);
 
-  const ambiguousTitleKeys = useMemo(
-    () => buildAmbiguousMediaTitleKeys(animeEntries, aliases),
-    [animeEntries, aliases],
-  );
+  const ambiguousTitleKeys = useMemo(() => {
+    const merged = buildAmbiguousMediaTitleKeys(animeEntries, aliases);
+    const fromGroups = buildAmbiguousWatchGroupTitleKeys(
+      animeGroups,
+      animeMetadata,
+      undefined,
+      animeCoverCache,
+      aliases,
+    );
+    for (const key of fromGroups) merged.add(key);
+    return merged;
+  }, [animeEntries, animeGroups, animeMetadata, animeCoverCache, aliases]);
 
   const animeTrackingRows = useMemo<AnimeTrackingRow[]>(() => {
     const groupsByAniListId = new Map<number, AnimeSeriesGroup[]>();

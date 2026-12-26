@@ -1401,6 +1401,100 @@ export function buildAmbiguousMediaTitleKeys(
 }
 
 /**
+ * Identifica títulos base compartilhados por 2+ grupos de streaming distintos
+ * (séries/filmes/animes) com anos de lançamento diferentes, para exibir "(AAAA)".
+ */
+export function buildAmbiguousWatchGroupTitleKeys(
+  groups: Array<Pick<AnimeSeriesGroup, 'id' | 'title' | 'rows'>> = [],
+  metadataMap: Record<string, AnimeSeriesMetadata | undefined> = {},
+  tmdbCache?: Record<
+    string,
+    | {
+        title?: string | null;
+        ptTitle?: string | null;
+        originalTitle?: string | null;
+        englishTitle?: string | null;
+        year?: number | null;
+        unmatched?: boolean;
+      }
+    | undefined
+  > | null,
+  animeCache?: Record<
+    string,
+    Pick<AnimeCoverCacheItem, 'title' | 'seasonYear' | 'unmatched'> | undefined
+  > | null,
+  aliases: Record<string, string> = {},
+): Set<string> {
+  const byTitle = new Map<string, Set<string>>();
+
+  const extractYear = (
+    group: Pick<AnimeSeriesGroup, 'id' | 'title' | 'rows'>,
+    rawTitle: string,
+  ): number | null => {
+    const tmdb = tmdbCache?.[group.id];
+    if (tmdb && !tmdb.unmatched && Number.isInteger(Number(tmdb.year))) {
+      const y = Number(tmdb.year);
+      if (y >= 1888 && y <= 2100) return y;
+    }
+    const anime = animeCache?.[group.id];
+    if (anime && !anime.unmatched && Number.isInteger(Number(anime.seasonYear))) {
+      const y = Number(anime.seasonYear);
+      if (y >= 1888 && y <= 2100) return y;
+    }
+    const rowYear = (group.rows || []).find(
+      (r) =>
+        typeof r.production_year === 'number' &&
+        r.production_year >= 1888 &&
+        r.production_year <= 2100,
+    )?.production_year;
+    if (rowYear) return rowYear;
+    const match = rawTitle.match(TRAILING_YEAR_RE);
+    if (match) {
+      const y = Number(match[1] ?? match[0].replace(/\D+/g, ''));
+      if (y >= 1888 && y <= 2100) return y;
+    }
+    return null;
+  };
+
+  for (const group of groups) {
+    if (!group || isUnidentifiedWatchTitle(group.title)) continue;
+    const meta = metadataMap[group.id];
+    const tmdb = tmdbCache?.[group.id];
+    const anime = animeCache?.[group.id];
+    const rawTitle =
+      meta?.customTitle?.trim() ||
+      (!tmdb?.unmatched && (tmdb?.ptTitle || tmdb?.title || tmdb?.englishTitle)) ||
+      (!anime?.unmatched && anime?.title) ||
+      group.title ||
+      '';
+    const aliased = aliases[rawTitle] || rawTitle;
+    const key = normalizeDisplayTitleBase(aliased);
+    if (!key) continue;
+    const year = extractYear(group, rawTitle) ?? extractYear(group, group.title);
+    const set = byTitle.get(key) ?? new Set<string>();
+    set.add(`${group.id}::${year ?? 'na'}`);
+    byTitle.set(key, set);
+  }
+
+  const ambiguous = new Set<string>();
+  for (const [key, members] of byTitle.entries()) {
+    const distinctIds = new Set<string>();
+    const distinctYears = new Set<string>();
+    for (const token of members) {
+      const sep = token.lastIndexOf('::');
+      const id = sep >= 0 ? token.slice(0, sep) : token;
+      const year = sep >= 0 ? token.slice(sep + 2) : 'na';
+      distinctIds.add(id);
+      if (year && year !== 'na') distinctYears.add(year);
+    }
+    if (distinctIds.size >= 2 && distinctYears.size >= 2) {
+      ambiguous.add(key);
+    }
+  }
+  return ambiguous;
+}
+
+/**
  * Retorna o título de exibição adicionando "(AAAA)" apenas quando houver ambiguidade
  * confirmada de nome exato entre obras distintas (ex.: Hunter x Hunter (1999) vs (2011)).
  */
@@ -1649,6 +1743,45 @@ function parseIsoActivitySeconds(iso?: string | null): number {
   if (!iso || typeof iso !== 'string') return 0;
   const ms = Date.parse(iso);
   return Number.isFinite(ms) && ms > 0 ? Math.floor(ms / 1000) : 0;
+}
+
+/**
+ * Compara duas datas ISO por timestamp real (Date.parse), evitando bugs de ordenação
+ * lexicográfica entre formatos/fusos diferentes (ex.: `Z` vs. `-03:00` ou `YYYY-MM-DD`).
+ */
+export function pickLaterIsoDate(current: string, candidate?: string | null): string {
+  const next = typeof candidate === 'string' ? candidate.trim() : '';
+  if (!next) return current;
+  if (!current) return next;
+  const currentMs = Date.parse(current);
+  const nextMs = Date.parse(next);
+  if (Number.isFinite(currentMs) && Number.isFinite(nextMs)) {
+    return nextMs > currentMs ? next : current;
+  }
+  return next > current ? next : current;
+}
+
+/**
+ * Retorna a data ISO real usada na ordenação "Assistidos recentemente" de um grupo:
+ * prioriza a linha mais recente com atividade válida (completed ou playhead > 0) e
+ * cai para `group.latestDate` apenas quando nenhuma linha possui timestamp válido (Camada 2).
+ */
+export function getGroupEffectiveActivityDate(
+  group?: Pick<AnimeSeriesGroup, 'rows' | 'latestDate'> | null,
+): string {
+  if (!group) return '';
+  let bestTs = 0;
+  let bestDate = '';
+  for (const r of group.rows || []) {
+    const ts = getWatchEventActivityTimestamp(r);
+    if (ts > 0 && r.date) {
+      if (ts > bestTs || (ts === bestTs && pickLaterIsoDate(bestDate, r.date) !== bestDate)) {
+        bestTs = ts;
+        bestDate = r.date;
+      }
+    }
+  }
+  return bestDate || group.latestDate || '';
 }
 
 /**
@@ -3089,7 +3222,7 @@ export function groupWatchEventsBySeries(events: WatchEvent[]): AnimeSeriesGroup
     if (r.completed) group.completeCount++;
     if (r.date) {
       group.years.add(r.date.slice(0, 4));
-      if (r.date > group.latestDate) group.latestDate = r.date;
+      group.latestDate = pickLaterIsoDate(group.latestDate, r.date);
     }
   }
 
@@ -4213,7 +4346,7 @@ export function mergeWatchGroupsByResolvedIds(
         if (r.completed) completeCount++;
         if (r.date) {
           combinedYears.add(r.date.slice(0, 4));
-          if (r.date > latestDate) latestDate = r.date;
+          latestDate = pickLaterIsoDate(latestDate, r.date);
         }
       }
     }
@@ -5594,3 +5727,129 @@ export function deduplicateDiscoverByFranchise<T extends AniListMedia>(
     };
   });
 }
+
+export interface WatchHistoryGapSample {
+  id: string;
+  title: string;
+  missingCount: number;
+  ranges: string[];
+}
+
+export interface WatchHistorySortDivergenceSample {
+  id: string;
+  title: string;
+  sortDay: string;
+  latestRowDay: string;
+}
+
+export interface WatchHistoryIntegritySummary {
+  totalGroups: number;
+  gapGroupsCount: number;
+  totalMissingEpisodes: number;
+  gapSamples: WatchHistoryGapSample[];
+  sortDivergenceCount: number;
+  sortDivergenceSamples: WatchHistorySortDivergenceSample[];
+}
+
+function toIsoDayString(iso?: string | null): string {
+  const raw = typeof iso === 'string' ? iso.trim() : '';
+  if (!raw) return '';
+  const ms = Date.parse(raw);
+  if (Number.isFinite(ms)) return new Date(ms).toISOString().slice(0, 10);
+  return /^\d{4}-\d{2}-\d{2}/.test(raw) ? raw.slice(0, 10) : '';
+}
+
+/**
+ * Audita a integridade do histórico de episódios dos grupos de streaming:
+ * - Lacunas intermediárias dentro da mesma temporada (ex.: EP 1 e EP 7 sem EP 2–6).
+ * - Divergência entre o dia usado em `getEffectiveActivityTimestamp({ group })` (sortDate)
+ *   e a data mais recente presente nas linhas do grupo.
+ */
+export function analyzeWatchHistoryIntegrity(
+  groups: Array<Pick<AnimeSeriesGroup, 'id' | 'title' | 'rows' | 'latestDate'>> = [],
+): WatchHistoryIntegritySummary {
+  const gapAll: WatchHistoryGapSample[] = [];
+  const divergenceAll: WatchHistorySortDivergenceSample[] = [];
+  let totalMissingEpisodes = 0;
+
+  for (const group of groups) {
+    if (!group) continue;
+    const rows = Array.isArray(group.rows) ? group.rows : [];
+
+    // 1) Lacunas intermediárias por temporada
+    const epsBySeason = new Map<number, Set<number>>();
+    let latestRowDate = '';
+    for (const r of rows) {
+      if (r.date) {
+        latestRowDate = pickLaterIsoDate(latestRowDate, r.date);
+      }
+      const epRaw = r.episode;
+      if (epRaw == null) continue;
+      const ep = Number(epRaw);
+      if (!Number.isInteger(ep) || ep <= 0) continue;
+      const seasonRaw = r.season;
+      const season =
+        seasonRaw != null && Number.isFinite(Number(seasonRaw)) && Number(seasonRaw) >= 0
+          ? Math.round(Number(seasonRaw))
+          : 1;
+      const set = epsBySeason.get(season) ?? new Set<number>();
+      set.add(ep);
+      epsBySeason.set(season, set);
+    }
+
+    let missingInGroup = 0;
+    const ranges: string[] = [];
+    const sortedSeasons = [...epsBySeason.keys()].sort((a, b) => a - b);
+    for (const season of sortedSeasons) {
+      const nums = [...epsBySeason.get(season)!].sort((a, b) => a - b);
+      for (let i = 1; i < nums.length; i++) {
+        const gap = nums[i] - nums[i - 1] - 1;
+        if (gap > 0) {
+          missingInGroup += gap;
+          const start = nums[i - 1] + 1;
+          const end = nums[i] - 1;
+          ranges.push(start === end ? `T${season}: EP ${start}` : `T${season}: EP ${start}–${end}`);
+        }
+      }
+    }
+    if (missingInGroup > 0) {
+      totalMissingEpisodes += missingInGroup;
+      gapAll.push({
+        id: group.id,
+        title: group.title || 'Título não identificado',
+        missingCount: missingInGroup,
+        ranges: ranges.slice(0, 3),
+      });
+    }
+
+    // 2) Divergência sortDate (getEffectiveActivityTimestamp) vs. última row.date
+    const latestRowDay = toIsoDayString(latestRowDate);
+    if (latestRowDay) {
+      const sortTs = getEffectiveActivityTimestamp({ group });
+      const sortDay = sortTs > 0 ? new Date(sortTs * 1000).toISOString().slice(0, 10) : '';
+      if (sortDay !== latestRowDay) {
+        divergenceAll.push({
+          id: group.id,
+          title: group.title || 'Título não identificado',
+          sortDay: sortDay || 'sem atividade válida',
+          latestRowDay,
+        });
+      }
+    }
+  }
+
+  gapAll.sort((a, b) => b.missingCount - a.missingCount || a.title.localeCompare(b.title, 'pt-BR'));
+  divergenceAll.sort(
+    (a, b) => b.latestRowDay.localeCompare(a.latestRowDay) || a.title.localeCompare(b.title, 'pt-BR'),
+  );
+
+  return {
+    totalGroups: groups.length,
+    gapGroupsCount: gapAll.length,
+    totalMissingEpisodes,
+    gapSamples: gapAll.slice(0, 5),
+    sortDivergenceCount: divergenceAll.length,
+    sortDivergenceSamples: divergenceAll.slice(0, 5),
+  };
+}
+

@@ -1326,8 +1326,14 @@ export function convertStreamingRecordsToWatchRows(
     ? records.filter((r) => !r.profileName || profileFilter.has(r.profileName))
     : records;
 
-  // Deduplicate deterministic IDs within the batch while keeping chronological stability
+  // Deduplicate deterministic IDs within the batch while keeping chronological stability.
+  // Append an ordinal suffix ONLY when multiple distinct records collide on a generic
+  // fallback episode slug (e.g. "episodio", "ep", "temporada-1") on the same day,
+  // preserving deterministic IDs for all SxxExx and unique-title episodes.
+  const GENERIC_EP_SLUG_RE =
+    /^(?:ep|episodio|episode|temporada-\d+|season-\d+|temp-\d+|parte-\d+|part-\d+|vol-\d+)$/i;
   const byId = new Map<string, Record<string, unknown>>();
+  const genericCollisionCounts = new Map<string, number>();
 
   for (const r of filtered) {
     const seriesSlug = slugifyIdPart(r.seriesTitle) || 'titulo';
@@ -1335,6 +1341,7 @@ export function convertStreamingRecordsToWatchRows(
     const dayKey = r.date ? r.date.slice(0, 10) : 'nodate';
 
     let eventId: string;
+    let isGenericFallbackKey = false;
     if (isMovie) {
       eventId = r.rawId
         ? `${meta.idPrefix}movie:${slugifyIdPart(r.rawId) || seriesSlug}`
@@ -1343,9 +1350,21 @@ export function convertStreamingRecordsToWatchRows(
       eventId = `${meta.idPrefix}${seriesSlug}:s${r.season}e${r.episode}`;
     } else {
       const epSlug = slugifyIdPart(r.episodeTitle) || 'ep';
-      eventId = r.rawId
-        ? `${meta.idPrefix}${seriesSlug}:${slugifyIdPart(r.rawId) || epSlug}`
-        : `${meta.idPrefix}${seriesSlug}:${epSlug}:${dayKey}`;
+      if (r.rawId) {
+        eventId = `${meta.idPrefix}${seriesSlug}:${slugifyIdPart(r.rawId) || epSlug}`;
+      } else {
+        eventId = `${meta.idPrefix}${seriesSlug}:${epSlug}:${dayKey}`;
+        isGenericFallbackKey = GENERIC_EP_SLUG_RE.test(epSlug);
+      }
+    }
+
+    if (isGenericFallbackKey) {
+      const prevCount = genericCollisionCounts.get(eventId) ?? 0;
+      const nextCount = prevCount + 1;
+      genericCollisionCounts.set(eventId, nextCount);
+      if (nextCount >= 2) {
+        eventId = `${eventId}:${nextCount}`;
+      }
     }
 
     const row: Record<string, unknown> = {

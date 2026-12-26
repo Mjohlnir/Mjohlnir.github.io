@@ -18,6 +18,7 @@ import { loadSavedJellyfinSession } from '@/src/lib/jellyfin';
 import { loadSavedPlexSession } from '@/src/lib/plex';
 import {
   aggregateWatchGroupMeta,
+  buildAmbiguousWatchGroupTitleKeys,
   buildWatchGroupExternalLinks,
   compareByActivityTimestampDesc,
   compareWatchEventsByDayAndEpisode,
@@ -26,6 +27,7 @@ import {
   formatWatchEpisodeLabel,
   formatWatchProviderLabel,
   getEffectiveActivityTimestamp,
+  getGroupEffectiveActivityDate,
   getGroupLatestThumbnail,
   isNonWorkNoiseTitle,
   isSafeHttpUrl,
@@ -149,6 +151,11 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
     setExpandedSeries(null);
   }, [mode]);
 
+  const ambiguousTitleKeys = useMemo(
+    () => buildAmbiguousWatchGroupTitleKeys(groups, animeMetadata, tmdbCoverCache),
+    [groups, animeMetadata, tmdbCoverCache],
+  );
+
   const enriched = useMemo(() => {
     return groups.map((g) => {
       const baseMeta = aggregateWatchGroupMeta(g);
@@ -219,9 +226,18 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
         g,
         savedMeta,
         null,
-        preferredTmdbTitle ? { url: null, title: preferredTmdbTitle } : null,
+        preferredTmdbTitle || meta.year != null
+          ? {
+              url: null,
+              title: preferredTmdbTitle || g.title,
+              seasonYear: meta.year ?? undefined,
+            }
+          : null,
         {},
+        ambiguousTitleKeys,
       );
+      const effectiveActivityTs = getEffectiveActivityTimestamp({ group: g });
+      const effectiveActivityDate = getGroupEffectiveActivityDate(g);
 
       return {
         group: g,
@@ -234,9 +250,11 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
         hasIncompleteRow,
         isMarkedComplete,
         coverUrl,
+        effectiveActivityTs,
+        effectiveActivityDate,
       };
     });
-  }, [groups, animeMetadata, tmdbCoverCache, isSeries]);
+  }, [groups, animeMetadata, tmdbCoverCache, isSeries, ambiguousTitleKeys]);
 
   const availablePlatforms = useMemo(() => {
     const counts = new Map<string, number>();
@@ -347,8 +365,8 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
           return (
             (b.meta.communityRating ?? -1) - (a.meta.communityRating ?? -1) ||
             compareByActivityTimestampDesc(
-              getEffectiveActivityTimestamp({ group: a.group }),
-              getEffectiveActivityTimestamp({ group: b.group }),
+              a.effectiveActivityTs,
+              b.effectiveActivityTs,
               a.group.id,
               b.group.id,
             )
@@ -363,8 +381,8 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
           return (
             (b.meta.year ?? 0) - (a.meta.year ?? 0) ||
             compareByActivityTimestampDesc(
-              getEffectiveActivityTimestamp({ group: a.group }),
-              getEffectiveActivityTimestamp({ group: b.group }),
+              a.effectiveActivityTs,
+              b.effectiveActivityTs,
               a.group.id,
               b.group.id,
             )
@@ -374,8 +392,8 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
           return collator.compare(a.displayTitle, b.displayTitle);
         }
         return compareByActivityTimestampDesc(
-          getEffectiveActivityTimestamp({ group: a.group }),
-          getEffectiveActivityTimestamp({ group: b.group }),
+          a.effectiveActivityTs,
+          b.effectiveActivityTs,
           a.group.id,
           b.group.id,
         );
@@ -1116,7 +1134,7 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
           }
         >
           {filtered.slice(0, visibleLimit).map((item) => {
-            const { group: g, displayTitle, meta, seasons, latest, model, coverUrl } = item;
+            const { group: g, displayTitle, meta, seasons, model, coverUrl, effectiveActivityDate } = item;
             const isExpanded = expandedSeries === g.id;
             const durationText = formatDurationMinutes(meta.totalDurationMs);
             const genresText = meta.genres.slice(0, 2).map(translateGenre).join(' · ');
@@ -1178,8 +1196,8 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
                         </div>
                         <span className="tabular-nums text-xs font-semibold text-[#eab56b]">
                           {meta.communityRating != null ? `★ ${meta.communityRating.toFixed(1)}` : ''}
-                          {meta.communityRating != null && g.latestDate ? ' · ' : ''}
-                          {g.latestDate ? formatIsoDate(g.latestDate) : ''}
+                          {meta.communityRating != null && effectiveActivityDate ? ' · ' : ''}
+                          {effectiveActivityDate ? formatIsoDate(effectiveActivityDate) : ''}
                         </span>
                       </div>
 
@@ -1288,7 +1306,7 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
                           {meta.communityRating != null ? `★ ${meta.communityRating.toFixed(1)}` : 'Em dia'}
                         </span>
                         <span className="text-[#9eb0c7]">
-                          {latest?.date ? formatIsoDate(latest.date) : meta.year || '—'}
+                          {effectiveActivityDate ? formatIsoDate(effectiveActivityDate) : meta.year || '—'}
                         </span>
                       </div>
                     </div>
@@ -1417,7 +1435,7 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
                         {meta.communityRating != null ? `★ ${meta.communityRating.toFixed(1)}` : 'Assistido'}
                       </span>
                       <span className="text-[#9eb0c7]">
-                        {g.latestDate ? formatIsoDate(g.latestDate) : meta.year || '—'}
+                        {effectiveActivityDate ? formatIsoDate(effectiveActivityDate) : meta.year || '—'}
                       </span>
                     </div>
                   </div>

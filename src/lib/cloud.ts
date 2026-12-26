@@ -65,6 +65,7 @@ async function fetchAllRows<T = Record<string, unknown>>(
   table: string,
   userId: string,
   orderColumn?: string,
+  tieBreakerColumn?: string,
 ): Promise<T[]> {
   const db = getSupabase();
   let firstQuery = db
@@ -73,7 +74,10 @@ async function fetchAllRows<T = Record<string, unknown>>(
     .eq('user_id', userId)
     .range(0, 999);
   if (orderColumn) {
-    firstQuery = firstQuery.order(orderColumn, { ascending: false });
+    firstQuery = firstQuery.order(orderColumn, { ascending: false, nullsFirst: false });
+  }
+  if (tieBreakerColumn) {
+    firstQuery = firstQuery.order(tieBreakerColumn, { ascending: true });
   }
   const { data: firstData, error: firstError, count } = await firstQuery;
   if (firstError) throw firstError;
@@ -94,7 +98,10 @@ async function fetchAllRows<T = Record<string, unknown>>(
       offsets.map(async (offset) => {
         let q = db.from(table).select('*').eq('user_id', userId).range(offset, offset + 999);
         if (orderColumn) {
-          q = q.order(orderColumn, { ascending: false });
+          q = q.order(orderColumn, { ascending: false, nullsFirst: false });
+        }
+        if (tieBreakerColumn) {
+          q = q.order(tieBreakerColumn, { ascending: true });
         }
         const { data, error } = await q;
         if (error) throw error;
@@ -108,7 +115,10 @@ async function fetchAllRows<T = Record<string, unknown>>(
   for (let offset = 1000; offset < 50000; offset += 1000) {
     let query = db.from(table).select('*').eq('user_id', userId).range(offset, offset + 999);
     if (orderColumn) {
-      query = query.order(orderColumn, { ascending: false });
+      query = query.order(orderColumn, { ascending: false, nullsFirst: false });
+    }
+    if (tieBreakerColumn) {
+      query = query.order(tieBreakerColumn, { ascending: true });
     }
     const { data, error } = await query;
     if (error) throw error;
@@ -414,22 +424,34 @@ interface RawDbWatchRow {
 }
 
 export async function loadWatchEvents(userId: string): Promise<WatchEvent[]> {
-  const rows = await fetchAllRows<RawDbWatchRow>('watch_events', userId, 'watched_at');
-  return rows
-    .map((w) => {
-      const p = w.payload || {};
-      return normalizeWatchRecord({
-        ...p,
-        id: p.id || w.source_event_id,
-        series_id: p.series_id || w.crunchyroll_series_id,
-        date: p.date || w.watched_at,
-        completed: p.completed ?? w.completed,
-        playhead: p.playhead ?? w.playhead_seconds,
-        duration_ms: p.duration_ms ?? w.duration_ms,
-        provider: p.provider || w.source,
-      });
-    })
-    .sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')));
+  const rows = await fetchAllRows<RawDbWatchRow>('watch_events', userId, 'watched_at', 'source_event_id');
+  const seen = new Set<string>();
+  const normalized: WatchEvent[] = [];
+  for (const w of rows) {
+    const p = w.payload || {};
+    const event = normalizeWatchRecord({
+      ...p,
+      id: p.id || w.source_event_id,
+      series_id: p.series_id || w.crunchyroll_series_id,
+      date: p.date || w.watched_at,
+      completed: p.completed ?? w.completed,
+      playhead: p.playhead ?? w.playhead_seconds,
+      duration_ms: p.duration_ms ?? w.duration_ms,
+      provider: p.provider || w.source,
+    });
+    const dedupKey = `${String(w.source || event.provider || 'crunchyroll').toLowerCase()}::${event.id}`;
+    if (event.id && seen.has(dedupKey)) continue;
+    if (event.id) seen.add(dedupKey);
+    normalized.push(event);
+  }
+  return normalized.sort((a, b) => {
+    const tsA = a.date ? Date.parse(a.date) : 0;
+    const tsB = b.date ? Date.parse(b.date) : 0;
+    const safeA = Number.isFinite(tsA) ? tsA : 0;
+    const safeB = Number.isFinite(tsB) ? tsB : 0;
+    if (safeA !== safeB) return safeB - safeA;
+    return String(a.id || '').localeCompare(String(b.id || ''));
+  });
 }
 
 export async function loadCriticalRatings(
@@ -1977,7 +1999,7 @@ export async function uploadBannerFile(
 export async function exportFullAccountBackup(userId: string): Promise<Record<string, unknown>> {
   const [lib, watch, ratings, prefs] = await Promise.all([
     fetchAllRows('library_entries', userId),
-    fetchAllRows('watch_events', userId, 'watched_at'),
+    fetchAllRows('watch_events', userId, 'watched_at', 'source_event_id'),
     fetchAllRows('critical_ratings', userId),
     fetchAllRows('user_preferences', userId),
   ]);
