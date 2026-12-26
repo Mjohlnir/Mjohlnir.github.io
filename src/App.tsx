@@ -3367,6 +3367,7 @@ export default function App() {
               onRefreshChapterSources={handleRefreshChapters}
               onRefreshMissingStaff={handleRefreshMissingStaff}
               onOpenManga={(id) => openMangaDossier(id)}
+              activities={activities}
             />
           ) : section === 'animes' ? (
             <AnimeWorkspace

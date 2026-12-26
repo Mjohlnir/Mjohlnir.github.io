@@ -10021,6 +10021,136 @@ test('AniList Korean English synonym priority (preserving JP romaji/aliases) and
   assert.doesNotMatch(histHtml, />Leu capítulo<\/p>/);
 });
 
+test('MangaWorkspace ordena por ListActivity/completedAt (Camada 1 vs Camada 2) e exibe data real discreta apenas quando activityTs > 0', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const React = (await import('react')).default;
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const mh = await loadTsModule('src/lib/mediaHelpers.ts');
+  const { MangaWorkspace } = await loadTsModule('src/components/MangaWorkspace.tsx');
+
+  const dec25Ts = Math.floor(new Date(2026, 11, 25, 19, 0, 0).getTime() / 1000);
+  const dec24Ts = Math.floor(new Date(2026, 11, 24, 19, 0, 0).getTime() / 1000);
+  const dec25TouchedTs = Math.floor(new Date(2026, 11, 25, 23, 59, 0).getTime() / 1000);
+
+  const namgungEntry = {
+    media_type: 'MANGA',
+    anilist_id: 199501,
+    status: 'CURRENT',
+    progress: 18,
+    score: 0,
+    updatedAt: dec24Ts,
+    media: {
+      id: 199501,
+      type: 'MANGA',
+      countryOfOrigin: 'KR',
+      title: { romaji: 'Geomjega Namgungsegareul Seuneun Beop', english: null, native: '검제가 남궁세가를 세우는 법' },
+      synonyms: ['The Sword Emperor’s Rise of Namgung'],
+      averageScore: 80,
+    },
+  };
+  const wistoriaEntry = {
+    media_type: 'MANGA',
+    anilist_id: 127700,
+    status: 'CURRENT',
+    progress: 45,
+    score: 0,
+    updatedAt: dec24Ts,
+    media: {
+      id: 127700,
+      type: 'MANGA',
+      countryOfOrigin: 'JP',
+      title: { romaji: 'Tsue to Tsurugi no Wistoria', english: 'Wistoria: Wand and Sword' },
+      averageScore: 79,
+    },
+  };
+  const dungeonSeekerOld = {
+    media_type: 'MANGA',
+    anilist_id: 97015,
+    status: 'COMPLETED',
+    progress: 33,
+    score: 7,
+    completedAt: { year: 2019, month: 6, day: 10 },
+    updatedAt: dec25TouchedTs,
+    media: {
+      id: 97015,
+      type: 'MANGA',
+      countryOfOrigin: 'JP',
+      title: { romaji: 'Dungeon Seeker', english: 'Dungeon Seeker' },
+      averageScore: 68,
+    },
+  };
+  const plannedNoActivity = {
+    media_type: 'MANGA',
+    anilist_id: 555001,
+    status: 'PLANNING',
+    progress: 0,
+    score: 0,
+    updatedAt: dec25TouchedTs,
+    media: {
+      id: 555001,
+      type: 'MANGA',
+      countryOfOrigin: 'JP',
+      title: { romaji: 'No Activity Manga', english: 'No Activity Manga' },
+      averageScore: 70,
+    },
+  };
+
+  const activities = [
+    { id: 1, createdAt: dec25Ts, status: 'read chapter', progress: '1 - 18', media: namgungEntry.media },
+    { id: 2, createdAt: dec24Ts, status: 'read chapter', progress: '45', media: wistoriaEntry.media },
+    // Edição recente em obra já concluída em 2019 NÃO pode sobrescrever completedAt
+    { id: 3, createdAt: dec25TouchedTs, status: 'completed', progress: null, media: dungeonSeekerOld.media },
+  ];
+
+  // Ordem esperada em "Atualizados recentemente": Namgung (25/12/2026) > Wistoria (24/12/2026) > Dungeon Seeker (10/06/2019) > No Activity (Camada 2)
+  const latestMap = mh.buildLatestActivityByMediaId(activities);
+  const sortedIds = [plannedNoActivity, dungeonSeekerOld, wistoriaEntry, namgungEntry]
+    .sort((a, b) =>
+      mh.compareByActivityTimestampDesc(
+        mh.getEffectiveActivityTimestamp({ entry: a, latestActivityByMediaId: latestMap }),
+        mh.getEffectiveActivityTimestamp({ entry: b, latestActivityByMediaId: latestMap }),
+        a.media.id,
+        b.media.id,
+        mh.getEntryFallbackUpdatedTs(a),
+        mh.getEntryFallbackUpdatedTs(b),
+      ),
+    )
+    .map((e) => e.media.id);
+  assert.deepEqual(sortedIds, [199501, 127700, 97015, 555001]);
+
+  // Renderização dos cards exibe "Últ. leitura: 25/12/2026" e não inventa data para obra sem atividade real
+  const html = renderToStaticMarkup(
+    React.createElement(MangaWorkspace, {
+      entries: [namgungEntry, wistoriaEntry, dungeonSeekerOld, plannedNoActivity],
+      aliases: {},
+      chapterRefs: {},
+      chapterSources: {},
+      bannerPref: { mode: 'automatic' },
+      activities,
+      onSaveBanner: async () => {},
+      onUploadBanner: async () => {},
+      onRefreshChapterSources: async () => {},
+      onOpenManga: () => {},
+    }),
+  );
+  assert.match(html, /Últ\. leitura: 25\/12\/2026/);
+  assert.match(html, /Últ\. leitura: 24\/12\/2026/);
+  assert.match(html, /Últ\. leitura: 10\/06\/2019/);
+  const noActIdx = html.indexOf('No Activity Manga');
+  assert.ok(noActIdx >= 0);
+  const noActSlice = html.slice(noActIdx, noActIdx + 900);
+  assert.doesNotMatch(noActSlice, /Últ\. leitura:/);
+
+  const appSrc = fs.readFileSync(path.join(process.cwd(), 'src/App.tsx'), 'utf8');
+  const wsSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/MangaWorkspace.tsx'), 'utf8');
+  assert.match(appSrc, /onOpenManga=\{\(id\) => openMangaDossier\(id\)\}\s+activities=\{activities\}/);
+  assert.match(wsSrc, /buildLatestActivityByMediaId/);
+  assert.match(wsSrc, /compareByActivityTimestampDesc/);
+  assert.match(wsSrc, /getEntryFallbackUpdatedTs/);
+  assert.match(wsSrc, /layout === 'compact' \? activityDateText/);
+});
+
 
 
 

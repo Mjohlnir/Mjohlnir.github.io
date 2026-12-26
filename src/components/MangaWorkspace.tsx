@@ -12,20 +12,24 @@ import { BannerHeader, type BannerOption } from '@/src/components/BannerHeader';
 import { MediaImage } from '@/src/components/MediaImage';
 import { ProgressBar } from '@/src/components/ProgressBar';
 import {
+  buildLatestActivityByMediaId,
   classifyMangaOrigin,
+  compareByActivityTimestampDesc,
+  getEffectiveActivityTimestamp,
+  getEntryFallbackUpdatedTs,
   MANGA_STATUS_LABELS,
   PUBLICATION_FILTER_OPTIONS,
   publicationLabel,
   resolveCoverUrl,
   resolveCreators,
   resolveEffectivePublicationStatus,
-  resolveEntryEffectiveDateTs,
   resolveMediaTitle,
   translateGenre,
   translateTag,
 } from '@/src/lib/mediaHelpers';
 import { collator, computeMangaProgress, matchesSearch } from '@/src/lib/progress';
 import type {
+  ActivityItem,
   BannerPreference,
   ChapterReference,
   LayoutMode,
@@ -39,6 +43,7 @@ interface MangaWorkspaceProps {
   chapterSources: Record<string, ChapterReference>;
   bannerPref: BannerPreference;
   missingStaffCount?: number;
+  activities?: ActivityItem[];
   onSaveBanner: (pref: BannerPreference) => Promise<void>;
   onUploadBanner: (file: File) => Promise<void>;
   onRefreshChapterSources: () => Promise<void>;
@@ -53,6 +58,7 @@ export const MangaWorkspace = memo(function MangaWorkspace({
   chapterSources,
   bannerPref,
   missingStaffCount = 0,
+  activities = [],
   onSaveBanner,
   onUploadBanner,
   onRefreshChapterSources,
@@ -125,6 +131,22 @@ export const MangaWorkspace = memo(function MangaWorkspace({
     }
     return map;
   }, [entries, aliases, chapterSources]);
+
+  const latestActivityByMediaId = useMemo(
+    () => buildLatestActivityByMediaId(activities),
+    [activities],
+  );
+
+  const activityTsByMediaId = useMemo(() => {
+    const map = new Map<number, number>();
+    for (const e of entries) {
+      map.set(
+        e.media.id,
+        getEffectiveActivityTimestamp({ entry: e, latestActivityByMediaId }),
+      );
+    }
+    return map;
+  }, [entries, latestActivityByMediaId]);
 
   const filterOptions = useMemo(() => {
     const sortAlpha = (arr: string[]) =>
@@ -226,7 +248,14 @@ export const MangaWorkspace = memo(function MangaWorkspace({
       if (sort === 'year') return (b.media.startDate?.year || 0) - (a.media.startDate?.year || 0);
       if (sort === 'progress') return (b.progress || 0) - (a.progress || 0);
       if (sort === 'recent') {
-        return resolveEntryEffectiveDateTs(b) - resolveEntryEffectiveDateTs(a);
+        return compareByActivityTimestampDesc(
+          activityTsByMediaId.get(a.media.id) ?? 0,
+          activityTsByMediaId.get(b.media.id) ?? 0,
+          a.media.id,
+          b.media.id,
+          getEntryFallbackUpdatedTs(a),
+          getEntryFallbackUpdatedTs(b),
+        );
       }
       return collator.compare(
         mangaMetaById.get(a.media.id)?.name || '',
@@ -237,6 +266,7 @@ export const MangaWorkspace = memo(function MangaWorkspace({
   }, [
     entries,
     mangaMetaById,
+    activityTsByMediaId,
     query,
     status,
     genre,
@@ -710,6 +740,10 @@ export const MangaWorkspace = memo(function MangaWorkspace({
                     ? 'text-rose-300/90'
                     : 'text-[#8d9fb6]';
 
+            const activityTs = activityTsByMediaId.get(m.id) ?? 0;
+            const activityDateText =
+              activityTs > 0 ? new Date(activityTs * 1000).toLocaleDateString('pt-BR') : '';
+
             if (layout === 'list') {
               return (
                 <button
@@ -728,6 +762,9 @@ export const MangaWorkspace = memo(function MangaWorkspace({
                       </h3>
                       <span className="tabular-nums text-xs font-semibold text-[#eab56b]">
                         ★ {primaryScore} · AniList {m.averageScore ?? '—'}
+                        {activityDateText ? (
+                          <span className="font-normal text-[#7c8da5]"> · {activityDateText}</span>
+                        ) : null}
                       </span>
                     </div>
                     <p className="flex flex-wrap items-center gap-x-1.5 truncate text-xs text-[#9eb0c7]">
@@ -806,12 +843,17 @@ export const MangaWorkspace = memo(function MangaWorkspace({
                     <div className="tabular-nums flex items-center justify-between border-t border-white/[0.06] pt-2 text-xs">
                       <span className="font-semibold text-[#eab56b]">
                         ★ {primaryScore}{' '}
-                        {layout !== 'medium' && (
+                        {layout !== 'medium' && layout !== 'compact' && (
                           <span className="font-normal text-[#7c8da5]">nota</span>
                         )}
                       </span>
                       <span className="text-[#9eb0c7]">{m.averageScore ?? '—'}/100</span>
                     </div>
+                    {activityDateText ? (
+                      <p className="tabular-nums truncate text-[10px] text-[#7c8da5]">
+                        {layout === 'compact' ? activityDateText : `Últ. leitura: ${activityDateText}`}
+                      </p>
+                    ) : null}
                   </div>
                 </div>
               </button>
