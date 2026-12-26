@@ -10151,6 +10151,248 @@ test('MangaWorkspace ordena por ListActivity/completedAt (Camada 1 vs Camada 2) 
   assert.match(wsSrc, /layout === 'compact' \? activityDateText/);
 });
 
+test('Jellyfin bulk-watched batch detection and universal manual activity date overrides preserve bindings and auto rules', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const React = (await import('react')).default;
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const mh = await loadTsModule('src/lib/mediaHelpers.ts');
+  const { DataAuditView } = await loadTsModule('src/components/DataAuditView.tsx');
+  const { MangaWorkspace } = await loadTsModule('src/components/MangaWorkspace.tsx');
+  const { TMDB_MATCHER_VERSION } = await loadTsModule('src/lib/tmdb.ts');
+
+  assert.equal(TMDB_MATCHER_VERSION, 10);
+
+  const chernobylBulk = {
+    id: 'jf-series:chernobyl',
+    title: 'Chernobyl',
+    completeCount: 5,
+    uniqueEpisodeCount: 5,
+    years: new Set(['2019']),
+    latestDate: '2026-12-20T18:00:00Z',
+    rows: [1, 2, 3, 4, 5].map((ep) => ({
+      id: `jf:ch-${ep}`,
+      series_id: 'jf-series:chernobyl',
+      series: 'Chernobyl',
+      season: 1,
+      episode: ep,
+      title: `Ep ${ep}`,
+      date: `2026-12-20T18:0${ep}:00Z`,
+      provider: 'jellyfin',
+      completed: true,
+    })),
+  };
+
+  const realPlayheadGroup = {
+    id: 'jf-series:widows-bay',
+    title: "Widow's Bay",
+    completeCount: 3,
+    uniqueEpisodeCount: 3,
+    years: new Set(['2026']),
+    latestDate: '2026-12-20T22:00:00Z',
+    rows: [1, 2, 3].map((ep) => ({
+      id: `jf:wb-${ep}`,
+      series_id: 'jf-series:widows-bay',
+      series: "Widow's Bay",
+      season: 1,
+      episode: ep,
+      title: `Ep ${ep}`,
+      date: `2026-12-20T22:0${ep}:00Z`,
+      playhead: 120000,
+      provider: 'jellyfin',
+      completed: true,
+    })),
+  };
+
+  const twoEpOnlyGroup = {
+    id: 'jf-series:two-ep',
+    title: 'Short Watch',
+    completeCount: 2,
+    uniqueEpisodeCount: 2,
+    years: new Set(['2025']),
+    latestDate: '2026-12-20T12:00:00Z',
+    rows: [1, 2].map((ep) => ({
+      id: `jf:te-${ep}`,
+      series_id: 'jf-series:two-ep',
+      series: 'Short Watch',
+      season: 1,
+      episode: ep,
+      title: `Ep ${ep}`,
+      date: `2026-12-20T12:0${ep}:00Z`,
+      provider: 'jellyfin',
+      completed: true,
+    })),
+  };
+
+  const netflixBatch = {
+    id: 'nf:batch-show',
+    title: 'Netflix Batch',
+    completeCount: 3,
+    uniqueEpisodeCount: 3,
+    years: new Set(['2024']),
+    latestDate: '2026-12-21T10:00:00Z',
+    rows: [1, 2, 3].map((ep) => ({
+      id: `nf:b-${ep}`,
+      series_id: 'nf:batch-show',
+      series: 'Netflix Batch',
+      season: 1,
+      episode: ep,
+      title: `Ep ${ep}`,
+      date: `2026-12-21T10:0${ep}:00Z`,
+      provider: 'netflix',
+      completed: true,
+    })),
+  };
+
+  const batchAfterReal = {
+    id: 'jf-series:got',
+    title: 'Game of Thrones',
+    completeCount: 4,
+    uniqueEpisodeCount: 4,
+    years: new Set(['2011']),
+    latestDate: '2026-12-25T20:00:00Z',
+    rows: [
+      ...[1, 2, 3].map((ep) => ({
+        id: `jf:got-${ep}`,
+        series_id: 'jf-series:got',
+        series: 'Game of Thrones',
+        season: 1,
+        episode: ep,
+        title: `Ep ${ep}`,
+        date: `2026-11-10T18:0${ep}:00Z`,
+        provider: 'jellyfin',
+        completed: true,
+      })),
+      {
+        id: 'jf:got-4',
+        series_id: 'jf-series:got',
+        series: 'Game of Thrones',
+        season: 1,
+        episode: 4,
+        title: 'Ep 4',
+        date: '2026-12-25T20:00:00Z',
+        provider: 'jellyfin',
+        completed: true,
+      },
+    ],
+  };
+
+  const detected = mh.detectBulkWatchedStreamingBatches(
+    [netflixBatch, twoEpOnlyGroup, realPlayheadGroup, chernobylBulk, batchAfterReal],
+    { minBatchSize: 3 },
+  );
+  assert.equal(detected.count, 3);
+  assert.equal(detected.jellyfinCount, 2);
+  // Prioriza Jellyfin + lote como atividade mais recente
+  assert.equal(detected.items[0].groupId, 'jf-series:chernobyl');
+  assert.equal(detected.items[0].isJellyfin, true);
+  assert.equal(detected.items[0].itemCount, 5);
+  assert.equal(detected.items[0].isLatestActivityBulk, true);
+  assert.equal(detected.byGroupId['jf-series:got'].isLatestActivityBulk, false);
+  assert.equal(detected.byGroupId['jf-series:widows-bay'], undefined);
+  assert.equal(detected.byGroupId['jf-series:two-ep'], undefined);
+  // Não apaga nem altera os eventos originais
+  assert.equal(chernobylBulk.rows.length, 5);
+
+  // Override manual / passado / automático
+  const baseTs = Math.floor(Date.parse('2026-12-20T18:00:00Z') / 1000);
+  const autoApplied = mh.applyActivityDateOverride({
+    baseTs,
+    baseDate: '2026-12-20T18:00:00Z',
+    override: { mode: 'auto' },
+  });
+  assert.equal(autoApplied.ts, baseTs);
+  assert.equal(autoApplied.isOverridden, false);
+
+  const manualApplied = mh.applyActivityDateOverride({
+    baseTs,
+    baseDate: '2026-12-20T18:00:00Z',
+    override: { mode: 'manual', date: '2025-05' },
+  });
+  assert.equal(manualApplied.date, '2025-05-01');
+  assert.equal(manualApplied.isOverridden, true);
+  assert.equal(manualApplied.ts, Math.floor(Date.parse('2025-05-01T12:00:00Z') / 1000));
+
+  const pastApplied = mh.applyActivityDateOverride({
+    baseTs,
+    baseDate: '2026-12-20T18:00:00Z',
+    override: { mode: 'past' },
+  });
+  assert.equal(pastApplied.ts, 0);
+  assert.equal(pastApplied.date, '');
+  assert.equal(pastApplied.isOverridden, true);
+
+  // DataAuditView exibe bloco compacto de marcação em lote suspeita
+  const auditHtml = renderToStaticMarkup(
+    React.createElement(DataAuditView, {
+      issues: [],
+      seriesGroups: [chernobylBulk, netflixBatch, twoEpOnlyGroup],
+      movieGroups: [],
+      activityDateOverrides: {
+        [mh.buildActivityDateOverrideKeyForGroup('jf-series:chernobyl')]: { mode: 'past' },
+      },
+      onRefreshMissingStaff: async () => {},
+      onRefreshChapterSources: async () => {},
+      onOpenManga: () => {},
+      onOpenAnimeAniList: () => {},
+      onOpenAnimeSeries: () => {},
+      adminInvitesEnabled: false,
+    }),
+  );
+  assert.match(auditHtml, /Marcação em lote suspeita \(Jellyfin\)/);
+  assert.match(auditHtml, /Chernobyl/);
+  assert.match(auditHtml, /5 item\(ns\) no mesmo dia/);
+  assert.match(auditHtml, /No passado/);
+
+  // MangaWorkspace respeita override manual e "No passado" sem quebrar modo automático
+  const mangaA = {
+    anilist_id: 9001,
+    progress: 10,
+    status: 'CURRENT',
+    score: 80,
+    updated_at: '2026-12-20T10:00:00Z',
+    media: { id: 9001, title: { english: 'Override Manual Manga', romaji: 'Override Manual' }, status: 'RELEASING' },
+  };
+  const mangaB = {
+    anilist_id: 9002,
+    progress: 12,
+    status: 'COMPLETED',
+    score: 85,
+    updated_at: '2026-12-25T10:00:00Z',
+    media: { id: 9002, title: { english: 'Past Override Manga', romaji: 'Past Override' }, status: 'FINISHED' },
+  };
+  const mangaHtml = renderToStaticMarkup(
+    React.createElement(MangaWorkspace, {
+      entries: [mangaA, mangaB],
+      aliases: {},
+      chapterRefs: {},
+      chapterSources: {},
+      bannerPref: { mode: 'automatic' },
+      activities: [
+        { id: 101, createdAt: Math.floor(Date.parse('2026-12-25T12:00:00Z') / 1000), status: 'read chapter', progress: '12', media: mangaB.media },
+      ],
+      activityDateOverrides: {
+        [mh.buildActivityDateOverrideKeyForManga(9001)]: { mode: 'manual', date: '2026-12-26' },
+        [mh.buildActivityDateOverrideKeyForManga(9002)]: { mode: 'past' },
+      },
+      onSaveBanner: async () => {},
+      onUploadBanner: async () => {},
+      onRefreshChapterSources: async () => {},
+      onOpenManga: () => {},
+    }),
+  );
+  assert.match(mangaHtml, /Últ\. leitura: 26\/12\/2026/);
+  const pastIdx = mangaHtml.indexOf('Past Override Manga');
+  assert.ok(pastIdx >= 0);
+  assert.doesNotMatch(mangaHtml.slice(pastIdx, pastIdx + 900), /Últ\. leitura:/);
+
+  // Garantias de arquitetura: chave dedicada em user_preferences, saveAnimeSeriesMetadata intacto
+  const cloudSrc = fs.readFileSync(path.join(process.cwd(), 'src/lib/cloud.ts'), 'utf8');
+  assert.match(cloudSrc, /ACTIVITY_DATE_OVERRIDES_KEY = 'activity-date-overrides'/);
+  assert.match(cloudSrc, /await setPreference\(userId, `anime-progress:\$\{seriesId\}`, saved\);/);
+  assert.match(cloudSrc, /await setPreference\(userId, ACTIVITY_DATE_OVERRIDES_KEY, clean\);/);
+});
+
 
 
 

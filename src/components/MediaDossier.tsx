@@ -22,6 +22,9 @@ import {
   aggregateWatchGroupMeta,
   ANIME_MATCHER_VERSION,
   ANIME_STATUS_LABELS,
+  buildActivityDateOverrideKeyForAnime,
+  buildActivityDateOverrideKeyForGroup,
+  buildActivityDateOverrideKeyForManga,
   buildAmbiguousMediaTitleKeys,
   buildAniListAnimeExternalLinks,
   buildAnimeSeasonWatchLinks,
@@ -38,6 +41,7 @@ import {
   formatFuzzyDate,
   formatIsoDate,
   formatMediaFormatLabel,
+  formatOverrideDateShort,
   formatWatchProviderLabel,
   resolvePrimaryStreamingProvider,
   getCriticalMean,
@@ -47,6 +51,7 @@ import {
   isSafeHttpUrl,
   isUnidentifiedWatchTitle,
   MANGA_STATUS_LABELS,
+  normalizeActivityOverrideDate,
   normalizeCriticalDimensions,
   publicationLabel,
   readAnimeCoverCache,
@@ -88,6 +93,8 @@ import {
   publishedAnimeCount,
 } from '@/src/lib/progress';
 import type {
+  ActivityDateOverride,
+  ActivityDateOverridesMap,
   AniListMedia,
   AnimeCoverCacheItem,
   AnimeSeriesGroup,
@@ -163,6 +170,11 @@ interface MediaDossierProps {
     dimensions: Record<string, number>,
   ) => Promise<void>;
   onSaveAlias?: (anilistId: number, alias: string) => Promise<void>;
+  activityDateOverrides?: ActivityDateOverridesMap;
+  onSaveActivityDateOverride?: (
+    itemKey: string,
+    override: ActivityDateOverride | null,
+  ) => Promise<void>;
   currentUserId?: string;
   currentUserRole?: AtlasUserRole;
   readOnly?: boolean;
@@ -200,6 +212,8 @@ export function MediaDossier({
   onHydrateStaff,
   onSaveRating,
   onSaveAlias,
+  activityDateOverrides = {},
+  onSaveActivityDateOverride,
   currentUserId,
   currentUserRole,
   readOnly = false,
@@ -265,6 +279,28 @@ export function MediaDossier({
       : target.kind === 'tmdb'
         ? `tmdb:${target.mediaType}:${target.tmdbId}`
         : `cr:${target.group.id}`;
+
+  const activityOverrideKey =
+    target.kind === 'anilist'
+      ? target.mediaType === 'MANGA'
+        ? buildActivityDateOverrideKeyForManga(target.entry.media.id)
+        : buildActivityDateOverrideKeyForAnime(target.entry.media.id)
+      : target.kind === 'crunchyroll'
+        ? buildActivityDateOverrideKeyForGroup(target.group.id)
+        : null;
+  const currentActivityOverride = activityOverrideKey
+    ? activityDateOverrides[activityOverrideKey]
+    : undefined;
+  const [manualDateDraft, setManualDateDraft] = useState(
+    () => currentActivityOverride?.date || new Date().toISOString().slice(0, 10),
+  );
+  const [manualDateEditorOpen, setManualDateEditorOpen] = useState(false);
+  const [savingActivityOverride, setSavingActivityOverride] = useState(false);
+
+  useEffect(() => {
+    setManualDateDraft(currentActivityOverride?.date || new Date().toISOString().slice(0, 10));
+    setManualDateEditorOpen(false);
+  }, [targetIdentity, currentActivityOverride?.date]);
 
   const onHydrateStaffRef = useRef(onHydrateStaff);
   onHydrateStaffRef.current = onHydrateStaff;
@@ -2013,6 +2049,124 @@ export function MediaDossier({
                       </button>
                     );
                   })}
+                </div>
+              )}
+
+              {!readOnly && activityOverrideKey && onSaveActivityDateOverride && (
+                <div
+                  role="group"
+                  aria-label="Data de exibição nos recentes"
+                  className="inline-flex flex-wrap items-center gap-1 rounded-lg border border-white/10 bg-[#0b1019] p-1"
+                >
+                  <span className="px-2 text-[10px] font-semibold uppercase tracking-wider text-[#7c8da5]">
+                    Data:
+                  </span>
+                  <button
+                    type="button"
+                    disabled={savingActivityOverride}
+                    aria-pressed={!currentActivityOverride || currentActivityOverride.mode === 'auto'}
+                    onClick={async () => {
+                      if (!currentActivityOverride || currentActivityOverride.mode === 'auto') {
+                        setManualDateEditorOpen(false);
+                        return;
+                      }
+                      setSavingActivityOverride(true);
+                      try {
+                        await onSaveActivityDateOverride(activityOverrideKey, null);
+                        setManualDateEditorOpen(false);
+                        setStatusMsg('Data automática restaurada.');
+                      } finally {
+                        setSavingActivityOverride(false);
+                      }
+                    }}
+                    className={`rounded-md px-2.5 py-1 text-[11px] font-semibold transition disabled:opacity-50 ${
+                      !currentActivityOverride || currentActivityOverride.mode === 'auto'
+                        ? 'bg-white/15 text-white'
+                        : 'text-[#9eb0c7] hover:bg-white/[0.06] hover:text-white'
+                    }`}
+                  >
+                    Automática
+                  </button>
+                  <button
+                    type="button"
+                    disabled={savingActivityOverride}
+                    aria-pressed={currentActivityOverride?.mode === 'manual' || manualDateEditorOpen}
+                    onClick={() => setManualDateEditorOpen((prev) => !prev)}
+                    className={`rounded-md px-2.5 py-1 text-[11px] font-semibold transition disabled:opacity-50 ${
+                      currentActivityOverride?.mode === 'manual'
+                        ? 'bg-emerald-500/25 text-emerald-200'
+                        : 'text-[#9eb0c7] hover:bg-white/[0.06] hover:text-white'
+                    }`}
+                  >
+                    {currentActivityOverride?.mode === 'manual' && currentActivityOverride.date
+                      ? `Manual (${formatOverrideDateShort(currentActivityOverride.date)})`
+                      : 'Data manual'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={savingActivityOverride}
+                    aria-pressed={currentActivityOverride?.mode === 'past'}
+                    onClick={async () => {
+                      setSavingActivityOverride(true);
+                      try {
+                        await onSaveActivityDateOverride(activityOverrideKey, {
+                          mode: 'past',
+                          updatedAt: Date.now(),
+                        });
+                        setManualDateEditorOpen(false);
+                        setStatusMsg('Marcado como assistido/lido no passado (fora dos recentes).');
+                      } finally {
+                        setSavingActivityOverride(false);
+                      }
+                    }}
+                    className={`rounded-md px-2.5 py-1 text-[11px] font-semibold transition disabled:opacity-50 ${
+                      currentActivityOverride?.mode === 'past'
+                        ? 'bg-amber-500/25 text-amber-200'
+                        : 'text-[#9eb0c7] hover:bg-white/[0.06] hover:text-white'
+                    }`}
+                  >
+                    No passado
+                  </button>
+                  {manualDateEditorOpen && (
+                    <form
+                      className="flex items-center gap-1 pl-1"
+                      onSubmit={async (e) => {
+                        e.preventDefault();
+                        const normalized = normalizeActivityOverrideDate(manualDateDraft);
+                        if (!normalized) {
+                          setStatusMsg('Informe uma data válida (AAAA-MM-DD ou AAAA-MM).');
+                          return;
+                        }
+                        setSavingActivityOverride(true);
+                        try {
+                          await onSaveActivityDateOverride(activityOverrideKey, {
+                            mode: 'manual',
+                            date: normalized,
+                            updatedAt: Date.now(),
+                          });
+                          setManualDateEditorOpen(false);
+                          setStatusMsg(`Data manual salva: ${formatOverrideDateShort(normalized)}.`);
+                        } finally {
+                          setSavingActivityOverride(false);
+                        }
+                      }}
+                    >
+                      <input
+                        type="date"
+                        value={manualDateDraft.slice(0, 10)}
+                        onChange={(e) => setManualDateDraft(e.target.value)}
+                        aria-label="Definir data manual"
+                        className="rounded border border-white/15 bg-[#111824] px-2 py-0.5 text-[11px] text-white outline-none focus:border-violet-400"
+                      />
+                      <button
+                        type="submit"
+                        disabled={savingActivityOverride}
+                        className="rounded bg-violet-400 px-2 py-0.5 text-[11px] font-bold text-[#120b24] hover:brightness-105 disabled:opacity-50"
+                      >
+                        Salvar
+                      </button>
+                    </form>
+                  )}
                 </div>
               )}
 

@@ -1132,6 +1132,117 @@ export async function saveAnimeSeriesMetadata(
   return saved;
 }
 
+export const ACTIVITY_DATE_OVERRIDES_KEY = 'activity-date-overrides';
+
+function normalizeOverrideDate(raw?: string | null): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const ym = /^(\d{4})-(\d{2})$/.exec(trimmed);
+  if (ym) {
+    const year = Number(ym[1]);
+    const month = Number(ym[2]);
+    if (year >= 1900 && year <= 2100 && month >= 1 && month <= 12) {
+      return `${ym[1]}-${ym[2]}-01`;
+    }
+    return null;
+  }
+  const ymd = /^(\d{4})-(\d{2})-(\d{2})/.exec(trimmed);
+  if (!ymd) return null;
+  const year = Number(ymd[1]);
+  const month = Number(ymd[2]);
+  const day = Number(ymd[3]);
+  if (year < 1900 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31) {
+    return null;
+  }
+  const candidate = `${ymd[1]}-${ymd[2]}-${ymd[3]}`;
+  const parsed = Date.parse(`${candidate}T12:00:00Z`);
+  if (!Number.isFinite(parsed)) return null;
+  return candidate;
+}
+
+export async function loadActivityDateOverrides(
+  userId: string,
+): Promise<Record<string, { mode: 'auto' | 'manual' | 'past'; date?: string | null; updatedAt?: number }>> {
+  const raw = await getPreference<Record<string, unknown>>(
+    userId,
+    ACTIVITY_DATE_OVERRIDES_KEY,
+    {},
+  );
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out: Record<
+    string,
+    { mode: 'auto' | 'manual' | 'past'; date?: string | null; updatedAt?: number }
+  > = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (!key || key.length > 240 || !value || typeof value !== 'object' || Array.isArray(value)) {
+      continue;
+    }
+    const obj = value as { mode?: unknown; date?: unknown; updatedAt?: unknown };
+    if (obj.mode === 'past') {
+      out[key] = {
+        mode: 'past',
+        updatedAt:
+          typeof obj.updatedAt === 'number' && Number.isFinite(obj.updatedAt)
+            ? obj.updatedAt
+            : undefined,
+      };
+    } else if (obj.mode === 'manual') {
+      const date = normalizeOverrideDate(typeof obj.date === 'string' ? obj.date : null);
+      if (!date) continue;
+      out[key] = {
+        mode: 'manual',
+        date,
+        updatedAt:
+          typeof obj.updatedAt === 'number' && Number.isFinite(obj.updatedAt)
+            ? obj.updatedAt
+            : undefined,
+      };
+    }
+  }
+  return out;
+}
+
+export async function saveActivityDateOverrides(
+  userId: string,
+  overrides: Record<
+    string,
+    { mode: 'auto' | 'manual' | 'past'; date?: string | null; updatedAt?: number }
+  >,
+): Promise<
+  Record<string, { mode: 'auto' | 'manual' | 'past'; date?: string | null; updatedAt?: number }>
+> {
+  const clean: Record<
+    string,
+    { mode: 'auto' | 'manual' | 'past'; date?: string | null; updatedAt?: number }
+  > = {};
+  for (const [key, value] of Object.entries(overrides || {})) {
+    if (!key || key.length > 240 || !value) continue;
+    if (value.mode === 'past') {
+      clean[key] = {
+        mode: 'past',
+        updatedAt:
+          typeof value.updatedAt === 'number' && Number.isFinite(value.updatedAt)
+            ? value.updatedAt
+            : Date.now(),
+      };
+    } else if (value.mode === 'manual') {
+      const date = normalizeOverrideDate(value.date);
+      if (!date) continue;
+      clean[key] = {
+        mode: 'manual',
+        date,
+        updatedAt:
+          typeof value.updatedAt === 'number' && Number.isFinite(value.updatedAt)
+            ? value.updatedAt
+            : Date.now(),
+      };
+    }
+  }
+  await setPreference(userId, ACTIVITY_DATE_OVERRIDES_KEY, clean);
+  return clean;
+}
+
 export async function fetchChapterReferencesFromEdge(): Promise<{
   references: Record<string, ChapterReference>;
   checked: number;

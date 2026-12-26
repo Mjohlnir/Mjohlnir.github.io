@@ -21,7 +21,10 @@ import {
 import {
   aggregateWatchGroupMeta,
   analyzeWatchHistoryIntegrity,
+  buildActivityDateOverrideKeyForGroup,
+  detectBulkWatchedStreamingBatches,
   formatIsoDate,
+  formatOverrideDateShort,
   formatWatchProviderLabel,
   getGroupLatestThumbnail,
   isNonWorkNoiseTitle,
@@ -37,6 +40,7 @@ import {
   subscribeTmdbLog,
 } from '@/src/lib/tmdbLog';
 import type {
+  ActivityDateOverridesMap,
   AnimeSeriesGroup,
   AnimeSeriesMetadata,
   AtlasInviteRecord,
@@ -154,6 +158,7 @@ interface DataAuditViewProps {
   seriesGroups?: AnimeSeriesGroup[];
   animeMetadata?: Record<string, AnimeSeriesMetadata>;
   tmdbCoverCache?: Record<string, TmdbCoverCacheItem>;
+  activityDateOverrides?: ActivityDateOverridesMap;
   onOpenManga: (id: number) => void;
   onOpenAnimeAniList: (id: number) => void;
   onOpenAnimeSeries: (seriesId: string) => void;
@@ -173,6 +178,7 @@ export function DataAuditView({
   seriesGroups = [],
   animeMetadata = {},
   tmdbCoverCache = {},
+  activityDateOverrides = {},
   onOpenManga,
   onOpenAnimeAniList,
   onOpenAnimeSeries,
@@ -202,6 +208,7 @@ export function DataAuditView({
   const [quickLinkLoading, setQuickLinkLoading] = useState(false);
   const [quickLinkError, setQuickLinkError] = useState('');
   const [quickLinkSavingId, setQuickLinkSavingId] = useState<number | null>(null);
+  const [showAllBulkBatches, setShowAllBulkBatches] = useState(false);
 
   useEffect(() => {
     setTmdbSnap(getTmdbLogSnapshot());
@@ -452,6 +459,15 @@ export function DataAuditView({
         tmdbCoverCache,
       }),
     [movieGroups, seriesGroups, tmdbCoverCache],
+  );
+
+  const bulkWatchedBatches = useMemo(
+    () =>
+      detectBulkWatchedStreamingBatches([...seriesGroups, ...movieGroups], {
+        minBatchSize: 3,
+        overrides: activityDateOverrides,
+      }),
+    [seriesGroups, movieGroups, activityDateOverrides],
   );
 
   const exceptionQueue = useMemo(() => {
@@ -1253,6 +1269,98 @@ export function DataAuditView({
             )}
           </div>
         </div>
+      </section>
+
+      {/* Compact Jellyfin Bulk-Watched Suspected Batches Block */}
+      <section className="space-y-3 rounded-2xl border border-amber-400/20 bg-[#111824] p-5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="space-y-0.5">
+            <h2 className="font-display text-base font-semibold text-white">
+              Marcação em lote suspeita (Jellyfin)
+            </h2>
+            <p className="text-xs text-[#9eb0c7]">
+              3 ou mais registros na mesma obra e dia sem playhead positivo. Itens não confirmados perdem peso em &ldquo;Assistidos recentemente&rdquo; sem apagar eventos originais.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="tabular-nums rounded border border-amber-400/30 bg-amber-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-amber-200">
+              {bulkWatchedBatches.count} obra(s) · {bulkWatchedBatches.jellyfinCount} Jellyfin
+            </span>
+          </div>
+        </div>
+
+        {bulkWatchedBatches.items.length === 0 ? (
+          <p className="rounded-xl border border-white/[0.06] bg-[#0b1019] px-4 py-3 text-[11px] text-[#7c8da5]">
+            Nenhuma marcação em lote suspeita detectada no catálogo.
+          </p>
+        ) : (
+          <div className="overflow-hidden rounded-xl border border-white/[0.06] bg-[#0b1019]">
+            <div className="divide-y divide-white/[0.06]">
+              {(showAllBulkBatches
+                ? bulkWatchedBatches.items
+                : bulkWatchedBatches.items.slice(0, 10)
+              ).map((item) => {
+                const override =
+                  activityDateOverrides[buildActivityDateOverrideKeyForGroup(item.groupId)];
+                const overrideLabel =
+                  override?.mode === 'past'
+                    ? 'No passado'
+                    : override?.mode === 'manual' && override.date
+                      ? `Manual: ${formatOverrideDateShort(override.date)}`
+                      : '';
+                return (
+                  <div
+                    key={item.groupId}
+                    className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-xs"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <p className="truncate font-medium text-white">{item.title}</p>
+                        <span
+                          className={`rounded border px-1.5 py-0.5 text-[10px] font-medium ${
+                            item.isJellyfin
+                              ? 'border-violet-400/30 bg-violet-500/15 text-violet-200'
+                              : 'border-white/10 bg-white/[0.04] text-[#9eb0c7]'
+                          }`}
+                        >
+                          {formatWatchProviderLabel(item.provider)}
+                        </span>
+                        {overrideLabel && (
+                          <span className="rounded border border-emerald-400/30 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-medium text-emerald-200">
+                            {overrideLabel}
+                          </span>
+                        )}
+                      </div>
+                      <p className="tabular-nums mt-0.5 text-[11px] text-[#8d9fb6]">
+                        Lote em {formatIsoDate(item.batchDate)} · {item.itemCount} item(ns) no mesmo dia
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => onOpenAnimeSeries(item.groupId)}
+                      className="shrink-0 rounded-lg border border-white/10 bg-[#111824] px-2.5 py-1 text-[11px] font-medium text-[#e2e8f0] hover:border-violet-400/50"
+                    >
+                      Inspecionar
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+            {bulkWatchedBatches.items.length > 10 && (
+              <div className="border-t border-white/[0.06] px-4 py-2 text-right">
+                <button
+                  type="button"
+                  onClick={() => setShowAllBulkBatches((prev) => !prev)}
+                  className="text-[11px] font-medium text-violet-300 hover:text-violet-200"
+                >
+                  {showAllBulkBatches
+                    ? 'Mostrar menos'
+                    : `Ver todas (${bulkWatchedBatches.items.length})`}
+                </button>
+              </div>
+            )}
+          </div>
+        )}
       </section>
 
       {/* Admin Invite Management Panel */}

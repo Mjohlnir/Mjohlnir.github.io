@@ -12,6 +12,8 @@ import { BannerHeader, type BannerOption } from '@/src/components/BannerHeader';
 import { MediaImage } from '@/src/components/MediaImage';
 import { ProgressBar } from '@/src/components/ProgressBar';
 import {
+  applyActivityDateOverride,
+  buildActivityDateOverrideKeyForManga,
   buildLatestActivityByMediaId,
   classifyMangaOrigin,
   compareByActivityTimestampDesc,
@@ -29,6 +31,7 @@ import {
 } from '@/src/lib/mediaHelpers';
 import { collator, computeMangaProgress, matchesSearch } from '@/src/lib/progress';
 import type {
+  ActivityDateOverridesMap,
   ActivityItem,
   BannerPreference,
   ChapterReference,
@@ -44,6 +47,7 @@ interface MangaWorkspaceProps {
   bannerPref: BannerPreference;
   missingStaffCount?: number;
   activities?: ActivityItem[];
+  activityDateOverrides?: ActivityDateOverridesMap;
   onSaveBanner: (pref: BannerPreference) => Promise<void>;
   onUploadBanner: (file: File) => Promise<void>;
   onRefreshChapterSources: () => Promise<void>;
@@ -59,6 +63,7 @@ export const MangaWorkspace = memo(function MangaWorkspace({
   bannerPref,
   missingStaffCount = 0,
   activities = [],
+  activityDateOverrides = {},
   onSaveBanner,
   onUploadBanner,
   onRefreshChapterSources,
@@ -140,13 +145,12 @@ export const MangaWorkspace = memo(function MangaWorkspace({
   const activityTsByMediaId = useMemo(() => {
     const map = new Map<number, number>();
     for (const e of entries) {
-      map.set(
-        e.media.id,
-        getEffectiveActivityTimestamp({ entry: e, latestActivityByMediaId }),
-      );
+      const baseTs = getEffectiveActivityTimestamp({ entry: e, latestActivityByMediaId });
+      const override = activityDateOverrides[buildActivityDateOverrideKeyForManga(e.media.id)];
+      map.set(e.media.id, applyActivityDateOverride({ baseTs, override }).ts);
     }
     return map;
-  }, [entries, latestActivityByMediaId]);
+  }, [entries, latestActivityByMediaId, activityDateOverrides]);
 
   const filterOptions = useMemo(() => {
     const sortAlpha = (arr: string[]) =>

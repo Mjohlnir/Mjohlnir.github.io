@@ -1,5 +1,7 @@
 import { countUniqueCompletedEpisodes, normalizeSearchText, publishedAnimeCount } from '@/src/lib/progress';
 import type {
+  ActivityDateOverride,
+  ActivityDateOverridesMap,
   ActivityItem,
   AniListMedia,
   AnimeCoverCacheItem,
@@ -1873,6 +1875,236 @@ export function getWatchGroupSortDate(
     }
   }
   return getGroupEffectiveActivityDate(group) || latestRowDate || group.latestDate || '';
+}
+
+export function buildActivityDateOverrideKeyForManga(anilistId: number): string {
+  return `manga:${anilistId}`;
+}
+
+export function buildActivityDateOverrideKeyForAnime(anilistId: number): string {
+  return `anime:${anilistId}`;
+}
+
+export function buildActivityDateOverrideKeyForGroup(groupId: string): string {
+  return `group:${groupId}`;
+}
+
+export function normalizeActivityOverrideDate(raw?: string | null): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const ym = /^(\d{4})-(\d{2})$/.exec(trimmed);
+  if (ym) {
+    const year = Number(ym[1]);
+    const month = Number(ym[2]);
+    if (year >= 1900 && year <= 2100 && month >= 1 && month <= 12) {
+      return `${ym[1]}-${ym[2]}-01`;
+    }
+    return null;
+  }
+  const ymd = /^(\d{4})-(\d{2})-(\d{2})/.exec(trimmed);
+  if (!ymd) return null;
+  const year = Number(ymd[1]);
+  const month = Number(ymd[2]);
+  const day = Number(ymd[3]);
+  if (year < 1900 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31) {
+    return null;
+  }
+  const candidate = `${ymd[1]}-${ymd[2]}-${ymd[3]}`;
+  return Number.isFinite(Date.parse(`${candidate}T12:00:00Z`)) ? candidate : null;
+}
+
+export function applyActivityDateOverride(params: {
+  baseTs: number;
+  baseDate?: string;
+  override?: ActivityDateOverride | null;
+}): {
+  ts: number;
+  date: string;
+  mode: 'auto' | 'manual' | 'past';
+  isOverridden: boolean;
+} {
+  const { baseTs, baseDate = '', override } = params;
+  if (override?.mode === 'past') {
+    return {
+      ts: 0,
+      date: '',
+      mode: 'past',
+      isOverridden: true,
+    };
+  }
+  if (override?.mode === 'manual') {
+    const normalized = normalizeActivityOverrideDate(override.date);
+    if (normalized) {
+      const ts = Math.floor(Date.parse(`${normalized}T12:00:00Z`) / 1000);
+      if (Number.isFinite(ts) && ts > 0) {
+        return {
+          ts,
+          date: normalized,
+          mode: 'manual',
+          isOverridden: true,
+        };
+      }
+    }
+  }
+  return {
+    ts: Number.isFinite(baseTs) && baseTs > 0 ? baseTs : 0,
+    date: baseDate || '',
+    mode: 'auto',
+    isOverridden: false,
+  };
+}
+
+export function formatOverrideDateShort(iso?: string | null): string {
+  const normalized = normalizeActivityOverrideDate(iso);
+  if (!normalized) return '';
+  const [y, m, d] = normalized.split('-');
+  return `${d}/${m}/${y}`;
+}
+
+export interface BulkWatchedBatchItem {
+  groupId: string;
+  title: string;
+  provider: string;
+  isJellyfin: boolean;
+  batchDate: string;
+  itemCount: number;
+  totalRows: number;
+  latestBatchTs: number;
+  isLatestActivityBulk: boolean;
+}
+
+export interface BulkWatchedBatchSummary {
+  count: number;
+  jellyfinCount: number;
+  items: BulkWatchedBatchItem[];
+  byGroupId: Record<string, BulkWatchedBatchItem>;
+}
+
+/**
+ * Detecta grupos de streaming (priorizando Jellyfin) com suspeita de "mark as watched" em lote:
+ * >= minBatchSize episódios/registros na mesma obra e no mesmo dia do calendário sem playhead > 0.
+ * Não apaga nem modifica nenhum evento original.
+ */
+export function detectBulkWatchedStreamingBatches(
+  groups: AnimeSeriesGroup[],
+  options?: {
+    minBatchSize?: number;
+    overrides?: ActivityDateOverridesMap;
+    titleByGroupId?: Record<string, string>;
+  },
+): BulkWatchedBatchSummary {
+  const minBatchSize = Math.max(2, options?.minBatchSize ?? 3);
+  const titleByGroupId = options?.titleByGroupId;
+  const items: BulkWatchedBatchItem[] = [];
+  const byGroupId: Record<string, BulkWatchedBatchItem> = {};
+
+  for (const group of groups || []) {
+    if (!group || !Array.isArray(group.rows) || group.rows.length < minBatchSize) continue;
+
+    // Agrupa por dia YYYY-MM-DD apenas registros sem playhead positivo
+    const dayBuckets = new Map<
+      string,
+      { count: number; jellyfinCount: number; providerCounts: Map<string, number>; maxTs: number }
+    >();
+    let latestGroupDay = '';
+
+    for (const row of group.rows) {
+      const rawDate = typeof row?.date === 'string' ? row.date.trim() : '';
+      const dayMatch = /^(\d{4}-\d{2}-\d{2})/.exec(rawDate);
+      if (!dayMatch) continue;
+      const day = dayMatch[1];
+      if (!latestGroupDay || day > latestGroupDay) {
+        latestGroupDay = day;
+      }
+
+      const playheadVal = Number(
+        (row as Partial<WatchEvent> & { playhead_ms?: number | null }).playhead ??
+          (row as Partial<WatchEvent> & { playhead_ms?: number | null }).playhead_ms ??
+          0,
+      );
+      const hasPositivePlayhead = Number.isFinite(playheadVal) && playheadVal > 0;
+      if (hasPositivePlayhead) continue;
+
+      const provider = String(row.provider || 'crunchyroll').trim().toLowerCase() || 'crunchyroll';
+      const bucket = dayBuckets.get(day) || {
+        count: 0,
+        jellyfinCount: 0,
+        providerCounts: new Map<string, number>(),
+        maxTs: 0,
+      };
+      bucket.count += 1;
+      if (provider === 'jellyfin') bucket.jellyfinCount += 1;
+      bucket.providerCounts.set(provider, (bucket.providerCounts.get(provider) || 0) + 1);
+      const ts = parseIsoActivitySeconds(rawDate);
+      if (ts > bucket.maxTs) bucket.maxTs = ts;
+      dayBuckets.set(day, bucket);
+    }
+
+    let bestDay = '';
+    let bestBucket: {
+      count: number;
+      jellyfinCount: number;
+      providerCounts: Map<string, number>;
+      maxTs: number;
+    } | null = null;
+
+    for (const [day, bucket] of dayBuckets.entries()) {
+      if (bucket.count < minBatchSize) continue;
+      const isBetter =
+        !bestBucket ||
+        (bucket.jellyfinCount > 0 && bestBucket.jellyfinCount === 0) ||
+        (bucket.jellyfinCount > 0 === (bestBucket.jellyfinCount > 0) &&
+          (day > bestDay || (day === bestDay && bucket.count > bestBucket.count)));
+      if (isBetter) {
+        bestDay = day;
+        bestBucket = bucket;
+      }
+    }
+
+    if (!bestBucket || !bestDay) continue;
+
+    // Resolve provedor predominante do lote (priorizando jellyfin em empate)
+    let primaryProvider = 'jellyfin';
+    if (bestBucket.jellyfinCount === 0) {
+      let topCount = -1;
+      for (const [prov, cnt] of bestBucket.providerCounts.entries()) {
+        if (cnt > topCount) {
+          topCount = cnt;
+          primaryProvider = prov;
+        }
+      }
+    }
+
+    const entry: BulkWatchedBatchItem = {
+      groupId: group.id,
+      title: (titleByGroupId?.[group.id] || group.title || group.id).trim(),
+      provider: primaryProvider,
+      isJellyfin: bestBucket.jellyfinCount > 0,
+      batchDate: bestDay,
+      itemCount: bestBucket.count,
+      totalRows: group.rows.length,
+      latestBatchTs: bestBucket.maxTs,
+      isLatestActivityBulk: bestDay === latestGroupDay,
+    };
+    items.push(entry);
+    byGroupId[group.id] = entry;
+  }
+
+  items.sort((a, b) => {
+    if (a.isJellyfin !== b.isJellyfin) return a.isJellyfin ? -1 : 1;
+    if (a.isLatestActivityBulk !== b.isLatestActivityBulk) return a.isLatestActivityBulk ? -1 : 1;
+    if (b.latestBatchTs !== a.latestBatchTs) return b.latestBatchTs - a.latestBatchTs;
+    if (b.itemCount !== a.itemCount) return b.itemCount - a.itemCount;
+    return a.title.localeCompare(b.title, 'pt-BR');
+  });
+
+  return {
+    count: items.length,
+    jellyfinCount: items.filter((x) => x.isJellyfin).length,
+    items,
+    byGroupId,
+  };
 }
 
 /**

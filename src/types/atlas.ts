@@ -405,6 +405,17 @@ export interface AnimeSeriesMetadata {
   sourceLabel?: string;
 }
 
+export type ActivityDateOverrideMode = 'auto' | 'manual' | 'past';
+
+export interface ActivityDateOverride {
+  mode: ActivityDateOverrideMode;
+  /** Data ISO YYYY-MM-DD (ou YYYY-MM normalizado para o dia 01) quando mode === 'manual'. */
+  date?: string | null;
+  updatedAt?: number;
+}
+
+export type ActivityDateOverridesMap = Record<string, ActivityDateOverride>;
+
 export interface AnimeSeriesGroup {
   id: string;
   title: string;

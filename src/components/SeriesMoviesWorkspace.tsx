@@ -18,11 +18,14 @@ import { loadSavedJellyfinSession } from '@/src/lib/jellyfin';
 import { loadSavedPlexSession } from '@/src/lib/plex';
 import {
   aggregateWatchGroupMeta,
+  applyActivityDateOverride,
+  buildActivityDateOverrideKeyForGroup,
   buildAmbiguousWatchGroupTitleKeys,
   buildWatchGroupExternalLinks,
   compareByActivityTimestampDesc,
   compareWatchEventsByDayAndEpisode,
   computeWatchStatus,
+  detectBulkWatchedStreamingBatches,
   formatIsoDate,
   formatWatchEpisodeLabel,
   formatWatchProviderLabel,
@@ -57,6 +60,7 @@ import {
   setTmdbWorkerStatus,
 } from '@/src/lib/tmdbLog';
 import type {
+  ActivityDateOverridesMap,
   AnimeSeriesGroup,
   AnimeSeriesMetadata,
   BannerPreference,
@@ -70,6 +74,7 @@ interface SeriesMoviesWorkspaceProps {
   groups: AnimeSeriesGroup[];
   animeMetadata: Record<string, AnimeSeriesMetadata>;
   tmdbCoverCache?: Record<string, TmdbCoverCacheItem>;
+  activityDateOverrides?: ActivityDateOverridesMap;
   onUpdateTmdbCoverCache?: (patch: Record<string, TmdbCoverCacheItem>) => void;
   bannerPref: BannerPreference;
   onSaveBanner: (pref: BannerPreference) => Promise<void>;
@@ -91,6 +96,7 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
   groups,
   animeMetadata,
   tmdbCoverCache,
+  activityDateOverrides = {},
   onUpdateTmdbCoverCache,
   bannerPref,
   onSaveBanner,
@@ -155,6 +161,11 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
   const ambiguousTitleKeys = useMemo(
     () => buildAmbiguousWatchGroupTitleKeys(groups, animeMetadata, tmdbCoverCache),
     [groups, animeMetadata, tmdbCoverCache],
+  );
+
+  const bulkBatchByGroupId = useMemo(
+    () => detectBulkWatchedStreamingBatches(groups, { minBatchSize: 3 }).byGroupId,
+    [groups],
   );
 
   const enriched = useMemo(() => {
@@ -243,8 +254,16 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
         /\b(?:19\d{2}|20\d{2})\b/.test(preferredTmdbTitle) &&
         !/\b(?:19\d{2}|20\d{2})\b/.test(baseDisplayTitle);
       const displayTitle = tmdbHasOfficialYear ? preferredTmdbTitle : baseDisplayTitle;
-      const effectiveActivityTs = getWatchGroupSortTimestamp(g);
-      const effectiveActivityDate = getWatchGroupSortDate(g);
+      const baseActivityTs = getWatchGroupSortTimestamp(g);
+      const baseActivityDate = getWatchGroupSortDate(g);
+      const override = activityDateOverrides[buildActivityDateOverrideKeyForGroup(g.id)];
+      const applied = applyActivityDateOverride({
+        baseTs: baseActivityTs,
+        baseDate: baseActivityDate,
+        override,
+      });
+      const isDemotedBulk =
+        !applied.isOverridden && Boolean(bulkBatchByGroupId[g.id]?.isLatestActivityBulk);
 
       return {
         group: g,
@@ -257,11 +276,12 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
         hasIncompleteRow,
         isMarkedComplete,
         coverUrl,
-        effectiveActivityTs,
-        effectiveActivityDate,
+        effectiveActivityTs: applied.ts,
+        effectiveActivityDate: applied.date,
+        isDemotedBulk,
       };
     });
-  }, [groups, animeMetadata, tmdbCoverCache, isSeries, ambiguousTitleKeys]);
+  }, [groups, animeMetadata, tmdbCoverCache, isSeries, ambiguousTitleKeys, activityDateOverrides, bulkBatchByGroupId]);
 
   const availablePlatforms = useMemo(() => {
     const counts = new Map<string, number>();
@@ -368,15 +388,23 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
         return statusOk && genreOk && libraryOk && platformOk && yearOk && matchesSearch(query, haystack);
       })
       .sort((a, b) => {
+        const tierOf = (x: { effectiveActivityTs: number; isDemotedBulk: boolean }) =>
+          x.effectiveActivityTs > 0 ? (x.isDemotedBulk ? 1 : 2) : 0;
+        const compareRecent = (
+          x: { effectiveActivityTs: number; isDemotedBulk: boolean; group: AnimeSeriesGroup },
+          y: { effectiveActivityTs: number; isDemotedBulk: boolean; group: AnimeSeriesGroup },
+        ) =>
+          tierOf(y) - tierOf(x) ||
+          compareByActivityTimestampDesc(
+            x.effectiveActivityTs,
+            y.effectiveActivityTs,
+            x.group.id,
+            y.group.id,
+          );
         if (sort === 'rating') {
           return (
             (b.meta.communityRating ?? -1) - (a.meta.communityRating ?? -1) ||
-            compareByActivityTimestampDesc(
-              a.effectiveActivityTs,
-              b.effectiveActivityTs,
-              a.group.id,
-              b.group.id,
-            )
+            compareRecent(a, b)
           );
         }
         if (sort === 'count') {
@@ -385,25 +413,12 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
             : b.meta.totalDurationMs - a.meta.totalDurationMs || collator.compare(a.displayTitle, b.displayTitle);
         }
         if (sort === 'year') {
-          return (
-            (b.meta.year ?? 0) - (a.meta.year ?? 0) ||
-            compareByActivityTimestampDesc(
-              a.effectiveActivityTs,
-              b.effectiveActivityTs,
-              a.group.id,
-              b.group.id,
-            )
-          );
+          return (b.meta.year ?? 0) - (a.meta.year ?? 0) || compareRecent(a, b);
         }
         if (sort === 'alpha') {
           return collator.compare(a.displayTitle, b.displayTitle);
         }
-        return compareByActivityTimestampDesc(
-          a.effectiveActivityTs,
-          b.effectiveActivityTs,
-          a.group.id,
-          b.group.id,
-        );
+        return compareRecent(a, b);
       });
   }, [enriched, statusFilter, isSeries, genreFilter, libraryFilter, platformFilter, yearFilter, query, sort]);
 

@@ -53,6 +53,7 @@ import {
   importLetterboxdRowsToCloud,
   importPlexRowsToCloud,
   importStreamingRowsToCloud,
+  loadActivityDateOverrides,
   loadAllAnimeSeriesMetadata,
   loadComicsLibrary,
   loadCriticalRatings,
@@ -66,6 +67,7 @@ import {
   removeSingleLibraryEntry,
   resolveBannerPreference,
   restoreAccountBackup,
+  saveActivityDateOverrides,
   saveAnimeSeriesMetadata,
   saveAniListUsername,
   saveBanner,
@@ -142,6 +144,8 @@ import {
   type TmdbDiagnosticDetail,
 } from '@/src/lib/tmdbLog';
 import type {
+  ActivityDateOverride,
+  ActivityDateOverridesMap,
   ActivityItem,
   AniListMedia,
   AnimeCoverCacheItem,
@@ -359,6 +363,7 @@ export default function App() {
   const [animeCoverCache, setAnimeCoverCache] = useState<Record<string, AnimeCoverCacheItem>>(readAnimeCoverCache);
   const [tmdbCoverCache, setTmdbCoverCache] = useState<Record<string, TmdbCoverCacheItem>>(readTmdbCoverCache);
   const [categoryOverrides, setCategoryOverrides] = useState<Record<string, WatchMediaKind>>({});
+  const [activityDateOverrides, setActivityDateOverrides] = useState<ActivityDateOverridesMap>({});
   const [banners, setBanners] = useState<Record<BannerScope, BannerPreference>>({
     profile: { mode: 'automatic' },
     mangas: { mode: 'automatic' },
@@ -830,7 +835,7 @@ export default function App() {
       setLoadingAccount(true);
       try {
         // Phase 1: Critical path — batch lightweight prefs into 1 single roundtrip
-        const [lightPrefs, lib, watch, ratings, animeMeta, savedComics] = await Promise.all([
+        const [lightPrefs, lib, watch, ratings, animeMeta, savedComics, savedDateOverrides] = await Promise.all([
           getPreferencesBatch(uid, [
             'anilist_username',
             'aliases',
@@ -847,6 +852,7 @@ export default function App() {
           loadCriticalRatings(uid),
           loadAllAnimeSeriesMetadata(uid),
           loadComicsLibrary(uid).catch(() => [] as ComicEntry[]),
+          loadActivityDateOverrides(uid).catch(() => ({} as ActivityDateOverridesMap)),
         ]);
 
         const rawSavedName = lightPrefs.anilist_username as string | { name?: string } | undefined;
@@ -905,6 +911,7 @@ export default function App() {
         setAnimeRatings(ratings.anime);
         setAnimeMetadata(animeMeta);
         setComics(savedComics);
+        setActivityDateOverrides(savedDateOverrides);
         setBanners(rawBanners);
 
         if (!lib.mangas.length && !lib.animes.length && !watch.length) {
@@ -1242,6 +1249,7 @@ export default function App() {
         setAnimeEntries([]);
         setWatchEvents([]);
         setCategoryOverrides({});
+        setActivityDateOverrides({});
         setActivities([]);
         setActivityLastSyncedAt(null);
         setActivityPartial(false);
@@ -2600,6 +2608,21 @@ export default function App() {
     pushToast(`Movido para ${label}.`, 'success');
   }
 
+  async function handleSaveActivityDateOverride(
+    itemKey: string,
+    override: ActivityDateOverride | null,
+  ) {
+    if (!user || !itemKey) return;
+    const next: ActivityDateOverridesMap = { ...activityDateOverrides };
+    if (!override || override.mode === 'auto') {
+      delete next[itemKey];
+    } else {
+      next[itemKey] = override;
+    }
+    const saved = await saveActivityDateOverrides(user.id, next);
+    setActivityDateOverrides(saved);
+  }
+
   const sharedWatchGroups = useMemo(
     () => (sharedProfile ? groupWatchEventsBySeries(sharedProfile.watchEvents || []) : []),
     [sharedProfile],
@@ -3233,6 +3256,8 @@ export default function App() {
                 setAnimeMetadata((prev) => ({ ...prev, [seriesId]: saved }));
               }}
               onReclassifyWatchGroup={handleReclassifyWatchGroup}
+              activityDateOverrides={activityDateOverrides}
+              onSaveActivityDateOverride={handleSaveActivityDateOverride}
               onUpdateAnimeCoverCache={handleUpdateAnimeCoverCache}
               onUpdateTmdbCoverCache={handleUpdateTmdbCoverCache}
               onSaveChapterRef={handleSaveChapterRef}
@@ -3368,6 +3393,7 @@ export default function App() {
               onRefreshMissingStaff={handleRefreshMissingStaff}
               onOpenManga={(id) => openMangaDossier(id)}
               activities={activities}
+              activityDateOverrides={activityDateOverrides}
             />
           ) : section === 'animes' ? (
             <AnimeWorkspace
@@ -3391,6 +3417,7 @@ export default function App() {
               onOpenAnimeSeries={openAnimeSeriesDossier}
               onOpenAnimeAniList={(id) => openAnimeAniListDossier(id)}
               activities={activities}
+              activityDateOverrides={activityDateOverrides}
             />
           ) : section === 'series' ? (
             <SeriesMoviesWorkspace
@@ -3398,6 +3425,7 @@ export default function App() {
               groups={watchGroupClassification.seriesGroups}
               animeMetadata={animeMetadata}
               tmdbCoverCache={tmdbCoverCache}
+              activityDateOverrides={activityDateOverrides}
               onUpdateTmdbCoverCache={handleUpdateTmdbCoverCache}
               bannerPref={banners.series}
               onSaveBanner={async (pref) => {
@@ -3416,6 +3444,7 @@ export default function App() {
               groups={watchGroupClassification.movieGroups}
               animeMetadata={animeMetadata}
               tmdbCoverCache={tmdbCoverCache}
+              activityDateOverrides={activityDateOverrides}
               onUpdateTmdbCoverCache={handleUpdateTmdbCoverCache}
               bannerPref={banners.filmes}
               onSaveBanner={async (pref) => {
@@ -3571,6 +3600,7 @@ export default function App() {
               seriesGroups={watchGroupClassification.seriesGroups}
               animeMetadata={animeMetadata}
               tmdbCoverCache={tmdbCoverCache}
+              activityDateOverrides={activityDateOverrides}
               onOpenManga={(id) => openMangaDossier(id)}
               onOpenAnimeAniList={(id) => openAnimeAniListDossier(id)}
               onOpenAnimeSeries={openAnimeSeriesDossier}
