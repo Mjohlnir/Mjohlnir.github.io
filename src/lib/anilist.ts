@@ -249,7 +249,21 @@ export function compactActivityItem(item: ActivityItem): ActivityItem {
       chapters: m.chapters ?? null,
       episodes: m.episodes ?? null,
       genres: Array.isArray(m.genres) ? m.genres.slice(0, 6) : undefined,
-      synonyms: Array.isArray(m.synonyms) ? m.synonyms.slice(0, 8) : undefined,
+      synonyms: Array.isArray(m.synonyms)
+        ? [...m.synonyms]
+            .sort((a, b) => {
+              const aWestern =
+                /^[\x20-\x7e\u00c0-\u024f\u2018\u2019\u2013\u2014]+$/.test(a) && /\s/.test(a)
+                  ? 1
+                  : 0;
+              const bWestern =
+                /^[\x20-\x7e\u00c0-\u024f\u2018\u2019\u2013\u2014]+$/.test(b) && /\s/.test(b)
+                  ? 1
+                  : 0;
+              return bWestern - aWestern;
+            })
+            .slice(0, 16)
+        : undefined,
       title: m.title
         ? {
             romaji: m.title.romaji ?? null,

@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react';
 import { CalendarRange, Flame, RefreshCw } from 'lucide-react';
 import { ActivityCharts, ScoreHistogram } from '@/src/components/ActivityCharts';
 import { MediaImage } from '@/src/components/MediaImage';
-import { buildRealTimelineEvents, summarizeTimeline } from '@/src/lib/analytics';
+import { buildRealTimelineEvents, dedupeEmptyListActivities, summarizeTimeline } from '@/src/lib/analytics';
 import {
   ANIME_STATUS_LABELS,
   classifyMangaOrigin,
@@ -412,14 +412,21 @@ export function StatsActivityView({
 
         {logTab === 'anilist' ? (
           <div className="mt-3 max-h-80 divide-y divide-white/[0.05] overflow-y-auto">
-            {activities.slice(0, 40).map((a) => {
+            {dedupeEmptyListActivities(activities).slice(0, 40).map((a) => {
               const lib = entryMediaById.get(a.media.id);
+              const mergedSynonyms = lib
+                ? [...new Set([...(lib.synonyms || []), ...(a.media.synonyms || [])].filter(Boolean))]
+                : [];
               const richMedia = lib
                 ? {
                     ...a.media,
                     ...lib,
-                    title: lib.title || a.media.title,
-                    synonyms: lib.synonyms?.length ? lib.synonyms : a.media.synonyms,
+                    title: {
+                      romaji: lib.title?.romaji || a.media.title?.romaji || null,
+                      english: lib.title?.english || a.media.title?.english || null,
+                      native: lib.title?.native || a.media.title?.native || null,
+                    },
+                    synonyms: mergedSynonyms.length ? mergedSynonyms : undefined,
                     countryOfOrigin: lib.countryOfOrigin || a.media.countryOfOrigin,
                   }
                 : a.media;

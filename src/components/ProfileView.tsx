@@ -4,7 +4,7 @@ import { ActivityCharts, ScoreHistogram } from '@/src/components/ActivityCharts'
 import { BannerHeader, type BannerOption } from '@/src/components/BannerHeader';
 import { MediaImage } from '@/src/components/MediaImage';
 import { ProgressBar } from '@/src/components/ProgressBar';
-import { collapseConsecutiveActivities } from '@/src/lib/analytics';
+import { collapseConsecutiveActivities, dedupeEmptyListActivities } from '@/src/lib/analytics';
 import { batchLookupAnimeCovers } from '@/src/lib/anilist';
 import {
   ANIME_MATCHER_VERSION,
@@ -150,9 +150,14 @@ export function ProfileView({
     [activities, getEffectiveActivityTs],
   );
 
-  const collapsedFeedActivities = useMemo(
-    () => collapseConsecutiveActivities(sortedActivities).slice(0, 10),
+  const cleanedSortedActivities = useMemo(
+    () => dedupeEmptyListActivities(sortedActivities),
     [sortedActivities],
+  );
+
+  const collapsedFeedActivities = useMemo(
+    () => collapseConsecutiveActivities(cleanedSortedActivities).slice(0, 10),
+    [cleanedSortedActivities],
   );
 
   const entryMediaById = useMemo(() => {
@@ -165,11 +170,18 @@ export function ProfileView({
   const enrichActivityMedia = (media: ActivityItem['media']): ActivityItem['media'] => {
     const lib = entryMediaById.get(media.id);
     if (!lib) return media;
+    const mergedSynonyms = [
+      ...new Set([...(lib.synonyms || []), ...(media.synonyms || [])].filter(Boolean)),
+    ];
     return {
       ...media,
       ...lib,
-      title: lib.title || media.title,
-      synonyms: lib.synonyms?.length ? lib.synonyms : media.synonyms,
+      title: {
+        romaji: lib.title?.romaji || media.title?.romaji || null,
+        english: lib.title?.english || media.title?.english || null,
+        native: lib.title?.native || media.title?.native || null,
+      },
+      synonyms: mergedSynonyms.length ? mergedSynonyms : undefined,
       countryOfOrigin: lib.countryOfOrigin || media.countryOfOrigin,
     };
   };
@@ -681,7 +693,7 @@ export function ProfileView({
                     Histórico recente do AniList
                   </h3>
                   <div className="mt-2.5 max-h-64 divide-y divide-white/[0.05] overflow-y-auto">
-                    {sortedActivities.slice(0, 15).map((a) => {
+                    {cleanedSortedActivities.slice(0, 15).map((a) => {
                       const richMedia = enrichActivityMedia(a.media);
                       const actTitle = resolveMediaTitle(richMedia, aliases);
                       const matchedEntry =

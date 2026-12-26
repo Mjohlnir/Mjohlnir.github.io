@@ -1283,6 +1283,58 @@ export function getTagWikipediaUrl(tag?: string | null): string {
   return `https://pt.wikipedia.org/wiki/Special:Search?search=${encodeURIComponent(label)}`;
 }
 
+const WESTERN_SYNONYM_ALLOWED_RE = /^[\x20-\x7e\u00c0-\u024f\u2018\u2019\u2013\u2014]+$/;
+const ENGLISH_TITLE_CUE_RE =
+  /\b(?:the|of|a|an|to|in|and|for|with|from|is|my|who|by|on|as|at|into|that|his|her|their|all|our|your|not|but|return|returned|returns|rise|sword|emperor|king|queen|prince|princess|lord|god|gods|master|hero|villain|knight|saint|demon|dragon|shadow|night|world|life|story|legend|chronicle|chronicles|academy|hunter|dungeon|tower|system|level|reborn|rebirth|reincarnated|regression|regressor)\b/gi;
+const KOREAN_ROMAJI_CUE_RE =
+  /\b[a-z]*(?:eul|reul|seuneun|hamkke|beop|segareul|gwiga|hyeol|cheonma|muryeok|geom|jang|gyeong|hwang|gwang|seong|jeong|ryong|myeong)\b/gi;
+
+function isNonJapaneseEastAsianMedia(media: Partial<AniListMedia>): boolean {
+  const origin = String(media.countryOfOrigin || '').trim().toUpperCase();
+  if (origin === 'KR' || origin === 'CN' || origin === 'TW') return true;
+  if (origin === 'JP') return false;
+  const nativeTitle = String(media.title?.native || '');
+  if (!nativeTitle) return false;
+  const hasHangul = /[\uAC00-\uD7AF\u1100-\u11FF\u3130-\u318F]/.test(nativeTitle);
+  if (hasHangul) return true;
+  const hasKana = /[\u3040-\u30FF]/.test(nativeTitle);
+  const hasHanzi = /[\u4E00-\u9FFF]/.test(nativeTitle);
+  return hasHanzi && !hasKana;
+}
+
+export function pickBestEnglishSynonym(
+  synonyms: string[] | null | undefined,
+  romaji?: string | null,
+): string | null {
+  if (!Array.isArray(synonyms) || synonyms.length === 0) return null;
+  const normRomaji = normalizeSearchText(romaji || '');
+  let bestTitle: string | null = null;
+  let bestScore = -Infinity;
+
+  for (const raw of synonyms) {
+    const clean = String(raw || '').replace(/\s+/g, ' ').trim();
+    if (clean.length <= 3 || !WESTERN_SYNONYM_ALLOWED_RE.test(clean)) continue;
+    if (!/\s/.test(clean) || /^(the|a)\s?\d+$/i.test(clean)) continue;
+    const normCand = normalizeSearchText(clean);
+    if (normRomaji && normCand === normRomaji) continue;
+
+    let score = 0;
+    if (/['’]s\b/i.test(clean)) score += 4;
+    const engMatches = new Set(
+      (clean.match(ENGLISH_TITLE_CUE_RE) || []).map((w) => w.toLowerCase()),
+    );
+    score += engMatches.size * 3;
+    const krMatches = clean.match(KOREAN_ROMAJI_CUE_RE) || [];
+    score -= krMatches.length * 4;
+    if (score > bestScore) {
+      bestScore = score;
+      bestTitle = clean;
+    }
+  }
+
+  return bestTitle;
+}
+
 export function resolveMediaTitle(
   media?: Partial<AniListMedia> | null,
   aliases: Record<string, string> = {},
@@ -1291,10 +1343,8 @@ export function resolveMediaTitle(
   const manual = media.id != null ? aliases[String(media.id)] : undefined;
   if (manual) return manual;
   if (media.title?.english) return media.title.english;
-  if (media.countryOfOrigin && ['KR', 'CN', 'TW'].includes(media.countryOfOrigin)) {
-    const western = (media.synonyms || [])
-      .filter((x) => /^[\x20-\x7e\u00c0-\u024f]+$/.test(x) && x.length > 3)
-      .find((x) => /\s/.test(x) && !/^(the|a)\s?\d+$/i.test(x));
+  if (isNonJapaneseEastAsianMedia(media)) {
+    const western = pickBestEnglishSynonym(media.synonyms, media.title?.romaji);
     if (western) return western;
   }
   return media.title?.romaji || media.title?.native || 'Sem título';

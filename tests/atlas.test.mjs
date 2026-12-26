@@ -9909,6 +9909,118 @@ test('loose episode consolidation, movie routing with year, Series sort fallback
   assert.match(html, /TMDB movie #591273/);
 });
 
+test('AniList Korean English synonym priority (preserving JP romaji/aliases) and dedupeEmptyListActivities in ProfileView', async () => {
+  const React = (await import('react')).default;
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const mh = await loadTsModule('src/lib/mediaHelpers.ts');
+  const analyticsMod = await loadTsModule('src/lib/analytics.ts');
+  const anilistMod = await loadTsModule('src/lib/anilist.ts');
+  const { ProfileView } = await loadTsModule('src/components/ProfileView.tsx');
+
+  // 1) KR work missing countryOfOrigin with typographic apostrophe synonym & romaji variant listed first
+  const namgungMedia = {
+    id: 199501,
+    type: 'MANGA',
+    countryOfOrigin: null,
+    title: {
+      romaji: 'Geomjega Namgungsegareul Seuneun Beop',
+      english: null,
+      native: '검제가 남궁세가를 세우는 법',
+    },
+    synonyms: [
+      'Geomjega Namgungsegareul Seuneun Beop Webtoon',
+      'The Sword Emperor’s Rise of Namgung',
+    ],
+  };
+  assert.equal(mh.resolveMediaTitle(namgungMedia, {}), 'The Sword Emperor’s Rise of Namgung');
+
+  // Manual alias still wins over everything
+  assert.equal(
+    mh.resolveMediaTitle(namgungMedia, { '199501': 'Meu Título Manual' }),
+    'Meu Título Manual',
+  );
+
+  // 2) JP work with Kana preserves romaji when english is empty
+  const jpMedia = {
+    id: 200101,
+    type: 'MANGA',
+    countryOfOrigin: 'JP',
+    title: {
+      romaji: 'Shingeki no Kyojin',
+      english: null,
+      native: '進撃の巨人',
+    },
+    synonyms: ['Attack on Titan Alternate'],
+  };
+  assert.equal(mh.resolveMediaTitle(jpMedia, {}), 'Shingeki no Kyojin');
+  const jpNoOriginWithKana = { ...jpMedia, countryOfOrigin: null, native: undefined, title: { ...jpMedia.title, native: 'お兄ちゃん' } };
+  assert.equal(mh.resolveMediaTitle(jpNoOriginWithKana, {}), 'Shingeki no Kyojin');
+
+  // 3) compactActivityItem keeps Western/spaced synonyms beyond index 8
+  const compacted = anilistMod.compactActivityItem({
+    id: 1,
+    createdAt: 1000,
+    status: 'read chapter',
+    progress: '1 - 18',
+    media: {
+      id: 199501,
+      type: 'MANGA',
+      title: namgungMedia.title,
+      synonyms: [
+        '검제1', '검제2', '검제3', '검제4', '검제5', '검제6', '검제7', '검제8', '검제9',
+        'The Sword Emperor’s Rise of Namgung',
+      ],
+    },
+  });
+  assert.ok(compacted.media.synonyms.includes('The Sword Emperor’s Rise of Namgung'));
+
+  // 4) dedupeEmptyListActivities drops empty row ONLY when numeric progress exists on same media & day
+  const dec25Complete = Math.floor(new Date(2026, 11, 25, 18, 0, 0).getTime() / 1000);
+  const dec25EmptyNewer = Math.floor(new Date(2026, 11, 25, 18, 5, 0).getTime() / 1000);
+  const dec24EmptyOnly = Math.floor(new Date(2026, 11, 24, 15, 0, 0).getTime() / 1000);
+  const rawActs = [
+    { id: 103, createdAt: dec25EmptyNewer, status: 'read chapter', progress: null, media: namgungMedia },
+    { id: 102, createdAt: dec25Complete, status: 'read chapter', progress: '1 - 18', media: namgungMedia },
+    { id: 101, createdAt: dec24EmptyOnly, status: 'read chapter', progress: null, media: namgungMedia },
+  ];
+  const deduped = analyticsMod.dedupeEmptyListActivities(rawActs);
+  assert.deepEqual(deduped.map((a) => a.id), [102, 101]);
+
+  // 5) ProfileView renders English title, keeps "Leu capítulo 1 - 18", and suppresses empty duplicate on same day
+  const profileHtml = renderToStaticMarkup(
+    React.createElement(ProfileView, {
+      username: 'Mjohlnir',
+      mangaEntries: [{ media_type: 'MANGA', anilist_id: 199501, status: 'CURRENT', progress: 18, score: 0, media: namgungMedia }],
+      animeEntries: [],
+      watchEvents: [],
+      animeGroups: [],
+      animeMetadata: {},
+      aliases: {},
+      activities: [
+        { id: 103, createdAt: dec25EmptyNewer, status: 'read chapter', progress: null, media: { ...namgungMedia, synonyms: undefined } },
+        { id: 102, createdAt: dec25Complete, status: 'read chapter', progress: '1 - 18', media: { ...namgungMedia, synonyms: undefined } },
+      ],
+      activityError: '',
+      activityLoading: false,
+      animeLastSync: null,
+      onRefreshActivity: () => {},
+      bannerPref: { mode: 'automatic' },
+      onSaveBanner: async () => {},
+      onUploadBanner: async () => {},
+      onOpenManga: () => {},
+      onOpenAnimeSeries: () => {},
+      onOpenAnimeAniList: () => {},
+    }),
+  );
+  const histIdx = profileHtml.indexOf('Histórico recente do AniList');
+  assert.ok(histIdx >= 0);
+  const histHtml = profileHtml.slice(histIdx);
+  assert.match(histHtml, /The Sword Emperor’s Rise of Namgung/);
+  assert.doesNotMatch(histHtml, /Geomjega Namgungsegareul Seuneun Beop/);
+  assert.match(histHtml, /Leu capítulo 1 - 18/);
+  assert.doesNotMatch(histHtml, />Leu capítulo<\/p>/);
+});
+
 
 
 

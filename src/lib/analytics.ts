@@ -472,6 +472,62 @@ export function collapseConsecutiveActivities(activities: ActivityItem[]): Activ
   return result;
 }
 
+function getActivityProgressActionKind(status?: string | null): 'read' | 'watch' | null {
+  const s = String(status || '').toLowerCase();
+  if (s.includes('read')) return 'read';
+  if (s.includes('watched')) return 'watch';
+  return null;
+}
+
+function getLocalDayKeyFromUnixSeconds(sec?: number | null): string {
+  const n = Number(sec);
+  if (!Number.isFinite(n) || n <= 0) return '';
+  const d = new Date(n * 1000);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+/**
+ * Remove entradas truncadas/vazias de "Leu capítulo" / "Assistiu ep." (sem progresso numérico)
+ * SOMENTE quando já existir outra entrada com progresso numérico válido para a mesma obra,
+ * mesmo tipo de ação e mesma data. Preserva entradas sem par completo.
+ */
+export function dedupeEmptyListActivities(
+  activities: ActivityItem[],
+  getDayKey?: (item: ActivityItem) => string,
+): ActivityItem[] {
+  if (!Array.isArray(activities) || activities.length <= 1) return activities;
+  const resolveDay = (a: ActivityItem): string =>
+    getDayKey ? getDayKey(a) : getLocalDayKeyFromUnixSeconds(a.createdAt);
+
+  const completeKeys = new Set<string>();
+  for (const a of activities) {
+    const mediaId = Number(a?.media?.id);
+    const kind = getActivityProgressActionKind(a?.status);
+    if (!mediaId || !kind) continue;
+    const hasProgress = /\d/.test(String(a?.progress ?? '').trim());
+    if (!hasProgress) continue;
+    const dayKey = resolveDay(a);
+    if (!dayKey) continue;
+    completeKeys.add(`${mediaId}::${kind}::${dayKey}`);
+  }
+
+  if (completeKeys.size === 0) return activities;
+
+  return activities.filter((a) => {
+    const mediaId = Number(a?.media?.id);
+    const kind = getActivityProgressActionKind(a?.status);
+    if (!mediaId || !kind) return true;
+    const hasProgress = /\d/.test(String(a?.progress ?? '').trim());
+    if (hasProgress) return true;
+    const dayKey = resolveDay(a);
+    if (!dayKey) return true;
+    return !completeKeys.has(`${mediaId}::${kind}::${dayKey}`);
+  });
+}
+
 export type ReadingPaceKey = 'fast' | 'standard' | 'deep';
 
 export const READING_PACE_PRESETS: Record<
