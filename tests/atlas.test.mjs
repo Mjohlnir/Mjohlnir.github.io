@@ -8693,6 +8693,251 @@ test('PLANNING/DROPPED/PAUSED e COMPLETED sem data real não sobem por updatedAt
   assert.match(syncSrc, /const chosenUpdatedAt = maxUpdated > 0 \? maxUpdated : null;/);
 });
 
+test('completedAt vence ListActivity.createdAt recente (Beyblade 2005) e Hunter x Hunter (1999 vs 2011) é desambiguado por ano e episódios', async () => {
+  const React = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const {
+    buildAmbiguousMediaTitleKeys,
+    findBestAnimeEntryForSeries,
+    getEffectiveActivityTimestamp,
+    resolveMatchedAnimeEntryForGroup,
+    resolveMediaDisplayTitle,
+  } = loadTsModule('src/lib/mediaHelpers.ts');
+  const { AnimeWorkspace } = loadTsModule('src/components/AnimeWorkspace.tsx');
+
+  // 1. Beyblade: completedAt 2005-02-01 não pode ser sobrescrito por ListActivity.createdAt de 2026-12-25
+  const bey2005Ts = Math.floor(Date.UTC(2005, 1, 1, 0, 0, 0) / 1000);
+  const edit2026Ts = Math.floor(Date.parse('2026-12-25T18:00:00Z') / 1000);
+  const witchHatTs = Math.floor(Date.UTC(2026, 11, 10, 0, 0, 0) / 1000);
+
+  const beyblade2005 = {
+    media_type: 'ANIME',
+    anilist_id: 288,
+    status: 'COMPLETED',
+    progress: 51,
+    score: 7,
+    updatedAt: edit2026Ts,
+    completedAt: { year: 2005, month: 2, day: 1 },
+    media: {
+      id: 288,
+      type: 'ANIME',
+      format: 'TV',
+      status: 'FINISHED',
+      episodes: 51,
+      seasonYear: 2001,
+      title: { romaji: 'Bakuten Shoot Beyblade', english: 'Beyblade' },
+    },
+  };
+  const recentEditAct = {
+    id: 9001,
+    status: 'completed',
+    createdAt: edit2026Ts,
+    media: beyblade2005.media,
+  };
+  const witchHat = {
+    media_type: 'ANIME',
+    anilist_id: 147105,
+    status: 'COMPLETED',
+    progress: 13,
+    score: 9,
+    updatedAt: witchHatTs,
+    completedAt: { year: 2026, month: 12, day: 10 },
+    media: {
+      id: 147105,
+      type: 'ANIME',
+      format: 'TV',
+      status: 'FINISHED',
+      episodes: 13,
+      seasonYear: 2026,
+      title: { romaji: 'Tongari Boushi no Atelier', english: 'Witch Hat Atelier' },
+    },
+  };
+
+  assert.equal(
+    getEffectiveActivityTimestamp({ entry: beyblade2005, activities: [recentEditAct] }),
+    bey2005Ts,
+    'completedAt válido (2005-02-01) deve vencer ListActivity.createdAt recente (2026-12-25)',
+  );
+
+  // Streaming real mais novo ainda vence completedAt antigo
+  const streaming2026Iso = '2026-12-24T20:00:00Z';
+  const streaming2026Ts = Math.floor(Date.parse(streaming2026Iso) / 1000);
+  assert.equal(
+    getEffectiveActivityTimestamp({
+      entry: beyblade2005,
+      activities: [recentEditAct],
+      rows: [{ completed: true, playhead: null, date: streaming2026Iso }],
+    }),
+    streaming2026Ts,
+    'Streaming real mais novo deve continuar vencendo completedAt antigo',
+  );
+
+  // Sem completedAt, ListActivity.createdAt deve ser usado normalmente
+  const noCompletedAt = { ...beyblade2005, completedAt: null };
+  assert.equal(
+    getEffectiveActivityTimestamp({ entry: noCompletedAt, activities: [recentEditAct] }),
+    edit2026Ts,
+    'Quando não houver completedAt, ListActivity.createdAt deve valer',
+  );
+
+  // 2. Hunter x Hunter (1999, 62 eps) vs (2011, 148 eps)
+  const hxh1999 = {
+    media_type: 'ANIME',
+    anilist_id: 136,
+    status: 'COMPLETED',
+    progress: 62,
+    score: 8.5,
+    updatedAt: null,
+    completedAt: { year: 2010, month: 5, day: 1 },
+    media: {
+      id: 136,
+      type: 'ANIME',
+      format: 'TV',
+      status: 'FINISHED',
+      episodes: 62,
+      seasonYear: 1999,
+      startDate: { year: 1999, month: 10, day: 16 },
+      title: { romaji: 'HUNTER×HUNTER', english: 'Hunter x Hunter' },
+    },
+  };
+  const hxh2011 = {
+    media_type: 'ANIME',
+    anilist_id: 11061,
+    status: 'COMPLETED',
+    progress: 148,
+    score: 9.5,
+    updatedAt: null,
+    completedAt: { year: 2018, month: 9, day: 2 },
+    media: {
+      id: 11061,
+      type: 'ANIME',
+      format: 'TV',
+      status: 'FINISHED',
+      episodes: 148,
+      seasonYear: 2011,
+      startDate: { year: 2011, month: 10, day: 2 },
+      title: { romaji: 'HUNTER×HUNTER (2011)', english: 'Hunter x Hunter (2011)' },
+    },
+  };
+  const uniqueShow = {
+    media_type: 'ANIME',
+    anilist_id: 999999,
+    status: 'COMPLETED',
+    progress: 12,
+    score: 8,
+    updatedAt: null,
+    completedAt: { year: 2024, month: 1, day: 1 },
+    media: {
+      id: 999999,
+      type: 'ANIME',
+      format: 'TV',
+      status: 'FINISHED',
+      episodes: 12,
+      seasonYear: 2024,
+      title: { romaji: 'Unique Show', english: 'Unique Show' },
+    },
+  };
+
+  assert.equal(findBestAnimeEntryForSeries('Hunter x Hunter (2011)', [hxh1999, hxh2011])?.anilist_id, 11061);
+  assert.equal(findBestAnimeEntryForSeries('Hunter x Hunter (1999)', [hxh1999, hxh2011])?.anilist_id, 136);
+
+  // Grupo com título nu + production_year: 2011 e cachedCover obsoleto apontando para 1999 (136)
+  const hxh2011ByYearGroup = {
+    id: 'jf-hxh-2011-year',
+    title: 'Hunter x Hunter',
+    rows: [
+      {
+        id: 'jf-hxh-y1',
+        series_id: 'jf-hxh-2011-year',
+        series: 'Hunter x Hunter',
+        season: 1,
+        episode: 1,
+        production_year: 2011,
+        date: '2026-11-01T12:00:00Z',
+        completed: true,
+        playhead: null,
+        metadata: true,
+        provider: 'jellyfin',
+        media_kind: 'anime',
+      },
+    ],
+    completeCount: 1,
+    uniqueEpisodeCount: 1,
+    years: new Set(['2026']),
+    latestDate: '2026-11-01T12:00:00Z',
+  };
+  const staleCache1999 = { id: 136, matcherVersion: 3, title: 'Hunter x Hunter' };
+  assert.equal(
+    resolveMatchedAnimeEntryForGroup(hxh2011ByYearGroup, [hxh1999, hxh2011], {}, staleCache1999, null)?.anilist_id,
+    11061,
+    'production_year 2011 deve ignorar cachedCover obsoleto do Hunter x Hunter 1999',
+  );
+
+  // Grupo com título nu sem ano mas com episódio 148 e cachedCover obsoleto (136, 62 eps)
+  const hxh2011ByEpGroup = {
+    id: 'cr-hxh-2011-ep',
+    title: 'Hunter x Hunter',
+    rows: [
+      {
+        id: 'cr-hxh-e148',
+        series_id: 'cr-hxh-2011-ep',
+        series: 'Hunter x Hunter',
+        season: 1,
+        episode: 148,
+        date: '2026-11-02T12:00:00Z',
+        completed: true,
+        playhead: null,
+        metadata: true,
+        provider: 'crunchyroll',
+        media_kind: 'anime',
+      },
+    ],
+    completeCount: 1,
+    uniqueEpisodeCount: 1,
+    years: new Set(['2026']),
+    latestDate: '2026-11-02T12:00:00Z',
+  };
+  assert.equal(
+    resolveMatchedAnimeEntryForGroup(hxh2011ByEpGroup, [hxh1999, hxh2011], {}, staleCache1999, null)?.anilist_id,
+    11061,
+    'Episódio 148 deve impedir vínculo no Hunter x Hunter 1999 (62 eps) mesmo com cachedCover obsoleto',
+  );
+
+  // Desambiguação de exibição apenas para títulos homônimos com anos distintos
+  const ambiguous = buildAmbiguousMediaTitleKeys([hxh1999, hxh2011, uniqueShow], {});
+  assert.ok(ambiguous.has('hunter x hunter'));
+  assert.ok(!ambiguous.has('unique show'));
+  assert.equal(resolveMediaDisplayTitle(hxh1999.media, {}, ambiguous), 'Hunter x Hunter (1999)');
+  assert.equal(resolveMediaDisplayTitle(hxh2011.media, {}, ambiguous), 'Hunter x Hunter (2011)');
+  assert.equal(resolveMediaDisplayTitle(uniqueShow.media, {}, ambiguous), 'Unique Show');
+
+  // Renderização em AnimeWorkspace (Mais recentes): Witch Hat Atelier acima de Beyblade (2005) e HxH 1999/2011 separados
+  const workspaceHtml = renderToStaticMarkup(
+    React.createElement(AnimeWorkspace, {
+      animeEntries: [beyblade2005, witchHat, hxh1999, hxh2011, uniqueShow],
+      animeLastSync: '2026-12-25T23:59:59Z',
+      watchEvents: [],
+      animeGroups: [],
+      animeMetadata: {},
+      animeCoverCache: {},
+      aliases: {},
+      bannerPref: { mode: 'automatic' },
+      onSaveBanner: async () => {},
+      onUploadBanner: async () => {},
+      onOpenAnimeSeries: () => {},
+      onOpenAnimeAniList: () => {},
+      activities: [recentEditAct],
+    }),
+  );
+  const idxWitch = workspaceHtml.indexOf('Witch Hat Atelier');
+  const idxBey = workspaceHtml.indexOf('Beyblade');
+  assert.ok(idxWitch > -1 && idxBey > idxWitch, 'Witch Hat Atelier (2026) deve ficar acima de Beyblade (2005)');
+  assert.ok(workspaceHtml.includes('Hunter x Hunter (1999)'), 'Deve exibir Hunter x Hunter (1999)');
+  assert.ok(workspaceHtml.includes('Hunter x Hunter (2011)'), 'Deve exibir Hunter x Hunter (2011)');
+  assert.ok(!workspaceHtml.includes('284/62'), 'Não deve fundir episódios de HxH 2011 na entrada de 1999 (62 eps)');
+});
+
+
 
 
 

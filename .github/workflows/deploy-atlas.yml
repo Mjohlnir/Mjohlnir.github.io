@@ -1,0 +1,124 @@
+name: Deploy Manga Atlas (Backend -> Frontend)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: deploy-atlas
+  cancel-in-progress: false
+
+jobs:
+  deploy-backend:
+    name: 1. Deploy Supabase (Migrations & Edge Functions)
+    if: github.repository != 'Mjohlnir/Atlas-AI-Studio'
+    runs-on: ubuntu-latest
+    env:
+      PROJECT_REF: ${{ secrets.SUPABASE_PROJECT_REF || 'wxvbhgjjhxvunhagwliy' }}
+      SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+      SUPABASE_DB_PASSWORD: ${{ secrets.SUPABASE_DB_PASSWORD }}
+      TMDB_READ_TOKEN: ${{ secrets.TMDB_READ_TOKEN }}
+      TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Supabase CLI
+        uses: supabase/setup-cli@v1
+        with:
+          version: latest
+
+      - name: Validate Supabase access token
+        run: |
+          if [ -z "$SUPABASE_ACCESS_TOKEN" ]; then
+            echo "::error::Configure SUPABASE_ACCESS_TOKEN em Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+
+      - name: Apply pending database migrations
+        run: |
+          if [ ! -d "supabase/migrations" ] || ! ls supabase/migrations/*.sql >/dev/null 2>&1; then
+            echo "Nenhuma migration SQL encontrada em supabase/migrations."
+            exit 0
+          fi
+          if [ -z "$SUPABASE_DB_PASSWORD" ]; then
+            echo "::warning::SUPABASE_DB_PASSWORD não configurado; pulando supabase db push (configure o secret para aplicar migrations automaticamente)."
+            exit 0
+          fi
+          supabase link --project-ref "$PROJECT_REF" --password "$SUPABASE_DB_PASSWORD"
+          supabase db push --remote --yes
+
+      - name: Sync Edge Function secrets (optional TMDB)
+        run: |
+          if [ -n "$TMDB_READ_TOKEN" ]; then
+            if ! supabase secrets set --remote="$PROJECT_REF" --yes "TMDB_READ_TOKEN=${TMDB_READ_TOKEN}"; then
+              echo "::warning::Não foi possível sincronizar TMDB_READ_TOKEN (verifique edge_functions_secrets_write no SUPABASE_ACCESS_TOKEN). Prosseguindo."
+            fi
+          fi
+          if [ -n "$TMDB_API_KEY" ]; then
+            if ! supabase secrets set --remote="$PROJECT_REF" --yes "TMDB_API_KEY=${TMDB_API_KEY}"; then
+              echo "::warning::Não foi possível sincronizar TMDB_API_KEY (verifique edge_functions_secrets_write no SUPABASE_ACCESS_TOKEN). Prosseguindo."
+            fi
+          fi
+
+      - name: Deploy Edge Function (atlas-sync)
+        run: |
+          supabase functions deploy atlas-sync --remote="$PROJECT_REF" --no-verify-jwt --yes
+
+      - name: Deploy Edge Function (atlas-chapters, se existir)
+        run: |
+          if [ -d "supabase/functions/atlas-chapters" ]; then
+            supabase functions deploy atlas-chapters --remote="$PROJECT_REF" --no-verify-jwt --yes
+          fi
+
+  build-frontend:
+    name: 2. Check, Test & Build Frontend
+    needs: deploy-backend
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install dependencies
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci --legacy-peer-deps
+          else
+            npm install --legacy-peer-deps
+          fi
+
+      - name: Typecheck (lint)
+        run: npm run lint
+
+      - name: Run unit tests
+        run: node --test tests/*.test.mjs
+
+      - name: Build production bundle
+        run: npm run build
+
+      - name: Upload GitHub Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+
+  deploy-frontend:
+    name: 3. Publish Frontend (GitHub Pages)
+    needs: build-frontend
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

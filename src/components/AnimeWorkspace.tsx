@@ -55,9 +55,11 @@ import {
   PUBLICATION_FILTER_OPTIONS,
   publicationLabel,
   readAnimeCoverCache,
+  buildAmbiguousMediaTitleKeys,
   resolveCoverUrl,
   resolveEffectiveAnimeMetadata,
   resolveMatchedAnimeEntryForGroup,
+  resolveMediaDisplayTitle,
   resolveMediaTitle,
   resolveWatchGroupTitle,
   translateGenre,
@@ -162,6 +164,11 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
   const plexServerUrl = useMemo(() => loadSavedPlexSession()?.serverUrl || null, []);
   const [jellyfinCatalog, setJellyfinCatalog] = useState<JellyfinCatalogItem[]>(
     () => readJellyfinCatalogCache(loadSavedJellyfinSession()?.serverUrl || null).items,
+  );
+
+  const ambiguousTitleKeys = useMemo(
+    () => buildAmbiguousMediaTitleKeys(animeEntries, aliases),
+    [animeEntries, aliases],
   );
 
   const matchedEntryByGroupId = useMemo(() => {
@@ -1401,7 +1408,8 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
 
         const renderAniListCard = (e: LibraryEntry, keyPrefix = 'al') => {
           const m = e.media;
-          const name = resolveMediaTitle(m, aliases);
+          const baseName = resolveMediaTitle(m, aliases);
+          const name = resolveMediaDisplayTitle(m, aliases, ambiguousTitleKeys);
           const streamingInfo = streamingByAniListId.get(e.anilist_id);
           const effectiveProgress = Math.max(
             e.progress || 0,
@@ -1440,7 +1448,7 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
             ? m.externalLinks
             : externalMetaCache[e.anilist_id]?.externalLinks;
           const watchLinks = buildAniListAnimeExternalLinks({
-            title: name,
+            title: baseName,
             matchedGroups: streamingInfo?.groups || [],
             externalLinks: extLinks,
             jellyfinServerUrl,
@@ -1630,6 +1638,7 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
             matchedMedia,
             cached,
             aliases,
+            ambiguousTitleKeys,
           );
           const coverUrl =
             resolveCoverUrl(matchedMedia) ||

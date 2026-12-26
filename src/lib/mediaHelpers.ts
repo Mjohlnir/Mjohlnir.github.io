@@ -1300,6 +1300,124 @@ export function resolveMediaTitle(
   return media.title?.romaji || media.title?.native || 'Sem título';
 }
 
+const TRAILING_YEAR_RE = /\s*\((19\d{2}|20\d{2})\)\s*$/;
+
+export function extractExplicitTitleYear(raw?: string | null): number | null {
+  if (!raw) return null;
+  const m = String(raw).match(/\((19\d{2}|20\d{2})\)/);
+  if (!m) return null;
+  const year = Number(m[1]);
+  return Number.isInteger(year) && year >= 1950 && year <= 2100 ? year : null;
+}
+
+export function extractGroupYearHint(
+  group?: Pick<AnimeSeriesGroup, 'title' | 'rows'> | null,
+  titleOverride?: string | null,
+): number | null {
+  const fromTitle = extractExplicitTitleYear(titleOverride || group?.title);
+  if (fromTitle) return fromTitle;
+  if (!group?.rows?.length) return null;
+  const counts = new Map<number, number>();
+  for (const r of group.rows) {
+    const y = Number(r.production_year);
+    if (Number.isInteger(y) && y >= 1950 && y <= 2100) {
+      counts.set(y, (counts.get(y) || 0) + 1);
+    }
+  }
+  if (!counts.size) return null;
+  let bestYear: number | null = null;
+  let bestCount = 0;
+  let tie = false;
+  for (const [y, c] of counts.entries()) {
+    if (c > bestCount) {
+      bestYear = y;
+      bestCount = c;
+      tie = false;
+    } else if (c === bestCount) {
+      tie = true;
+    }
+  }
+  return tie ? null : bestYear;
+}
+
+export function extractGroupMaxEpisodeHint(
+  rows?: Array<Pick<WatchEvent, 'episode' | 'series_total_episodes'>> | null,
+): number | null {
+  if (!Array.isArray(rows) || !rows.length) return null;
+  let maxEp = 0;
+  for (const r of rows) {
+    const total = Number(r.series_total_episodes);
+    if (Number.isFinite(total) && total > maxEp) maxEp = Math.round(total);
+    const ep = Number(r.episode);
+    if (Number.isFinite(ep) && ep > maxEp) maxEp = Math.round(ep);
+  }
+  return maxEp > 0 ? maxEp : null;
+}
+
+function getMediaReleaseYear(media?: Partial<AniListMedia> | null): number | null {
+  const y = Number(media?.seasonYear || media?.startDate?.year);
+  return Number.isInteger(y) && y >= 1950 && y <= 2100 ? y : null;
+}
+
+function normalizeDisplayTitleBase(raw?: string | null): string {
+  return normalizeSearchText(String(raw || '').replace(TRAILING_YEAR_RE, '').trim());
+}
+
+/**
+ * Identifica títulos base compartilhados por 2+ obras distintas (remakes/homônimos,
+ * ex.: Hunter x Hunter 1999 vs 2011) com anos de lançamento diferentes.
+ */
+export function buildAmbiguousMediaTitleKeys(
+  entries: Array<Pick<LibraryEntry, 'media'> | Partial<AniListMedia>> = [],
+  aliases: Record<string, string> = {},
+): Set<string> {
+  const byTitle = new Map<string, Set<string>>();
+  for (const item of entries) {
+    const media = (item && 'media' in item ? item.media : item) as Partial<AniListMedia> | undefined;
+    if (!media) continue;
+    const baseTitle = resolveMediaTitle(media, aliases);
+    const key = normalizeDisplayTitleBase(baseTitle);
+    if (!key) continue;
+    const id = media.id != null ? String(media.id) : `${key}:${getMediaReleaseYear(media) ?? 'na'}`;
+    const year = getMediaReleaseYear(media);
+    const set = byTitle.get(key) ?? new Set<string>();
+    set.add(`${id}:${year ?? 'na'}`);
+    byTitle.set(key, set);
+  }
+  const ambiguous = new Set<string>();
+  for (const [key, members] of byTitle.entries()) {
+    const distinctIds = new Set<string>();
+    const distinctYears = new Set<string>();
+    for (const token of members) {
+      const [id, year] = token.split(':');
+      distinctIds.add(id);
+      if (year && year !== 'na') distinctYears.add(year);
+    }
+    if (distinctIds.size >= 2 && distinctYears.size >= 2) {
+      ambiguous.add(key);
+    }
+  }
+  return ambiguous;
+}
+
+/**
+ * Retorna o título de exibição adicionando "(AAAA)" apenas quando houver ambiguidade
+ * confirmada de nome exato entre obras distintas (ex.: Hunter x Hunter (1999) vs (2011)).
+ */
+export function resolveMediaDisplayTitle(
+  media?: Partial<AniListMedia> | null,
+  aliases: Record<string, string> = {},
+  ambiguousTitleKeys?: Set<string> | null,
+): string {
+  const base = resolveMediaTitle(media, aliases);
+  if (!media || !ambiguousTitleKeys?.size) return base;
+  if (TRAILING_YEAR_RE.test(base)) return base;
+  const key = normalizeDisplayTitleBase(base);
+  if (!key || !ambiguousTitleKeys.has(key)) return base;
+  const year = getMediaReleaseYear(media);
+  return year ? `${base} (${year})` : base;
+}
+
 export function translateStaffRole(role?: string | null): string {
   const raw = String(role || '').trim();
   if (!raw) return '';
@@ -1627,10 +1745,11 @@ function resolveAniListEntryActivityTs(
     }
   }
 
-  // Camada 1: apenas atividade real (ListActivity.createdAt e completedAt).
-  // entry.updatedAt isolado nunca promove nenhum status (nem CURRENT/REPEATING) acima de atividade real;
-  // entra apenas como desempate interno da Camada 2 via getEntryFallbackUpdatedTs.
-  return Math.max(best, completedTs);
+  // Quando completedAt existe e é uma data válida, ele representa a data real em que foi visto:
+  // ListActivity.createdAt recente (ex.: edição retroativa de Beyblade concluído em 2005) NÃO sobrescreve completedAt.
+  // Streaming real mais novo continua prevalecendo em getEffectiveActivityTimestamp via Math.max(anilistTs, streamingTs).
+  if (completedTs > 0) return completedTs;
+  return best;
 }
 
 /**
@@ -1860,15 +1979,25 @@ export function resolveWatchGroupTitle(
   matchedMedia?: Partial<AniListMedia> | null,
   cached?: AnimeCoverCacheItem | null,
   aliases: Record<string, string> = {},
+  ambiguousTitleKeys?: Set<string> | null,
 ): string {
-  if (metadata?.customTitle?.trim()) return metadata.customTitle.trim();
-  if (!isUnidentifiedWatchTitle(group.title)) return group.title;
+  const withAmbiguousYear = (rawTitle: string): string => {
+    if (!ambiguousTitleKeys?.size || TRAILING_YEAR_RE.test(rawTitle)) return rawTitle;
+    const key = normalizeDisplayTitleBase(rawTitle);
+    if (!key || !ambiguousTitleKeys.has(key)) return rawTitle;
+    const year =
+      getMediaReleaseYear(matchedMedia) ||
+      (Number.isInteger(Number(cached?.seasonYear)) ? Number(cached?.seasonYear) : null);
+    return year ? `${rawTitle} (${year})` : rawTitle;
+  };
+  if (metadata?.customTitle?.trim()) return withAmbiguousYear(metadata.customTitle.trim());
+  if (!isUnidentifiedWatchTitle(group.title)) return withAmbiguousYear(group.title);
   if (matchedMedia) {
-    const fromMedia = resolveMediaTitle(matchedMedia, aliases);
+    const fromMedia = resolveMediaDisplayTitle(matchedMedia, aliases, ambiguousTitleKeys);
     if (!isUnidentifiedWatchTitle(fromMedia)) return fromMedia;
   }
   if (cached?.title && !isUnidentifiedWatchTitle(cached.title)) {
-    return cached.title;
+    return withAmbiguousYear(cached.title);
   }
   return group.title || 'Título não identificado';
 }
@@ -2868,6 +2997,8 @@ function scoreAnimeTitleMatch(
   media: Partial<AniListMedia>,
   aliases: Record<string, string> = {},
   expectedSeason?: number | null,
+  expectedYear?: number | null,
+  observedEpisodeCount?: number | null,
 ): number {
   if (NON_ANIME_LIVE_ACTION_RE.test(seriesTitle)) return 0;
   const variants = extractAnimeSearchQueries(seriesTitle)
@@ -2925,7 +3056,7 @@ function scoreAnimeTitleMatch(
     if (media.format === 'MOVIE') best += 12;
     else if (media.format === 'TV' || media.format === 'TV_SHORT') best -= 25;
   } else if (expectedSeason != null && expectedSeason <= 1) {
-    if (isSequelTitle(candCombined) && !isSequelTitle(fullNorm)) {
+    if (isSequelTitle(candCombined) && !isSequelNormalizedTitle(fullNorm)) {
       best -= 25;
     }
     if (media.format === 'MOVIE' || media.format === 'SPECIAL' || media.format === 'OVA') {
@@ -2941,6 +3072,15 @@ function scoreAnimeTitleMatch(
     }
   }
 
+  const candYear = getMediaReleaseYear(media);
+  const effYear = expectedYear ?? extractExplicitTitleYear(seriesTitle);
+  if (effYear && candYear) {
+    if (effYear === candYear) best += 20;
+    else if (Math.abs(effYear - candYear) >= 2) best -= 35;
+  } else if (observedEpisodeCount && media.episodes && media.episodes > 0) {
+    if (observedEpisodeCount > media.episodes + 2) best -= 30;
+  }
+
   return best;
 }
 
@@ -2949,11 +3089,20 @@ export function findBestAniListCandidate(
   candidates: AniListMedia[],
   aliases: Record<string, string> = {},
   expectedSeason?: number | null,
+  expectedYear?: number | null,
+  observedEpisodeCount?: number | null,
 ): AniListMedia | null {
   let bestMedia: AniListMedia | null = null;
   let bestScore = 0;
   for (const m of candidates) {
-    const score = scoreAnimeTitleMatch(seriesTitle, m, aliases, expectedSeason);
+    const score = scoreAnimeTitleMatch(
+      seriesTitle,
+      m,
+      aliases,
+      expectedSeason,
+      expectedYear,
+      observedEpisodeCount,
+    );
     if (score > bestScore) {
       bestScore = score;
       bestMedia = m;
@@ -3134,6 +3283,8 @@ function scoreIndexedAnimeMatch(
   fullNorm: string,
   item: IndexedAnimeEntry,
   expectedSeason?: number | null,
+  expectedYear?: number | null,
+  observedEpisodeCount?: number | null,
 ): number {
   let best = 0;
   const fullCollapsed = collapseNormalizedKey(fullNorm);
@@ -3184,6 +3335,14 @@ function scoreIndexedAnimeMatch(
     }
   }
 
+  const candYear = getMediaReleaseYear(media);
+  if (expectedYear && candYear) {
+    if (expectedYear === candYear) best += 20;
+    else if (Math.abs(expectedYear - candYear) >= 2) best -= 35;
+  } else if (observedEpisodeCount && media.episodes && media.episodes > 0) {
+    if (observedEpisodeCount > media.episodes + 2) best -= 30;
+  }
+
   return best;
 }
 
@@ -3192,9 +3351,12 @@ export function findBestAnimeEntryForSeries(
   animeEntries: LibraryEntry[],
   aliases: Record<string, string> = {},
   expectedSeason?: number | null,
+  expectedYear?: number | null,
+  observedEpisodeCount?: number | null,
 ): LibraryEntry | null {
   if (!seriesTitle || !animeEntries.length) return null;
   if (NON_ANIME_LIVE_ACTION_RE.test(seriesTitle)) return null;
+  const effYear = expectedYear ?? extractExplicitTitleYear(seriesTitle);
   const variants = extractAnimeSearchQueries(seriesTitle)
     .map((v) => normalizeZeroTokens(normalizeSearchText(v)))
     .filter(Boolean);
@@ -3224,7 +3386,14 @@ export function findBestAnimeEntryForSeries(
   let bestEntry: LibraryEntry | null = null;
   let bestScore = 0;
   for (const item of candidateSet) {
-    const score = scoreIndexedAnimeMatch(variants, fullNorm, item, expectedSeason);
+    const score = scoreIndexedAnimeMatch(
+      variants,
+      fullNorm,
+      item,
+      expectedSeason,
+      effYear,
+      observedEpisodeCount,
+    );
     if (score > bestScore) {
       bestScore = score;
       bestEntry = item.entry;
@@ -3276,6 +3445,13 @@ export function findBestAnimeEntryForSeries(
           } else if (expectedSeason != null && expectedSeason <= 1 && (fmt === 'MOVIE' || fmt === 'SPECIAL' || fmt === 'OVA')) {
             localBest -= 10;
           }
+          const candYear = getMediaReleaseYear(item.entry.media);
+          if (effYear && candYear) {
+            if (effYear === candYear) localBest += 20;
+            else if (Math.abs(effYear - candYear) >= 2) localBest -= 35;
+          } else if (observedEpisodeCount && item.entry.media.episodes && item.entry.media.episodes > 0) {
+            if (observedEpisodeCount > item.entry.media.episodes + 2) localBest -= 30;
+          }
           if (localBest > fallbackScore) {
             fallbackScore = localBest;
             fallbackBest = item.entry;
@@ -3304,6 +3480,8 @@ export function resolveMatchedAnimeEntryForGroup(
   }
   const candidateTitle = meta?.customTitle?.trim() || group.title;
   if (NON_ANIME_LIVE_ACTION_RE.test(candidateTitle)) return null;
+  const expectedYear = extractGroupYearHint(group, candidateTitle);
+  const observedEpCount = extractGroupMaxEpisodeHint(group.rows);
   if (
     cachedCover &&
     !cachedCover.unmatched &&
@@ -3312,7 +3490,18 @@ export function resolveMatchedAnimeEntryForGroup(
       isCompatibleCachedAnimeMatch(candidateTitle, cachedCover.title))
   ) {
     const byCache = index.entryByIdMap.get(cachedCover.id);
-    if (byCache) return byCache;
+    if (byCache) {
+      const cachedYear = getMediaReleaseYear(byCache.media);
+      const yearMismatch = Boolean(expectedYear && cachedYear && Math.abs(expectedYear - cachedYear) >= 2);
+      const epOverflow = Boolean(
+        !expectedYear &&
+          observedEpCount &&
+          byCache.media.episodes &&
+          byCache.media.episodes > 0 &&
+          observedEpCount > byCache.media.episodes + 2,
+      );
+      if (!yearMismatch && !epOverflow) return byCache;
+    }
   }
   if (isUnidentifiedWatchTitle(candidateTitle)) return null;
   return findBestAnimeEntryForSeries(
@@ -3320,6 +3509,8 @@ export function resolveMatchedAnimeEntryForGroup(
     animeEntries,
     aliases,
     inferGroupSingleSeason(group.rows),
+    expectedYear,
+    observedEpCount,
   );
 }
 

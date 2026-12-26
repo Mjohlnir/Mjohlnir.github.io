@@ -6,6 +6,7 @@ import { batchLookupAnimeCovers, fetchMainlineSeriesEpisodes } from '@/src/lib/a
 import {
   ANIME_MATCHER_VERSION,
   ANIME_STATUS_LABELS,
+  buildAmbiguousMediaTitleKeys,
   buildLatestActivityByMediaId,
   classifyMangaOrigin,
   compareByActivityTimestampDesc,
@@ -25,6 +26,7 @@ import {
   resolveCreators,
   resolveEffectiveAnimeMetadata,
   resolveEffectivePublicationStatus,
+  resolveMediaDisplayTitle,
   resolveMediaTitle,
   resolveWatchGroupTitle,
 } from '@/src/lib/mediaHelpers';
@@ -325,6 +327,11 @@ export function TrackingHubView({
       });
   }, [mangaEntries, aliases, chapterRefs, chapterSources, latestActivityByMediaId]);
 
+  const ambiguousTitleKeys = useMemo(
+    () => buildAmbiguousMediaTitleKeys(animeEntries, aliases),
+    [animeEntries, aliases],
+  );
+
   const animeTrackingRows = useMemo<AnimeTrackingRow[]>(() => {
     const groupsByAniListId = new Map<number, AnimeSeriesGroup[]>();
     const unmatchedGroups: AnimeSeriesGroup[] = [];
@@ -380,7 +387,7 @@ export function TrackingHubView({
         key: `al-${entry.anilist_id}`,
         entry,
         group: matchedGroups[0],
-        title: resolveMediaTitle(entry.media, aliases),
+        title: resolveMediaDisplayTitle(entry.media, aliases, ambiguousTitleKeys),
         coverUrl: resolveCoverUrl(entry.media),
         model,
         pending,
@@ -426,7 +433,7 @@ export function TrackingHubView({
       rows.push({
         key: `stream-${g.id}`,
         group: g,
-        title: resolveWatchGroupTitle(g, savedMeta, undefined, cached, aliases),
+        title: resolveWatchGroupTitle(g, savedMeta, undefined, cached, aliases, ambiguousTitleKeys),
         coverUrl,
         model,
         pending,
@@ -444,7 +451,7 @@ export function TrackingHubView({
     }
 
     return rows;
-  }, [animeEntries, animeGroups, matchedEntryByGroupId, animeMetadata, animeCoverCache, aliases, latestActivityByMediaId]);
+  }, [animeEntries, animeGroups, matchedEntryByGroupId, animeMetadata, animeCoverCache, aliases, latestActivityByMediaId, ambiguousTitleKeys]);
 
   const stats = useMemo(() => {
     let mangaWithPending = 0;

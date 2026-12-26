@@ -22,6 +22,7 @@ import {
   aggregateWatchGroupMeta,
   ANIME_MATCHER_VERSION,
   ANIME_STATUS_LABELS,
+  buildAmbiguousMediaTitleKeys,
   buildAniListAnimeExternalLinks,
   buildAnimeSeasonWatchLinks,
   buildFranchiseStreamingLinksMap,
@@ -54,6 +55,7 @@ import {
   resolveCreators,
   resolveEffectiveAnimeMetadata,
   resolveEffectivePublicationStatus,
+  resolveMediaDisplayTitle,
   resolveMediaTitle,
   resolveTrailerEmbedUrl,
   resolveWatchGroupTitle,
@@ -1023,20 +1025,32 @@ export function MediaDossier({
       tmdbPreview ||
       (cachedTmdbCover && !cachedTmdbCover.unmatched ? cachedTmdbCover : null),
   );
+  const ambiguousAnimeTitleKeys = useMemo(
+    () => buildAmbiguousMediaTitleKeys(allAnimeEntries, aliases),
+    [allAnimeEntries, aliases],
+  );
   const pageTitle =
     target.kind === 'anilist'
-      ? resolveMediaTitle(primaryMedia, aliases)
+      ? resolveMediaDisplayTitle(primaryMedia, aliases, ambiguousAnimeTitleKeys)
       : target.kind === 'tmdb'
         ? preferredTmdbDossierTitle || tmdbDossier?.title || tmdbPreview?.title || 'Obra TMDB'
         : isTmdbMode
           ? preferredTmdbDossierTitle ||
-            resolveWatchGroupTitle(target.group, animeMetadata[target.group.id], null, null, aliases)
+            resolveWatchGroupTitle(
+              target.group,
+              animeMetadata[target.group.id],
+              null,
+              null,
+              aliases,
+              ambiguousAnimeTitleKeys,
+            )
           : resolveWatchGroupTitle(
               target.group,
               animeMetadata[target.group.id],
               primaryMedia,
               cachedCrunchyCover,
               aliases,
+              ambiguousAnimeTitleKeys,
             );
 
   const synopsis =
