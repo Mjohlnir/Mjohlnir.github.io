@@ -4,7 +4,11 @@ import { ActivityCharts, ScoreHistogram } from '@/src/components/ActivityCharts'
 import { BannerHeader, type BannerOption } from '@/src/components/BannerHeader';
 import { MediaImage } from '@/src/components/MediaImage';
 import { ProgressBar } from '@/src/components/ProgressBar';
-import { collapseConsecutiveActivities, dedupeEmptyListActivities } from '@/src/lib/analytics';
+import {
+  collapseConsecutiveActivities,
+  dedupeEmptyListActivities,
+  formatActivityActionText,
+} from '@/src/lib/analytics';
 import { batchLookupAnimeCovers } from '@/src/lib/anilist';
 import {
   ANIME_MATCHER_VERSION,
@@ -76,6 +80,7 @@ interface ProfileViewProps {
   onOpenAnimeSeries: (seriesId: string) => void;
   onOpenAnimeAniList: (id: number, discoverMedia?: AniListMedia) => void;
   onNavigateSection?: (section: NavShortcutSection) => void;
+  readOnly?: boolean;
 }
 
 export function ProfileView({
@@ -103,11 +108,13 @@ export function ProfileView({
   onOpenAnimeSeries,
   onOpenAnimeAniList,
   onNavigateSection,
+  readOnly = false,
 }: ProfileViewProps) {
   const [scopeMode, setScopeMode] = useState<'manga' | 'anime' | 'consolidado'>('manga');
-  const [localCoverCache, setLocalCoverCache] =
-    useState<Record<string, AnimeCoverCacheItem>>(readAnimeCoverCache);
-  const coverCache = syncedCoverCache ?? localCoverCache;
+  const [localCoverCache, setLocalCoverCache] = useState<Record<string, AnimeCoverCacheItem>>(() =>
+    readOnly ? {} : readAnimeCoverCache(),
+  );
+  const coverCache = syncedCoverCache ?? (readOnly ? {} : localCoverCache);
   const recentBatchLookupSigRef = useRef('');
 
   const activeCollection = useMemo(() => {
@@ -151,8 +158,14 @@ export function ProfileView({
   );
 
   const cleanedSortedActivities = useMemo(
-    () => dedupeEmptyListActivities(sortedActivities),
-    [sortedActivities],
+    () =>
+      dedupeEmptyListActivities(sortedActivities, (item) => {
+        const ts = getEffectiveActivityTs(item);
+        if (!Number.isFinite(ts) || ts <= 0) return '';
+        const d = new Date(ts * 1000);
+        return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+      }),
+    [sortedActivities, getEffectiveActivityTs],
   );
 
   const collapsedFeedActivities = useMemo(
@@ -283,22 +296,35 @@ export function ProfileView({
   }, [mangaEntries]);
 
   const recentAnimes = useMemo(() => {
-    const groupMap = new Map(animeGroups.map((g) => [g.id, g]));
-    return watchEvents
+    const groupMap = new Map<string, AnimeSeriesGroup>();
+    const groupByRowId = new Map<string, AnimeSeriesGroup>();
+    for (const g of animeGroups) {
+      groupMap.set(g.id, g);
+      for (const r of g.rows) {
+        if (r?.id) groupByRowId.set(r.id, g);
+      }
+    }
+    const seenWorkIds = new Set<string>();
+    const result: Array<{ row: WatchEvent; group: AnimeSeriesGroup | undefined; workId: string }> = [];
+    const sorted = watchEvents
       .filter((row) => !isKnownWesternAnimationTitle(row.series || row.title))
       .slice()
-      .sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')))
-      .slice(0, 6)
-      .map((row) => ({
-        row,
-        group: groupMap.get(row.series_id || `sem-id-${row.id}`),
-      }));
+      .sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')));
+    for (const row of sorted) {
+      const group = groupByRowId.get(row.id) || groupMap.get(row.series_id || `sem-id-${row.id}`);
+      const workId = group?.id || row.series_id || `sem-id-${row.id}`;
+      if (seenWorkIds.has(workId)) continue;
+      seenWorkIds.add(workId);
+      result.push({ row, group, workId });
+      if (result.length >= 6) break;
+    }
+    return result;
   }, [watchEvents, animeGroups]);
 
   const recentAnimeMatches = useMemo(() => {
     const out = new Map<string, LibraryEntry | null>();
-    for (const { row, group } of recentAnimes) {
-      const seriesId = row.series_id || `sem-id-${row.id}`;
+    for (const { row, group, workId } of recentAnimes) {
+      const seriesId = workId;
       if (out.has(seriesId)) continue;
       const rows = group?.rows || [row];
       const savedMeta = animeMetadata[seriesId];
@@ -326,13 +352,13 @@ export function ProfileView({
   }, [recentAnimes, animeEntries, animeMetadata, aliases, coverCache]);
 
   useEffect(() => {
-    if (!recentAnimes.length) return;
+    if (readOnly || !recentAnimes.length) return;
     const missingBySeries = new Map<
       string,
       { seriesId: string; title: string; season: number | null }
     >();
-    for (const { row, group } of recentAnimes) {
-      const seriesId = row.series_id || `sem-id-${row.id}`;
+    for (const { row, group, workId } of recentAnimes) {
+      const seriesId = workId;
       if (missingBySeries.has(seriesId)) continue;
       if (recentAnimeMatches.get(seriesId)) continue;
       if (coverCache[seriesId]) continue;
@@ -394,7 +420,7 @@ export function ProfileView({
         }
         if (onUpdateAnimeCoverCache) {
           onUpdateAnimeCoverCache(patch);
-        } else {
+        } else if (!readOnly) {
           setLocalCoverCache((prev) => {
             const next = { ...prev, ...patch };
             writeAnimeCoverCache(next);
@@ -409,18 +435,10 @@ export function ProfileView({
     return () => {
       cancelled = true;
     };
-  }, [recentAnimes, recentAnimeMatches, coverCache, animeMetadata, aliases, onUpdateAnimeCoverCache]);
+  }, [readOnly, recentAnimes, recentAnimeMatches, coverCache, animeMetadata, aliases, onUpdateAnimeCoverCache]);
 
   function activityActionText(a: ActivityItem): string {
-    const status = (a.status || '').toLowerCase();
-    const prog = a.progress ? ` ${a.progress}` : '';
-    if (status.includes('read')) return `Leu capítulo${prog}`;
-    if (status.includes('watched')) return `Assistiu ep.${prog}`;
-    if (status.includes('completed')) return 'Concluiu a obra';
-    if (status.includes('plans')) return 'Adicionou aos planejados';
-    if (status.includes('paused')) return 'Pausou';
-    if (status.includes('dropped')) return 'Abandonou';
-    return `${a.status || 'Atualizou'}${prog}`;
+    return formatActivityActionText(a);
   }
 
   return (
@@ -775,8 +793,8 @@ export function ProfileView({
 
               {recentAnimes.length > 0 ? (
                 <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  {recentAnimes.map(({ row, group }) => {
-                    const seriesId = row.series_id || `sem-id-${row.id}`;
+                  {recentAnimes.map(({ row, group, workId }) => {
+                    const seriesId = workId;
                     const rows = group?.rows || [row];
                     const matchedEntry = recentAnimeMatches.get(seriesId) ?? null;
                     const cachedCover = coverCache[seriesId];

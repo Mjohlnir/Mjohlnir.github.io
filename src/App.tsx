@@ -119,6 +119,7 @@ import {
   mergeWatchGroupsByResolvedIds,
   normalizeCriticalDimensions,
   readAnimeCoverCache,
+  resolveMatchedAnimeEntryForGroup,
   resolveMediaTitle,
   resolveWatchGroupTitle,
   writeAnimeCoverCache,
@@ -245,6 +246,140 @@ const SECTION_META: Record<MainSection, { title: string; subtitle: string }> = {
     subtitle: 'Controle administrativo de perfis, status e acessos individuais',
   },
 };
+
+type StableTmdbClassifyCache = Record<
+  string,
+  {
+    id?: number;
+    mediaType?: string;
+    genres?: string[];
+    originalLanguage?: string | null;
+    originCountries?: string[];
+  }
+>;
+
+function buildStableAnimeCacheForClassify(
+  cache: Record<string, AnimeCoverCacheItem> = {},
+): Record<string, AnimeCoverCacheItem> {
+  const obj: Record<string, AnimeCoverCacheItem> = {};
+  for (const [key, item] of Object.entries(cache)) {
+    if (item && !item.unmatched && item.id && item.id > 0) {
+      obj[key] = {
+        url: null,
+        id: item.id,
+        ...(item.title ? { title: item.title } : {}),
+      };
+    }
+  }
+  return obj;
+}
+
+function buildStableTmdbCacheForClassify(
+  cache: Record<string, TmdbCoverCacheItem> = {},
+): StableTmdbClassifyCache {
+  const obj: StableTmdbClassifyCache = {};
+  for (const [k, v] of Object.entries(cache)) {
+    if (!v || v.unmatched) continue;
+    const hasId = typeof v.id === 'number' && v.id > 0;
+    const hasAnimMeta =
+      Array.isArray(v.genres) &&
+      v.genres.length > 0 &&
+      Boolean(v.originalLanguage || (Array.isArray(v.originCountries) && v.originCountries.length));
+    if (!hasId && !hasAnimMeta) continue;
+    obj[k] = {
+      ...(hasId ? { id: v.id } : {}),
+      ...(v.mediaType === 'tv' || v.mediaType === 'movie' ? { mediaType: v.mediaType } : {}),
+      ...(v.originalLanguage ? { originalLanguage: v.originalLanguage } : {}),
+      ...(Array.isArray(v.originCountries) && v.originCountries.length
+        ? { originCountries: v.originCountries }
+        : {}),
+      ...(Array.isArray(v.genres) && v.genres.length ? { genres: v.genres } : {}),
+    };
+  }
+  return obj;
+}
+
+function buildStableManualTmdbMeta(
+  animeMetadata: Record<string, AnimeSeriesMetadata> = {},
+): Record<string, { tmdbId?: number }> {
+  const obj: Record<string, { tmdbId?: number }> = {};
+  for (const [k, v] of Object.entries(animeMetadata)) {
+    if (v && typeof v.tmdbId === 'number' && v.tmdbId > 0) {
+      obj[k] = { tmdbId: v.tmdbId };
+    }
+  }
+  return obj;
+}
+
+function classifyCatalogWatchGroups(params: {
+  groups: AnimeSeriesGroup[];
+  animeEntries: LibraryEntry[];
+  animeCoverCache: Record<string, AnimeCoverCacheItem>;
+  tmdbCoverCache: StableTmdbClassifyCache;
+  manualTmdbMeta: Record<string, { tmdbId?: number }>;
+  aliases: Record<string, string>;
+  categoryOverrides: Record<string, WatchMediaKind>;
+}) {
+  const mergedById = mergeWatchGroupsByResolvedIds(
+    params.groups,
+    params.tmdbCoverCache,
+    params.animeCoverCache,
+  );
+  const mergedGroups = consolidateLooseEpisodeWatchGroups(
+    mergedById,
+    params.manualTmdbMeta,
+    params.categoryOverrides,
+  );
+  const seriesParentKeys = buildNonAnimeSeriesParentKeys(
+    mergedGroups,
+    params.animeEntries,
+    params.animeCoverCache,
+    params.aliases,
+    params.categoryOverrides,
+    params.tmdbCoverCache,
+  );
+  const kindById: Record<string, WatchMediaKind> = {};
+  const animeOnlyGroups: AnimeSeriesGroup[] = [];
+  const seriesGroups: AnimeSeriesGroup[] = [];
+  const movieGroups: AnimeSeriesGroup[] = [];
+
+  for (const g of mergedGroups) {
+    const kind = classifyWatchGroupKind(
+      g,
+      params.animeEntries,
+      params.animeCoverCache,
+      params.aliases,
+      params.categoryOverrides,
+      params.tmdbCoverCache,
+      seriesParentKeys,
+    );
+    kindById[g.id] = kind;
+    if (kind === 'series') seriesGroups.push(g);
+    else if (kind === 'movie') movieGroups.push(g);
+    else animeOnlyGroups.push(g);
+  }
+
+  const animeOnlyWatchEvents = animeOnlyGroups.flatMap((g) => g.rows);
+  return { kindById, animeOnlyGroups, seriesGroups, movieGroups, animeOnlyWatchEvents, mergedGroups };
+}
+
+function countUnifiedAnimes(
+  entries: LibraryEntry[],
+  groups: AnimeSeriesGroup[],
+  animeMetadata: Record<string, AnimeSeriesMetadata>,
+  coverCache: Record<string, AnimeCoverCacheItem>,
+  aliases: Record<string, string>,
+): number {
+  let unmatched = 0;
+  for (const g of groups) {
+    if (
+      !resolveMatchedAnimeEntryForGroup(g, entries, aliases, animeMetadata[g.id], coverCache[g.id])
+    ) {
+      unmatched++;
+    }
+  }
+  return entries.length + unmatched;
+}
 
 function readChapterCache(): Record<string, ChapterReference> {
   try {
@@ -557,32 +692,28 @@ export default function App() {
 
   const animeGroups = useMemo(() => groupWatchEventsBySeries(watchEvents), [watchEvents]);
 
-  const animeMatchedCacheIds = useMemo(() => {
-    const matchedIds: Record<string, number> = {};
+  const animeMatchedCacheSig = useMemo(() => {
+    const entries: string[] = [];
     for (const [key, item] of Object.entries(animeCoverCache)) {
       if (item && !item.unmatched && item.id) {
-        matchedIds[key] = item.id;
+        entries.push(`${key}\t${item.id}\t${item.title || ''}`);
       }
     }
-    return matchedIds;
-  }, [animeCoverCache]);
-
-  const animeMatchedCacheSig = useMemo(() => {
-    const entries = Object.entries(animeMatchedCacheIds);
     if (!entries.length) return '';
-    entries.sort((a, b) => a[0].localeCompare(b[0]));
-    return entries.map(([k, v]) => `${k}:${v}`).join('|');
-  }, [animeMatchedCacheIds]);
+    entries.sort();
+    return entries.join('\n');
+  }, [animeCoverCache]);
 
   const stableAnimeCoverCacheForClassify = useMemo(() => {
     const obj: Record<string, AnimeCoverCacheItem> = {};
     if (!animeMatchedCacheSig) return obj;
-    for (const pair of animeMatchedCacheSig.split('|')) {
-      const idx = pair.lastIndexOf(':');
-      if (idx <= 0) continue;
-      const key = pair.slice(0, idx);
-      const id = Number(pair.slice(idx + 1));
-      if (id > 0) obj[key] = { url: null, id };
+    for (const line of animeMatchedCacheSig.split('\n')) {
+      const [key, idStr, ...titleParts] = line.split('\t');
+      const id = Number(idStr);
+      const title = titleParts.join('\t');
+      if (key && id > 0) {
+        obj[key] = { url: null, id, ...(title ? { title } : {}) };
+      }
     }
     return obj;
   }, [animeMatchedCacheSig]);
@@ -657,57 +788,39 @@ export default function App() {
     return obj;
   }, [manualTmdbIdsSig]);
 
-  const watchGroupClassification = useMemo(() => {
-    const mergedById = mergeWatchGroupsByResolvedIds(
-      animeGroups,
-      stableTmdbCoverCacheForMerge,
-      stableAnimeCoverCacheForClassify,
-    );
-    const mergedGroups = consolidateLooseEpisodeWatchGroups(
-      mergedById,
-      stableManualTmdbMeta,
-      categoryOverrides,
-    );
-    const seriesParentKeys = buildNonAnimeSeriesParentKeys(
-      mergedGroups,
-      animeEntries,
-      stableAnimeCoverCacheForClassify,
-      aliases,
-      categoryOverrides,
-      stableTmdbCoverCacheForMerge,
-    );
-    const kindById: Record<string, WatchMediaKind> = {};
-    const animeOnlyGroups: AnimeSeriesGroup[] = [];
-    const seriesGroups: AnimeSeriesGroup[] = [];
-    const movieGroups: AnimeSeriesGroup[] = [];
-
-    for (const g of mergedGroups) {
-      const kind = classifyWatchGroupKind(
-        g,
+  const watchGroupClassification = useMemo(
+    () =>
+      classifyCatalogWatchGroups({
+        groups: animeGroups,
         animeEntries,
-        stableAnimeCoverCacheForClassify,
+        animeCoverCache: stableAnimeCoverCacheForClassify,
+        tmdbCoverCache: stableTmdbCoverCacheForMerge,
+        manualTmdbMeta: stableManualTmdbMeta,
         aliases,
         categoryOverrides,
-        stableTmdbCoverCacheForMerge,
-        seriesParentKeys,
-      );
-      kindById[g.id] = kind;
-      if (kind === 'series') seriesGroups.push(g);
-      else if (kind === 'movie') movieGroups.push(g);
-      else animeOnlyGroups.push(g);
-    }
+      }),
+    [
+      animeGroups,
+      animeEntries,
+      stableTmdbCoverCacheForMerge,
+      stableAnimeCoverCacheForClassify,
+      stableManualTmdbMeta,
+      aliases,
+      categoryOverrides,
+    ],
+  );
 
-    const animeOnlyWatchEvents = animeOnlyGroups.flatMap((g) => g.rows);
-    return { kindById, animeOnlyGroups, seriesGroups, movieGroups, animeOnlyWatchEvents };
-  }, [
-    animeGroups,
-    animeEntries,
-    stableTmdbCoverCacheForMerge,
-    stableAnimeCoverCacheForClassify,
-    stableManualTmdbMeta,
-    aliases,
-    categoryOverrides,
-  ]);
+  const ownerUnifiedAnimeCount = useMemo(
+    () =>
+      countUnifiedAnimes(
+        animeEntries,
+        watchGroupClassification.animeOnlyGroups,
+        animeMetadata,
+        animeCoverCache,
+        aliases,
+      ),
+    [animeEntries, watchGroupClassification.animeOnlyGroups, animeMetadata, animeCoverCache, aliases],
+  );
 
   const providerCounts = useMemo(() => {
     let crunchyroll = 0;
@@ -2649,49 +2762,37 @@ export default function App() {
   );
 
   const sharedClassification = useMemo(() => {
-    const kindById: Record<string, WatchMediaKind> = {};
-    const animeOnlyGroups: AnimeSeriesGroup[] = [];
-    const seriesGroups: AnimeSeriesGroup[] = [];
-    const movieGroups: AnimeSeriesGroup[] = [];
     if (!sharedProfile) {
-      return { kindById, animeOnlyGroups, seriesGroups, movieGroups, animeOnlyWatchEvents: [] as WatchEvent[] };
+      return {
+        kindById: {} as Record<string, WatchMediaKind>,
+        animeOnlyGroups: [] as AnimeSeriesGroup[],
+        seriesGroups: [] as AnimeSeriesGroup[],
+        movieGroups: [] as AnimeSeriesGroup[],
+        animeOnlyWatchEvents: [] as WatchEvent[],
+        mergedGroups: [] as AnimeSeriesGroup[],
+      };
     }
-    const mergedSharedById = mergeWatchGroupsByResolvedIds(
-      sharedWatchGroups,
-      sharedProfile.tmdbCoverCache || {},
-      sharedProfile.animeCoverCache || {},
-    );
-    const mergedShared = consolidateLooseEpisodeWatchGroups(
-      mergedSharedById,
-      sharedProfile.animeMetadata || {},
-      {},
-    );
-    const sharedSeriesParentKeys = buildNonAnimeSeriesParentKeys(
-      mergedShared,
+    return classifyCatalogWatchGroups({
+      groups: sharedWatchGroups,
+      animeEntries: sharedProfile.animes || [],
+      animeCoverCache: buildStableAnimeCacheForClassify(sharedProfile.animeCoverCache || {}),
+      tmdbCoverCache: buildStableTmdbCacheForClassify(sharedProfile.tmdbCoverCache || {}),
+      manualTmdbMeta: buildStableManualTmdbMeta(sharedProfile.animeMetadata || {}),
+      aliases: sharedProfile.aliases || {},
+      categoryOverrides: sharedProfile.categoryOverrides || {},
+    });
+  }, [sharedProfile, sharedWatchGroups]);
+
+  const sharedUnifiedAnimeCount = useMemo(() => {
+    if (!sharedProfile) return 0;
+    return countUnifiedAnimes(
       sharedProfile.animes || [],
+      sharedClassification.animeOnlyGroups,
+      sharedProfile.animeMetadata || {},
       sharedProfile.animeCoverCache || {},
       sharedProfile.aliases || {},
-      {},
-      sharedProfile.tmdbCoverCache || {},
     );
-    for (const g of mergedShared) {
-      const kind = classifyWatchGroupKind(
-        g,
-        sharedProfile.animes || [],
-        sharedProfile.animeCoverCache || {},
-        sharedProfile.aliases || {},
-        {},
-        sharedProfile.tmdbCoverCache || {},
-        sharedSeriesParentKeys,
-      );
-      kindById[g.id] = kind;
-      if (kind === 'series') seriesGroups.push(g);
-      else if (kind === 'movie') movieGroups.push(g);
-      else animeOnlyGroups.push(g);
-    }
-    const animeOnlyWatchEvents = animeOnlyGroups.flatMap((g) => g.rows);
-    return { kindById, animeOnlyGroups, seriesGroups, movieGroups, animeOnlyWatchEvents };
-  }, [sharedProfile, sharedWatchGroups]);
+  }, [sharedProfile, sharedClassification.animeOnlyGroups]);
 
   const exitSharedMode = () => {
     try {
@@ -2771,16 +2872,21 @@ export default function App() {
         });
       }
     };
+    const spDateOverrides = sharedProfile.activityDateOverrides || {};
+    const allMergedShared = sharedClassification.mergedGroups;
     const openSharedWatchGroup = (seriesId: string) => {
-      const group = sharedWatchGroups.find((g) => g.id === seriesId);
+      const group =
+        allMergedShared.find((g) => g.id === seriesId) ||
+        sharedWatchGroups.find((g) => g.id === seriesId);
       if (group) setSharedDossierTarget({ kind: 'crunchyroll', group });
     };
     const openSharedTmdb = (tmdbId: number, mediaType: TmdbMediaType, preview?: TmdbSummaryItem) => {
-      const group = sharedWatchGroups.find((g) => {
+      const matchTmdb = (g: AnimeSeriesGroup) => {
         const meta = spMeta[g.id];
         const cached = spTmdbCache[g.id];
         return meta?.tmdbId === tmdbId || (!cached?.unmatched && cached?.id === tmdbId);
-      });
+      };
+      const group = allMergedShared.find(matchTmdb) || sharedWatchGroups.find(matchTmdb);
       if (group) setSharedDossierTarget({ kind: 'crunchyroll', group });
       else setSharedDossierTarget({ kind: 'tmdb', mediaType, tmdbId, preview });
     };
@@ -2841,7 +2947,7 @@ export default function App() {
             allowedSections={allowedSections}
             counts={{
               mangas: spMangas.length,
-              animes: spAnimes.length + sharedClassification.animeOnlyGroups.length,
+              animes: sharedUnifiedAnimeCount,
               series: sharedClassification.seriesGroups.length,
               filmes: sharedClassification.movieGroups.length,
               quadrinhos: spComics.length,
@@ -2950,6 +3056,7 @@ export default function App() {
                 <ProfileView
                   username={sharedProfile.owner.anilistUsername || spOwnerName}
                   userRole={sharedProfile.owner.role}
+                  readOnly
                   mangaEntries={spMangas}
                   animeEntries={spAnimes}
                   watchEvents={sharedClassification.animeOnlyWatchEvents}
@@ -3008,6 +3115,7 @@ export default function App() {
                   onUploadBanner={noopAsync}
                   onRefreshChapterSources={noopAsync}
                   onOpenManga={(id) => openSharedManga(id)}
+                  activityDateOverrides={spDateOverrides}
                 />
               ) : effectiveSection === 'animes' ? (
                 <AnimeWorkspace
@@ -3018,6 +3126,8 @@ export default function App() {
                   animeMetadata={spMeta}
                   animeCoverCache={spAnimeCache}
                   aliases={spAliases}
+                  readOnly
+                  activityDateOverrides={spDateOverrides}
                   bannerPref={sharedProfile.banners?.animes || { mode: 'automatic' }}
                   onSaveBanner={noopAsync}
                   onUploadBanner={noopAsync}
@@ -3030,6 +3140,8 @@ export default function App() {
                   groups={sharedClassification.seriesGroups}
                   animeMetadata={spMeta}
                   tmdbCoverCache={spTmdbCache}
+                  activityDateOverrides={spDateOverrides}
+                  readOnly
                   bannerPref={sharedProfile.banners?.series || { mode: 'automatic' }}
                   onSaveBanner={noopAsync}
                   onUploadBanner={noopAsync}
@@ -3041,6 +3153,8 @@ export default function App() {
                   groups={sharedClassification.movieGroups}
                   animeMetadata={spMeta}
                   tmdbCoverCache={spTmdbCache}
+                  activityDateOverrides={spDateOverrides}
+                  readOnly
                   bannerPref={sharedProfile.banners?.filmes || { mode: 'automatic' }}
                   onSaveBanner={noopAsync}
                   onUploadBanner={noopAsync}
@@ -3204,7 +3318,7 @@ export default function App() {
         }}
         counts={{
           mangas: mangaEntries.length,
-          animes: animeEntries.length + watchGroupClassification.animeOnlyGroups.length,
+          animes: ownerUnifiedAnimeCount,
           series: watchGroupClassification.seriesGroups.length,
           filmes: watchGroupClassification.movieGroups.length,
           quadrinhos: comics.length,

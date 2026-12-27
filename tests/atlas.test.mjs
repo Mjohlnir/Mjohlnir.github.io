@@ -10017,7 +10017,7 @@ test('AniList Korean English synonym priority (preserving JP romaji/aliases) and
   const histHtml = profileHtml.slice(histIdx);
   assert.match(histHtml, /The Sword Emperor’s Rise of Namgung/);
   assert.doesNotMatch(histHtml, /Geomjega Namgungsegareul Seuneun Beop/);
-  assert.match(histHtml, /Leu capítulo 1 - 18/);
+  assert.match(histHtml, /Leu os capítulos 1 - 18/);
   assert.doesNotMatch(histHtml, />Leu capítulo<\/p>/);
 });
 
@@ -10541,8 +10541,11 @@ test('Loose episode dash/colon consolidation covers Justified, Secret Level (blo
 
   // App.tsx passes consolidated arrays + seriesParentKeys to both watchGroupClassification and sharedClassification / GlobalSearchBar
   const appSrc = fs.readFileSync(path.join(process.cwd(), 'src/App.tsx'), 'utf8');
-  assert.match(appSrc, /buildNonAnimeSeriesParentKeys\(/);
-  assert.match(appSrc, /sharedSeriesParentKeys = buildNonAnimeSeriesParentKeys\(/);
+  assert.match(appSrc, /const seriesParentKeys = buildNonAnimeSeriesParentKeys\(/);
+  assert.ok(
+    (appSrc.match(/classifyCatalogWatchGroups\(/g) || []).length >= 2,
+    'Both watchGroupClassification and sharedClassification must use classifyCatalogWatchGroups with seriesParentKeys',
+  );
   assert.match(appSrc, /<GlobalSearchBar[\s\S]*?seriesGroups=\{watchGroupClassification\.seriesGroups\}/);
 });
 
@@ -10582,6 +10585,352 @@ test('105. Supabase Nano I/O optimization: atlas_media_cache circuit breaker, pa
   const tmdbSrc = fs.readFileSync(path.join(process.cwd(), 'src/lib/tmdb.ts'), 'utf8');
   assert.match(tmdbSrc, /TMDB_MATCHER_VERSION = 10/);
 });
+
+test('106. AniList feed/title fixes: KR/CN/TW compactActivityForStorage synonyms, positive score floor, MediaDossier defensive merge, empty-read dedupe, and chapter pluralization', async () => {
+  const fs = await import('node:fs');
+  const mh = await loadTsModule('src/lib/mediaHelpers.ts');
+  const anilistMod = await loadTsModule('src/lib/anilist.ts');
+  const analyticsMod = await loadTsModule('src/lib/analytics.ts');
+
+  // 1a) pickBestEnglishSynonym enforces bestScore > 0 so Korean romaji alone is NOT promoted
+  assert.equal(
+    mh.pickBestEnglishSynonym(
+      ['Geomjega Namgungsegareul Seuneun Beop Webtoon', 'Geomje Hamkke Beop'],
+      'Geomjega Namgungsegareul Seuneun Beop',
+    ),
+    null,
+  );
+  assert.equal(
+    mh.resolveMediaTitle(
+      {
+        id: 199502,
+        type: 'MANGA',
+        countryOfOrigin: 'KR',
+        title: { romaji: 'Geomjega Namgungsegareul Seuneun Beop', english: null, native: '검제가 남궁세가를 세우는 법' },
+        synonyms: ['Geomjega Namgungsegareul Seuneun Beop Webtoon'],
+      },
+      {},
+    ),
+    'Geomjega Namgungsegareul Seuneun Beop',
+  );
+  // Real English synonym still wins cleanly
+  assert.equal(
+    mh.pickBestEnglishSynonym(
+      ['Geomjega Namgungsegareul Seuneun Beop Webtoon', 'The Sword Emperor’s Rise of Namgung'],
+      'Geomjega Namgungsegareul Seuneun Beop',
+    ),
+    'The Sword Emperor’s Rise of Namgung',
+  );
+
+  // 1b) compactActivityForStorage preserves up to 4 short Western synonyms ONLY for KR/CN/TW lacking english
+  const krNoEnglish = anilistMod.compactActivityForStorage({
+    id: 1,
+    createdAt: 1766700000,
+    status: 'read chapter',
+    progress: '1 - 18',
+    media: {
+      id: 199501,
+      type: 'MANGA',
+      countryOfOrigin: null,
+      title: { romaji: 'Geomjega Namgungsegareul Seuneun Beop', english: null, native: '검제가 남궁세가를 세우는 법' },
+      synonyms: [
+        '검제1',
+        'Geomjega Namgungsegareul Seuneun Beop',
+        'Alt One Two',
+        'Alt Three Four',
+        'Alt Five Six',
+        'Alt Seven Eight',
+        'The Sword Emperor’s Rise of Namgung',
+      ],
+    },
+  });
+  assert.ok(Array.isArray(krNoEnglish.media.synonyms));
+  assert.ok(krNoEnglish.media.synonyms.length <= 4);
+  assert.equal(krNoEnglish.media.synonyms[0], 'The Sword Emperor’s Rise of Namgung');
+
+  const krWithEnglish = anilistMod.compactActivityForStorage({
+    id: 2,
+    createdAt: 1766700000,
+    status: 'read chapter',
+    progress: '5',
+    media: {
+      id: 199503,
+      type: 'MANGA',
+      countryOfOrigin: 'KR',
+      title: { romaji: 'Nano Machine', english: 'Nano Machine', native: '나노마신' },
+      synonyms: ['The Nano Machine Alt'],
+    },
+  });
+  assert.equal(krWithEnglish.media.synonyms, undefined);
+
+  const jpNoEnglish = anilistMod.compactActivityForStorage({
+    id: 3,
+    createdAt: 1766700000,
+    status: 'read chapter',
+    progress: '10',
+    media: {
+      id: 200101,
+      type: 'MANGA',
+      countryOfOrigin: 'JP',
+      title: { romaji: 'Shingeki no Kyojin', english: null, native: '進撃の巨人' },
+      synonyms: ['Attack on Titan'],
+    },
+  });
+  assert.equal(jpNoEnglish.media.synonyms, undefined);
+
+  // 1c) MediaDossier defensively merges title, synonyms, and countryOfOrigin for anilist targets
+  const dossierSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/MediaDossier.tsx'), 'utf8');
+  assert.match(dossierSrc, /const mergedSynonyms = \[\s*\.\.\.new Set\(\[\.\.\.\(base\.synonyms \|\| \[\]\), \.\.\.\(details\.synonyms \|\| \[\]\)\]\.filter\(Boolean\)\),\s*\];/);
+  assert.match(dossierSrc, /countryOfOrigin:\s*details\.countryOfOrigin \|\| base\.countryOfOrigin \|\| null/);
+
+  // 2) dedupeEmptyListActivities drops non-digit residuals only when numeric progress exists on same media/action/day
+  const sameDay1 = Math.floor(new Date(2026, 11, 25, 18, 0, 0).getTime() / 1000);
+  const sameDay2 = Math.floor(new Date(2026, 11, 25, 18, 10, 0).getTime() / 1000);
+  const sameDay3 = Math.floor(new Date(2026, 11, 25, 18, 15, 0).getTime() / 1000);
+  const sameDay4 = Math.floor(new Date(2026, 11, 25, 19, 0, 0).getTime() / 1000);
+  const prevDay = Math.floor(new Date(2026, 11, 24, 15, 0, 0).getTime() / 1000);
+  const sampleMedia = { id: 199501, type: 'MANGA', title: { romaji: 'Test' } };
+  const deduped = analyticsMod.dedupeEmptyListActivities([
+    { id: 10, createdAt: sameDay3, status: 'read chapter', progress: ' - ', media: sampleMedia },
+    { id: 11, createdAt: sameDay2, status: 'read chapter', progress: '   ', media: sampleMedia },
+    { id: 12, createdAt: sameDay2, status: 'read chapter', progress: null, media: sampleMedia },
+    { id: 13, createdAt: sameDay4, status: 'read chapter', progress: '19 - 25', media: sampleMedia },
+    { id: 14, createdAt: sameDay1, status: 'read chapter', progress: '1 - 18', media: sampleMedia },
+    { id: 15, createdAt: prevDay, status: 'read chapter', progress: '', media: sampleMedia },
+  ]);
+  assert.deepEqual(deduped.map((a) => a.id), [13, 14, 15]);
+
+  // 3) formatActivityActionText pluralizes ranges/multiple chapters and preserves singular for 1 chapter
+  assert.equal(analyticsMod.formatActivityActionText({ id: 1, createdAt: 1, status: 'read chapter', progress: '1 - 18', media: sampleMedia }), 'Leu os capítulos 1 - 18');
+  assert.equal(analyticsMod.formatActivityActionText({ id: 2, createdAt: 1, status: 'read chapter', progress: '333 - 338', media: sampleMedia }), 'Leu os capítulos 333 - 338');
+  assert.equal(analyticsMod.formatActivityActionText({ id: 3, createdAt: 1, status: 'read chapter', progress: '1–18', media: sampleMedia }), 'Leu os capítulos 1–18');
+  assert.equal(analyticsMod.formatActivityActionText({ id: 4, createdAt: 1, status: 'read chapter', progress: '1, 2', media: sampleMedia }), 'Leu os capítulos 1, 2');
+  assert.equal(analyticsMod.formatActivityActionText({ id: 5, createdAt: 1, status: 'read chapter', progress: '12 e 13', media: sampleMedia }), 'Leu os capítulos 12 e 13');
+  assert.equal(analyticsMod.formatActivityActionText({ id: 6, createdAt: 1, status: 'read chapter', progress: '42', media: sampleMedia }), 'Leu capítulo 42');
+  assert.equal(analyticsMod.formatActivityActionText({ id: 7, createdAt: 1, status: 'read chapter', progress: '1', media: sampleMedia }), 'Leu capítulo 1');
+  assert.equal(analyticsMod.formatActivityActionText({ id: 8, createdAt: 1, status: 'read chapter', progress: '1.5', media: sampleMedia }), 'Leu capítulo 1.5');
+  assert.equal(analyticsMod.formatActivityActionText({ id: 9, createdAt: 1, status: 'read chapter', progress: null, media: sampleMedia }), 'Leu capítulo');
+  assert.equal(analyticsMod.formatActivityActionText({ id: 10, createdAt: 1, status: 'watched episode', progress: '1 - 2', media: sampleMedia }), 'Assistiu ep. 1 - 2');
+
+  // ProfileView delegates to formatActivityActionText and passes displayed-date getDayKey
+  const profileSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/ProfileView.tsx'), 'utf8');
+  assert.match(profileSrc, /formatActivityActionText\(a\)/);
+  assert.match(profileSrc, /dedupeEmptyListActivities\(sortedActivities,\s*\(item\)/);
+});
+
+test('107. Shared profile catalog parity: get_shared_profile keys/pagination, unified classification, recentAnimes dedupe, readOnly isolation, and openSharedWatchGroup routing', async () => {
+  const fs = await import('node:fs');
+  const React = (await import('react')).default;
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const mh = await loadTsModule('src/lib/mediaHelpers.ts');
+
+  // (a) Edge Function get_shared_profile keys, tie-breaker pagination, compact projection & privacy
+  const edgeSrc = fs.readFileSync(path.join(process.cwd(), 'supabase/functions/atlas-sync/index.ts'), 'utf8');
+  const sharedStart = edgeSrc.indexOf("if (action === 'get_shared_profile')");
+  assert.ok(sharedStart > 0);
+  const sharedBlock = edgeSrc.slice(sharedStart, sharedStart + 18000);
+  for (const key of [
+    'anime_covers_cache',
+    'tmdb_covers_cache',
+    'aliases',
+    'media_category_overrides',
+    'activity-date-overrides',
+    'chapter_sources_cache',
+  ]) {
+    assert.ok(sharedBlock.includes(`'${key}'`), `get_shared_profile must load preference key ${key}`);
+  }
+  assert.match(sharedBlock, /\.like\('preference_key', 'anime-progress:%'\)/);
+  assert.match(sharedBlock, /'source_event_id'/);
+  assert.doesNotMatch(sharedBlock, /count:\s*['"]exact['"]/);
+  assert.match(sharedBlock, /notes:\s*null/);
+  assert.match(sharedBlock, /categoryOverrides:/);
+  assert.match(sharedBlock, /activityDateOverrides:/);
+  assert.match(sharedBlock, /delete\s+\w+\.overview|overview\s*:\s*undefined|\{\s*overview/);
+  assert.match(sharedBlock, /backdropUrl/);
+
+  // Types expose optional categoryOverrides & activityDateOverrides
+  const typesSrc = fs.readFileSync(path.join(process.cwd(), 'src/types/atlas.ts'), 'utf8');
+  assert.match(typesSrc, /categoryOverrides\?:\s*Record<string,\s*WatchMediaKind>/);
+  assert.match(typesSrc, /activityDateOverrides\?:\s*ActivityDateOverridesMap/);
+
+  // App.tsx shares one classification helper, preserves title in anime cover cache, aligns anime counts, and passes readOnly/activityDateOverrides
+  const appSrc = fs.readFileSync(path.join(process.cwd(), 'src/App.tsx'), 'utf8');
+  assert.match(appSrc, /function classifyCatalogWatchGroups\(/);
+  assert.match(appSrc, /function countUnifiedAnimes\(/);
+  assert.match(appSrc, /title:\s*item\.title/);
+  const classifyCalls = appSrc.match(/classifyCatalogWatchGroups\(/g) || [];
+  assert.ok(classifyCalls.length >= 2, 'Both owner and shared views must call classifyCatalogWatchGroups');
+  const countCalls = appSrc.match(/countUnifiedAnimes\(/g) || [];
+  assert.ok(countCalls.length >= 2, 'Both owner and shared views must call countUnifiedAnimes');
+  assert.match(appSrc, /categoryOverrides:\s*spCategoryOverrides|sharedProfile\.categoryOverrides/);
+  assert.match(appSrc, /activityDateOverrides=\{spDateOverrides\}/);
+
+  // (b) Functional classification: BLEACH stays anime, movie/saga stays movie, loose episodes consolidate/respect parent
+  const mkRow = (id, seriesId, series, title, extra = {}) => ({
+    id,
+    episode_id: id,
+    series_id: seriesId,
+    series,
+    title,
+    season: extra.season ?? 1,
+    episode: extra.episode ?? 1,
+    date: extra.date ?? '2026-12-10T20:00:00Z',
+    completed: true,
+    metadata: true,
+    provider: extra.provider ?? 'jellyfin',
+    media_kind: extra.media_kind,
+  });
+
+  const animeEntries = [
+    {
+      media_type: 'ANIME',
+      anilist_id: 116674,
+      status: 'CURRENT',
+      progress: 13,
+      score: 9,
+      media: {
+        id: 116674,
+        type: 'ANIME',
+        format: 'TV',
+        countryOfOrigin: 'JP',
+        title: {
+          english: 'BLEACH: Thousand-Year Blood War',
+          romaji: 'BLEACH: Sennen Kessen-hen',
+        },
+        genres: ['Action', 'Adventure', 'Supernatural'],
+      },
+    },
+  ];
+  const watchRows = [
+    mkRow('bl-1', 'jf:bleach-tybw', 'BLEACH: Thousand-Year Blood War', 'The Blood Warfare', { media_kind: 'series' }),
+    mkRow('lotr-1', 'jf:lotr-1', 'The Lord of the Rings: The Fellowship of the Ring', 'The Lord of the Rings: The Fellowship of the Ring', { media_kind: 'movie', season: null, episode: null }),
+    mkRow('mon-1', 'jf:monarch', 'Monarch: Legacy of Monsters', 'Aftermath', { season: 1, episode: 1, media_kind: 'series' }),
+    mkRow('mon-2', 'jf:monarch-ep', 'Aftermath-Monarch: Legacy of Monsters', 'Aftermath', { season: null, episode: null }),
+    mkRow('diab-1', 'jf:the-boys', 'The Boys', 'The Name of the Game', { season: 1, episode: 1, media_kind: 'series' }),
+    mkRow('diab-2', 'jf:diabolical', 'Diabolical', 'Laser Baby', { season: 1, episode: 1, media_kind: 'series' }),
+  ];
+  const rawGroups = mh.groupWatchEventsBySeries(watchRows);
+  const consolidated = mh.consolidateLooseEpisodeWatchGroups(rawGroups);
+  const tmdbCache = {
+    'jf:bleach-tybw': {
+      id: 229891,
+      mediaType: 'tv',
+      genres: ['Animation', 'Action & Adventure'],
+      originCountries: ['JP'],
+      originalLanguage: 'ja',
+    },
+    'jf:lotr-1': {
+      id: 120,
+      mediaType: 'movie',
+      genres: ['Adventure', 'Fantasy'],
+      originCountries: ['US'],
+      originalLanguage: 'en',
+    },
+  };
+  const categoryOverrides = { 'jf:diabolical': 'series' };
+  const parentKeys = mh.buildNonAnimeSeriesParentKeys(consolidated, animeEntries, {}, {}, tmdbCache, categoryOverrides);
+
+  const bleachGroup = consolidated.find((g) => /BLEACH/i.test(g.title));
+  const lotrGroup = consolidated.find((g) => /Lord of the Rings/i.test(g.title));
+  const diabolicalGroup = consolidated.find((g) => /Diabolical/i.test(g.title));
+  assert.ok(bleachGroup && lotrGroup && diabolicalGroup);
+  assert.equal(
+    mh.classifyWatchGroupKind(bleachGroup, animeEntries, {}, {}, tmdbCache, categoryOverrides, parentKeys),
+    'anime',
+  );
+  assert.equal(
+    mh.classifyWatchGroupKind(lotrGroup, animeEntries, {}, {}, tmdbCache, categoryOverrides, parentKeys),
+    'movie',
+  );
+  assert.equal(
+    mh.classifyWatchGroupKind(diabolicalGroup, animeEntries, {}, {}, tmdbCache, categoryOverrides, parentKeys),
+    'series',
+  );
+  assert.equal(
+    consolidated.some((g) => /Aftermath-Monarch/i.test(g.title)),
+    false,
+    'loose episode Aftermath-Monarch: Legacy of Monsters must consolidate into Monarch: Legacy of Monsters',
+  );
+
+  // (c) ProfileView deduplicates recentAnimes by consolidated group.id
+  const { ProfileView } = loadTsModule('src/components/ProfileView.tsx');
+  const consolidatedBleach = {
+    id: 'merged:bleach-tybw',
+    title: 'BLEACH: Thousand-Year Blood War',
+    rows: [
+      mkRow('ep-1', 'raw-s1', 'BLEACH: Thousand-Year Blood War', 'Ep 1', { date: '2026-12-20T20:00:00Z', episode: 1 }),
+      mkRow('ep-2', 'raw-s2', 'BLEACH: Thousand-Year Blood War', 'Ep 2', { date: '2026-12-21T20:00:00Z', episode: 2 }),
+      mkRow('ep-3', 'raw-s3', 'BLEACH: Thousand-Year Blood War', 'Ep 3', { date: '2026-12-22T20:00:00Z', episode: 3 }),
+    ],
+    latestDate: '2026-12-22T20:00:00Z',
+    completeCount: 3,
+    uniqueEpisodeCount: 3,
+    years: new Set(['2026']),
+  };
+  const profileHtml = renderToStaticMarkup(
+    React.createElement(ProfileView, {
+      username: 'Mjohlnir',
+      mangaEntries: [],
+      animeEntries,
+      watchEvents: consolidatedBleach.rows,
+      animeGroups: [consolidatedBleach],
+      animeMetadata: {},
+      aliases: {},
+      activities: [],
+      mangaRatings: {},
+      animeRatings: {},
+      bannerPref: { mode: 'automatic' },
+      readOnly: true,
+      onSaveBanner: async () => {},
+      onUploadBanner: async () => {},
+      onOpenManga: () => {},
+      onOpenAnimeAniList: () => {},
+      onOpenAnimeSeries: () => {},
+      onNavigateSection: () => {},
+    }),
+  );
+  const recentSectionStart = profileHtml.indexOf('Reproduções recentes de animes');
+  assert.ok(recentSectionStart > 0);
+  const recentSectionEnd = profileHtml.indexOf('</section>', recentSectionStart);
+  const recentSectionHtml = profileHtml.slice(recentSectionStart, recentSectionEnd);
+  const gridStart = recentSectionHtml.indexOf('sm:grid-cols-2');
+  assert.ok(gridStart > 0);
+  const gridHtml = recentSectionHtml.slice(gridStart);
+  const bleachCards = gridHtml.match(/<button type="button"[^>]*>[\s\S]*?<\/button>/g) || [];
+  const bleachCardTitles = gridHtml.match(/<p class="truncate text-sm font-semibold text-white">BLEACH: Thousand-Year Blood War<\/p>/g) || [];
+  assert.equal(bleachCards.length, 1, 'recentAnimes must render exactly 1 card per consolidated group.id');
+  assert.equal(bleachCardTitles.length, 1, 'recentAnimes must render exactly 1 title node per consolidated group.id');
+
+  // (d) readOnly isolation guards across ProfileView, AnimeWorkspace, SeriesMoviesWorkspace, MediaDossier
+  const profileSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/ProfileView.tsx'), 'utf8');
+  assert.match(profileSrc, /readOnly\?: boolean;/);
+  assert.match(profileSrc, /if \(readOnly \|\| !recentAnimes\.length\) return;/);
+
+  const animeSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/AnimeWorkspace.tsx'), 'utf8');
+  assert.match(animeSrc, /readOnly\?: boolean;/);
+  assert.match(animeSrc, /if \(readOnly\) return;\s*[\s\S]{0,400}fetchJellyfinCatalog|if \(readOnly\) return;/);
+  assert.match(animeSrc, /if \(readOnly \|\| !animeEntries\.length\) return;/);
+  assert.match(animeSrc, /if \(readOnly \|\| !animeGroups\.length\) return;/);
+
+  const seriesSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/SeriesMoviesWorkspace.tsx'), 'utf8');
+  assert.match(seriesSrc, /readOnly\?: boolean;/);
+  assert.match(seriesSrc, /!readOnly &&[\s\S]{0,260}readCachedTmdbDossier/);
+
+  const dossierSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/MediaDossier.tsx'), 'utf8');
+  assert.match(dossierSrc, /animeCoverCache \?\? \(readOnly \? \{\} : readAnimeCoverCache\(\)\)/);
+  assert.match(dossierSrc, /tmdbCoverCache \?\? \(readOnly \? \{\} : readTmdbCoverCache\(\)\)/);
+  const savePatchMatch = dossierSrc.match(/const saveTmdbCoverPatch = \([^)]*\) => \{[\s\S]*?\n      \};/);
+  assert.ok(savePatchMatch && /if \(readOnly\) return;/.test(savePatchMatch[0]));
+  const dossierWithoutSavePatch = dossierSrc.replace(savePatchMatch[0], '');
+  const unguardedCacheElse = dossierWithoutSavePatch.match(/\}\s*else\s*\{\s*const\s+(?:cur|currentCache)\s*=\s*read(?:Anime|Tmdb)CoverCache\(\)/g) || [];
+  assert.equal(unguardedCacheElse.length, 0, 'MediaDossier must guard every local cover cache write fallback with !readOnly');
+
+  // (e) openSharedWatchGroup and openSharedTmdb search sharedClassification.mergedGroups first
+  assert.match(appSrc, /const allMergedShared = sharedClassification\.mergedGroups;/);
+  assert.match(appSrc, /allMergedShared\.find\(\(g\) => g\.id === seriesId\)\s*\|\|\s*sharedWatchGroups\.find\(\(g\) => g\.id === seriesId\)/);
+  assert.match(appSrc, /allMergedShared\.find\(matchTmdb\)\s*\|\|\s*sharedWatchGroups\.find\(matchTmdb\)/);
+});
+
 
 
 

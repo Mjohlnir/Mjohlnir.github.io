@@ -80,6 +80,7 @@ interface SeriesMoviesWorkspaceProps {
   onSaveBanner: (pref: BannerPreference) => Promise<void>;
   onUploadBanner: (file: File) => Promise<void>;
   onOpenGroup: (seriesId: string) => void;
+  readOnly?: boolean;
 }
 
 function formatDurationMinutes(totalMs: number): string {
@@ -102,6 +103,7 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
   onSaveBanner,
   onUploadBanner,
   onOpenGroup,
+  readOnly = false,
 }: SeriesMoviesWorkspaceProps) {
   const isSeries = mode === 'series';
   const storageKey = isSeries ? 'atlas-series-layout' : 'atlas-filmes-layout';
@@ -114,6 +116,7 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
   onUpdateTmdbRef.current = onUpdateTmdbCoverCache;
 
   const [layout, setLayout] = useState<LayoutMode>(() => {
+    if (readOnly) return 'large';
     try {
       const saved = localStorage.getItem(storageKey);
       if (saved === 'compact' || saved === 'medium' || saved === 'large' || saved === 'list') {
@@ -136,16 +139,23 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
   const [visibleLimit, setVisibleLimit] = useState(48);
   const [tmdbTick, setTmdbTick] = useState(0);
   const [expandedSeries, setExpandedSeries] = useState<string | null>(null);
-  const jellyfinServerUrl = useMemo(() => loadSavedJellyfinSession()?.serverUrl || null, []);
-  const plexServerUrl = useMemo(() => loadSavedPlexSession()?.serverUrl || null, []);
+  const jellyfinServerUrl = useMemo(
+    () => (readOnly ? null : loadSavedJellyfinSession()?.serverUrl || null),
+    [readOnly],
+  );
+  const plexServerUrl = useMemo(
+    () => (readOnly ? null : loadSavedPlexSession()?.serverUrl || null),
+    [readOnly],
+  );
 
   useEffect(() => {
+    if (readOnly) return;
     try {
       localStorage.setItem(storageKey, layout);
     } catch {
       // ignore
     }
-  }, [layout, storageKey]);
+  }, [readOnly, layout, storageKey]);
 
   useEffect(() => {
     setStatusFilter('all');
@@ -182,7 +192,9 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
           ? 'tv'
           : 'movie';
       const localDossier =
-        tmdbId && ((isSeries && !hasTmdbSeriesEpisodeMeta(tmdbCached)) || !isSafeHttpUrl(tmdbCached?.url))
+        !readOnly &&
+        tmdbId &&
+        ((isSeries && !hasTmdbSeriesEpisodeMeta(tmdbCached)) || !isSafeHttpUrl(tmdbCached?.url))
           ? readCachedTmdbDossier(tmdbMediaTypeForLocal, tmdbId)
           : null;
       const meta = hasTmdbMatch
@@ -281,7 +293,7 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
         isDemotedBulk,
       };
     });
-  }, [groups, animeMetadata, tmdbCoverCache, isSeries, ambiguousTitleKeys, activityDateOverrides, bulkBatchByGroupId]);
+  }, [groups, animeMetadata, tmdbCoverCache, isSeries, ambiguousTitleKeys, activityDateOverrides, bulkBatchByGroupId, readOnly]);
 
   const availablePlatforms = useMemo(() => {
     const counts = new Map<string, number>();
@@ -463,8 +475,8 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
   // clicking "Mostrar mais 48", or an item moving to Animes/Séries), it sets
   // rerunRequestedRef = true instead of cancelling and deadlocking the worker.
   useEffect(() => {
-    if (!onUpdateTmdbRef.current) {
-      appendTmdbLog('worker não iniciado: callback onUpdateTmdbCoverCache ausente');
+    if (readOnly || !onUpdateTmdbRef.current) {
+      if (!readOnly) appendTmdbLog('worker não iniciado: callback onUpdateTmdbCoverCache ausente');
       return;
     }
     if (tmdbUnavailableRef.current) {

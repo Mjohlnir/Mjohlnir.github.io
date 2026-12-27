@@ -575,6 +575,8 @@ export interface AtlasSharedProfilePayload {
   animeMetadata: Record<string, AnimeSeriesMetadata>;
   animeCoverCache: Record<string, AnimeCoverCacheItem>;
   tmdbCoverCache: Record<string, TmdbCoverCacheItem>;
+  categoryOverrides?: Record<string, WatchMediaKind>;
+  activityDateOverrides?: ActivityDateOverridesMap;
   mangaRatings: Record<string, Record<string, number>>;
   animeRatings: Record<string, Record<string, number>>;
   aliases: Record<string, string>;

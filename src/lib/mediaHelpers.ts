@@ -1311,7 +1311,7 @@ export function pickBestEnglishSynonym(
   if (!Array.isArray(synonyms) || synonyms.length === 0) return null;
   const normRomaji = normalizeSearchText(romaji || '');
   let bestTitle: string | null = null;
-  let bestScore = -Infinity;
+  let bestScore = 0;
 
   for (const raw of synonyms) {
     const clean = String(raw || '').replace(/\s+/g, ' ').trim();

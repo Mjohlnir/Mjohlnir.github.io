@@ -528,6 +528,33 @@ export function dedupeEmptyListActivities(
   });
 }
 
+const MULTI_CHAPTER_PROGRESS_RE = /\d+\s*(?:[-–—,/]|\be\b|\bto\b)\s*\d+/i;
+
+/**
+ * Formata a descrição de uma atividade do AniList.
+ * Para leitura de múltiplos capítulos/intervalo (ex.: "1 - 18", "333 - 338"),
+ * usa o plural ("Leu os capítulos ..."); para 1 capítulo específico, mantém o singular.
+ */
+export function formatActivityActionText(a: ActivityItem): string {
+  const status = String(a?.status || '').toLowerCase();
+  const rawProg = String(a?.progress ?? '').trim();
+  const hasDigits = /\d/.test(rawProg);
+  const prog = rawProg ? ` ${rawProg}` : '';
+  if (status.includes('read')) {
+    if (!hasDigits) return 'Leu capítulo';
+    if (MULTI_CHAPTER_PROGRESS_RE.test(rawProg)) {
+      return `Leu os capítulos ${rawProg}`;
+    }
+    return `Leu capítulo ${rawProg}`;
+  }
+  if (status.includes('watched')) return `Assistiu ep.${prog}`;
+  if (status.includes('completed')) return 'Concluiu a obra';
+  if (status.includes('plans')) return 'Adicionou aos planejados';
+  if (status.includes('paused')) return 'Pausou';
+  if (status.includes('dropped')) return 'Abandonou';
+  return `${a?.status || 'Atualizou'}${prog}`;
+}
+
 export type ReadingPaceKey = 'fast' | 'standard' | 'deep';
 
 export const READING_PACE_PRESETS: Record<

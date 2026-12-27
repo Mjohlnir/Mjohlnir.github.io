@@ -318,13 +318,13 @@ export function MediaDossier({
 
   const coverCache = useMemo(() => {
     void targetIdentity;
-    return animeCoverCache ?? readAnimeCoverCache();
-  }, [animeCoverCache, targetIdentity]);
+    return animeCoverCache ?? (readOnly ? {} : readAnimeCoverCache());
+  }, [animeCoverCache, targetIdentity, readOnly]);
 
   const localTmdbCache = useMemo(() => {
     void targetIdentity;
-    return tmdbCoverCache ?? readTmdbCoverCache();
-  }, [tmdbCoverCache, targetIdentity]);
+    return tmdbCoverCache ?? (readOnly ? {} : readTmdbCoverCache());
+  }, [tmdbCoverCache, targetIdentity, readOnly]);
 
   const effectiveWatchKind: WatchMediaKind | null =
     target.kind === 'crunchyroll'
@@ -576,6 +576,7 @@ export function MediaDossier({
 
     if (isTmdbMode) {
       const saveTmdbCoverPatch = (groupId: string, patchItem: TmdbCoverCacheItem) => {
+        if (readOnly) return;
         if (onUpdateTmdbCoverCacheRef.current) {
           onUpdateTmdbCoverCacheRef.current({ [groupId]: patchItem });
         } else {
@@ -773,9 +774,9 @@ export function MediaDossier({
               setLoading(false);
             }
 
-            if (onUpdateAnimeCoverCacheRef.current) {
+            if (!readOnly && onUpdateAnimeCoverCacheRef.current) {
               onUpdateAnimeCoverCacheRef.current({ [target.group.id]: patchItem });
-            } else {
+            } else if (!readOnly) {
               const currentCache = readAnimeCoverCache();
               currentCache[target.group.id] = patchItem;
               writeAnimeCoverCache(currentCache);
@@ -822,9 +823,9 @@ export function MediaDossier({
           matcherVersion: ANIME_MATCHER_VERSION,
         };
         const patchItem: AnimeCoverCacheItem = { ...base, id: resolvedCrunchyAniListId, seriesEpisodes: total };
-        if (onUpdateAnimeCoverCacheRef.current) {
+        if (!readOnly && onUpdateAnimeCoverCacheRef.current) {
           onUpdateAnimeCoverCacheRef.current({ [target.group.id]: patchItem });
-        } else {
+        } else if (!readOnly) {
           const cur = readAnimeCoverCache();
           cur[target.group.id] = patchItem;
           writeAnimeCoverCache(cur);
@@ -914,9 +915,9 @@ export function MediaDossier({
         siteUrl: effectiveMedia.siteUrl || undefined,
         matcherVersion: ANIME_MATCHER_VERSION,
       };
-      if (onUpdateAnimeCoverCacheRef.current) {
+      if (!readOnly && onUpdateAnimeCoverCacheRef.current) {
         onUpdateAnimeCoverCacheRef.current({ [target.group.id]: coverPatch });
-      } else {
+      } else if (!readOnly) {
         const cur = readAnimeCoverCache();
         cur[target.group.id] = coverPatch;
         writeAnimeCoverCache(cur);
@@ -1020,9 +1021,9 @@ export function MediaDossier({
       if (dossier) {
         setTmdbDossier(dossier);
         const patchItem = buildTmdbCoverCacheItem(dossier);
-        if (onUpdateTmdbCoverCacheRef.current) {
+        if (!readOnly && onUpdateTmdbCoverCacheRef.current) {
           onUpdateTmdbCoverCacheRef.current({ [target.group.id]: patchItem });
-        } else {
+        } else if (!readOnly) {
           const cur = readTmdbCoverCache();
           cur[target.group.id] = patchItem;
           writeTmdbCoverCache(cur);
@@ -1049,7 +1050,23 @@ export function MediaDossier({
   const primaryMedia: AniListMedia | null =
     target.kind === 'anilist'
       ? details
-        ? { ...target.entry.media, ...details }
+        ? (() => {
+            const base = target.entry.media;
+            const mergedSynonyms = [
+              ...new Set([...(base.synonyms || []), ...(details.synonyms || [])].filter(Boolean)),
+            ];
+            return {
+              ...base,
+              ...details,
+              title: {
+                romaji: details.title?.romaji || base.title?.romaji || null,
+                english: details.title?.english || base.title?.english || null,
+                native: details.title?.native || base.title?.native || null,
+              },
+              synonyms: mergedSynonyms.length ? mergedSynonyms : undefined,
+              countryOfOrigin: details.countryOfOrigin || base.countryOfOrigin || null,
+            };
+          })()
         : target.entry.media
       : isTmdbMode
         ? null

@@ -2775,12 +2775,19 @@ Deno.serve(async (req: Request) => {
       allowedSet.has('estatisticas') ||
       allowedSet.has('retrospectiva');
 
-    const fetchRows = async (table: string, columns: string, orderCol: string | null, maxRows: number) => {
+    const fetchRows = async (
+      table: string,
+      columns: string,
+      orderCol: string | null,
+      maxRows: number,
+      tieBreakerCol: string | null = null,
+    ) => {
       const out: Array<Record<string, unknown>> = [];
-      const pageSize = 1000;
+      const pageSize = 500;
       for (let from = 0; from < maxRows; from += pageSize) {
         let q = admin.from(table).select(columns).eq('user_id', ownerId);
-        if (orderCol) q = q.order(orderCol, { ascending: false });
+        if (orderCol) q = q.order(orderCol, { ascending: false, nullsFirst: false });
+        if (tieBreakerCol) q = q.order(tieBreakerCol, { ascending: true });
         q = q.range(from, from + pageSize - 1);
         const { data, error } = await q;
         if (error) break;
@@ -2791,61 +2798,89 @@ Deno.serve(async (req: Request) => {
       return out;
     };
 
-    const [ownerProfileRes, prefsRes, syncRes, libRows, watchRows, ratingRows, revIdxRes] =
-      await Promise.all([
-        admin
-          .from('atlas_profiles')
-          .select('display_name, role, email')
-          .eq('user_id', ownerId)
-          .maybeSingle(),
-        admin
-          .from('user_preferences')
-          .select('preference_key, value')
-          .eq('user_id', ownerId)
-          .in('preference_key', [
-            'anilist_username',
-            'hidden_library_ids',
-            'anime_series_metadata',
-            'anime_cover_cache',
-            'tmdb_cover_cache',
-            'custom_aliases',
-            'chapter_refs',
-            'chapter_sources',
-            'comics_library',
-            'profile_banner',
-            'mangas_banner',
-            'animes_banner',
-            'series_banner',
-            'filmes_banner',
-          ]),
-        admin.from('sync_state').select('media_type, last_success').eq('user_id', ownerId),
-        needsMangas || needsAnimes
-          ? fetchRows(
-              'library_entries',
-              'media_type, anilist_id, status, progress, personal_score, payload',
-              'updated_at',
-              5000,
-            )
-          : Promise.resolve([]),
-        needsWatch
-          ? fetchRows(
-              'watch_events',
-              'source, source_event_id, crunchyroll_series_id, watched_at, completed, playhead_seconds, duration_ms, payload',
-              'watched_at',
-              5000,
-            )
-          : Promise.resolve([]),
-        allowedSet.has('ranking') || allowedSet.has('perfil') || allowedSet.has('estatisticas') || allowedSet.has('retrospectiva')
-          ? fetchRows('critical_ratings', 'media_type, anilist_id, dimensions', null, 5000)
-          : Promise.resolve([]),
-        allowedSet.has('criticas')
-          ? readCommunityReviewsResilient(admin, ownerId).catch(() => [])
-          : Promise.resolve([]),
-      ]);
+    const [
+      ownerProfileRes,
+      prefsRes,
+      animeProgressRes,
+      syncRes,
+      libRows,
+      watchRows,
+      ratingRows,
+      revIdxRes,
+    ] = await Promise.all([
+      admin
+        .from('atlas_profiles')
+        .select('display_name, role, email')
+        .eq('user_id', ownerId)
+        .maybeSingle(),
+      admin
+        .from('user_preferences')
+        .select('preference_key, value')
+        .eq('user_id', ownerId)
+        .in('preference_key', [
+          'anilist_username',
+          'hidden_library_ids',
+          'anime_covers_cache',
+          'tmdb_covers_cache',
+          'aliases',
+          'media_category_overrides',
+          'activity-date-overrides',
+          'chapter_refs',
+          'chapter_sources_cache',
+          'comics_library',
+          'profile_banner',
+          'mangas_banner',
+          'animes_banner',
+          'series_banner',
+          'filmes_banner',
+        ]),
+      needsWatch
+        ? admin
+            .from('user_preferences')
+            .select('preference_key, value')
+            .eq('user_id', ownerId)
+            .like('preference_key', 'anime-progress:%')
+        : Promise.resolve({ data: [] as Array<{ preference_key?: string; value?: unknown }> }),
+      admin.from('sync_state').select('media_type, last_success').eq('user_id', ownerId),
+      needsMangas || needsAnimes
+        ? fetchRows(
+            'library_entries',
+            'media_type, anilist_id, status, progress, personal_score, payload',
+            'updated_at',
+            50000,
+          )
+        : Promise.resolve([]),
+      needsWatch
+        ? fetchRows(
+            'watch_events',
+            'source, source_event_id, crunchyroll_series_id, watched_at, completed, playhead_seconds, duration_ms, payload',
+            'watched_at',
+            50000,
+            'source_event_id',
+          )
+        : Promise.resolve([]),
+      allowedSet.has('ranking') || allowedSet.has('perfil') || allowedSet.has('estatisticas') || allowedSet.has('retrospectiva')
+        ? fetchRows('critical_ratings', 'media_type, anilist_id, dimensions', null, 10000)
+        : Promise.resolve([]),
+      allowedSet.has('criticas')
+        ? readCommunityReviewsResilient(admin, ownerId).catch(() => [])
+        : Promise.resolve([]),
+    ]);
 
     const prefMap: Record<string, unknown> = {};
     for (const p of (prefsRes.data || []) as Array<{ preference_key?: string; value?: unknown }>) {
       if (p.preference_key) prefMap[p.preference_key] = p.value;
+    }
+
+    const animeMetadataMap: Record<string, unknown> = {};
+    for (const row of (animeProgressRes.data || []) as Array<{
+      preference_key?: string;
+      value?: unknown;
+    }>) {
+      const k = String(row.preference_key || '');
+      if (k.startsWith('anime-progress:') && row.value && typeof row.value === 'object') {
+        animeMetadataMap[k.slice(15)] = row.value;
+      }
     }
 
     const rawUser = prefMap.anilist_username;
@@ -2877,7 +2912,7 @@ Deno.serve(async (req: Request) => {
         progressVolumes: Number(payload.progressVolumes ?? 0) || undefined,
         score: Number(row.personal_score ?? payload.score ?? 0) || 0,
         updatedAt: typeof payload.updatedAt === 'number' ? payload.updatedAt : null,
-        notes: typeof payload.notes === 'string' ? payload.notes : null,
+        notes: null,
         startedAt: payload.startedAt || null,
         completedAt: payload.completedAt || null,
         media: (payload.media && typeof payload.media === 'object' ? payload.media : { id: Number(row.anilist_id), type: mediaType }) as Record<string, unknown>,
@@ -2968,14 +3003,29 @@ Deno.serve(async (req: Request) => {
         mangas: mappedMangas,
         animes: mappedAnimes,
         watchEvents: mappedWatch,
-        animeMetadata: (prefMap.anime_series_metadata && typeof prefMap.anime_series_metadata === 'object' ? prefMap.anime_series_metadata : {}) as Record<string, unknown>,
-        animeCoverCache: (prefMap.anime_cover_cache && typeof prefMap.anime_cover_cache === 'object' ? prefMap.anime_cover_cache : {}) as Record<string, unknown>,
-        tmdbCoverCache: (prefMap.tmdb_cover_cache && typeof prefMap.tmdb_cover_cache === 'object' ? prefMap.tmdb_cover_cache : {}) as Record<string, unknown>,
+        animeMetadata: animeMetadataMap,
+        animeCoverCache: (prefMap.anime_covers_cache && typeof prefMap.anime_covers_cache === 'object' ? prefMap.anime_covers_cache : {}) as Record<string, unknown>,
+        tmdbCoverCache: (() => {
+          const raw = prefMap.tmdb_covers_cache;
+          if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {} as Record<string, unknown>;
+          const compact: Record<string, unknown> = {};
+          for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+            if (!v || typeof v !== 'object' || Array.isArray(v)) continue;
+            const item = { ...(v as Record<string, unknown>) };
+            delete item.overview;
+            delete item.backdrop;
+            delete item.backdropUrl;
+            compact[k] = item;
+          }
+          return compact;
+        })(),
+        categoryOverrides: (prefMap.media_category_overrides && typeof prefMap.media_category_overrides === 'object' && !Array.isArray(prefMap.media_category_overrides) ? prefMap.media_category_overrides : {}) as Record<string, unknown>,
+        activityDateOverrides: (prefMap['activity-date-overrides'] && typeof prefMap['activity-date-overrides'] === 'object' && !Array.isArray(prefMap['activity-date-overrides']) ? prefMap['activity-date-overrides'] : {}) as Record<string, unknown>,
         mangaRatings,
         animeRatings,
-        aliases: (prefMap.custom_aliases && typeof prefMap.custom_aliases === 'object' ? prefMap.custom_aliases : {}) as Record<string, unknown>,
+        aliases: (prefMap.aliases && typeof prefMap.aliases === 'object' ? prefMap.aliases : {}) as Record<string, unknown>,
         chapterRefs: (prefMap.chapter_refs && typeof prefMap.chapter_refs === 'object' ? prefMap.chapter_refs : {}) as Record<string, unknown>,
-        chapterSources: (prefMap.chapter_sources && typeof prefMap.chapter_sources === 'object' ? prefMap.chapter_sources : {}) as Record<string, unknown>,
+        chapterSources: (prefMap.chapter_sources_cache && typeof prefMap.chapter_sources_cache === 'object' ? prefMap.chapter_sources_cache : {}) as Record<string, unknown>,
         banners: {
           profile: prefMap.profile_banner || { mode: 'automatic' },
           mangas: prefMap.mangas_banner || { mode: 'automatic' },

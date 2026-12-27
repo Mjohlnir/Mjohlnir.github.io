@@ -293,6 +293,52 @@ export function compactActivityItem(item: ActivityItem): ActivityItem {
 export function compactActivityForStorage(item: ActivityItem): ActivityItem {
   const m = item.media;
   if (!m) return item;
+  const origin = String(m.countryOfOrigin || '').trim().toUpperCase();
+  const nativeTitle = String(m.title?.native || '');
+  const hasHangul = /[\uAC00-\uD7AF\u1100-\u11FF\u3130-\u318F]/.test(nativeTitle);
+  const hasKana = /[\u3040-\u30FF]/.test(nativeTitle);
+  const hasHanzi = /[\u4E00-\u9FFF]/.test(nativeTitle);
+  const isNonJpEastAsian =
+    origin === 'KR' ||
+    origin === 'CN' ||
+    origin === 'TW' ||
+    (origin !== 'JP' && (hasHangul || (hasHanzi && !hasKana)));
+  const normRomaji = String(m.title?.romaji || '')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+  const preservedSynonyms =
+    !m.title?.english && isNonJpEastAsian && Array.isArray(m.synonyms) && m.synonyms.length > 0
+      ? m.synonyms
+          .map((raw) => String(raw || '').replace(/\s+/g, ' ').trim())
+          .filter(
+            (s) =>
+              s.length > 3 &&
+              s.length <= 120 &&
+              /\s/.test(s) &&
+              /^[\x20-\x7e\u00c0-\u024f\u2018\u2019\u2013\u2014]+$/.test(s) &&
+              (!normRomaji || s.toLowerCase() !== normRomaji),
+          )
+          .sort((a, b) => {
+            const score = (s: string) =>
+              (/['’]s\b/i.test(s) ? 4 : 0) +
+              (
+                s.match(
+                  /\b(?:the|of|a|an|to|in|and|for|with|from|is|my|who|by|on|as|at|rise|sword|emperor|king|queen|prince|lord|god|master|hero|knight|demon|dragon|shadow|world|life|story|legend|chronicles|academy|hunter|dungeon|tower|system|level|reborn|rebirth|return|returned|returns)\b/gi,
+                ) || []
+              ).length *
+                3 -
+              (
+                s.match(
+                  /\b[a-z]*(?:eul|reul|seuneun|hamkke|beop|segareul|gwiga|hyeol|cheonma|muryeok|geom|jang|gyeong|hwang|gwang|seong|jeong|ryong|myeong)\b/gi,
+                ) || []
+              ).length *
+                4;
+            return score(b) - score(a);
+          })
+          .slice(0, 4)
+      : [];
+
   return {
     id: item.id,
     createdAt: item.createdAt,
@@ -307,6 +353,7 @@ export function compactActivityForStorage(item: ActivityItem): ActivityItem {
       chapters: m.chapters ?? null,
       episodes: m.episodes ?? null,
       genres: Array.isArray(m.genres) ? m.genres.slice(0, 6) : undefined,
+      synonyms: preservedSynonyms.length ? preservedSynonyms : undefined,
       title: m.title
         ? {
             romaji: m.title.romaji ?? null,

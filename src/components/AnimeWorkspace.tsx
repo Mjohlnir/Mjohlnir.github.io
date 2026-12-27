@@ -106,6 +106,7 @@ interface AnimeWorkspaceProps {
   onOpenAnimeAniList: (id: number) => void;
   activities?: ActivityItem[];
   activityDateOverrides?: ActivityDateOverridesMap;
+  readOnly?: boolean;
 }
 
 export const AnimeWorkspace = memo(function AnimeWorkspace({
@@ -124,6 +125,7 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
   onOpenAnimeAniList,
   activities = [],
   activityDateOverrides = {},
+  readOnly = false,
 }: AnimeWorkspaceProps) {
   const latestActivityByMediaId = useMemo(
     () => buildLatestActivityByMediaId(activities),
@@ -131,6 +133,7 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
   );
   const [sourceTab, setSourceTab] = useState<'all' | 'anilist' | 'crunchyroll'>('all');
   const [layout, setLayout] = useState<LayoutMode>(() => {
+    if (readOnly) return 'large';
     try {
       const saved = localStorage.getItem('atlas-anime-layout');
       if (saved === 'compact' || saved === 'medium' || saved === 'large' || saved === 'list') {
@@ -156,20 +159,28 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
   const [expandedSeries, setExpandedSeries] = useState<string | null>(null);
   const [showMoreFilters, setShowMoreFilters] = useState(false);
 
-  const [localCoverCache, setLocalCoverCache] = useState<Record<string, AnimeCoverCacheItem>>(readAnimeCoverCache);
-  const coverCache = syncedCoverCache ?? localCoverCache;
+  const [localCoverCache, setLocalCoverCache] = useState<Record<string, AnimeCoverCacheItem>>(() =>
+    readOnly ? {} : readAnimeCoverCache(),
+  );
+  const coverCache = syncedCoverCache ?? (readOnly ? {} : localCoverCache);
   const attemptedGroupLookupRef = useRef<Set<string>>(new Set());
   const attemptedSeriesTotalRef = useRef<Set<string>>(new Set());
   const attemptedExternalMetaRef = useRef<Set<number>>(new Set());
   const [seriesTotalTick, setSeriesTotalTick] = useState(0);
   const [externalMetaTick, setExternalMetaTick] = useState(0);
-  const [externalMetaCache, setExternalMetaCache] = useState<Record<number, CachedAnimeExternalMeta>>(
-    readCachedAnimeExternalMeta,
+  const [externalMetaCache, setExternalMetaCache] = useState<Record<number, CachedAnimeExternalMeta>>(() =>
+    readOnly ? {} : readCachedAnimeExternalMeta(),
   );
-  const jellyfinServerUrl = useMemo(() => loadSavedJellyfinSession()?.serverUrl || null, []);
-  const plexServerUrl = useMemo(() => loadSavedPlexSession()?.serverUrl || null, []);
-  const [jellyfinCatalog, setJellyfinCatalog] = useState<JellyfinCatalogItem[]>(
-    () => readJellyfinCatalogCache(loadSavedJellyfinSession()?.serverUrl || null).items,
+  const jellyfinServerUrl = useMemo(
+    () => (readOnly ? null : loadSavedJellyfinSession()?.serverUrl || null),
+    [readOnly],
+  );
+  const plexServerUrl = useMemo(
+    () => (readOnly ? null : loadSavedPlexSession()?.serverUrl || null),
+    [readOnly],
+  );
+  const [jellyfinCatalog, setJellyfinCatalog] = useState<JellyfinCatalogItem[]>(() =>
+    readOnly ? [] : readJellyfinCatalogCache(loadSavedJellyfinSession()?.serverUrl || null).items,
   );
 
   const ambiguousTitleKeys = useMemo(
@@ -320,6 +331,7 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
 
   // Load/refresh real Jellyfin library catalog once if connected (silent on CORS/network errors)
   useEffect(() => {
+    if (readOnly) return;
     const session = loadSavedJellyfinSession();
     if (!session) return;
     const cached = readJellyfinCatalogCache(session.serverUrl);
@@ -342,11 +354,11 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
     return () => {
       cancelled = true;
     };
-  }, [jellyfinCatalog.length]);
+  }, [readOnly, jellyfinCatalog.length]);
 
   // Progressive backfill for AniList externalLinks + franchise relations on existing entries
   useEffect(() => {
-    if (!animeEntries.length) return;
+    if (readOnly || !animeEntries.length) return;
     const missing = animeEntries
       .filter((e) => {
         if (e.media.externalLinks !== undefined && e.media.relations?.edges?.length) return false;
@@ -387,19 +399,20 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
       cancelled = true;
       if (timerId) window.clearTimeout(timerId);
     };
-  }, [animeEntries, externalMetaCache, externalMetaTick]);
+  }, [readOnly, animeEntries, externalMetaCache, externalMetaTick]);
 
   useEffect(() => {
+    if (readOnly) return;
     try {
       localStorage.setItem('atlas-anime-layout', layout);
     } catch {
       // ignore
     }
-  }, [layout]);
+  }, [readOnly, layout]);
 
   // Enrich Crunchyroll/Jellyfin series covers & metadata progressively, reusing local animeEntries first
   useEffect(() => {
-    if (!animeGroups.length) return;
+    if (readOnly || !animeGroups.length) return;
     const missing = animeGroups
       .filter((g) => {
         const candidateTitle = animeMetadata[g.id]?.customTitle?.trim() || g.title;
@@ -466,7 +479,7 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
         }
         if (onUpdateAnimeCoverCache) {
           onUpdateAnimeCoverCache(patch);
-        } else {
+        } else if (!readOnly) {
           setLocalCoverCache((prev) => {
             const next = { ...prev, ...patch };
             writeAnimeCoverCache(next);
@@ -481,11 +494,11 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
     return () => {
       cancelled = true;
     };
-  }, [animeGroups, coverCache, matchedEntryByGroupId, animeMetadata, aliases, onUpdateAnimeCoverCache]);
+  }, [readOnly, animeGroups, coverCache, matchedEntryByGroupId, animeMetadata, aliases, onUpdateAnimeCoverCache]);
 
   // Progressive whole-series episode total lookup for multi-season Crunchyroll/Jellyfin series
   useEffect(() => {
-    if (!animeGroups.length) return;
+    if (readOnly || !animeGroups.length) return;
     const candidates = animeGroups.filter((g) => {
       if (inferGroupSingleSeason(g.rows) != null) return false;
       if ((animeMetadata[g.id]?.seriesEpisodes ?? 0) > 0) return false;
@@ -530,7 +543,7 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
         if (!Object.keys(patch).length) return;
         if (onUpdateAnimeCoverCache) {
           onUpdateAnimeCoverCache(patch);
-        } else {
+        } else if (!readOnly) {
           setLocalCoverCache((prev) => {
             const next = { ...prev, ...patch };
             writeAnimeCoverCache(next);
@@ -548,7 +561,7 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
       cancelled = true;
       if (timerId) window.clearTimeout(timerId);
     };
-  }, [animeGroups, animeMetadata, coverCache, matchedEntryByGroupId, onUpdateAnimeCoverCache, seriesTotalTick]);
+  }, [readOnly, animeGroups, animeMetadata, coverCache, matchedEntryByGroupId, onUpdateAnimeCoverCache, seriesTotalTick]);
 
   const aniListFilterOptions = useMemo(() => {
     const sortAlpha = (arr: string[]) =>
