@@ -301,11 +301,17 @@ function buildStableTmdbCacheForClassify(
 
 function buildStableManualTmdbMeta(
   animeMetadata: Record<string, AnimeSeriesMetadata> = {},
-): Record<string, { tmdbId?: number }> {
-  const obj: Record<string, { tmdbId?: number }> = {};
+): Record<string, { tmdbId?: number; anilistId?: number }> {
+  const obj: Record<string, { tmdbId?: number; anilistId?: number }> = {};
   for (const [k, v] of Object.entries(animeMetadata)) {
-    if (v && typeof v.tmdbId === 'number' && v.tmdbId > 0) {
-      obj[k] = { tmdbId: v.tmdbId };
+    if (!v) continue;
+    const hasTmdb = typeof v.tmdbId === 'number' && v.tmdbId > 0;
+    const hasAniList = typeof v.anilistId === 'number' && v.anilistId > 0;
+    if (hasTmdb || hasAniList) {
+      obj[k] = {
+        ...(hasTmdb ? { tmdbId: v.tmdbId } : {}),
+        ...(hasAniList ? { anilistId: v.anilistId } : {}),
+      };
     }
   }
   return obj;
@@ -316,7 +322,7 @@ function classifyCatalogWatchGroups(params: {
   animeEntries: LibraryEntry[];
   animeCoverCache: Record<string, AnimeCoverCacheItem>;
   tmdbCoverCache: StableTmdbClassifyCache;
-  manualTmdbMeta: Record<string, { tmdbId?: number }>;
+  manualTmdbMeta: Record<string, { tmdbId?: number; anilistId?: number }>;
   aliases: Record<string, string>;
   categoryOverrides: Record<string, WatchMediaKind>;
 }) {
@@ -324,6 +330,7 @@ function classifyCatalogWatchGroups(params: {
     params.groups,
     params.tmdbCoverCache,
     params.animeCoverCache,
+    params.manualTmdbMeta,
   );
   const mergedGroups = consolidateLooseEpisodeWatchGroups(
     mergedById,
@@ -768,8 +775,11 @@ export default function App() {
   const manualTmdbIdsSig = useMemo(() => {
     const entries: string[] = [];
     for (const [k, v] of Object.entries(animeMetadata || {})) {
-      if (v && typeof v.tmdbId === 'number' && v.tmdbId > 0) {
-        entries.push(`${k}:${v.tmdbId}`);
+      if (!v) continue;
+      const tmdbId = typeof v.tmdbId === 'number' && v.tmdbId > 0 ? v.tmdbId : 0;
+      const anilistId = typeof v.anilistId === 'number' && v.anilistId > 0 ? v.anilistId : 0;
+      if (tmdbId > 0 || anilistId > 0) {
+        entries.push(`${k}\t${tmdbId}\t${anilistId}`);
       }
     }
     entries.sort();
@@ -777,13 +787,19 @@ export default function App() {
   }, [animeMetadata]);
 
   const stableManualTmdbMeta = useMemo(() => {
-    const obj: Record<string, { tmdbId?: number }> = {};
+    const obj: Record<string, { tmdbId?: number; anilistId?: number }> = {};
     if (!manualTmdbIdsSig) return obj;
     for (const line of manualTmdbIdsSig.split('\n')) {
-      const sep = line.lastIndexOf(':');
-      if (sep <= 0) continue;
-      const id = Number(line.slice(sep + 1));
-      if (id > 0) obj[line.slice(0, sep)] = { tmdbId: id };
+      const [key, tmdbStr, aniStr] = line.split('\t');
+      if (!key) continue;
+      const tmdbId = Number(tmdbStr);
+      const anilistId = Number(aniStr);
+      if (tmdbId > 0 || anilistId > 0) {
+        obj[key] = {
+          ...(tmdbId > 0 ? { tmdbId } : {}),
+          ...(anilistId > 0 ? { anilistId } : {}),
+        };
+      }
     }
     return obj;
   }, [manualTmdbIdsSig]);
@@ -1116,7 +1132,23 @@ export default function App() {
               scheduleWriteAnimeCoverLocal();
               setAnimeCoverCache(mergedCovers);
             }
-            if (mergedCoverCount > Object.keys(savedCoverCache).length) {
+            const computeAnimeCacheQuality = (map: Record<string, AnimeCoverCacheItem>) => {
+              let score = 0;
+              for (const v of Object.values(map)) {
+                if (!v || v.unmatched) continue;
+                if (v.id && v.id > 0) score += 2;
+                if (v.url) score += 1;
+                if (v.seriesEpisodes && v.seriesEpisodes > 0) score += 3;
+                if (v.episodes && v.episodes > 0) score += 1;
+              }
+              return score;
+            };
+            const mergedCoverQuality = computeAnimeCacheQuality(mergedCovers);
+            const savedCoverQuality = computeAnimeCacheQuality(savedCoverCache);
+            if (
+              mergedCoverCount > Object.keys(savedCoverCache).length ||
+              mergedCoverQuality > savedCoverQuality
+            ) {
               void saveSyncedAnimeCoverCache(uid, mergedCovers).catch(() => {});
             }
 
@@ -1133,13 +1165,28 @@ export default function App() {
             }
             const isPersistableTmdb = (v?: TmdbCoverCacheItem) =>
               Boolean(v && !v.unmatched && (Boolean(v.id && v.id > 0) || Boolean(v.url)));
+            const computeTmdbCacheQuality = (map: Record<string, TmdbCoverCacheItem>) => {
+              let score = 0;
+              for (const v of Object.values(map)) {
+                if (!isPersistableTmdb(v)) continue;
+                if (v.id && v.id > 0) score += 2;
+                if (v.url) score += 1;
+                if (Array.isArray(v.genres) && v.genres.length > 0) score += 1;
+                if (v.originalLanguage) score += 1;
+                if (Array.isArray(v.originCountries) && v.originCountries.length > 0) score += 1;
+              }
+              return score;
+            };
             const savedPersistableTmdbCount = Object.values(savedTmdbCoverCache).filter(
               isPersistableTmdb,
             ).length;
             const mergedPersistableTmdbCount = Object.values(mergedTmdbCovers).filter(
               isPersistableTmdb,
             ).length;
-            if (mergedPersistableTmdbCount > savedPersistableTmdbCount) {
+            if (
+              mergedPersistableTmdbCount > savedPersistableTmdbCount ||
+              computeTmdbCacheQuality(mergedTmdbCovers) > computeTmdbCacheQuality(savedTmdbCoverCache)
+            ) {
               void saveSyncedTmdbCoverCache(uid, mergedTmdbCovers).catch(() => {});
             }
 
@@ -3068,7 +3115,7 @@ export default function App() {
                   chapterSources={sharedProfile.chapterSources || {}}
                   mangaRatings={sharedProfile.mangaRatings || {}}
                   animeRatings={sharedProfile.animeRatings || {}}
-                  activities={[]}
+                  activities={sharedProfile.activities || []}
                   activityError=""
                   activityLoading={false}
                   animeLastSync={sharedProfile.lastSync?.anime || null}
@@ -3221,7 +3268,7 @@ export default function App() {
                   animeCoverCache={spAnimeCache}
                   mangaRatings={sharedProfile.mangaRatings || {}}
                   animeRatings={sharedProfile.animeRatings || {}}
-                  activities={[]}
+                  activities={sharedProfile.activities || []}
                   activityLoading={false}
                   activityError=""
                   aliases={spAliases}
@@ -3234,10 +3281,10 @@ export default function App() {
               ) : (
                 <WrappedView
                   username={sharedProfile.owner.anilistUsername || spOwnerName}
-                  activities={[]}
+                  activities={sharedProfile.activities || []}
                   activityLoading={false}
                   activityError=""
-                  activityLastSyncedAt={null}
+                  activityLastSyncedAt={sharedProfile.activityLastSyncedAt ?? null}
                   activityPartial={false}
                   mangaEntries={spMangas}
                   animeEntries={spAnimes}

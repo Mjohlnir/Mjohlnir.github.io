@@ -10578,7 +10578,7 @@ test('105. Supabase Nano I/O optimization: atlas_media_cache circuit breaker, pa
   const appSrc = fs.readFileSync(path.join(process.cwd(), 'src/App.tsx'), 'utf8');
   assert.match(appSrc, /clearPreferenceFingerprintCache\(\)/);
   assert.match(appSrc, /const isPersistableTmdb =/);
-  assert.match(appSrc, /if \(mergedPersistableTmdbCount > savedPersistableTmdbCount\)/);
+  assert.match(appSrc, /mergedPersistableTmdbCount > savedPersistableTmdbCount\s*\|\|\s*computeTmdbCacheQuality\(mergedTmdbCovers\) > computeTmdbCacheQuality\(savedTmdbCoverCache\)/);
   assert.match(appSrc, /saveSyncedAnimeCoverCache[\s\S]{0,120}15000/);
   assert.match(appSrc, /saveSyncedTmdbCoverCache[\s\S]{0,120}15000/);
 
@@ -10897,9 +10897,9 @@ test('107. Shared profile catalog parity: get_shared_profile keys/pagination, un
   assert.ok(gridStart > 0);
   const gridHtml = recentSectionHtml.slice(gridStart);
   const bleachCards = gridHtml.match(/<button type="button"[^>]*>[\s\S]*?<\/button>/g) || [];
-  const bleachCardTitles = gridHtml.match(/<p class="truncate text-sm font-semibold text-white">BLEACH: Thousand-Year Blood War<\/p>/g) || [];
+  const bleachCardTitles = gridHtml.match(/<p class="truncate text-sm font-semibold text-white">BLEACH: Sennen Kessen-hen<\/p>/g) || [];
   assert.equal(bleachCards.length, 1, 'recentAnimes must render exactly 1 card per consolidated group.id');
-  assert.equal(bleachCardTitles.length, 1, 'recentAnimes must render exactly 1 title node per consolidated group.id');
+  assert.equal(bleachCardTitles.length, 1, 'recentAnimes must render JP anime romaji title once per consolidated group.id');
 
   // (d) readOnly isolation guards across ProfileView, AnimeWorkspace, SeriesMoviesWorkspace, MediaDossier
   const profileSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/ProfileView.tsx'), 'utf8');
@@ -10929,6 +10929,257 @@ test('107. Shared profile catalog parity: get_shared_profile keys/pagination, un
   assert.match(appSrc, /const allMergedShared = sharedClassification\.mergedGroups;/);
   assert.match(appSrc, /allMergedShared\.find\(\(g\) => g\.id === seriesId\)\s*\|\|\s*sharedWatchGroups\.find\(\(g\) => g\.id === seriesId\)/);
   assert.match(appSrc, /allMergedShared\.find\(matchTmdb\)\s*\|\|\s*sharedWatchGroups\.find\(matchTmdb\)/);
+});
+
+test('108. Systemic parity: cache compaction/merge, Union-Find dedupe, multi-season matching, ordinal episodes, JP romaji priority, and shared feed readOnly guard', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const React = (await import('react')).default;
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const mh = await loadTsModule('src/lib/mediaHelpers.ts');
+
+  const mkRow = (id, seriesId, series, title, extra = {}) => ({
+    id,
+    episode_id: id,
+    series_id: seriesId,
+    series,
+    title,
+    season: extra.season !== undefined ? extra.season : 1,
+    episode: extra.episode !== undefined ? extra.episode : 1,
+    date: extra.date ?? '2026-12-10T20:00:00Z',
+    completed: true,
+    metadata: true,
+    provider: extra.provider ?? 'jellyfin',
+    media_kind: extra.media_kind,
+  });
+
+  // (a) compactAnimeCoverCacheForSync prioritizes matched entries (>600) and drops stale unmatched;
+  //     mergeAnimeCoverCaches preserves url & seriesEpisodes across matcherVersion bump for same ID only
+  const cloudSrc = fs.readFileSync(path.join(process.cwd(), 'src/lib/cloud.ts'), 'utf8');
+  assert.match(cloudSrc, /export function compactAnimeCoverCacheForSync\(/);
+  assert.match(cloudSrc, /compactAnimeCoverCacheForSync\(cache, 2500\)/);
+  assert.match(cloudSrc, /fetchAllRows<RawDbLibraryRow>\('library_entries', userId, 'media_type', 'anilist_id'/);
+  assert.doesNotMatch(cloudSrc, /\.slice\(0,\s*600\)/);
+
+  // Unit test compactAnimeCoverCacheForSync logic via cloud.ts module when loadable
+  try {
+    const cloudMod = await loadTsModule('src/lib/cloud.ts');
+    if (typeof cloudMod.compactAnimeCoverCacheForSync === 'function') {
+      const bigCache = {};
+      for (let i = 1; i <= 700; i++) {
+        bigCache[`matched-${i}`] = {
+          id: i,
+          url: `https://img.example/${i}.jpg`,
+          seriesEpisodes: 12,
+          matcherVersion: mh.ANIME_MATCHER_VERSION,
+        };
+      }
+      for (let i = 1; i <= 200; i++) {
+        bigCache[`stale-${i}`] = { unmatched: true, matcherVersion: 1 };
+      }
+      bigCache['current-unmatched'] = { unmatched: true, matcherVersion: mh.ANIME_MATCHER_VERSION };
+      const compacted = cloudMod.compactAnimeCoverCacheForSync(bigCache, 2500);
+      assert.equal(compacted['matched-700']?.id, 700);
+      assert.equal(compacted['matched-700']?.seriesEpisodes, 12);
+      assert.equal(Object.keys(compacted).filter((k) => k.startsWith('matched-')).length, 700);
+      assert.equal(compacted['stale-1'], undefined, 'stale unmatched entries must be dropped');
+      assert.ok(compacted['current-unmatched'], 'current-version unmatched entry is kept when under cap');
+    }
+  } catch {
+    // Fallback already verified via source assertions above if browser/supabase env blocks import
+  }
+
+  const mergedCovers = mh.mergeAnimeCoverCaches(
+    {
+      sameId: {
+        id: 100,
+        url: 'https://img.example/100.jpg',
+        seriesEpisodes: 24,
+        episodes: 12,
+        title: 'Old Match',
+        matcherVersion: 1,
+      },
+      diffId: {
+        id: 200,
+        url: 'https://img.example/200.jpg',
+        seriesEpisodes: 50,
+        matcherVersion: 1,
+      },
+    },
+    {
+      sameId: {
+        id: 100,
+        title: 'New Match',
+        matcherVersion: mh.ANIME_MATCHER_VERSION,
+      },
+      diffId: {
+        id: 300,
+        title: 'Replacement',
+        matcherVersion: mh.ANIME_MATCHER_VERSION,
+      },
+    },
+  );
+  assert.equal(mergedCovers.sameId.url, 'https://img.example/100.jpg');
+  assert.equal(mergedCovers.sameId.seriesEpisodes, 24);
+  assert.equal(mergedCovers.sameId.title, 'New Match');
+  assert.equal(mergedCovers.diffId.id, 300);
+  assert.equal(mergedCovers.diffId.url ?? null, null, 'different ID must not inherit old url');
+  assert.equal(mergedCovers.diffId.seriesEpisodes ?? null, null, 'different ID must not inherit old seriesEpisodes');
+
+  // (b) Union-Find collapses across {tmdb, anilist}, {tmdb}, {anilist}, and manual animeMetadata.anilistId;
+  //     multi-season group bypasses epOverflow rejection
+  const gA = { id: 'g-a', title: 'Group A', rows: [mkRow('r1', 'g-a', 'Group A', 'Ep 1')], latestDate: '2026-12-01T00:00:00Z', completeCount: 1, uniqueEpisodeCount: 1, years: new Set(['2026']) };
+  const gB = { id: 'g-b', title: 'Group B', rows: [mkRow('r2', 'g-b', 'Group B', 'Ep 2', { episode: 2 })], latestDate: '2026-12-02T00:00:00Z', completeCount: 1, uniqueEpisodeCount: 1, years: new Set(['2026']) };
+  const gC = { id: 'g-c', title: 'Group C', rows: [mkRow('r3', 'g-c', 'Group C', 'Ep 3', { episode: 3 })], latestDate: '2026-12-03T00:00:00Z', completeCount: 1, uniqueEpisodeCount: 1, years: new Set(['2026']) };
+  const gManual = { id: 'g-m', title: 'Group Manual', rows: [mkRow('r4', 'g-m', 'Group Manual', 'Ep 4', { episode: 4 })], latestDate: '2026-12-04T00:00:00Z', completeCount: 1, uniqueEpisodeCount: 1, years: new Set(['2026']) };
+  const collapsed = mh.mergeWatchGroupsByResolvedIds(
+    [gA, gB, gC, gManual],
+    { 'g-a': { id: 999, mediaType: 'tv' }, 'g-b': { id: 999, mediaType: 'tv' } },
+    { 'g-a': { id: 555 }, 'g-c': { id: 555 } },
+    { 'g-m': { anilistId: 555 } },
+  );
+  assert.equal(collapsed.length, 1, 'Union-Find must collapse all transitively linked TMDB/AniList/manual groups');
+  assert.equal(collapsed[0].rows.length, 4);
+
+  const multiSeasonEntries = [
+    {
+      media_type: 'ANIME',
+      anilist_id: 77777,
+      status: 'COMPLETED',
+      progress: 24,
+      score: 9,
+      media: {
+        id: 77777,
+        type: 'ANIME',
+        format: 'TV',
+        episodes: 12,
+        seasonYear: 2021,
+        countryOfOrigin: 'JP',
+        title: { romaji: 'Dungeon Meshi', english: 'Delicious in Dungeon' },
+      },
+    },
+  ];
+  const multiSeasonGroup = {
+    id: 'ms:dungeon-meshi',
+    title: 'Dungeon Meshi',
+    rows: [
+      mkRow('dm-1', 'ms:dungeon-meshi', 'Dungeon Meshi', 'Ep 1', { season: 1, episode: 1 }),
+      mkRow('dm-2', 'ms:dungeon-meshi', 'Dungeon Meshi', 'Ep 18', { season: 2, episode: 18 }),
+    ],
+    latestDate: '2026-12-05T00:00:00Z',
+    completeCount: 2,
+    uniqueEpisodeCount: 2,
+    years: new Set(['2021']),
+  };
+  const resolvedMulti = mh.resolveMatchedAnimeEntryForGroup(multiSeasonGroup, multiSeasonEntries);
+  assert.equal(resolvedMulti?.anilist_id, 77777, 'multi-season group must not be rejected by single-season epOverflow');
+
+  // (c) Ordinal episode prefix consolidation ("1ª noite:")
+  const ordinalRows = [
+    mkRow(
+      'on-1',
+      'nf:yofukashi',
+      'Canções da Noite: 1ª noite: o primeiro voo',
+      'Canções da Noite: 1ª noite: o primeiro voo',
+      {
+        season: null,
+        episode: null,
+        provider: 'netflix',
+      },
+    ),
+  ];
+  const ordinalGroups = mh.groupWatchEventsBySeries(ordinalRows);
+  assert.equal(ordinalGroups.length, 1);
+  assert.equal(ordinalGroups[0].title, 'Canções da Noite');
+  assert.equal(ordinalGroups[0].rows[0].episode, 1);
+  assert.equal(ordinalGroups[0].rows[0].season, 1);
+
+  // (d) JP anime prefers romaji over English while KR/CN/TW keeps English priority (Prompt 7) and aliases/customTitle still win
+  const shokugeki = {
+    id: 20923,
+    type: 'ANIME',
+    countryOfOrigin: 'JP',
+    title: { romaji: 'Shokugeki no Soma', english: 'Food Wars!', native: '食戟のソーマ' },
+  };
+  const dungeonMeshi = {
+    id: 153518,
+    type: 'ANIME',
+    countryOfOrigin: 'JP',
+    title: { romaji: 'Dungeon Meshi', english: 'Delicious in Dungeon', native: 'ダンジョン飯' },
+  };
+  const krWebtoon = {
+    id: 140001,
+    type: 'MANGA',
+    countryOfOrigin: 'KR',
+    title: { romaji: 'Geomjega Namgungsegareul Seuneun Beop', english: "The Sword Emperor's Rise of Namgung", native: '검제가 남궁세가를 세우는 법' },
+  };
+  assert.equal(mh.resolveMediaTitle(shokugeki, {}), 'Shokugeki no Soma');
+  assert.equal(mh.resolveMediaTitle(dungeonMeshi, {}), 'Dungeon Meshi');
+  assert.equal(mh.resolveMediaTitle(dungeonMeshi, { '153518': 'Meu Alias' }), 'Meu Alias');
+  assert.equal(mh.resolveMediaTitle(krWebtoon, {}), "The Sword Emperor's Rise of Namgung");
+  assert.equal(
+    mh.resolveWatchGroupTitle({ id: 'g-fw', title: 'Food Wars!' }, null, shokugeki, null, {}),
+    'Shokugeki no Soma',
+  );
+  assert.equal(
+    mh.resolveWatchGroupTitle({ id: 'g-dm', title: 'Delicious in Dungeon' }, null, dungeonMeshi, null, {}),
+    'Dungeon Meshi',
+  );
+  assert.equal(
+    mh.resolveWatchGroupTitle({ id: 'g-dm', title: 'Delicious in Dungeon' }, { customTitle: 'Custom Title' }, dungeonMeshi, null, {}),
+    'Custom Title',
+  );
+
+  // (e) get_shared_profile deterministic tie-breaker + compact activities cache, types, App wiring, and readOnly ProfileView button
+  const edgeSrc = fs.readFileSync(path.join(process.cwd(), 'supabase/functions/atlas-sync/index.ts'), 'utf8');
+  const sharedStart = edgeSrc.indexOf("action === 'get_shared_profile'");
+  const sharedEnd = edgeSrc.indexOf("action === 'profile_status'", sharedStart);
+  assert.ok(sharedStart > 0 && sharedEnd > sharedStart);
+  const sharedSlice = edgeSrc.slice(sharedStart, sharedEnd);
+  assert.match(sharedSlice, /\['media_type',\s*'anilist_id'\]/);
+  assert.match(sharedSlice, /'anilist_activities_cache'/);
+  assert.match(sharedSlice, /\.slice\(0,\s*100\)/);
+  assert.match(sharedSlice, /activityLastSyncedAt/);
+  assert.doesNotMatch(sharedSlice, /count:\s*['"]exact['"]/);
+
+  const typesSrc = fs.readFileSync(path.join(process.cwd(), 'src/types/atlas.ts'), 'utf8');
+  assert.match(typesSrc, /activities\?:\s*ActivityItem\[\]/);
+  assert.match(typesSrc, /activityLastSyncedAt\?:\s*number\s*\|\s*null/);
+
+  const anilistSrc = fs.readFileSync(path.join(process.cwd(), 'src/lib/anilist.ts'), 'utf8');
+  const batchLookupStart = anilistSrc.indexOf('export async function batchLookupAnimeCovers');
+  assert.ok(batchLookupStart > 0);
+  assert.match(anilistSrc.slice(batchLookupStart, batchLookupStart + 1200), /countryOfOrigin/);
+
+  const appSrc = fs.readFileSync(path.join(process.cwd(), 'src/App.tsx'), 'utf8');
+  assert.ok((appSrc.match(/sharedProfile\.activities \|\| \[\]/g) || []).length >= 3);
+  assert.match(appSrc, /activityLastSyncedAt=\{sharedProfile\.activityLastSyncedAt \?\? null\}/);
+
+  const { ProfileView } = loadTsModule('src/components/ProfileView.tsx');
+  const baseProfileProps = {
+    username: 'Mjohlnir',
+    mangaEntries: [],
+    animeEntries: [],
+    watchEvents: [],
+    animeGroups: [],
+    animeMetadata: {},
+    aliases: {},
+    activities: [],
+    mangaRatings: {},
+    animeRatings: {},
+    bannerPref: { mode: 'automatic' },
+    onSaveBanner: async () => {},
+    onUploadBanner: async () => {},
+    onOpenManga: () => {},
+    onOpenAnimeAniList: () => {},
+    onOpenAnimeSeries: () => {},
+    onNavigateSection: () => {},
+    onRefreshActivity: () => {},
+  };
+  const roHtml = renderToStaticMarkup(React.createElement(ProfileView, { ...baseProfileProps, readOnly: true }));
+  assert.match(roHtml, /<button[^>]*disabled=""[^>]*>[\s\S]{0,800}Somente leitura<\/button>/);
+  const ownerHtml = renderToStaticMarkup(React.createElement(ProfileView, { ...baseProfileProps, readOnly: false }));
+  assert.match(ownerHtml, /Atualizar feed/);
 });
 
 

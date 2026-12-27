@@ -1337,6 +1337,17 @@ export function pickBestEnglishSynonym(
   return bestTitle;
 }
 
+function isJapaneseMedia(media: Partial<AniListMedia>): boolean {
+  const origin = String(media.countryOfOrigin || '').trim().toUpperCase();
+  if (origin === 'JP') return true;
+  if (origin === 'KR' || origin === 'CN' || origin === 'TW') return false;
+  const nativeTitle = String(media.title?.native || '');
+  if (!nativeTitle) return false;
+  const hasHangul = /[\uAC00-\uD7AF\u1100-\u11FF\u3130-\u318F]/.test(nativeTitle);
+  if (hasHangul) return false;
+  return /[\u3040-\u30FF]/.test(nativeTitle);
+}
+
 export function resolveMediaTitle(
   media?: Partial<AniListMedia> | null,
   aliases: Record<string, string> = {},
@@ -1344,6 +1355,11 @@ export function resolveMediaTitle(
   if (!media) return 'Sem título';
   const manual = media.id != null ? aliases[String(media.id)] : undefined;
   if (manual) return manual;
+  if (String(media.type || '').toUpperCase() === 'ANIME' && isJapaneseMedia(media)) {
+    if (media.title?.romaji) return media.title.romaji;
+    if (media.title?.english) return media.title.english;
+    return media.title?.native || 'Sem título';
+  }
   if (media.title?.english) return media.title.english;
   if (isNonJapaneseEastAsianMedia(media)) {
     const western = pickBestEnglishSynonym(media.synonyms, media.title?.romaji);
@@ -2481,11 +2497,11 @@ export function resolveWatchGroupTitle(
     return year ? `${rawTitle} (${year})` : rawTitle;
   };
   if (metadata?.customTitle?.trim()) return withAmbiguousYear(metadata.customTitle.trim());
-  if (!isUnidentifiedWatchTitle(group.title)) return withAmbiguousYear(group.title);
   if (matchedMedia) {
     const fromMedia = resolveMediaDisplayTitle(matchedMedia, aliases, ambiguousTitleKeys);
     if (!isUnidentifiedWatchTitle(fromMedia)) return fromMedia;
   }
+  if (!isUnidentifiedWatchTitle(group.title)) return withAmbiguousYear(group.title);
   if (cached?.title && !isUnidentifiedWatchTitle(cached.title)) {
     return withAmbiguousYear(cached.title);
   }
@@ -2521,6 +2537,23 @@ const RUNTIME_SEASON_PART_RE =
 
 const RUNTIME_EPISODE_PREFIX_RE =
   /^(?:episode|episodio|episódio|ep\.?|chapter|capitulo|capítulo|part|parte)\s*(\d+)(?:\s*[-:.]\s*(.+))?$/i;
+
+const RUNTIME_ORDINAL_EPISODE_PREFIX_RE =
+  /^(\d{1,3})\s*[ªº°]\s*(?:noite|dia|parte|cap[ií]tulo|ato|ep\.?|epis[oó]dio|li[cç][aã]o|hist[oó]ria|vol\.?|round|fase|miss[aã]o|caso|turno|sess[aã]o|carta|p[aá]gina|festa|etapa|prova|rodada|batalha|n[ií]vel|level|night|day|act|chapter|episode|part)(?:\s*[-:–—.]\s*(.+))?$/i;
+
+const RUNTIME_ENGLISH_ORDINAL_EPISODE_RE =
+  /^(\d{1,3})(?:st|nd|rd|th)\s+(?:night|day|act|chapter|episode|part|lesson|case|mission|round|hour)(?:\s*[-:–—.]\s*(.+))?$/i;
+
+function matchRuntimeEpisodePrefix(segment: string): { episode: number; title: string } | null {
+  const clean = String(segment || '').trim();
+  const m1 = clean.match(RUNTIME_EPISODE_PREFIX_RE);
+  if (m1) return { episode: Number(m1[1]), title: (m1[2] || clean).trim() };
+  const m2 = clean.match(RUNTIME_ORDINAL_EPISODE_PREFIX_RE);
+  if (m2) return { episode: Number(m2[1]), title: (m2[2] || clean).trim() };
+  const m3 = clean.match(RUNTIME_ENGLISH_ORDINAL_EPISODE_RE);
+  if (m3) return { episode: Number(m3[1]), title: (m3[2] || clean).trim() };
+  return null;
+}
 
 const RUNTIME_SEQUEL_MOVIE_SUFFIX_RE =
   /^(?:part|parte|vol\.?|volume|chapter|cap[ií]tulo|book|livro|act|ato|film|filme|movie|episode\s+[ivx]+|epis[oó]dio\s+[ivx]+)\b|^(?:ii|iii|iv|v|vi|\d+)$|^(?:reloaded|revolutions|resurrections|returns|forever|begins|rises|strikes back|revenge|redemption|origins|endgame|infinity war)$/i;
@@ -2579,12 +2612,12 @@ function parseStreamingCompoundShow(rawSeries: string): {
     if (s3 || e3) {
       const seasonNum = s3?.[1] ? Number(s3[1]) : e3?.[1] ? Number(e3[1]) : 1;
       const epRaw = parts.slice(3).join(': ');
-      const epMatch = epRaw.match(RUNTIME_EPISODE_PREFIX_RE);
+      const epMatch = matchRuntimeEpisodePrefix(epRaw);
       return {
         seriesTitle: `${parts[0]}: ${parts[1]}`,
         season: seasonNum,
-        episode: epMatch ? Number(epMatch[1]) : null,
-        episodeTitle: epMatch ? (epMatch[2] || epRaw).trim() : epRaw,
+        episode: epMatch ? epMatch.episode : null,
+        episodeTitle: epMatch ? epMatch.title : epRaw,
         explicitSeries: true,
         prefixCandidate: null,
       };
@@ -2595,35 +2628,35 @@ function parseStreamingCompoundShow(rawSeries: string): {
     const s2 = parts[1].match(RUNTIME_SEASON_PART_RE);
     if (s2) {
       const epRaw = parts.slice(2).join(': ');
-      const epMatch = epRaw.match(RUNTIME_EPISODE_PREFIX_RE);
+      const epMatch = matchRuntimeEpisodePrefix(epRaw);
       return {
         seriesTitle: parts[0],
         season: s2[1] ? Number(s2[1]) : 1,
-        episode: epMatch ? Number(epMatch[1]) : null,
-        episodeTitle: epMatch ? (epMatch[2] || epRaw).trim() : epRaw,
+        episode: epMatch ? epMatch.episode : null,
+        episodeTitle: epMatch ? epMatch.title : epRaw,
         explicitSeries: true,
         prefixCandidate: null,
       };
     }
-    const ep2 = parts[1].match(RUNTIME_EPISODE_PREFIX_RE);
+    const ep2 = matchRuntimeEpisodePrefix(parts[1]);
     if (ep2) {
       const epRest = parts.slice(2).join(': ');
       return {
         seriesTitle: parts[0],
         season: 1,
-        episode: Number(ep2[1]),
-        episodeTitle: (ep2[2] || epRest || parts[1]).trim(),
+        episode: ep2.episode,
+        episodeTitle: (ep2.title !== parts[1] ? ep2.title : epRest || parts[1]).trim(),
         explicitSeries: true,
         prefixCandidate: null,
       };
     }
-    const ep3 = parts[2].match(RUNTIME_EPISODE_PREFIX_RE);
+    const ep3 = matchRuntimeEpisodePrefix(parts[2]);
     if (ep3) {
       return {
         seriesTitle: parts[0],
         season: 1,
-        episode: Number(ep3[1]),
-        episodeTitle: (ep3[2] || parts[2]).trim(),
+        episode: ep3.episode,
+        episodeTitle: ep3.title,
         explicitSeries: true,
         prefixCandidate: null,
       };
@@ -2631,12 +2664,12 @@ function parseStreamingCompoundShow(rawSeries: string): {
     const embeddedS2 = parts[1].match(/(?:season|temporada|temp\.?)\s*(\d+)/i);
     if (embeddedS2) {
       const epRaw = parts.slice(2).join(': ');
-      const epMatch = epRaw.match(RUNTIME_EPISODE_PREFIX_RE);
+      const epMatch = matchRuntimeEpisodePrefix(epRaw);
       return {
         seriesTitle: parts[0],
         season: Number(embeddedS2[1]),
-        episode: epMatch ? Number(epMatch[1]) : null,
-        episodeTitle: epMatch ? (epMatch[2] || epRaw).trim() : epRaw,
+        episode: epMatch ? epMatch.episode : null,
+        episodeTitle: epMatch ? epMatch.title : epRaw,
         explicitSeries: true,
         prefixCandidate: null,
       };
@@ -2659,13 +2692,13 @@ function parseStreamingCompoundShow(rawSeries: string): {
   }
 
   if (parts.length === 2) {
-    const ep2 = parts[1].match(RUNTIME_EPISODE_PREFIX_RE);
+    const ep2 = matchRuntimeEpisodePrefix(parts[1]);
     if (ep2) {
       return {
         seriesTitle: parts[0],
         season: 1,
-        episode: Number(ep2[1]),
-        episodeTitle: (ep2[2] || parts[1]).trim(),
+        episode: ep2.episode,
+        episodeTitle: ep2.title,
         explicitSeries: true,
         prefixCandidate: null,
       };
@@ -3888,6 +3921,43 @@ export function writeAnimeCoverCache(cache: Record<string, AnimeCoverCacheItem>)
   }
 }
 
+function mergeAnimeCoverItems(
+  primary: AnimeCoverCacheItem,
+  fallback: AnimeCoverCacheItem,
+): AnimeCoverCacheItem {
+  const sameId =
+    !primary.id || !fallback.id || primary.id === fallback.id;
+  const keep = sameId ? fallback : undefined;
+  return {
+    ...keep,
+    ...primary,
+    id: primary.id ?? keep?.id,
+    url: primary.url ?? keep?.url ?? null,
+    bannerImage: primary.bannerImage ?? keep?.bannerImage,
+    title: primary.title || keep?.title,
+    averageScore: primary.averageScore ?? keep?.averageScore ?? null,
+    genres:
+      Array.isArray(primary.genres) && primary.genres.length > 0
+        ? primary.genres
+        : keep?.genres,
+    format: primary.format ?? keep?.format,
+    seasonYear: primary.seasonYear ?? keep?.seasonYear,
+    status: primary.status ?? keep?.status,
+    episodes:
+      primary.episodes != null && primary.episodes > 0
+        ? primary.episodes
+        : keep?.episodes ?? primary.episodes,
+    nextAiringEpisode: primary.nextAiringEpisode ?? keep?.nextAiringEpisode,
+    seriesEpisodes:
+      primary.seriesEpisodes != null && primary.seriesEpisodes > 0
+        ? primary.seriesEpisodes
+        : keep?.seriesEpisodes ?? primary.seriesEpisodes,
+    popularity: primary.popularity ?? keep?.popularity,
+    siteUrl: primary.siteUrl ?? keep?.siteUrl,
+    matcherVersion: Math.max(primary.matcherVersion ?? 1, fallback.matcherVersion ?? 1),
+  };
+}
+
 export function mergeAnimeCoverCaches(
   local: Record<string, AnimeCoverCacheItem>,
   remote: Record<string, AnimeCoverCacheItem>,
@@ -3910,16 +3980,16 @@ export function mergeAnimeCoverCaches(
       }
       continue;
     }
-    const aMatched = !a.unmatched && Boolean(a.url || a.id);
-    const bMatched = !b.unmatched && Boolean(b.url || b.id);
+    const aMatched = !a.unmatched && Boolean(a.url || a.id || (a.seriesEpisodes && a.seriesEpisodes > 0));
+    const bMatched = !b.unmatched && Boolean(b.url || b.id || (b.seriesEpisodes && b.seriesEpisodes > 0));
     if (aMatched && !bMatched) {
       merged[key] = a;
     } else if (bMatched && !aMatched) {
       merged[key] = b;
     } else if ((b.matcherVersion ?? 1) > (a.matcherVersion ?? 1)) {
-      merged[key] = b;
+      merged[key] = mergeAnimeCoverItems(b, a);
     } else {
-      merged[key] = { ...b, ...a };
+      merged[key] = mergeAnimeCoverItems(a, b);
     }
   }
   return merged;
@@ -4058,6 +4128,16 @@ function scoreAnimeTitleMatch(
     if (seasonRe.test(candCombined)) {
       best += 12;
     }
+  }
+
+  const queryWantsShortOrOva = /\b(?:ova|ona|special|especial|shorts?|mini|chibi|recap)\b/i.test(fullNorm);
+  if (
+    !queryWantsShortOrOva &&
+    (media.format === 'OVA' || media.format === 'SPECIAL' || media.format === 'TV_SHORT') &&
+    observedEpisodeCount &&
+    observedEpisodeCount >= 4
+  ) {
+    best -= 22;
   }
 
   const candYear = getMediaReleaseYear(media);
@@ -4327,7 +4407,7 @@ function scoreIndexedAnimeMatch(
   if (expectedYear && candYear) {
     if (expectedYear === candYear) best += 20;
     else if (Math.abs(expectedYear - candYear) >= 2) best -= 35;
-  } else if (observedEpisodeCount && media.episodes && media.episodes > 0) {
+  } else if (expectedSeason != null && observedEpisodeCount && media.episodes && media.episodes > 0) {
     if (observedEpisodeCount > media.episodes + 2) best -= 30;
   }
 
@@ -4437,7 +4517,7 @@ export function findBestAnimeEntryForSeries(
           if (effYear && candYear) {
             if (effYear === candYear) localBest += 20;
             else if (Math.abs(effYear - candYear) >= 2) localBest -= 35;
-          } else if (observedEpisodeCount && item.entry.media.episodes && item.entry.media.episodes > 0) {
+          } else if (expectedSeason != null && observedEpisodeCount && item.entry.media.episodes && item.entry.media.episodes > 0) {
             if (observedEpisodeCount > item.entry.media.episodes + 2) localBest -= 30;
           }
           if (localBest > fallbackScore) {
@@ -4470,6 +4550,8 @@ export function resolveMatchedAnimeEntryForGroup(
   if (NON_ANIME_LIVE_ACTION_RE.test(candidateTitle)) return null;
   const expectedYear = extractGroupYearHint(group, candidateTitle);
   const observedEpCount = extractGroupMaxEpisodeHint(group.rows);
+  const singleSeason = inferGroupSingleSeason(group.rows);
+  const isMultiSeasonGroup = singleSeason == null;
   if (
     cachedCover &&
     !cachedCover.unmatched &&
@@ -4482,7 +4564,8 @@ export function resolveMatchedAnimeEntryForGroup(
       const cachedYear = getMediaReleaseYear(byCache.media);
       const yearMismatch = Boolean(expectedYear && cachedYear && Math.abs(expectedYear - cachedYear) >= 2);
       const epOverflow = Boolean(
-        !expectedYear &&
+        !isMultiSeasonGroup &&
+          !expectedYear &&
           observedEpCount &&
           byCache.media.episodes &&
           byCache.media.episodes > 0 &&
@@ -4496,7 +4579,7 @@ export function resolveMatchedAnimeEntryForGroup(
     candidateTitle,
     animeEntries,
     aliases,
-    inferGroupSingleSeason(group.rows),
+    singleSeason,
     expectedYear,
     observedEpCount,
   );
@@ -4614,6 +4697,27 @@ export function resolveEffectiveAnimeMetadata(
         customTitle: savedMeta?.customTitle ?? null,
       };
     }
+    const nonNullSeasons = new Set<number>();
+    for (const r of rows) {
+      if (r.season != null && Number.isFinite(Number(r.season))) {
+        nonNullSeasons.add(Number(r.season));
+      }
+    }
+    if (
+      publishedSingle &&
+      publishedSingle > 0 &&
+      nonNullSeasons.size <= 1 &&
+      publishedSingle >= maxObservedEp
+    ) {
+      return {
+        userStatus: savedMeta?.userStatus ?? null,
+        confirmed: true,
+        episodes: publishedSingle,
+        seriesEpisodes: publishedSingle,
+        anilistId: matchedMedia?.id ?? cached?.id ?? savedMeta?.anilistId,
+        customTitle: savedMeta?.customTitle ?? null,
+      };
+    }
     return savedMeta ?? undefined;
   }
 
@@ -4699,44 +4803,92 @@ export function mergeWatchGroupsByResolvedIds(
   groups: AnimeSeriesGroup[],
   tmdbCoverCache: Record<string, { id?: number; mediaType?: string; unmatched?: boolean }> = {},
   animeCoverCache: Record<string, { id?: number; unmatched?: boolean }> = {},
+  animeMetadata?: Record<string, Pick<AnimeSeriesMetadata, 'anilistId' | 'tmdbId'> | undefined>,
 ): AnimeSeriesGroup[] {
-  const bucketMap = new Map<string, AnimeSeriesGroup[]>();
+  if (!groups.length) return groups;
 
-  for (const g of groups) {
+  // Union-Find equivalence classes so groups sharing TMDB ID OR AniList ID collapse together
+  // (e.g. Group A has { tmdb, anilist }, Group B has { tmdb }, Group C has { anilist }).
+  const parent = groups.map((_, i) => i);
+  const find = (i: number): number => {
+    let root = i;
+    while (parent[root] !== root) root = parent[root];
+    let cur = i;
+    while (cur !== root) {
+      const next = parent[cur];
+      parent[cur] = root;
+      cur = next;
+    }
+    return root;
+  };
+  const union = (a: number, b: number) => {
+    const ra = find(a);
+    const rb = find(b);
+    if (ra !== rb) parent[rb] = ra;
+  };
+
+  const firstIndexByKey = new Map<string, number>();
+  for (let i = 0; i < groups.length; i++) {
+    const g = groups[i];
     const tmdb = tmdbCoverCache[g.id];
     const anime = animeCoverCache[g.id];
-    let key: string | null = null;
-    if (tmdb && !tmdb.unmatched && tmdb.id && tmdb.id > 0) {
-      const mType = tmdb.mediaType === 'tv' ? 'tv' : tmdb.mediaType === 'movie' ? 'movie' : isMovieWatchGroup(g) ? 'movie' : 'tv';
-      key = `tmdb:${mType}:${tmdb.id}`;
-    } else if (anime && !anime.unmatched && anime.id && anime.id > 0) {
-      key = `anilist:${anime.id}`;
+    const manualMeta = animeMetadata?.[g.id];
+    const keys: string[] = [];
+
+    const resolvedTmdbId =
+      manualMeta?.tmdbId && manualMeta.tmdbId > 0
+        ? manualMeta.tmdbId
+        : tmdb && !tmdb.unmatched && tmdb.id && tmdb.id > 0
+          ? tmdb.id
+          : 0;
+    if (resolvedTmdbId > 0) {
+      const mType =
+        tmdb?.mediaType === 'tv'
+          ? 'tv'
+          : tmdb?.mediaType === 'movie'
+            ? 'movie'
+            : isMovieWatchGroup(g)
+              ? 'movie'
+              : 'tv';
+      keys.push(`tmdb:${mType}:${resolvedTmdbId}`);
     }
-    if (!key) continue;
-    const list = bucketMap.get(key) || [];
-    list.push(g);
-    bucketMap.set(key, list);
+
+    const resolvedAniListId =
+      manualMeta?.anilistId && manualMeta.anilistId > 0
+        ? manualMeta.anilistId
+        : anime && !anime.unmatched && anime.id && anime.id > 0
+          ? anime.id
+          : 0;
+    if (resolvedAniListId > 0) {
+      keys.push(`anilist:${resolvedAniListId}`);
+    }
+
+    for (const k of keys) {
+      const prev = firstIndexByKey.get(k);
+      if (prev !== undefined) union(prev, i);
+      else firstIndexByKey.set(k, i);
+    }
   }
 
-  const consumed = new Set<string>();
+  const clusterByRoot = new Map<number, AnimeSeriesGroup[]>();
+  for (let i = 0; i < groups.length; i++) {
+    const root = find(i);
+    const list = clusterByRoot.get(root) || [];
+    list.push(groups[i]);
+    clusterByRoot.set(root, list);
+  }
+
+  const emittedRoots = new Set<number>();
   const out: AnimeSeriesGroup[] = [];
 
-  for (const g of groups) {
-    if (consumed.has(g.id)) continue;
-    const tmdb = tmdbCoverCache[g.id];
-    const anime = animeCoverCache[g.id];
-    let key: string | null = null;
-    if (tmdb && !tmdb.unmatched && tmdb.id && tmdb.id > 0) {
-      const mType = tmdb.mediaType === 'tv' ? 'tv' : tmdb.mediaType === 'movie' ? 'movie' : isMovieWatchGroup(g) ? 'movie' : 'tv';
-      key = `tmdb:${mType}:${tmdb.id}`;
-    } else if (anime && !anime.unmatched && anime.id && anime.id > 0) {
-      key = `anilist:${anime.id}`;
-    }
+  for (let i = 0; i < groups.length; i++) {
+    const root = find(i);
+    if (emittedRoots.has(root)) continue;
+    emittedRoots.add(root);
 
-    const peers = key ? bucketMap.get(key) || [] : [];
+    const peers = clusterByRoot.get(root) || [];
     if (peers.length <= 1) {
-      consumed.add(g.id);
-      out.push(g);
+      out.push(peers[0]);
       continue;
     }
 
@@ -4755,7 +4907,6 @@ export function mergeWatchGroupsByResolvedIds(
     let completeCount = 0;
 
     for (const peer of sortedPeers) {
-      consumed.add(peer.id);
       for (const r of peer.rows) {
         if (seenRowIds.has(r.id)) continue;
         seenRowIds.add(r.id);

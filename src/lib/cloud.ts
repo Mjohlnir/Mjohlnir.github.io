@@ -8,6 +8,7 @@ import {
 import { extractRestoreBatches } from '@/src/lib/backup';
 import type { ComicDetailResult } from '@/src/lib/comicsApi';
 import {
+  ANIME_MATCHER_VERSION,
   isSafeHttpUrl,
   mergeAnimeCoverCaches,
   normalizeCriticalDimensions,
@@ -240,7 +241,7 @@ export async function loadLibraryEntries(userId: string): Promise<{
 }> {
   const db = getSupabase();
   const [rows, syncRes, hiddenPref] = await Promise.all([
-    fetchAllRows<RawDbLibraryRow>('library_entries', userId, undefined, undefined, {
+    fetchAllRows<RawDbLibraryRow>('library_entries', userId, 'media_type', 'anilist_id', {
       columns: 'media_type,anilist_id,status,progress,personal_score,payload',
       pageSize: 500,
     }),
@@ -630,12 +631,48 @@ export async function loadSyncedAnimeCoverCache(
   return mergeAnimeCoverCaches({}, saved);
 }
 
+export function compactAnimeCoverCacheForSync(
+  cache: Record<string, AnimeCoverCacheItem>,
+  maxEntries = 2500,
+): Record<string, AnimeCoverCacheItem> {
+  const ranked = Object.entries(cache || {})
+    .filter(([, v]) => {
+      if (!v || typeof v !== 'object') return false;
+      const isMatched =
+        !v.unmatched &&
+        (Boolean(v.id && v.id > 0) || Boolean(v.url) || Boolean(v.seriesEpisodes && v.seriesEpisodes > 0));
+      if (isMatched) return true;
+      return Boolean(v.unmatched && (v.matcherVersion ?? 1) >= ANIME_MATCHER_VERSION);
+    })
+    .map(([k, v]) => {
+      const isMatched =
+        !v.unmatched &&
+        (Boolean(v.id && v.id > 0) || Boolean(v.url) || Boolean(v.seriesEpisodes && v.seriesEpisodes > 0));
+      const score =
+        (isMatched ? 1000 : 0) +
+        (v.seriesEpisodes && v.seriesEpisodes > 0 ? 40 : 0) +
+        (v.id && v.id > 0 ? 20 : 0) +
+        (v.url ? 10 : 0) +
+        (v.episodes && v.episodes > 0 ? 4 : 0) +
+        (v.title ? 2 : 0) +
+        Math.min(v.matcherVersion ?? 1, 9) * 0.1;
+      return { k, v, score };
+    })
+    .sort((a, b) => b.score - a.score)
+    .slice(0, maxEntries);
+
+  const out: Record<string, AnimeCoverCacheItem> = {};
+  for (const { k, v } of ranked) {
+    out[k] = v;
+  }
+  return out;
+}
+
 export async function saveSyncedAnimeCoverCache(
   userId: string,
   cache: Record<string, AnimeCoverCacheItem>,
 ): Promise<void> {
-  const entries = Object.entries(cache || {}).slice(0, 600);
-  await setPreference(userId, 'anime_covers_cache', Object.fromEntries(entries));
+  await setPreference(userId, 'anime_covers_cache', compactAnimeCoverCacheForSync(cache, 2500));
 }
 
 export async function loadSyncedTmdbCoverCache(

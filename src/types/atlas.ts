@@ -585,6 +585,8 @@ export interface AtlasSharedProfilePayload {
   banners: Partial<Record<BannerScope, BannerPreference>>;
   comics: ComicEntry[];
   reviews: AtlasReview[];
+  activities?: ActivityItem[];
+  activityLastSyncedAt?: number | null;
   lastSync: {
     manga: string | null;
     anime: string | null;

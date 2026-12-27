@@ -1340,7 +1340,7 @@ export async function batchLookupAnimeCovers(
   const q = `query { ${searchTerms
     .map(
       (term, idx) =>
-        `a${idx}: Page(perPage:8){media(search:${JSON.stringify(term)},type:ANIME){id title{english romaji native} synonyms coverImage{extraLarge large} siteUrl averageScore bannerImage genres format seasonYear status episodes nextAiringEpisode{episode} popularity externalLinks{url site type}}}`,
+        `a${idx}: Page(perPage:8){media(search:${JSON.stringify(term)},type:ANIME){id countryOfOrigin title{english romaji native} synonyms coverImage{extraLarge large} siteUrl averageScore bannerImage genres format seasonYear status episodes nextAiringEpisode{episode} popularity externalLinks{url site type}}}`,
     )
     .join(' ')} }`;
 

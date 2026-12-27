@@ -2780,14 +2780,21 @@ Deno.serve(async (req: Request) => {
       columns: string,
       orderCol: string | null,
       maxRows: number,
-      tieBreakerCol: string | null = null,
+      tieBreakerCol: string | string[] | null = null,
     ) => {
       const out: Array<Record<string, unknown>> = [];
       const pageSize = 500;
+      const tieBreakers = Array.isArray(tieBreakerCol)
+        ? tieBreakerCol
+        : tieBreakerCol
+          ? [tieBreakerCol]
+          : [];
       for (let from = 0; from < maxRows; from += pageSize) {
         let q = admin.from(table).select(columns).eq('user_id', ownerId);
         if (orderCol) q = q.order(orderCol, { ascending: false, nullsFirst: false });
-        if (tieBreakerCol) q = q.order(tieBreakerCol, { ascending: true });
+        for (const tb of tieBreakers) {
+          q = q.order(tb, { ascending: true });
+        }
         q = q.range(from, from + pageSize - 1);
         const { data, error } = await q;
         if (error) break;
@@ -2827,6 +2834,7 @@ Deno.serve(async (req: Request) => {
           'activity-date-overrides',
           'chapter_refs',
           'chapter_sources_cache',
+          'anilist_activities_cache',
           'comics_library',
           'profile_banner',
           'mangas_banner',
@@ -2848,6 +2856,7 @@ Deno.serve(async (req: Request) => {
             'media_type, anilist_id, status, progress, personal_score, payload',
             'updated_at',
             50000,
+            ['media_type', 'anilist_id'],
           )
         : Promise.resolve([]),
       needsWatch
@@ -3035,6 +3044,38 @@ Deno.serve(async (req: Request) => {
         },
         comics: allowedSet.has('quadrinhos') && Array.isArray(prefMap.comics_library) ? prefMap.comics_library : [],
         reviews: ownerReviews,
+        ...(() => {
+          const wantsActivities =
+            allowedSet.has('perfil') ||
+            allowedSet.has('mangas') ||
+            allowedSet.has('animes') ||
+            allowedSet.has('estatisticas') ||
+            allowedSet.has('retrospectiva');
+          const rawCache = prefMap.anilist_activities_cache as {
+            username?: unknown;
+            fetchedAt?: unknown;
+            activities?: unknown[];
+          } | undefined;
+          if (!wantsActivities || !rawCache || !Array.isArray(rawCache.activities)) {
+            return { activities: [] as Array<Record<string, unknown>>, activityLastSyncedAt: null as number | null };
+          }
+          const cacheUser = String(rawCache.username || '').trim().toLowerCase();
+          if (safeAniList && cacheUser && cacheUser !== safeAniList.toLowerCase()) {
+            return { activities: [] as Array<Record<string, unknown>>, activityLastSyncedAt: null as number | null };
+          }
+          const compactActivities = rawCache.activities
+            .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+            .slice()
+            .sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0))
+            .slice(0, 100);
+          return {
+            activities: compactActivities,
+            activityLastSyncedAt:
+              typeof rawCache.fetchedAt === 'number' && Number.isFinite(rawCache.fetchedAt)
+                ? rawCache.fetchedAt
+                : null,
+          };
+        })(),
         lastSync,
       },
       { headers },

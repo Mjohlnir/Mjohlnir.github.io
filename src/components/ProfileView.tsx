@@ -641,15 +641,25 @@ export function ProfileView({
               </h2>
               <button
                 type="button"
-                disabled={activityLoading}
-                onClick={onRefreshActivity}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#172030] px-3 py-1.5 text-xs font-medium text-[#d7e0ec] transition hover:border-[#eab56b]/50 disabled:opacity-50"
+                disabled={readOnly || activityLoading}
+                onClick={readOnly ? undefined : onRefreshActivity}
+                title={
+                  readOnly
+                    ? 'Modo somente leitura: apenas o dono pode atualizar o feed'
+                    : 'Atualizar atividades do AniList'
+                }
+                aria-label={
+                  readOnly
+                    ? 'Feed em modo somente leitura'
+                    : 'Atualizar feed de atividades do AniList'
+                }
+                className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#172030] px-3 py-1.5 text-xs font-medium text-[#d7e0ec] transition hover:border-[#eab56b]/50 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 <RefreshCw
-                  className={`h-3 w-3 ${activityLoading ? 'animate-spin' : ''}`}
+                  className={`h-3 w-3 ${!readOnly && activityLoading ? 'animate-spin' : ''}`}
                   aria-hidden="true"
                 />
-                Atualizar feed
+                {readOnly ? 'Somente leitura' : 'Atualizar feed'}
               </button>
             </div>
 

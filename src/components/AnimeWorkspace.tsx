@@ -42,6 +42,8 @@ import {
   computeWatchStatus,
   buildLatestActivityByMediaId,
   compareByActivityTimestampDesc,
+  extractGroupMaxEpisodeHint,
+  extractGroupYearHint,
   findBestAniListCandidate,
   findJellyfinCatalogMatch,
   formatIsoDate,
@@ -450,6 +452,8 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
             candidates,
             aliases,
             inferGroupSingleSeason(g.rows),
+            extractGroupYearHint(g, qTitle),
+            extractGroupMaxEpisodeHint(g.rows),
           );
           if (match) {
             patch[g.id] = {
@@ -1653,13 +1657,13 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
           );
           const matchedMedia = matchedEntryByGroupId.get(g.id)?.media;
           const rawCached = coverCache[g.id];
-          const cached =
+          const isStaleTitleMismatch = Boolean(
             rawCached &&
-            !rawCached.unmatched &&
-            (rawCached.matcherVersion ?? 1) < ANIME_MATCHER_VERSION &&
-            !isCompatibleCachedAnimeMatch(animeMetadata[g.id]?.customTitle?.trim() || g.title, rawCached.title)
-              ? undefined
-              : rawCached;
+              !rawCached.unmatched &&
+              (rawCached.matcherVersion ?? 1) < ANIME_MATCHER_VERSION &&
+              !isCompatibleCachedAnimeMatch(animeMetadata[g.id]?.customTitle?.trim() || g.title, rawCached.title),
+          );
+          const cached = isStaleTitleMismatch ? undefined : rawCached;
           const displayTitle = resolveWatchGroupTitle(
             g,
             animeMetadata[g.id],
@@ -1671,17 +1675,32 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
           const coverUrl =
             resolveCoverUrl(matchedMedia) ||
             (cached?.url && isSafeHttpUrl(cached.url) ? cached.url : '') ||
-            getGroupLatestThumbnail(g.rows);
+            (matchedMedia ? '' : getGroupLatestThumbnail(g.rows));
           const aniScore = matchedMedia?.averageScore ?? cached?.averageScore;
           const genresText = (matchedMedia?.genres || cached?.genres || [])
             .slice(0, 2)
             .map(translateGenre)
             .join(' · ');
+          const cachedForEpisodes =
+            cached ??
+            (rawCached &&
+            !rawCached.unmatched &&
+            ((rawCached.seriesEpisodes ?? 0) > 0 || (rawCached.episodes ?? 0) > 0) &&
+            (!matchedMedia?.id || !rawCached.id || matchedMedia.id === rawCached.id)
+              ? {
+                  url: null,
+                  id: rawCached.id,
+                  status: rawCached.status,
+                  episodes: rawCached.episodes,
+                  nextAiringEpisode: rawCached.nextAiringEpisode,
+                  seriesEpisodes: rawCached.seriesEpisodes,
+                }
+              : undefined);
           const effectiveMeta = resolveEffectiveAnimeMetadata(
             g.rows,
             animeMetadata[g.id],
             matchedMedia,
-            cached,
+            cachedForEpisodes,
           );
           const model = computeAnimeWatchProgress(g.rows, effectiveMeta);
           const groupStatus = model.complete ? 'COMPLETED' : 'CURRENT';
