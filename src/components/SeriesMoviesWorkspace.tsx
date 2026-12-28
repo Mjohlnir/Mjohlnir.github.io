@@ -46,7 +46,19 @@ import {
   resolveWatchGroupTitle,
   translateGenre,
 } from '@/src/lib/mediaHelpers';
-import { collator, computeAnimeWatchProgress, matchesSearch } from '@/src/lib/progress';
+import {
+  collator,
+  computeAnimeWatchProgress,
+  countUniqueCompletedEpisodes,
+  matchesSearch,
+} from '@/src/lib/progress';
+import { doesReviewMatchMedia } from '@/src/lib/reviews';
+import {
+  compareOptionalNumberDesc,
+  normalizeSortKey,
+  SORT_OPTION_LABELS,
+  type CanonicalSortKey,
+} from '@/src/lib/sortHelpers';
 import {
   buildCandidateSummary,
   buildTmdbCoverCacheItem,
@@ -69,6 +81,7 @@ import type {
   ActivityDateOverridesMap,
   AnimeSeriesGroup,
   AnimeSeriesMetadata,
+  AtlasReview,
   BannerPreference,
   LayoutMode,
   TmdbCoverCacheItem,
@@ -81,6 +94,7 @@ interface SeriesMoviesWorkspaceProps {
   animeMetadata: Record<string, AnimeSeriesMetadata>;
   tmdbCoverCache?: Record<string, TmdbCoverCacheItem>;
   activityDateOverrides?: ActivityDateOverridesMap;
+  userReviews?: AtlasReview[];
   onUpdateTmdbCoverCache?: (patch: Record<string, TmdbCoverCacheItem>) => void;
   bannerPref: BannerPreference;
   onSaveBanner: (pref: BannerPreference) => Promise<void>;
@@ -105,6 +119,7 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
   animeMetadata,
   tmdbCoverCache,
   activityDateOverrides = {},
+  userReviews = [],
   onUpdateTmdbCoverCache,
   bannerPref,
   onSaveBanner,
@@ -161,16 +176,9 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
   const [platformFilter, setPlatformFilter] = useState(() =>
     typeof initialFilters.platformFilter === 'string' ? initialFilters.platformFilter : 'all',
   );
-  const [sort, setSort] = useState<'recent' | 'rating' | 'alpha' | 'count' | 'year'>(() => {
-    const saved = initialFilters.sort;
-    return saved === 'recent' ||
-      saved === 'rating' ||
-      saved === 'alpha' ||
-      saved === 'count' ||
-      saved === 'year'
-      ? saved
-      : 'recent';
-  });
+  const [sort, setSort] = useState<CanonicalSortKey>(() =>
+    normalizeSortKey(initialFilters.sort, 'recent'),
+  );
   const [showMoreFilters, setShowMoreFilters] = useState(() =>
     Boolean(initialViewState?.showMoreFilters),
   );
@@ -213,15 +221,7 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
     setYearFilter(typeof savedFilters.yearFilter === 'string' ? savedFilters.yearFilter : 'all');
     setLibraryFilter(typeof savedFilters.libraryFilter === 'string' ? savedFilters.libraryFilter : '');
     setPlatformFilter(typeof savedFilters.platformFilter === 'string' ? savedFilters.platformFilter : 'all');
-    setSort(
-      savedFilters.sort === 'recent' ||
-        savedFilters.sort === 'rating' ||
-        savedFilters.sort === 'alpha' ||
-        savedFilters.sort === 'count' ||
-        savedFilters.sort === 'year'
-        ? savedFilters.sort
-        : 'recent',
-    );
+    setSort(normalizeSortKey(savedFilters.sort, 'recent'));
     setShowMoreFilters(Boolean(saved?.showMoreFilters));
     setVisibleLimit(typeof saved?.visibleLimit === 'number' && saved.visibleLimit >= 48 ? saved.visibleLimit : 48);
     setExpandedSeries(typeof saved?.expandedSeries === 'string' ? saved.expandedSeries : null);
@@ -388,6 +388,38 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
       const isDemotedBulk =
         !applied.isOverridden && Boolean(bulkBatchByGroupId[g.id]?.isLatestActivityBulk);
 
+      const reviewCategory = isSeries ? 'series' : 'movie';
+      const personalScore = (() => {
+        if (!userReviews.length) return null;
+        const tmdbKey = tmdbId ? `${reviewCategory}:tmdb:${tmdbId}` : null;
+        const watchKey = `${reviewCategory}:watch:${g.id}`;
+        const matched = userReviews.filter(
+          (rev) =>
+            (rev.category === reviewCategory &&
+              ((tmdbKey && rev.mediaKey === tmdbKey) || rev.mediaKey === watchKey)) ||
+            doesReviewMatchMedia(rev, {
+              category: reviewCategory,
+              mediaKey: tmdbKey || watchKey,
+              title: displayTitle,
+              altTitles: [g.title, preferredTmdbTitle],
+              year: meta.year ?? null,
+            }),
+        );
+        if (!matched.length) return null;
+        const scores = matched
+          .map((r) => Number(r.score))
+          .filter((s) => Number.isFinite(s) && s > 0);
+        return scores.length ? Math.max(...scores) : null;
+      })();
+      const cachedPopularity = (() => {
+        const raw = (tmdbCached as (TmdbCoverCacheItem & { popularity?: number | null }) | undefined)
+          ?.popularity;
+        return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? raw : null;
+      })();
+      const uniqueEpisodeCount = isSeries
+        ? countUniqueCompletedEpisodes(g.rows).count || g.uniqueEpisodeCount || g.rows.length
+        : g.rows.length;
+
       return {
         group: g,
         displayTitle,
@@ -402,9 +434,12 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
         effectiveActivityTs: applied.ts,
         effectiveActivityDate: applied.date,
         isDemotedBulk,
+        personalScore,
+        popularity: cachedPopularity,
+        uniqueEpisodeCount,
       };
     });
-  }, [groups, animeMetadata, tmdbCoverCache, isSeries, ambiguousTitleKeys, activityDateOverrides, bulkBatchByGroupId, readOnly]);
+  }, [groups, animeMetadata, tmdbCoverCache, isSeries, ambiguousTitleKeys, activityDateOverrides, bulkBatchByGroupId, readOnly, userReviews]);
 
   const availablePlatforms = useMemo(() => {
     const counts = new Map<string, number>();
@@ -524,19 +559,52 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
             x.group.id,
             y.group.id,
           );
-        if (sort === 'rating') {
-          return (
-            (b.meta.communityRating ?? -1) - (a.meta.communityRating ?? -1) ||
-            compareRecent(a, b)
+        if (sort === 'personal') {
+          return compareOptionalNumberDesc(
+            a.personalScore,
+            b.personalScore,
+            a.displayTitle,
+            b.displayTitle,
+          );
+        }
+        if (sort === 'public') {
+          return compareOptionalNumberDesc(
+            a.meta.communityRating,
+            b.meta.communityRating,
+            a.displayTitle,
+            b.displayTitle,
+          );
+        }
+        if (sort === 'popular') {
+          return compareOptionalNumberDesc(
+            a.popularity,
+            b.popularity,
+            a.displayTitle,
+            b.displayTitle,
           );
         }
         if (sort === 'count') {
           return isSeries
-            ? b.group.rows.length - a.group.rows.length || collator.compare(a.displayTitle, b.displayTitle)
-            : b.meta.totalDurationMs - a.meta.totalDurationMs || collator.compare(a.displayTitle, b.displayTitle);
+            ? compareOptionalNumberDesc(
+                a.uniqueEpisodeCount,
+                b.uniqueEpisodeCount,
+                a.displayTitle,
+                b.displayTitle,
+              )
+            : compareOptionalNumberDesc(
+                a.meta.totalDurationMs,
+                b.meta.totalDurationMs,
+                a.displayTitle,
+                b.displayTitle,
+              );
         }
         if (sort === 'year') {
-          return (b.meta.year ?? 0) - (a.meta.year ?? 0) || compareRecent(a, b);
+          return compareOptionalNumberDesc(
+            a.meta.year,
+            b.meta.year,
+            a.displayTitle,
+            b.displayTitle,
+          );
         }
         if (sort === 'alpha') {
           return collator.compare(a.displayTitle, b.displayTitle);
@@ -1112,16 +1180,30 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
             <select
               aria-label={isSeries ? 'Ordenar séries' : 'Ordenar filmes'}
               value={sort}
-              onChange={(e) =>
-                setSort(e.target.value as 'recent' | 'rating' | 'alpha' | 'count' | 'year')
-              }
+              onChange={(e) => setSort(normalizeSortKey(e.target.value, 'recent'))}
               className="rounded-lg border border-white/10 bg-[#090d14] px-3 py-2 text-xs text-white"
             >
-              <option value="recent">Assistidos recentemente</option>
-              <option value="rating">Melhor avaliação</option>
-              <option value="year">Ano de lançamento</option>
-              <option value="count">{isSeries ? 'Mais episódios' : 'Maior duração'}</option>
-              <option value="alpha">Nome A–Z</option>
+              <option value="recent">
+                {isSeries ? SORT_OPTION_LABELS.series.recent : SORT_OPTION_LABELS.movie.recent}
+              </option>
+              <option value="personal">
+                {isSeries ? SORT_OPTION_LABELS.series.personal : SORT_OPTION_LABELS.movie.personal}
+              </option>
+              <option value="public">
+                {isSeries ? SORT_OPTION_LABELS.series.public : SORT_OPTION_LABELS.movie.public}
+              </option>
+              <option value="popular">
+                {isSeries ? SORT_OPTION_LABELS.series.popular : SORT_OPTION_LABELS.movie.popular}
+              </option>
+              <option value="count">
+                {isSeries ? SORT_OPTION_LABELS.series.count : SORT_OPTION_LABELS.movie.count}
+              </option>
+              <option value="year">
+                {isSeries ? SORT_OPTION_LABELS.series.year : SORT_OPTION_LABELS.movie.year}
+              </option>
+              <option value="alpha">
+                {isSeries ? SORT_OPTION_LABELS.series.alpha : SORT_OPTION_LABELS.movie.alpha}
+              </option>
             </select>
 
             <button

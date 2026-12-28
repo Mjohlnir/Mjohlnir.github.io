@@ -3494,6 +3494,7 @@ export default function App() {
                   onRefreshChapterSources={noopAsync}
                   onOpenManga={(id) => openSharedManga(id)}
                   activityDateOverrides={spDateOverrides}
+                  mangaRatings={sharedProfile.mangaRatings || {}}
                 />
               ) : effectiveSection === 'animes' ? (
                 <AnimeWorkspace
@@ -3508,6 +3509,7 @@ export default function App() {
                   readOnly
                   activities={sharedProfile.activities || []}
                   activityDateOverrides={spDateOverrides}
+                  animeRatings={sharedProfile.animeRatings || {}}
                   bannerPref={sharedProfile.banners?.animes || { mode: 'automatic' }}
                   onSaveBanner={noopAsync}
                   onUploadBanner={noopAsync}
@@ -3523,6 +3525,7 @@ export default function App() {
                   animeMetadata={spMeta}
                   tmdbCoverCache={spTmdbCache}
                   activityDateOverrides={spDateOverrides}
+                  userReviews={spReviews}
                   readOnly
                   bannerPref={sharedProfile.banners?.series || { mode: 'automatic' }}
                   onSaveBanner={noopAsync}
@@ -3538,6 +3541,7 @@ export default function App() {
                   animeMetadata={spMeta}
                   tmdbCoverCache={spTmdbCache}
                   activityDateOverrides={spDateOverrides}
+                  userReviews={spReviews}
                   readOnly
                   bannerPref={sharedProfile.banners?.filmes || { mode: 'automatic' }}
                   onSaveBanner={noopAsync}
@@ -3546,6 +3550,7 @@ export default function App() {
                 />
               ) : effectiveSection === 'quadrinhos' ? (
                 <ComicsWorkspace
+                  viewStateScope={sharedViewStateScope}
                   comics={spComics}
                   readOnly
                   preloadedReviews={spReviews}
@@ -3939,6 +3944,7 @@ export default function App() {
               onOpenManga={(id) => openMangaDossier(id)}
               activities={activities}
               activityDateOverrides={activityDateOverrides}
+              mangaRatings={mangaRatings}
             />
           ) : section === 'animes' ? (
             <AnimeWorkspace
@@ -3964,6 +3970,7 @@ export default function App() {
               onOpenAnimeAniList={(id) => openAnimeAniListDossier(id)}
               activities={activities}
               activityDateOverrides={activityDateOverrides}
+              animeRatings={animeRatings}
             />
           ) : section === 'series' ? (
             <SeriesMoviesWorkspace
@@ -4009,6 +4016,7 @@ export default function App() {
             />
           ) : section === 'quadrinhos' ? (
             <ComicsWorkspace
+              viewStateScope={mainViewStateScope}
               comics={comics}
               currentUserId={user.id}
               currentUserRole={userRole}

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   BookMarked,
   CheckCircle2,
@@ -31,6 +31,19 @@ import {
   type ComicDetailResult,
   type ComicSearchResult,
 } from '@/src/lib/comicsApi';
+import { collator } from '@/src/lib/progress';
+import {
+  compareOptionalNumberDesc,
+  normalizeSortKey,
+  SORT_OPTION_LABELS,
+  type CanonicalSortKey,
+} from '@/src/lib/sortHelpers';
+import {
+  consumePendingScrollRestore,
+  readWorkspaceViewState,
+  saveWorkspaceViewState,
+  scheduleWindowScrollRestore,
+} from '@/src/lib/viewState';
 import {
   checkComicsApiStatusCloud,
   fetchComicDetailCloud,
@@ -73,7 +86,14 @@ const PUB_STATUS_CLASSES: Record<ComicPublicationStatus, string> = {
 };
 
 type LayoutMode = 'large' | 'medium' | 'compact' | 'list';
-type SortMode = 'updated' | 'title' | 'year_desc' | 'rating_desc' | 'progress_desc';
+
+const COMICS_SORT_KEYS: readonly CanonicalSortKey[] = [
+  'recent',
+  'personal',
+  'count',
+  'year',
+  'alpha',
+];
 
 interface ComicsWorkspaceProps {
   comics: ComicEntry[];
@@ -83,6 +103,7 @@ interface ComicsWorkspaceProps {
   preloadedReviews?: AtlasReview[];
   onSaveComics?: (next: ComicEntry[]) => Promise<void> | void;
   onNotify?: (text: string, tone?: 'info' | 'error' | 'success') => void;
+  viewStateScope?: string;
 }
 
 function getComicProgressPercent(comic: ComicEntry): number | null {
@@ -121,17 +142,50 @@ export const ComicsWorkspace: React.FC<ComicsWorkspaceProps> = ({
   preloadedReviews,
   onSaveComics,
   onNotify,
+  viewStateScope,
 }) => {
+  const initialViewState = useMemo(
+    () => readWorkspaceViewState(viewStateScope, 'quadrinhos'),
+    [viewStateScope],
+  );
+  const initialFilters = initialViewState?.filters ?? {};
+
   const [apiStatus, setApiStatus] = useState<{
     configured: boolean;
     provider: 'comicvine' | 'metron' | null;
     runtime?: 'supabase' | 'dev-preview' | null;
   }>({ configured: false, provider: null, runtime: null });
-  const [statusFilter, setStatusFilter] = useState<ComicStatus | 'ALL'>('ALL');
-  const [pubStatusFilter, setPubStatusFilter] = useState<ComicPublicationStatus | 'ALL'>('ALL');
-  const [publisherFilter, setPublisherFilter] = useState('ALL');
-  const [sortMode, setSortMode] = useState<SortMode>('updated');
-  const [query, setQuery] = useState('');
+  const [statusFilter, setStatusFilter] = useState<ComicStatus | 'ALL'>(() => {
+    const s = initialFilters.statusFilter;
+    return s === 'ALL' ||
+      s === 'CURRENT' ||
+      s === 'COMPLETED' ||
+      s === 'PLANNING' ||
+      s === 'PAUSED' ||
+      s === 'DROPPED'
+      ? s
+      : 'ALL';
+  });
+  const [pubStatusFilter, setPubStatusFilter] = useState<ComicPublicationStatus | 'ALL'>(() => {
+    const s = initialFilters.pubStatusFilter;
+    return s === 'ALL' ||
+      s === 'RELEASING' ||
+      s === 'FINISHED' ||
+      s === 'HIATUS' ||
+      s === 'CANCELLED' ||
+      s === 'UNKNOWN'
+      ? s
+      : 'ALL';
+  });
+  const [publisherFilter, setPublisherFilter] = useState(() =>
+    typeof initialFilters.publisherFilter === 'string' ? initialFilters.publisherFilter : 'ALL',
+  );
+  const [sortMode, setSortMode] = useState<CanonicalSortKey>(() =>
+    normalizeSortKey(initialFilters.sort, 'recent', COMICS_SORT_KEYS),
+  );
+  const [query, setQuery] = useState(() =>
+    typeof initialFilters.query === 'string' ? initialFilters.query : '',
+  );
   const [layout, setLayout] = useState<LayoutMode>(() => {
     try {
       const saved = localStorage.getItem('atlas-comics-layout');
@@ -143,9 +197,44 @@ export const ComicsWorkspace: React.FC<ComicsWorkspaceProps> = ({
     }
     return 'medium';
   });
-  const [visibleLimit, setVisibleLimit] = useState(48);
+  const [visibleLimit, setVisibleLimit] = useState(() =>
+    typeof initialViewState?.visibleLimit === 'number' && initialViewState.visibleLimit >= 48
+      ? initialViewState.visibleLimit
+      : 48,
+  );
   const [selectedComicId, setSelectedComicId] = useState<string | null>(null);
   const [addOpen, setAddOpen] = useState(false);
+
+  const viewStateRef = useRef({
+    filters: {} as Record<string, string | boolean>,
+    visibleLimit,
+  });
+  viewStateRef.current = {
+    filters: {
+      statusFilter,
+      pubStatusFilter,
+      publisherFilter,
+      sort: sortMode,
+      query,
+    },
+    visibleLimit,
+  };
+
+  useEffect(() => {
+    if (!viewStateScope) return;
+    saveWorkspaceViewState(viewStateScope, 'quadrinhos', {
+      filters: viewStateRef.current.filters,
+      visibleLimit,
+    });
+  }, [viewStateScope, statusFilter, pubStatusFilter, publisherFilter, sortMode, query, visibleLimit]);
+
+  useLayoutEffect(() => {
+    const pendingY = consumePendingScrollRestore(viewStateScope, 'quadrinhos');
+    if (pendingY !== null) {
+      return scheduleWindowScrollRestore(pendingY);
+    }
+    return undefined;
+  }, [viewStateScope]);
 
   useEffect(() => {
     try {
@@ -155,7 +244,12 @@ export const ComicsWorkspace: React.FC<ComicsWorkspaceProps> = ({
     }
   }, [layout]);
 
+  const didMountFilterRef = useRef(false);
   useEffect(() => {
+    if (!didMountFilterRef.current) {
+      didMountFilterRef.current = true;
+      return;
+    }
     setVisibleLimit(48);
   }, [statusFilter, pubStatusFilter, publisherFilter, query, sortMode]);
 
@@ -258,13 +352,22 @@ export const ComicsWorkspace: React.FC<ComicsWorkspaceProps> = ({
       );
     });
     return [...list].sort((a, b) => {
-      if (sortMode === 'title') return a.title.localeCompare(b.title);
-      if (sortMode === 'year_desc') return (b.year || 0) - (a.year || 0);
-      if (sortMode === 'rating_desc') return (b.rating ?? -1) - (a.rating ?? -1);
-      if (sortMode === 'progress_desc') {
-        return (getComicProgressPercent(b) ?? -1) - (getComicProgressPercent(a) ?? -1);
+      if (sortMode === 'alpha') {
+        return collator.compare(a.title, b.title);
       }
-      return String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''));
+      if (sortMode === 'year') {
+        return compareOptionalNumberDesc(a.year, b.year, a.title, b.title);
+      }
+      if (sortMode === 'personal') {
+        return compareOptionalNumberDesc(a.rating, b.rating, a.title, b.title);
+      }
+      if (sortMode === 'count') {
+        return compareOptionalNumberDesc(a.issuesRead, b.issuesRead, a.title, b.title);
+      }
+      return (
+        String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')) ||
+        collator.compare(a.title, b.title)
+      );
     });
   }, [comics, statusFilter, pubStatusFilter, publisherFilter, query, sortMode]);
 
@@ -708,14 +811,16 @@ export const ComicsWorkspace: React.FC<ComicsWorkspaceProps> = ({
             <select
               aria-label="Ordenar quadrinhos"
               value={sortMode}
-              onChange={(e) => setSortMode(e.target.value as SortMode)}
+              onChange={(e) =>
+                setSortMode(normalizeSortKey(e.target.value, 'recent', COMICS_SORT_KEYS))
+              }
               className="rounded-lg border border-white/10 bg-[#090d14] px-2.5 py-2 text-xs text-white"
             >
-              <option value="updated">Mais recentes</option>
-              <option value="title">Título (A–Z)</option>
-              <option value="year_desc">Ano (mais novo)</option>
-              <option value="rating_desc">Maior nota</option>
-              <option value="progress_desc">Maior progresso</option>
+              <option value="recent">{SORT_OPTION_LABELS.comics.recent}</option>
+              <option value="personal">{SORT_OPTION_LABELS.comics.personal}</option>
+              <option value="count">{SORT_OPTION_LABELS.comics.count}</option>
+              <option value="year">{SORT_OPTION_LABELS.comics.year}</option>
+              <option value="alpha">{SORT_OPTION_LABELS.comics.alpha}</option>
             </select>
           </div>
         </div>

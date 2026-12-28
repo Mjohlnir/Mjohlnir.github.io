@@ -12421,6 +12421,472 @@ test('Prompt 11 Etapa 2: viewState persiste filtros/scroll por escopo, pilha de 
   }
 });
 
+test('Prompt 12 Etapa 2: ordenação padronizada nas 4 abas + Quadrinhos, normalização legada, popularidade streaming e viewState quadrinhos', async () => {
+  const fs = await import('node:fs');
+  const React = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const sortHelpers = loadTsModule('src/lib/sortHelpers.ts');
+  const viewState = loadTsModule('src/lib/viewState.ts');
+  const { MangaWorkspace } = loadTsModule('src/components/MangaWorkspace.tsx');
+  const { AnimeWorkspace } = loadTsModule('src/components/AnimeWorkspace.tsx');
+  const { SeriesMoviesWorkspace } = loadTsModule('src/components/SeriesMoviesWorkspace.tsx');
+  const { ComicsWorkspace } = loadTsModule('src/components/ComicsWorkspace.tsx');
+
+  // 1) Normalização de chaves legadas e fallback
+  assert.equal(sortHelpers.normalizeSortKey('score', 'recent'), 'personal');
+  assert.equal(sortHelpers.normalizeSortKey('rating', 'recent'), 'public');
+  assert.equal(sortHelpers.normalizeSortKey('progress', 'recent'), 'count');
+  assert.equal(sortHelpers.normalizeSortKey('progress_desc', 'recent'), 'count');
+  assert.equal(sortHelpers.normalizeSortKey('title', 'recent'), 'alpha');
+  assert.equal(sortHelpers.normalizeSortKey('updated', 'recent'), 'recent');
+  assert.equal(sortHelpers.normalizeSortKey('year_desc', 'recent'), 'year');
+  assert.equal(sortHelpers.normalizeSortKey('rating_desc', 'recent'), 'personal');
+  assert.equal(sortHelpers.normalizeSortKey('invalid_xyz', 'personal'), 'personal');
+  assert.equal(
+    sortHelpers.normalizeSortKey('popular', 'recent', ['recent', 'personal', 'count', 'year', 'alpha']),
+    'recent',
+  );
+
+  // 2) compareOptionalNumberDesc: avaliados (>0) primeiro, sem nota no fim, desempate PT-BR
+  const nums = [
+    { title: 'Zero', val: 0 },
+    { title: 'Null', val: null },
+    { title: 'Undef', val: undefined },
+    { title: 'Baixo', val: 5 },
+    { title: 'Alto B', val: 9 },
+    { title: 'Alto A', val: 9 },
+    { title: 'NaN', val: Number.NaN },
+  ].sort((a, b) => sortHelpers.compareOptionalNumberDesc(a.val, b.val, a.title, b.title));
+  assert.deepEqual(
+    nums.map((x) => x.title),
+    ['Alto A', 'Alto B', 'Baixo', 'NaN', 'Null', 'Undef', 'Zero'],
+  );
+
+  const assertOptionOrder = (html, labels, context) => {
+    let lastIdx = -1;
+    for (const label of labels) {
+      const idx = html.indexOf(`>${label}</option>`);
+      assert.ok(idx > -1, `${context}: opção "${label}" deve existir`);
+      assert.ok(idx > lastIdx, `${context}: opção "${label}" fora de ordem`);
+      lastIdx = idx;
+    }
+  };
+
+  // Share sessionStorage across independently bundled loadTsModule instances
+  const backingMap = new Map();
+  const prevDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
+  Object.defineProperty(globalThis, 'sessionStorage', {
+    configurable: true,
+    value: {
+      get length() { return backingMap.size; },
+      key(i) { return [...backingMap.keys()][i] ?? null; },
+      getItem(k) { return backingMap.has(k) ? backingMap.get(k) : null; },
+      setItem(k, v) { backingMap.set(k, String(v)); },
+      removeItem(k) { backingMap.delete(k); },
+    },
+  });
+
+  try {
+  // 3) MangaWorkspace: 7 opções em ordem + mangaRatings (Atlas) prioriza avaliados
+  viewState.clearAllWorkspaceViewStates();
+  viewState.saveWorkspaceViewState('main:p12', 'mangas', {
+    filters: { sort: 'score' }, // legado -> personal
+  });
+  const mangaHtml = renderToStaticMarkup(
+    React.createElement(MangaWorkspace, {
+      viewStateScope: 'main:p12',
+      entries: [
+        {
+          media_type: 'MANGA',
+          anilist_id: 1,
+          status: 'CURRENT',
+          progress: 10,
+          score: 0,
+          updatedAt: Math.floor(Date.parse('2026-12-01T00:00:00Z') / 1000),
+          media: { id: 1, type: 'MANGA', title: { english: 'Manga Sem Nota' }, averageScore: 90, popularity: 500 },
+        },
+        {
+          media_type: 'MANGA',
+          anilist_id: 2,
+          status: 'CURRENT',
+          progress: 5,
+          score: 0,
+          updatedAt: Math.floor(Date.parse('2024-01-01T00:00:00Z') / 1000),
+          media: { id: 2, type: 'MANGA', title: { english: 'Manga Avaliado Atlas' }, averageScore: 70, popularity: 100 },
+        },
+      ],
+      aliases: {},
+      chapterRefs: {},
+      chapterSources: {},
+      mangaRatings: { '2': { Arte: 9, História: 9 } },
+      bannerPref: { mode: 'automatic' },
+      onSaveBanner: async () => {},
+      onUploadBanner: async () => {},
+      onRefreshChapterSources: async () => {},
+      onOpenManga: () => {},
+    }),
+  );
+  assertOptionOrder(
+    mangaHtml,
+    [
+      'Lidos recentemente',
+      'Minha maior nota (Atlas)',
+      'Melhor nota (AniList)',
+      'Mais populares',
+      'Mais capítulos lidos',
+      'Ano mais recente',
+      'Nome (A–Z)',
+    ],
+    'MangaWorkspace',
+  );
+  assert.ok(
+    mangaHtml.indexOf('Manga Avaliado Atlas') > -1 &&
+      mangaHtml.indexOf('Manga Sem Nota') > -1 &&
+      mangaHtml.indexOf('Manga Avaliado Atlas') < mangaHtml.indexOf('Manga Sem Nota'),
+    'MangaWorkspace deve posicionar obra com nota Atlas antes de obra sem nota',
+  );
+
+  // 4) AnimeWorkspace: 7 opções em crunchyroll + popularidade lida de animeCoverCache
+  viewState.saveWorkspaceViewState('main:p12', 'animes', {
+    filters: { sourceTab: 'all', sort: 'popular' },
+  });
+  const animeHtml = renderToStaticMarkup(
+    React.createElement(AnimeWorkspace, {
+      viewStateScope: 'main:p12',
+      animeEntries: [
+        {
+          media_type: 'ANIME',
+          anilist_id: 100,
+          status: 'COMPLETED',
+          progress: 12,
+          score: 8,
+          updatedAt: Math.floor(Date.parse('2026-12-20T00:00:00Z') / 1000),
+          media: { id: 100, type: 'ANIME', title: { english: 'Anime Pouco Popular' }, popularity: 500, averageScore: 75 },
+        },
+      ],
+      animeLastSync: null,
+      watchEvents: [
+        {
+          id: 'cr-pop-1',
+          series_id: 'cr-pop',
+          series: 'Anime Streaming Mega Popular',
+          season: 1,
+          episode: 1,
+          title: 'Ep 1',
+          date: '2024-01-01T10:00:00Z',
+          completed: true,
+          metadata: true,
+          provider: 'crunchyroll',
+        },
+      ],
+      animeGroups: [
+        {
+          id: 'cr-pop',
+          title: 'Anime Streaming Mega Popular',
+          rows: [
+            {
+              id: 'cr-pop-1',
+              series_id: 'cr-pop',
+              series: 'Anime Streaming Mega Popular',
+              season: 1,
+              episode: 1,
+              title: 'Ep 1',
+              date: '2024-01-01T10:00:00Z',
+              completed: true,
+              metadata: true,
+              provider: 'crunchyroll',
+            },
+          ],
+          completeCount: 1,
+          uniqueEpisodeCount: 1,
+          years: new Set(['2025']),
+          latestDate: '2024-01-01T10:00:00Z',
+        },
+      ],
+      animeMetadata: {},
+      animeCoverCache: {
+        'cr-pop': { url: null, title: 'Anime Streaming Mega Popular', popularity: 950000, averageScore: 88, seasonYear: 2025 },
+      },
+      aliases: {},
+      bannerPref: { mode: 'automatic' },
+      onSaveBanner: async () => {},
+      onUploadBanner: async () => {},
+      onOpenAnimeSeries: () => {},
+      onOpenAnimeAniList: () => {},
+    }),
+  );
+  assertOptionOrder(
+    animeHtml,
+    [
+      'Assistidos recentemente',
+      'Minha maior nota (Atlas)',
+      'Melhor nota (AniList)',
+      'Mais populares',
+      'Mais episódios',
+      'Ano mais recente',
+      'Nome (A–Z)',
+    ],
+    'AnimeWorkspace',
+  );
+  assert.ok(
+    animeHtml.indexOf('Anime Streaming Mega Popular') > -1 &&
+      animeHtml.indexOf('Anime Pouco Popular') > -1 &&
+      animeHtml.indexOf('Anime Streaming Mega Popular') < animeHtml.indexOf('Anime Pouco Popular'),
+    'AnimeWorkspace deve ordenar streaming-only usando cached.popularity em unifiedAllItems',
+  );
+
+  // Also ensure sub-tab crunchyroll keeps all 7 standardized options
+  viewState.saveWorkspaceViewState('main:p12-cr', 'animes', {
+    filters: { sourceTab: 'crunchyroll', sort: 'popular' },
+  });
+  const animeCrHtml = renderToStaticMarkup(
+    React.createElement(AnimeWorkspace, {
+      viewStateScope: 'main:p12-cr',
+      animeEntries: [],
+      animeLastSync: null,
+      watchEvents: [],
+      animeGroups: [],
+      animeMetadata: {},
+      animeCoverCache: {},
+      aliases: {},
+      bannerPref: { mode: 'automatic' },
+      onSaveBanner: async () => {},
+      onUploadBanner: async () => {},
+      onOpenAnimeSeries: () => {},
+      onOpenAnimeAniList: () => {},
+    }),
+  );
+  assertOptionOrder(
+    animeCrHtml,
+    [
+      'Assistidos recentemente',
+      'Minha maior nota (Atlas)',
+      'Melhor nota (AniList)',
+      'Mais populares',
+      'Mais episódios',
+      'Ano mais recente',
+      'Nome (A–Z)',
+    ],
+    'AnimeWorkspace (crunchyroll)',
+  );
+
+  // 5) SeriesMoviesWorkspace: labels + userReviews (Atlas) + legacy rating -> public
+  viewState.saveWorkspaceViewState('main:p12', 'series', {
+    filters: { sort: 'personal' },
+  });
+  const seriesHtml = renderToStaticMarkup(
+    React.createElement(SeriesMoviesWorkspace, {
+      viewStateScope: 'main:p12',
+      mode: 'series',
+      groups: [
+        {
+          id: 's-unrated',
+          title: 'Série Sem Nota Atlas',
+          rows: [
+            {
+              id: 'sr-u1',
+              series_id: 's-unrated',
+              series: 'Série Sem Nota Atlas',
+              season: 1,
+              episode: 1,
+              title: 'Ep 1',
+              date: '2026-12-01T00:00:00Z',
+              completed: true,
+              metadata: true,
+              provider: 'jellyfin',
+            },
+          ],
+          completeCount: 1,
+          uniqueEpisodeCount: 1,
+          years: new Set(['2024']),
+          latestDate: '2026-12-01T00:00:00Z',
+        },
+        {
+          id: 's-rated',
+          title: 'Série Com Nota Atlas',
+          rows: [
+            {
+              id: 'sr-r1',
+              series_id: 's-rated',
+              series: 'Série Com Nota Atlas',
+              season: 1,
+              episode: 1,
+              title: 'Ep 1',
+              date: '2025-01-01T00:00:00Z',
+              completed: true,
+              metadata: true,
+              provider: 'jellyfin',
+            },
+          ],
+          completeCount: 1,
+          uniqueEpisodeCount: 1,
+          years: new Set(['2023']),
+          latestDate: '2025-01-01T00:00:00Z',
+        },
+      ],
+      animeMetadata: {},
+      userReviews: [
+        {
+          id: 'rev-1',
+          mediaKey: 'series:watch:s-rated',
+          category: 'series',
+          mediaTitle: 'Série Com Nota Atlas',
+          authorUserId: 'u1',
+          authorName: 'Mjohlnir',
+          authorRole: 'admin',
+          score: 92,
+          title: 'Excelente',
+          body: 'Ótima série',
+          ratingOnly: false,
+          containsSpoilers: false,
+          source: 'atlas',
+          createdAt: '2026-01-01T00:00:00Z',
+          updatedAt: '2026-01-01T00:00:00Z',
+          likes: [],
+          dislikes: [],
+          comments: [],
+        },
+      ],
+      bannerPref: { mode: 'automatic' },
+      onSaveBanner: async () => {},
+      onUploadBanner: async () => {},
+      onOpenGroup: () => {},
+    }),
+  );
+  assertOptionOrder(
+    seriesHtml,
+    [
+      'Assistidos recentemente',
+      'Minha maior nota (Atlas)',
+      'Melhor nota (TMDb)',
+      'Mais populares',
+      'Mais episódios',
+      'Ano mais recente',
+      'Nome (A–Z)',
+    ],
+    'SeriesMoviesWorkspace (series)',
+  );
+  assert.ok(
+    seriesHtml.indexOf('Série Com Nota Atlas') > -1 &&
+      seriesHtml.indexOf('Série Sem Nota Atlas') > -1 &&
+      seriesHtml.indexOf('Série Com Nota Atlas') < seriesHtml.indexOf('Série Sem Nota Atlas'),
+    'SeriesMoviesWorkspace deve colocar obra avaliada via userReviews antes de sem nota',
+  );
+
+  const moviesHtml = renderToStaticMarkup(
+    React.createElement(SeriesMoviesWorkspace, {
+      mode: 'movie',
+      groups: [],
+      animeMetadata: {},
+      bannerPref: { mode: 'automatic' },
+      onSaveBanner: async () => {},
+      onUploadBanner: async () => {},
+      onOpenGroup: () => {},
+    }),
+  );
+  assertOptionOrder(
+    moviesHtml,
+    [
+      'Assistidos recentemente',
+      'Minha maior nota (Atlas)',
+      'Melhor nota (TMDb)',
+      'Mais populares',
+      'Maior duração',
+      'Ano mais recente',
+      'Nome (A–Z)',
+    ],
+    'SeriesMoviesWorkspace (movie)',
+  );
+
+  // 6) ComicsWorkspace: 5 opções padronizadas + viewState 'quadrinhos' + sem nota no fim
+  viewState.saveWorkspaceViewState('main:p12', 'quadrinhos', {
+    filters: { sort: 'rating_desc' }, // legado -> personal
+    visibleLimit: 96,
+  });
+  assert.equal(viewState.readWorkspaceViewState('main:p12', 'quadrinhos').visibleLimit, 96);
+  const comicsHtml = renderToStaticMarkup(
+    React.createElement(ComicsWorkspace, {
+      viewStateScope: 'main:p12',
+      readOnly: true,
+      comics: [
+        {
+          id: 'hq-unrated',
+          title: 'HQ Sem Nota',
+          publisher: 'DC',
+          year: 2024,
+          issuesRead: 10,
+          totalIssues: 10,
+          status: 'COMPLETED',
+          rating: null,
+          coverUrl: null,
+          writers: [],
+          artists: [],
+          genres: [],
+          description: null,
+          externalId: null,
+          source: 'manual',
+          notes: null,
+          updatedAt: '2026-12-01T00:00:00Z',
+        },
+        {
+          id: 'hq-rated',
+          title: 'HQ Avaliada',
+          publisher: 'Image',
+          year: 2022,
+          issuesRead: 4,
+          totalIssues: 12,
+          status: 'CURRENT',
+          rating: 85,
+          coverUrl: null,
+          writers: [],
+          artists: [],
+          genres: [],
+          description: null,
+          externalId: null,
+          source: 'manual',
+          notes: null,
+          updatedAt: '2025-01-01T00:00:00Z',
+        },
+      ],
+    }),
+  );
+  assertOptionOrder(
+    comicsHtml,
+    [
+      'Lidos recentemente',
+      'Minha maior nota (Atlas)',
+      'Mais edições lidas',
+      'Ano mais recente',
+      'Nome (A–Z)',
+    ],
+    'ComicsWorkspace',
+  );
+  assert.doesNotMatch(comicsHtml, /Mais populares</);
+  assert.doesNotMatch(comicsHtml, /Melhor nota \(/);
+  assert.ok(
+    comicsHtml.indexOf('HQ Avaliada') > -1 &&
+      comicsHtml.indexOf('HQ Sem Nota') > -1 &&
+      comicsHtml.indexOf('HQ Avaliada') < comicsHtml.indexOf('HQ Sem Nota'),
+    'ComicsWorkspace deve posicionar HQ avaliada antes de sem nota',
+  );
+
+  // 7) Static wiring check on App.tsx
+  const appSrc = fs.readFileSync('src/App.tsx', 'utf8');
+  assert.match(appSrc, /mangaRatings=\{mangaRatings\}/);
+  assert.match(appSrc, /animeRatings=\{animeRatings\}/);
+  assert.match(appSrc, /userReviews=\{spReviews\}/);
+  assert.match(appSrc, /<ComicsWorkspace[\s\S]*viewStateScope=\{mainViewStateScope\}/);
+  assert.match(appSrc, /<ComicsWorkspace[\s\S]*viewStateScope=\{sharedViewStateScope\}/);
+  viewState.clearAllWorkspaceViewStates();
+  } finally {
+    if (prevDescriptor) {
+      Object.defineProperty(globalThis, 'sessionStorage', prevDescriptor);
+    } else {
+      delete globalThis.sessionStorage;
+    }
+  }
+});
+
 
 
 

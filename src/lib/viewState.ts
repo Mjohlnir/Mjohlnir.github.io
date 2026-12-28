@@ -1,6 +1,13 @@
 export const VIEW_STATE_PREFIX = 'atlas-view-state-v1:';
 
-export type ViewStateSection = 'mangas' | 'animes' | 'series' | 'filmes' | 'perfil' | 'tag';
+export type ViewStateSection =
+  | 'mangas'
+  | 'animes'
+  | 'series'
+  | 'filmes'
+  | 'quadrinhos'
+  | 'perfil'
+  | 'tag';
 
 export interface WorkspaceViewState {
   scrollY: number;

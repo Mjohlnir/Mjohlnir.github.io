@@ -56,6 +56,7 @@ import {
   formatMediaFormatLabel,
   formatWatchEpisodeLabel,
   formatWatchProviderLabel,
+  getCriticalMean,
   getEffectiveActivityTimestamp,
   getEntryFallbackUpdatedTs,
   getGroupLatestThumbnail,
@@ -85,6 +86,12 @@ import {
   matchesSearch,
   publishedAnimeCount,
 } from '@/src/lib/progress';
+import {
+  compareOptionalNumberDesc,
+  normalizeSortKey,
+  SORT_OPTION_LABELS,
+  type CanonicalSortKey,
+} from '@/src/lib/sortHelpers';
 import type {
   ActivityDateOverridesMap,
   ActivityItem,
@@ -114,6 +121,7 @@ interface AnimeWorkspaceProps {
   onOpenAnimeAniList: (id: number) => void;
   activities?: ActivityItem[];
   activityDateOverrides?: ActivityDateOverridesMap;
+  animeRatings?: Record<string, Record<string, number>>;
   readOnly?: boolean;
   viewStateScope?: string;
 }
@@ -134,6 +142,7 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
   onOpenAnimeAniList,
   activities = [],
   activityDateOverrides = {},
+  animeRatings = {},
   readOnly = false,
   viewStateScope,
 }: AnimeWorkspaceProps) {
@@ -191,8 +200,8 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
   const [platformFilter, setPlatformFilter] = useState(() =>
     typeof initialFilters.platformFilter === 'string' ? initialFilters.platformFilter : 'all',
   );
-  const [sort, setSort] = useState(() =>
-    typeof initialFilters.sort === 'string' ? initialFilters.sort : 'recent',
+  const [sort, setSort] = useState<CanonicalSortKey>(() =>
+    normalizeSortKey(initialFilters.sort, 'recent'),
   );
   const [visibleLimit, setVisibleLimit] = useState(() =>
     typeof initialViewState?.visibleLimit === 'number' && initialViewState.visibleLimit >= 48
@@ -742,9 +751,71 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
     return applyActivityDateOverride({ baseTs, override }).ts;
   };
 
+  const personalScoreOfEntry = (entry?: LibraryEntry | null): number | null => {
+    if (!entry) return null;
+    const crit = getCriticalMean(animeRatings[String(entry.anilist_id)]);
+    if (crit !== null && crit > 0) return crit;
+    return entry.score > 0 ? entry.score : null;
+  };
+
+  const groupYearOf = (group: AnimeSeriesGroup): number | null => {
+    const matched = matchedEntryByGroupId.get(group.id)?.media;
+    const fromMedia = matched?.seasonYear || matched?.startDate?.year;
+    if (fromMedia && Number.isFinite(fromMedia)) return fromMedia;
+    const fromCache = coverCache[group.id]?.seasonYear;
+    if (fromCache && Number.isFinite(fromCache)) return fromCache;
+    const yearsArr = [...group.years].map(Number).filter((y) => Number.isFinite(y) && y > 0);
+    return yearsArr.length ? Math.max(...yearsArr) : null;
+  };
+
+  const compareGroupsBySort = (
+    a: AnimeSeriesGroup,
+    b: AnimeSeriesGroup,
+    titleA: string,
+    titleB: string,
+  ): number => {
+    if (sort === 'personal') {
+      return compareOptionalNumberDesc(
+        personalScoreOfEntry(matchedEntryByGroupId.get(a.id)),
+        personalScoreOfEntry(matchedEntryByGroupId.get(b.id)),
+        titleA,
+        titleB,
+      );
+    }
+    if (sort === 'public') {
+      const scoreA =
+        matchedEntryByGroupId.get(a.id)?.media.averageScore ?? coverCache[a.id]?.averageScore ?? null;
+      const scoreB =
+        matchedEntryByGroupId.get(b.id)?.media.averageScore ?? coverCache[b.id]?.averageScore ?? null;
+      return compareOptionalNumberDesc(scoreA, scoreB, titleA, titleB);
+    }
+    if (sort === 'popular') {
+      const popA =
+        matchedEntryByGroupId.get(a.id)?.media.popularity ?? coverCache[a.id]?.popularity ?? null;
+      const popB =
+        matchedEntryByGroupId.get(b.id)?.media.popularity ?? coverCache[b.id]?.popularity ?? null;
+      return compareOptionalNumberDesc(popA, popB, titleA, titleB);
+    }
+    if (sort === 'count') {
+      const countA = a.uniqueEpisodeCount || a.rows.length;
+      const countB = b.uniqueEpisodeCount || b.rows.length;
+      return compareOptionalNumberDesc(countA, countB, titleA, titleB);
+    }
+    if (sort === 'year') {
+      return compareOptionalNumberDesc(groupYearOf(a), groupYearOf(b), titleA, titleB);
+    }
+    if (sort === 'recent') {
+      return compareByActivityTimestampDesc(
+        resolveAnimeGroupRecentTs(a),
+        resolveAnimeGroupRecentTs(b),
+        a.id,
+        b.id,
+      );
+    }
+    return collator.compare(titleA, titleB);
+  };
+
   const filteredCrunchyGroups = useMemo(() => {
-    const scoreOf = (g: AnimeSeriesGroup) =>
-      Number(matchedEntryByGroupId.get(g.id)?.media.averageScore ?? coverCache[g.id]?.averageScore) || 0;
     const titleOf = (g: AnimeSeriesGroup) =>
       resolveWatchGroupTitle(
         g,
@@ -771,20 +842,8 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
         const queryOk = matchesSearch(query, [displayTitle, g.title, ...genres]);
         return stateOk && yearOk && genreOk && platformOk && queryOk;
       })
-      .sort((a, b) => {
-        if (sort === 'score') return scoreOf(b) - scoreOf(a) || collator.compare(titleOf(a), titleOf(b));
-        if (sort === 'recent') {
-          return compareByActivityTimestampDesc(
-            resolveAnimeGroupRecentTs(a),
-            resolveAnimeGroupRecentTs(b),
-            a.id,
-            b.id,
-          );
-        }
-        if (sort === 'count') return b.rows.length - a.rows.length || collator.compare(titleOf(a), titleOf(b));
-        return collator.compare(titleOf(a), titleOf(b));
-      });
-  }, [animeGroups, matchedEntryByGroupId, coverCache, animeMetadata, aliases, statusFilter, yearFilter, genreFilter, platformFilter, query, sort, activityDateOverrides]);
+      .sort((a, b) => compareGroupsBySort(a, b, titleOf(a), titleOf(b)));
+  }, [animeGroups, matchedEntryByGroupId, coverCache, animeMetadata, animeRatings, aliases, statusFilter, yearFilter, genreFilter, platformFilter, query, sort, activityDateOverrides]);
 
   const unmatchedStreamingAll = useMemo(
     () => animeGroups.filter((g) => !matchedEntryByGroupId.get(g.id)),
@@ -817,18 +876,12 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
         const statusOk = statusFilter === 'all' || statusFilter === effStatus;
         return yearOk && genreOk && platformOk && queryOk && statusOk;
       })
-      .sort((a, b) =>
-        compareByActivityTimestampDesc(
-          resolveAnimeGroupRecentTs(a),
-          resolveAnimeGroupRecentTs(b),
-          a.id,
-          b.id,
-        ),
-      );
+      .sort((a, b) => compareGroupsBySort(a, b, titleOf(a), titleOf(b)));
   }, [
     unmatchedStreamingAll,
     coverCache,
     animeMetadata,
+    animeRatings,
     aliases,
     yearFilter,
     genreFilter,
@@ -839,6 +892,7 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
     platformFilter,
     query,
     statusFilter,
+    sort,
     activityDateOverrides,
   ]);
 
@@ -902,14 +956,22 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
         return matchesSearch(query, haystack);
       })
       .sort((a, b) => {
-        if (sort === 'score') {
-          return (
-            (b.score || 0) - (a.score || 0) ||
-            collator.compare(resolveMediaTitle(a.media, aliases), resolveMediaTitle(b.media, aliases))
+        const titleA = resolveMediaTitle(a.media, aliases);
+        const titleB = resolveMediaTitle(b.media, aliases);
+        if (sort === 'personal') {
+          return compareOptionalNumberDesc(
+            personalScoreOfEntry(a),
+            personalScoreOfEntry(b),
+            titleA,
+            titleB,
           );
         }
-        if (sort === 'public') return (b.media.averageScore || 0) - (a.media.averageScore || 0);
-        if (sort === 'popular') return (b.media.popularity || 0) - (a.media.popularity || 0);
+        if (sort === 'public') {
+          return compareOptionalNumberDesc(a.media.averageScore, b.media.averageScore, titleA, titleB);
+        }
+        if (sort === 'popular') {
+          return compareOptionalNumberDesc(a.media.popularity, b.media.popularity, titleA, titleB);
+        }
         if (sort === 'recent') {
           return compareByActivityTimestampDesc(
             resolveAnimeRecentTs(a),
@@ -923,21 +985,21 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
         if (sort === 'count') {
           const progA = Math.max(a.progress || 0, streamingByAniListId.get(a.anilist_id)?.watchedCount || 0);
           const progB = Math.max(b.progress || 0, streamingByAniListId.get(b.anilist_id)?.watchedCount || 0);
-          return progB - progA;
+          return compareOptionalNumberDesc(progA, progB, titleA, titleB);
         }
         if (sort === 'year') {
-          return (
-            (b.media.seasonYear || b.media.startDate?.year || 0) -
-            (a.media.seasonYear || a.media.startDate?.year || 0)
+          return compareOptionalNumberDesc(
+            a.media.seasonYear || a.media.startDate?.year || null,
+            b.media.seasonYear || b.media.startDate?.year || null,
+            titleA,
+            titleB,
           );
         }
-        return collator.compare(
-          resolveMediaTitle(a.media, aliases),
-          resolveMediaTitle(b.media, aliases),
-        );
+        return collator.compare(titleA, titleB);
       });
   }, [
     animeEntries,
+    animeRatings,
     streamingByAniListId,
     aliases,
     query,
@@ -960,11 +1022,11 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
         entry: LibraryEntry;
         sortTitle: string;
         recentTs: number;
-        personalScore: number;
-        publicScore: number;
+        personalScore: number | null;
+        publicScore: number | null;
         popularity: number;
         progressCount: number;
-        yearNum: number;
+        yearNum: number | null;
       }
     | {
         kind: 'streaming';
@@ -972,11 +1034,11 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
         group: AnimeSeriesGroup;
         sortTitle: string;
         recentTs: number;
-        personalScore: number;
-        publicScore: number;
+        personalScore: number | null;
+        publicScore: number | null;
         popularity: number;
         progressCount: number;
-        yearNum: number;
+        yearNum: number | null;
       };
 
   const unifiedAllItems = useMemo<UnifiedAnimeItem[]>(() => {
@@ -989,37 +1051,43 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
         entry,
         sortTitle: resolveMediaTitle(m, aliases),
         recentTs: resolveAnimeRecentTs(entry),
-        personalScore: entry.score || 0,
-        publicScore: m.averageScore || 0,
-        popularity: m.popularity || 0,
+        personalScore: personalScoreOfEntry(entry),
+        publicScore: m.averageScore ?? null,
+        popularity: Number(m.popularity) || 0,
         progressCount: Math.max(
           entry.progress || 0,
           streamingByAniListId.get(entry.anilist_id)?.watchedCount || 0,
         ),
-        yearNum: m.seasonYear || m.startDate?.year || 0,
+        yearNum: m.seasonYear || m.startDate?.year || null,
       });
     }
     for (const group of unmatchedStreamingGroups) {
       const cached = coverCache[group.id];
       const recentTs = resolveAnimeGroupRecentTs(group);
-      const yearsArr = [...group.years].map(Number).filter((y) => Number.isFinite(y));
+      const yearsArr = [...group.years].map(Number).filter((y) => Number.isFinite(y) && y > 0);
       items.push({
         kind: 'streaming',
         key: `st-${group.id}`,
         group,
         sortTitle: resolveWatchGroupTitle(group, animeMetadata[group.id], undefined, cached, aliases),
         recentTs,
-        personalScore: 0,
-        publicScore: Number(cached?.averageScore) || 0,
-        popularity: 0,
+        personalScore: null,
+        publicScore: cached?.averageScore != null ? Number(cached.averageScore) : null,
+        popularity: Number(cached?.popularity) || 0,
         progressCount: group.uniqueEpisodeCount || group.rows.length,
-        yearNum: yearsArr.length ? Math.max(...yearsArr) : 0,
+        yearNum: cached?.seasonYear || (yearsArr.length ? Math.max(...yearsArr) : null),
       });
     }
     return items.sort((a, b) => {
-      if (sort === 'score') return b.personalScore - a.personalScore || b.publicScore - a.publicScore || collator.compare(a.sortTitle, b.sortTitle);
-      if (sort === 'public') return b.publicScore - a.publicScore || collator.compare(a.sortTitle, b.sortTitle);
-      if (sort === 'popular') return b.popularity - a.popularity || collator.compare(a.sortTitle, b.sortTitle);
+      if (sort === 'personal') {
+        return compareOptionalNumberDesc(a.personalScore, b.personalScore, a.sortTitle, b.sortTitle);
+      }
+      if (sort === 'public') {
+        return compareOptionalNumberDesc(a.publicScore, b.publicScore, a.sortTitle, b.sortTitle);
+      }
+      if (sort === 'popular') {
+        return compareOptionalNumberDesc(a.popularity, b.popularity, a.sortTitle, b.sortTitle);
+      }
       if (sort === 'recent') {
         const idA = a.kind === 'anilist' ? a.entry.anilist_id : a.group.id;
         const idB = b.kind === 'anilist' ? b.entry.anilist_id : b.group.id;
@@ -1027,11 +1095,15 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
         const fbB = b.kind === 'anilist' ? getEntryFallbackUpdatedTs(b.entry) : 0;
         return compareByActivityTimestampDesc(a.recentTs, b.recentTs, idA, idB, fbA, fbB);
       }
-      if (sort === 'count') return b.progressCount - a.progressCount || collator.compare(a.sortTitle, b.sortTitle);
-      if (sort === 'year') return b.yearNum - a.yearNum || collator.compare(a.sortTitle, b.sortTitle);
+      if (sort === 'count') {
+        return compareOptionalNumberDesc(a.progressCount, b.progressCount, a.sortTitle, b.sortTitle);
+      }
+      if (sort === 'year') {
+        return compareOptionalNumberDesc(a.yearNum, b.yearNum, a.sortTitle, b.sortTitle);
+      }
       return collator.compare(a.sortTitle, b.sortTitle);
     });
-  }, [filteredAniListAnimes, unmatchedStreamingGroups, aliases, streamingByAniListId, coverCache, animeMetadata, sort, latestActivityByMediaId, activityDateOverrides]);
+  }, [filteredAniListAnimes, unmatchedStreamingGroups, aliases, streamingByAniListId, coverCache, animeMetadata, animeRatings, sort, latestActivityByMediaId, activityDateOverrides]);
 
   const bannerOptions: BannerOption[] = useMemo(() => {
     const fromAniList: BannerOption[] = animeEntries.slice(0, 25).map((e) => ({
@@ -1312,20 +1384,16 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
             <select
               aria-label="Ordenar animes"
               value={sort}
-              onChange={(e) => setSort(e.target.value)}
+              onChange={(e) => setSort(normalizeSortKey(e.target.value, 'recent'))}
               className="rounded-lg border border-white/10 bg-[#090d14] px-3 py-2 text-xs text-white"
             >
-              <option value="recent">Mais recentes</option>
-              <option value="score">
-                {sourceTab !== 'crunchyroll' ? 'Minha maior nota' : 'Melhor nota AniList'}
-              </option>
-              {sourceTab !== 'crunchyroll' && <option value="public">Melhor nota AniList</option>}
-              {sourceTab !== 'crunchyroll' && <option value="popular">Mais populares</option>}
-              <option value="count">
-                {sourceTab === 'crunchyroll' ? 'Mais reproduções' : 'Mais episódios'}
-              </option>
-              {sourceTab !== 'crunchyroll' && <option value="year">Ano mais recente</option>}
-              <option value="alpha">Nome A–Z</option>
+              <option value="recent">{SORT_OPTION_LABELS.anime.recent}</option>
+              <option value="personal">{SORT_OPTION_LABELS.anime.personal}</option>
+              <option value="public">{SORT_OPTION_LABELS.anime.public}</option>
+              <option value="popular">{SORT_OPTION_LABELS.anime.popular}</option>
+              <option value="count">{SORT_OPTION_LABELS.anime.count}</option>
+              <option value="year">{SORT_OPTION_LABELS.anime.year}</option>
+              <option value="alpha">{SORT_OPTION_LABELS.anime.alpha}</option>
             </select>
 
             {(() => {

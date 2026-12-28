@@ -23,6 +23,7 @@ import {
   buildLatestActivityByMediaId,
   classifyMangaOrigin,
   compareByActivityTimestampDesc,
+  getCriticalMean,
   getEffectiveActivityTimestamp,
   getEntryFallbackUpdatedTs,
   MANGA_STATUS_LABELS,
@@ -36,6 +37,12 @@ import {
   translateTag,
 } from '@/src/lib/mediaHelpers';
 import { collator, computeMangaProgress, matchesSearch } from '@/src/lib/progress';
+import {
+  compareOptionalNumberDesc,
+  normalizeSortKey,
+  SORT_OPTION_LABELS,
+  type CanonicalSortKey,
+} from '@/src/lib/sortHelpers';
 import type {
   ActivityDateOverridesMap,
   ActivityItem,
@@ -54,6 +61,7 @@ interface MangaWorkspaceProps {
   missingStaffCount?: number;
   activities?: ActivityItem[];
   activityDateOverrides?: ActivityDateOverridesMap;
+  mangaRatings?: Record<string, Record<string, number>>;
   onSaveBanner: (pref: BannerPreference) => Promise<void>;
   onUploadBanner: (file: File) => Promise<void>;
   onRefreshChapterSources: () => Promise<void>;
@@ -71,6 +79,7 @@ export const MangaWorkspace = memo(function MangaWorkspace({
   missingStaffCount = 0,
   activities = [],
   activityDateOverrides = {},
+  mangaRatings = {},
   onSaveBanner,
   onUploadBanner,
   onRefreshChapterSources,
@@ -126,8 +135,8 @@ export const MangaWorkspace = memo(function MangaWorkspace({
   const [ratingFilter, setRatingFilter] = useState(() =>
     typeof initialFilters.ratingFilter === 'string' ? initialFilters.ratingFilter : '',
   );
-  const [sort, setSort] = useState(() =>
-    typeof initialFilters.sort === 'string' ? initialFilters.sort : 'personal',
+  const [sort, setSort] = useState<CanonicalSortKey>(() =>
+    normalizeSortKey(initialFilters.sort, 'personal'),
   );
   const [visibleLimit, setVisibleLimit] = useState(() =>
     typeof initialViewState?.visibleLimit === 'number' && initialViewState.visibleLimit >= 48
@@ -334,20 +343,30 @@ export const MangaWorkspace = memo(function MangaWorkspace({
       return matchesSearch(query, haystack);
     });
 
+    const personalScoreOf = (entry: LibraryEntry): number | null => {
+      const crit = getCriticalMean(mangaRatings[String(entry.media.id)]);
+      if (crit !== null && crit > 0) return crit;
+      return entry.score > 0 ? entry.score : null;
+    };
+
     out.sort((a, b) => {
+      const nameA = mangaMetaById.get(a.media.id)?.name || '';
+      const nameB = mangaMetaById.get(b.media.id)?.name || '';
       if (sort === 'personal') {
-        return (
-          (b.score || 0) - (a.score || 0) ||
-          collator.compare(
-            mangaMetaById.get(a.media.id)?.name || '',
-            mangaMetaById.get(b.media.id)?.name || '',
-          )
-        );
+        return compareOptionalNumberDesc(personalScoreOf(a), personalScoreOf(b), nameA, nameB);
       }
-      if (sort === 'public') return (b.media.averageScore || 0) - (a.media.averageScore || 0);
-      if (sort === 'popular') return (b.media.popularity || 0) - (a.media.popularity || 0);
-      if (sort === 'year') return (b.media.startDate?.year || 0) - (a.media.startDate?.year || 0);
-      if (sort === 'progress') return (b.progress || 0) - (a.progress || 0);
+      if (sort === 'public') {
+        return compareOptionalNumberDesc(a.media.averageScore, b.media.averageScore, nameA, nameB);
+      }
+      if (sort === 'popular') {
+        return compareOptionalNumberDesc(a.media.popularity, b.media.popularity, nameA, nameB);
+      }
+      if (sort === 'year') {
+        return compareOptionalNumberDesc(a.media.startDate?.year, b.media.startDate?.year, nameA, nameB);
+      }
+      if (sort === 'count') {
+        return compareOptionalNumberDesc(a.progress, b.progress, nameA, nameB);
+      }
       if (sort === 'recent') {
         return compareByActivityTimestampDesc(
           activityTsByMediaId.get(a.media.id) ?? 0,
@@ -358,16 +377,14 @@ export const MangaWorkspace = memo(function MangaWorkspace({
           getEntryFallbackUpdatedTs(b),
         );
       }
-      return collator.compare(
-        mangaMetaById.get(a.media.id)?.name || '',
-        mangaMetaById.get(b.media.id)?.name || '',
-      );
+      return collator.compare(nameA, nameB);
     });
     return out;
   }, [
     entries,
     mangaMetaById,
     activityTsByMediaId,
+    mangaRatings,
     query,
     status,
     genre,
@@ -552,16 +569,16 @@ export const MangaWorkspace = memo(function MangaWorkspace({
             <select
               aria-label="Ordenar mangás"
               value={sort}
-              onChange={(e) => setSort(e.target.value)}
+              onChange={(e) => setSort(normalizeSortKey(e.target.value, 'personal'))}
               className="rounded-lg border border-white/10 bg-[#090d14] px-3 py-2 text-xs text-white"
             >
-              <option value="personal">Minha maior nota</option>
-              <option value="public">Melhor nota AniList</option>
-              <option value="recent">Atualizados recentemente</option>
-              <option value="popular">Mais populares</option>
-              <option value="progress">Mais capítulos lidos</option>
-              <option value="year">Ano mais recente</option>
-              <option value="title">Nome A–Z</option>
+              <option value="recent">{SORT_OPTION_LABELS.manga.recent}</option>
+              <option value="personal">{SORT_OPTION_LABELS.manga.personal}</option>
+              <option value="public">{SORT_OPTION_LABELS.manga.public}</option>
+              <option value="popular">{SORT_OPTION_LABELS.manga.popular}</option>
+              <option value="count">{SORT_OPTION_LABELS.manga.count}</option>
+              <option value="year">{SORT_OPTION_LABELS.manga.year}</option>
+              <option value="alpha">{SORT_OPTION_LABELS.manga.alpha}</option>
             </select>
 
             {(() => {
