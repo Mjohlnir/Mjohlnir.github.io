@@ -3386,6 +3386,11 @@ export default function App() {
                   allAnimeEntries={spAnimes}
                   comicsEntries={sharedProfile.comics || []}
                   animeGroups={sharedClassification.animeOnlyGroups}
+                  allWatchGroups={[
+                    ...sharedClassification.animeOnlyGroups,
+                    ...sharedClassification.seriesGroups,
+                    ...sharedClassification.movieGroups,
+                  ]}
                   aliases={spAliases}
                   chapterRefs={sharedProfile.chapterRefs || {}}
                   chapterSources={sharedProfile.chapterSources || {}}
@@ -3784,6 +3789,11 @@ export default function App() {
               allAnimeEntries={animeEntries}
               comicsEntries={comics}
               animeGroups={watchGroupClassification.animeOnlyGroups}
+              allWatchGroups={[
+                ...watchGroupClassification.animeOnlyGroups,
+                ...watchGroupClassification.seriesGroups,
+                ...watchGroupClassification.movieGroups,
+              ]}
               aliases={aliases}
               chapterRefs={chapterRefs}
               chapterSources={chapterSources}

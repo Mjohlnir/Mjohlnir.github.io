@@ -10283,11 +10283,13 @@ test('Jellyfin bulk-watched batch detection and universal manual activity date o
   );
   assert.equal(detected.count, 3);
   assert.equal(detected.jellyfinCount, 2);
-  // Prioriza Jellyfin + lote como atividade mais recente
-  assert.equal(detected.items[0].groupId, 'jf-series:chernobyl');
-  assert.equal(detected.items[0].isJellyfin, true);
-  assert.equal(detected.items[0].itemCount, 5);
-  assert.equal(detected.items[0].isLatestActivityBulk, true);
+  assert.equal(detected.highSeverityCount, 0);
+  assert.equal(detected.normalBingeCount, 3);
+  // 5 episódios no mesmo dia = maratona normal (não rebaixada em Assistidos recentemente)
+  assert.equal(detected.byGroupId['jf-series:chernobyl'].severity, 'normal_binge');
+  assert.equal(detected.byGroupId['jf-series:chernobyl'].isJellyfin, true);
+  assert.equal(detected.byGroupId['jf-series:chernobyl'].itemCount, 5);
+  assert.equal(detected.byGroupId['jf-series:chernobyl'].isLatestActivityBulk, false);
   assert.equal(detected.byGroupId['jf-series:got'].isLatestActivityBulk, false);
   assert.equal(detected.byGroupId['jf-series:widows-bay'], undefined);
   assert.equal(detected.byGroupId['jf-series:two-ep'], undefined);
@@ -10339,7 +10341,7 @@ test('Jellyfin bulk-watched batch detection and universal manual activity date o
       adminInvitesEnabled: false,
     }),
   );
-  assert.match(auditHtml, /Marcação em lote suspeita \(Jellyfin\)/);
+  assert.match(auditHtml, /Marcação em lote e maratonas no mesmo dia/);
   assert.match(auditHtml, /Chernobyl/);
   assert.match(auditHtml, /5 item\(ns\) no mesmo dia/);
   assert.match(auditHtml, /No passado/);
@@ -12887,9 +12889,389 @@ test('Prompt 12 Etapa 2: ordenação padronizada nas 4 abas + Quadrinhos, normal
   }
 });
 
+test('Prompt 13 Etapa 2: ficha de pessoa, progresso manual, busca multilíngue, temáticos, auditoria, matching seguro e fiação estática', async () => {
+  const fs = await import('node:fs');
+  const React = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { default: PersonDossierModal } = loadTsModule('src/components/PersonDossierModal.tsx');
+  const { DataAuditView } = loadTsModule('src/components/DataAuditView.tsx');
 
+  // (a) buildPersonPortfolioSummary: cruza Filmes/Séries/Animes, concluído sem data, acting antes de crew e Thanks por último
+  const tmdbWatchGroupsByKey = new Map([
+    [
+      'movie:9100',
+      {
+        title: 'A Empregada',
+        ptTitle: 'A Empregada',
+        originalTitle: 'The Housemaid',
+        englishTitle: 'The Housemaid',
+        completed: true,
+        inProgress: false,
+        year: 2025,
+      },
+    ],
+    [
+      'tv:9200',
+      {
+        title: 'The Curse',
+        originalTitle: 'The Curse',
+        completed: false,
+        inProgress: true,
+        year: 2023,
+      },
+    ],
+  ]);
 
+  const portfolio = mediaHelpers.buildPersonPortfolioSummary({
+    personName: 'Amanda Seyfried',
+    roleHint: 'Atriz',
+    tmdbCredits: [
+      {
+        id: 9300,
+        mediaType: 'movie',
+        title: 'Random Doc',
+        role: 'Thanks',
+        department: 'crew',
+        year: 2024,
+      },
+      {
+        id: 9200,
+        mediaType: 'tv',
+        title: 'The Curse',
+        role: 'Producer',
+        department: 'crew',
+        year: 2023,
+      },
+      {
+        id: 9200,
+        mediaType: 'tv',
+        title: 'The Curse',
+        role: 'Whitney Siegel',
+        department: 'acting',
+        year: 2023,
+      },
+      {
+        id: 9100,
+        mediaType: 'movie',
+        title: 'The Housemaid',
+        role: 'Millie',
+        department: 'acting',
+        year: 2025,
+      },
+      {
+        id: 9400,
+        mediaType: 'movie',
+        title: 'Future Drama',
+        role: 'Lead',
+        department: 'acting',
+        year: 2026,
+      },
+    ],
+    anilistCredits: [],
+    animeEntries: [
+      {
+        anilist_id: 7771,
+        progress: 12,
+        status: 'CURRENT',
+        media: {
+          id: 7771,
+          episodes: 12,
+          title: { romaji: 'Sample Complete Anime', english: 'Sample Complete Anime' },
+          synonyms: ['Anime Concluído Alias'],
+        },
+      },
+    ],
+    mangaEntries: [],
+    comicsEntries: [],
+    tmdbWatchGroupsByKey,
+    manualWatchEntries: {
+      'movie:9500': {
+        tmdbId: 9500,
+        mediaType: 'movie',
+        title: 'Manual Without Date',
+        status: 'COMPLETED',
+        watchedDate: null,
+        year: 2022,
+      },
+    },
+  });
 
+  // Deduplica tv:9200 preferindo acting ("Whitney Siegel") sobre crew ("Producer")
+  const curseWork = portfolio.works.find((w) => w.tmdbId === 9200);
+  assert.ok(curseWork, 'The Curse deve estar no portfólio');
+  assert.equal(curseWork.role, 'Whitney Siegel');
+  assert.equal(curseWork.inCatalog, true);
+  assert.equal(curseWork.completed, false);
 
+  const housemaidWork = portfolio.works.find((w) => w.tmdbId === 9100);
+  assert.ok(housemaidWork, 'The Housemaid deve cruzar com "A Empregada"');
+  assert.equal(housemaidWork.completed, true);
+  assert.equal(housemaidWork.inCatalog, true);
 
+  assert.equal(portfolio.completedCount, 1);
+  assert.equal(portfolio.catalogCount, 2);
+  assert.equal(portfolio.totalCount, 4);
+  assert.equal(portfolio.works[portfolio.works.length - 1].title, 'Random Doc', 'Crédito Thanks deve ir por último');
+  assert.equal(portfolio.works[0].title, 'The Housemaid', 'Concluído no catálogo deve vir primeiro');
 
+  const modalHtml = renderToStaticMarkup(
+    React.createElement(PersonDossierModal, {
+      person: { kind: 'tmdb', id: 123, name: 'Amanda Seyfried', role: 'Atriz' },
+      onClose: () => {},
+      animeEntries: [],
+      mangaEntries: [],
+      comicsEntries: [],
+      tmdbWatchGroupsByKey,
+    }),
+  );
+  assert.match(modalHtml, /Amanda Seyfried/);
+  const personModalSrc = fs.readFileSync('src/components/PersonDossierModal.tsx', 'utf8');
+  assert.match(
+    personModalSrc,
+    /\{portfolio\.completedCount\}\s+concluídos\s+·\s+\{portfolio\.catalogCount\}\s+no catálogo\s+\/\s+\{portfolio\.totalCount\}\s+créditos/,
+  );
+
+  // (b) computeManualWatchProgress (origin: 'streaming', The Bear 30/46) e reconciliação com computeAnimeWatchProgress
+  const bearManual = {
+    key: 'tv:136315',
+    tmdbId: 136315,
+    mediaType: 'tv',
+    title: 'The Bear',
+    origin: 'streaming',
+    status: 'CURRENT',
+    season: 3,
+    episodesWatched: 30,
+    totalEpisodes: 46,
+    watchedDate: null,
+  };
+  const manualProg = progress.computeManualWatchProgress(bearManual, 46);
+  assert.ok(manualProg, 'computeManualWatchProgress deve retornar modelo para The Bear');
+  assert.equal(manualProg.amount, 30);
+  assert.equal(manualProg.total, 46);
+  assert.equal(manualProg.complete, false);
+  assert.match(manualProg.reference || '', /Registro manual/);
+  assert.match(manualProg.reference || '', /Temporada 3/);
+
+  const reconciled = progress.computeAnimeWatchProgress(
+    [
+      { source: 'jellyfin', season: 1, episode: 1, completed: true, date: '2025-01-01T00:00:00Z' },
+      { source: 'jellyfin', season: 1, episode: 2, completed: true, date: '2025-01-02T00:00:00Z' },
+    ],
+    { episodes: 46, confirmed: true },
+    { groupTitle: 'The Bear', manualEntry: bearManual },
+  );
+  assert.equal(reconciled.amount, 30);
+  assert.equal(reconciled.total, 46);
+  assert.equal(reconciled.complete, false);
+
+  // (c) Busca multilíngue / franquia: Senhor dos Anéis / Lord of the Rings via collectionName + tokenizeSearchWords
+  const lotrTokens = progress.tokenizeSearchWords('Senhor dos Anéis: O Retorno!');
+  assert.ok(lotrTokens.includes('senhor'));
+  assert.ok(lotrTokens.includes('aneis'));
+  assert.ok(lotrTokens.includes('retorno'));
+
+  const lotrItems = [
+    {
+      title: 'The Fellowship of the Ring',
+      ptTitle: 'O Senhor dos Anéis: A Sociedade do Anel',
+      englishTitle: 'The Lord of the Rings: The Fellowship of the Ring',
+      originalTitle: 'The Lord of the Rings: The Fellowship of the Ring',
+      collectionName: 'O Senhor dos Anéis (Coleção)',
+    },
+    {
+      title: 'The Two Towers',
+      ptTitle: 'O Senhor dos Anéis: As Duas Torres',
+      englishTitle: 'The Lord of the Rings: The Two Towers',
+      originalTitle: 'The Lord of the Rings: The Two Towers',
+      collectionName: 'O Senhor dos Anéis (Coleção)',
+    },
+    {
+      title: 'The Return of the King',
+      ptTitle: 'O Senhor dos Anéis: O Retorno do Rei',
+      englishTitle: 'The Lord of the Rings: The Return of the King',
+      originalTitle: 'The Lord of the Rings: The Return of the King',
+      collectionName: 'O Senhor dos Anéis (Coleção)',
+    },
+  ];
+  const queryTokens = progress.tokenizeSearchWords('senhor dos aneis');
+  const matchedLotr = lotrItems.filter((item) => {
+    const hay = progress.normalizeSearchText(
+      [item.title, item.ptTitle, item.englishTitle, item.originalTitle, item.collectionName].join(' '),
+    );
+    return queryTokens.every((tok) => hay.includes(tok));
+  });
+  assert.equal(matchedLotr.length, 3);
+
+  const compactedCover = tmdb.compactTmdbCoverCacheItem({
+    id: 120,
+    mediaType: 'movie',
+    title: 'O Senhor dos Anéis: A Sociedade do Anel',
+    collectionName: 'O Senhor dos Anéis (Coleção)',
+  });
+  assert.equal(compactedCover.collectionName, 'O Senhor dos Anéis (Coleção)');
+
+  // (d) isRichThematicMatch rejeita matches genéricos Drama/Comedy/Drama+Comedy quando há gêneros específicos
+  assert.equal(tmdb.isRichThematicMatch(['Drama'], ['Drama', 'Sci-Fi', 'Mystery'], 0), false);
+  assert.equal(tmdb.isRichThematicMatch(['Comedy'], ['Comedy', 'Drama', 'Romance'], 0), false);
+  assert.equal(
+    tmdb.isRichThematicMatch(['Drama', 'Comedy'], ['Drama', 'Comedy', 'Mystery', 'Psychological'], 0),
+    false,
+  );
+  assert.equal(
+    tmdb.isRichThematicMatch(['Mystery'], ['Drama', 'Comedy', 'Mystery', 'Psychological'], 0),
+    true,
+  );
+  assert.equal(tmdb.isRichThematicMatch(['Drama'], ['Drama', 'Sci-Fi'], 1), true);
+
+  // (e) detectBulkWatchedStreamingBatches calibra 4 ep (normal_binge) vs 73 ep (high) + analyzeWatchHistoryIntegrity
+  const binge4 = {
+    id: 'cr:binge4',
+    title: 'Maratona Curta',
+    latestDate: '2026-12-20T22:00:00Z',
+    rows: [1, 2, 3, 4].map((ep) => ({
+      source: 'crunchyroll',
+      season: 1,
+      episode: ep,
+      date: `2026-12-20T1${ep}:00:00Z`,
+      completed: true,
+    })),
+  };
+  const bulk73 = {
+    id: 'jf-series:got73',
+    title: 'Game of Thrones',
+    latestDate: '2026-12-20T22:00:00Z',
+    rows: Array.from({ length: 73 }, (_, i) => ({
+      source: 'jellyfin',
+      season: 1,
+      episode: i + 1,
+      date: '2026-12-20T18:00:00Z',
+      completed: true,
+    })),
+  };
+  const bulkSummary = mediaHelpers.detectBulkWatchedStreamingBatches([binge4, bulk73], { minBatchSize: 3 });
+  assert.equal(bulkSummary.highSeverityCount, 1);
+  assert.equal(bulkSummary.normalBingeCount, 1);
+  assert.equal(bulkSummary.byGroupId['cr:binge4'].severity, 'normal_binge');
+  assert.equal(bulkSummary.byGroupId['cr:binge4'].isLatestActivityBulk, false);
+  assert.equal(bulkSummary.byGroupId['jf-series:got73'].severity, 'high');
+  assert.equal(bulkSummary.byGroupId['jf-series:got73'].isLatestActivityBulk, true);
+
+  const integrity = mediaHelpers.analyzeWatchHistoryIntegrity(
+    [
+      {
+        id: 'jf-series:widows-bay',
+        title: "Widow's Bay",
+        latestDate: '2026-12-10T00:00:00Z',
+        rows: [
+          { source: 'jellyfin', season: 1, episode: 1, date: '2026-12-01T00:00:00Z', completed: true },
+          { source: 'jellyfin', season: 1, episode: 2, date: '2026-12-02T00:00:00Z', completed: true },
+          { source: 'jellyfin', season: 1, episode: 4, date: '2026-12-04T00:00:00Z', completed: true },
+        ],
+      },
+    ],
+    {
+      seriesGroups: [
+        {
+          id: 'jf-series:bitten',
+          title: 'Bitten',
+          latestDate: '2026-12-10T00:00:00Z',
+          rows: [
+            { source: 'jellyfin', season: 1, episode: 1, date: '2026-12-10T00:00:00Z', completed: true },
+            { source: 'jellyfin', season: 1, episode: 2, date: '2026-12-10T01:00:00Z', completed: true },
+          ],
+        },
+        {
+          id: 'jf-series:bitten-convocacao',
+          title: 'Bitten: Convocação',
+          latestDate: '2026-12-11T00:00:00Z',
+          rows: [
+            { source: 'jellyfin', season: 1, episode: 1, date: '2026-12-11T00:00:00Z', completed: true },
+          ],
+        },
+      ],
+    },
+  );
+  assert.ok(integrity.gapSamples.length >= 1, 'Deve detectar lacuna em Widow\'s Bay');
+  assert.ok(
+    Boolean(integrity.gapSamples[0].probableCause),
+    'Lacuna deve trazer probableCause explicativa',
+  );
+  assert.ok(
+    integrity.looseEpisodeSamples.some(
+      (s) => /Bitten/i.test(s.showTitle) && /Convoca/i.test(s.title),
+    ),
+    'Deve detectar episódio solto com dois-pontos (Bitten: Convocação)',
+  );
+
+  const widowsBayGroup = {
+    id: 'jf-series:widows-bay',
+    title: "Widow's Bay",
+    latestDate: '2026-12-10T00:00:00Z',
+    rows: [
+      { source: 'jellyfin', season: 1, episode: 1, date: '2026-12-01T00:00:00Z', completed: true },
+      { source: 'jellyfin', season: 1, episode: 2, date: '2026-12-02T00:00:00Z', completed: true },
+      { source: 'jellyfin', season: 1, episode: 4, date: '2026-12-04T00:00:00Z', completed: true },
+    ],
+  };
+
+  const auditHtml = renderToStaticMarkup(
+    React.createElement(DataAuditView, {
+      issues: [],
+      seriesGroups: [binge4, bulk73, widowsBayGroup],
+      movieGroups: [],
+      activityDateOverrides: {},
+      onRefreshMissingStaff: async () => {},
+      onRefreshChapterSources: async () => {},
+      onOpenManga: () => {},
+      onOpenAnimeAniList: () => {},
+      onOpenAnimeSeries: () => {},
+      adminInvitesEnabled: false,
+    }),
+  );
+  assert.match(auditHtml, /Suspeita alta \(10\+\)/);
+  assert.match(auditHtml, /Maratona normal/);
+  assert.match(auditHtml, /Séries sem total de ep\./);
+  assert.match(auditHtml, /Episódios soltos/);
+  assert.match(auditHtml, /Inspecionar \/ Registrar/);
+
+  // (f) isCompatibleCachedAnimeMatch estrito + resolveEffectiveAnimeMetadata sem inflar RWBY: Ice Queendom (12 -> 32)
+  assert.equal(mediaHelpers.isCompatibleCachedAnimeMatch('Choco Gekijou', 'Choco Gekijouuma'), false);
+  assert.equal(mediaHelpers.isCompatibleCachedAnimeMatch('Choco Gekijou', 'Choco Bar'), false);
+  assert.equal(
+    mediaHelpers.isCompatibleCachedAnimeMatch('Cyberpunk: Mercenários', 'Cyberpunk: Edgerunners'),
+    true,
+  );
+
+  const rwbyRows = Array.from({ length: 32 }, (_, i) => ({
+    source: 'crunchyroll',
+    season: 1,
+    episode: i + 1,
+    completed: true,
+    date: '2025-02-01T00:00:00Z',
+  }));
+  const rwbyMeta = mediaHelpers.resolveEffectiveAnimeMetadata(
+    rwbyRows,
+    { confirmed: false },
+    { id: 146668, episodes: 12, format: 'TV' },
+    { id: 146668, episodes: 12, status: 'FINISHED' },
+  );
+  assert.ok(rwbyMeta, 'resolveEffectiveAnimeMetadata deve retornar metadados para RWBY');
+  assert.equal(rwbyMeta.episodes, 12);
+
+  // (g) Fiação estática em App.tsx e MediaDossier.tsx
+  const appSrc = fs.readFileSync('src/App.tsx', 'utf8');
+  assert.match(
+    appSrc,
+    /allWatchGroups=\{\[\s*\.\.\.sharedClassification\.animeOnlyGroups,\s*\.\.\.sharedClassification\.seriesGroups,\s*\.\.\.sharedClassification\.movieGroups,\s*\]\}/,
+  );
+  assert.match(
+    appSrc,
+    /allWatchGroups=\{\[\s*\.\.\.watchGroupClassification\.animeOnlyGroups,\s*\.\.\.watchGroupClassification\.seriesGroups,\s*\.\.\.watchGroupClassification\.movieGroups,\s*\]\}/,
+  );
+  const dossierSrc = fs.readFileSync('src/components/MediaDossier.tsx', 'utf8');
+  assert.match(dossierSrc, /Streaming \(não importado\)/);
+  assert.match(dossierSrc, /linkedAnimeStreamingWatched/);
+  assert.match(dossierSrc, /data-section="recomendacoes-anilist"/);
+  assert.match(dossierSrc, /data-section="semelhantes-local"/);
+  assert.match(dossierSrc, /syncPatch:\s*AnimeCoverCacheItem/);
+});

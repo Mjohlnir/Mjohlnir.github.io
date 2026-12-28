@@ -3,6 +3,7 @@ import type {
   AnimeSeriesMetadata,
   ChapterReference,
   LibraryEntry,
+  ManualWatchEntry,
   ProgressModel,
   TrackingHealth,
   WatchEvent,
@@ -24,8 +25,8 @@ export function normalizeSearchText(value: unknown): string {
     .trim();
 }
 
-function tokenizeSearchWords(text: string): string[] {
-  return text
+export function tokenizeSearchWords(text: string): string[] {
+  return normalizeSearchText(text)
     .replace(/[^\p{L}\p{N}]+/gu, ' ')
     .trim()
     .split(/\s+/)
@@ -391,10 +392,49 @@ export function countUniqueCompletedEpisodes(
   return { count: slots.length, unidentified };
 }
 
+export function computeManualWatchProgress(
+  entry?: Partial<ManualWatchEntry> | null,
+  fallbackTotalEpisodes?: number | null,
+): ProgressModel | null {
+  if (!entry) return null;
+  const watched = toFiniteNumber(entry.episodesWatched);
+  const manualTotal = toPositiveNumber(entry.totalEpisodes);
+  const effectiveTotal = manualTotal ?? toPositiveNumber(fallbackTotalEpisodes);
+  const isCompleted =
+    entry.status === 'COMPLETED' ||
+    (entry.status !== 'CURRENT' &&
+      (watched === null ||
+        (effectiveTotal !== null && watched >= effectiveTotal)));
+
+  if (entry.mediaType === 'movie') {
+    return computeProgress(1, 1, isCompleted);
+  }
+
+  const effectiveAmount =
+    watched !== null ? Math.max(0, watched) : isCompleted && effectiveTotal !== null ? effectiveTotal : null;
+  const base = computeProgress(effectiveAmount, effectiveTotal, isCompleted);
+  let health: TrackingHealth = 'unconfirmed';
+  if (isCompleted) health = 'completed';
+  else if (base.total === null) health = 'unconfirmed';
+  else if (base.caughtUp) health = 'caught_up';
+  else health = 'pending';
+
+  const seasonLabel =
+    entry.season != null && Number.isFinite(Number(entry.season)) && Number(entry.season) >= 0
+      ? `Temporada ${Math.trunc(Number(entry.season))}`
+      : 'Série completa';
+
+  return {
+    ...base,
+    health,
+    reference: `Registro manual · ${seasonLabel}`,
+  };
+}
+
 export function computeAnimeWatchProgress(
   rows: WatchEvent[],
   metadata?: AnimeSeriesMetadata | null,
-  options?: { groupTitle?: string | null },
+  options?: { groupTitle?: string | null; manualEntry?: Partial<ManualWatchEntry> | null },
 ): ProgressModel {
   const seasonUniqueEpisodes = buildSeasonUniqueEpisodeCounts(rows);
   const ctx = { groupTitle: options?.groupTitle, seasonUniqueEpisodes };
@@ -438,10 +478,18 @@ export function computeAnimeWatchProgress(
       ? seriesWideEpisodes
       : wholeSeriesConfirmedTotal ?? seriesWideEpisodes;
   const singleReported = reported.length === 1 ? reported[0] : null;
-  const total = confirmedMetadataTotal ?? singleReported;
+  const manualEntry = options?.manualEntry;
+  const manualWatched = toFiniteNumber(manualEntry?.episodesWatched);
+  const manualTotal = toPositiveNumber(manualEntry?.totalEpisodes);
+  const total = confirmedMetadataTotal ?? singleReported ?? manualTotal;
 
-  const complete = metadata?.userStatus === 'COMPLETED';
-  const base = computeProgress(count, unidentified ? null : total, complete);
+  const effectiveCount =
+    manualWatched !== null ? Math.max(count, Math.max(0, manualWatched)) : count;
+  const effectiveUnidentified = unidentified && manualWatched === null;
+
+  const complete =
+    metadata?.userStatus === 'COMPLETED' || manualEntry?.status === 'COMPLETED';
+  const base = computeProgress(effectiveCount, effectiveUnidentified ? null : total, complete);
 
   let health: TrackingHealth = 'unconfirmed';
   if (complete) health = 'completed';
@@ -450,17 +498,20 @@ export function computeAnimeWatchProgress(
   else health = 'pending';
 
   const sourceName = metadata?.sourceLabel?.trim() || 'AniList';
+  const usedManualOverride = manualWatched !== null && manualWatched > count;
 
   return {
     ...base,
-    unidentified,
+    unidentified: effectiveUnidentified,
     health,
-    reference: hasScope
-      ? `Temporada ${metadata?.season} · ${sourceName}`
-      : wholeSeriesConfirmedTotal || seriesWideEpisodes
-        ? `Série completa · ${sourceName}`
-        : total
-          ? 'Episódios exibidos na série'
-          : null,
+    reference: usedManualOverride
+      ? `Registro manual · ${sourceName}`
+      : hasScope
+        ? `Temporada ${metadata?.season} · ${sourceName}`
+        : wholeSeriesConfirmedTotal || seriesWideEpisodes
+          ? `Série completa · ${sourceName}`
+          : total
+            ? 'Episódios exibidos na série'
+            : null,
   };
 }

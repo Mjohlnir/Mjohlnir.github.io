@@ -567,6 +567,34 @@ export interface CrossMediaLibraryMatch {
   score: number;
 }
 
+const GENERIC_THEMATIC_GENRES = new Set([
+  'Drama',
+  'Comedy',
+  'Action',
+  'Adventure',
+  'Slice of Life',
+]);
+
+export function isRichThematicMatch(
+  matchedGenres: string[],
+  targetGenres: string[],
+  titleAffinity = 0,
+): boolean {
+  if (titleAffinity > 0) return true;
+  if (matchedGenres.length === 0) return false;
+  const specificMatches = matchedGenres.filter((g) => !GENERIC_THEMATIC_GENRES.has(g));
+  if (matchedGenres.length >= 2) {
+    // Reject pairs composed purely of generic Comedy+Drama when the target has richer themes
+    const targetHasSpecific = targetGenres.some((g) => !GENERIC_THEMATIC_GENRES.has(g));
+    if (targetHasSpecific && specificMatches.length === 0 && matchedGenres.length <= 2) {
+      return false;
+    }
+    return true;
+  }
+  // Single-genre match: only allow if the genre itself is specific (not generic Drama/Comedy/Action/Adventure/Slice of Life)
+  return specificMatches.length > 0;
+}
+
 export function findCrossMediaAnimeMangaMatches({
   genres,
   title,
@@ -601,41 +629,41 @@ export function findCrossMediaAnimeMangaMatches({
 
     const entryGenres = entry.media.genres || [];
     const matchedGenres = targetGenres.filter((g) => entryGenres.includes(g));
-    if (matchedGenres.length === 0) continue;
-
-    // Avoid trivial 1-genre match if only Drama/Comedy when we have multiple target genres
-    const isRichMatch =
-      matchedGenres.length >= 2 ||
-      (targetGenres.length === 1 && matchedGenres.length === 1) ||
-      matchedGenres.some((g) => !['Drama', 'Comedy'].includes(g));
-    if (!isRichMatch) continue;
-
     const entryTitle = resolveMediaTitle(entry.media, aliases);
     const entryNorm = normalizeSearchText(entryTitle);
     const titleAffinity =
       titleNorm.length >= 5 && (entryNorm.includes(titleNorm) || titleNorm.includes(entryNorm))
         ? 40
         : 0;
+    if (!isRichThematicMatch(matchedGenres, targetGenres, titleAffinity)) continue;
 
+    const specificCount = matchedGenres.filter((g) => !GENERIC_THEMATIC_GENRES.has(g)).length;
     const userScore = entry.score > 0 ? entry.score : 0;
     const commScore = (entry.media.averageScore || 0) / 10;
     const rank =
-      matchedGenres.length * 20 +
+      specificCount * 24 +
+      (matchedGenres.length - specificCount) * 8 +
       titleAffinity +
       userScore * 1.5 +
       commScore * 0.8 +
       (entry.status === 'COMPLETED' ? 3 : 0);
 
-    const translated = matchedGenres.slice(0, 3).map(translateGenre).join(', ');
+    const orderedMatched = [...matchedGenres].sort(
+      (a, b) =>
+        Number(!GENERIC_THEMATIC_GENRES.has(b)) - Number(!GENERIC_THEMATIC_GENRES.has(a)),
+    );
+    const translated = orderedMatched.slice(0, 3).map(translateGenre).join(', ');
     results.push({
       entry,
       mediaType: entry.media_type === 'ANIME' ? 'ANIME' : 'MANGA',
       title: entryTitle,
-      matchedGenres,
+      matchedGenres: orderedMatched,
       reason:
-        matchedGenres.length === 1
-          ? `Tema semelhante: ${translated}`
-          : `${matchedGenres.length} temas em comum: ${translated}`,
+        titleAffinity > 0 && matchedGenres.length === 0
+          ? 'Título / franquia semelhante'
+          : orderedMatched.length === 1
+            ? `Tema semelhante: ${translated}`
+            : `${orderedMatched.length} temas em comum: ${translated}`,
       score: rank,
     });
   }
@@ -656,33 +684,32 @@ export function findCrossMediaAnimeMangaMatches({
       titleNorm.length >= 5 && (comicNorm.includes(titleNorm) || titleNorm.includes(comicNorm))
         ? 40
         : 0;
-    if (matchedGenres.length === 0 && titleAffinity === 0) continue;
+    if (!isRichThematicMatch(matchedGenres, targetGenres, titleAffinity)) continue;
 
-    const isRichMatch =
-      titleAffinity > 0 ||
-      matchedGenres.length >= 2 ||
-      (targetGenres.length === 1 && matchedGenres.length === 1) ||
-      matchedGenres.some((g) => !['Drama', 'Comedy'].includes(g));
-    if (!isRichMatch) continue;
-
+    const specificCount = matchedGenres.filter((g) => !GENERIC_THEMATIC_GENRES.has(g)).length;
     const userScore = comic.rating && comic.rating > 0 ? comic.rating : 0;
     const rank =
-      matchedGenres.length * 18 +
+      specificCount * 22 +
+      (matchedGenres.length - specificCount) * 7 +
       titleAffinity +
       userScore * 1.4 +
       (comic.status === 'COMPLETED' ? 3 : 0);
-    const translated = matchedGenres.slice(0, 3).map(translateGenre).join(', ');
+    const orderedMatched = [...matchedGenres].sort(
+      (a, b) =>
+        Number(!GENERIC_THEMATIC_GENRES.has(b)) - Number(!GENERIC_THEMATIC_GENRES.has(a)),
+    );
+    const translated = orderedMatched.slice(0, 3).map(translateGenre).join(', ');
     results.push({
       comic,
       mediaType: 'COMIC',
       title: comic.title,
-      matchedGenres,
+      matchedGenres: orderedMatched,
       reason:
         titleAffinity > 0 && matchedGenres.length === 0
           ? 'Título / franquia semelhante'
-          : matchedGenres.length === 1
+          : orderedMatched.length === 1
             ? `Quadrinho · Tema semelhante: ${translated}`
-            : `Quadrinho · ${matchedGenres.length} temas em comum: ${translated}`,
+            : `Quadrinho · ${orderedMatched.length} temas em comum: ${translated}`,
       score: rank,
     });
   }
@@ -756,6 +783,9 @@ export function compactTmdbCoverCacheItem(
       ? { endpointsTried: item.endpointsTried.slice(0, 12) }
       : {}),
     ...(item.lastError !== undefined ? { lastError: item.lastError ? String(item.lastError).slice(0, 160) : null } : {}),
+    ...(typeof item.collectionName === 'string' && item.collectionName.trim()
+      ? { collectionName: item.collectionName.trim().slice(0, 120) }
+      : {}),
     ...(typeof item.matcherVersion === 'number' ? { matcherVersion: item.matcherVersion } : {}),
   };
   return out;
@@ -829,6 +859,7 @@ export function buildTmdbCoverCacheItem(dossier: TmdbDossier): TmdbCoverCacheIte
     lastAiredEpisode: dossier.lastAiredEpisode ?? null,
     nextAiredSeason: dossier.nextAiredSeason ?? null,
     nextAiredEpisode: dossier.nextAiredEpisode ?? null,
+    ...(dossier.collection?.name ? { collectionName: dossier.collection.name.trim().slice(0, 120) } : {}),
     matcherVersion: TMDB_MATCHER_VERSION,
   };
 }

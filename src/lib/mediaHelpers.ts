@@ -1990,6 +1990,8 @@ export function formatOverrideDateShort(iso?: string | null): string {
   return `${d}/${m}/${y}`;
 }
 
+export type BulkWatchedSeverity = 'normal_binge' | 'high';
+
 export interface BulkWatchedBatchItem {
   groupId: string;
   title: string;
@@ -1999,12 +2001,15 @@ export interface BulkWatchedBatchItem {
   itemCount: number;
   totalRows: number;
   latestBatchTs: number;
+  severity: BulkWatchedSeverity;
   isLatestActivityBulk: boolean;
 }
 
 export interface BulkWatchedBatchSummary {
   count: number;
   jellyfinCount: number;
+  highSeverityCount: number;
+  normalBingeCount: number;
   items: BulkWatchedBatchItem[];
   byGroupId: Record<string, BulkWatchedBatchItem>;
 }
@@ -2104,6 +2109,8 @@ export function detectBulkWatchedStreamingBatches(
       }
     }
 
+    const severity: BulkWatchedSeverity = bestBucket.count >= 10 ? 'high' : 'normal_binge';
+
     const entry: BulkWatchedBatchItem = {
       groupId: group.id,
       title: (titleByGroupId?.[group.id] || group.title || group.id).trim(),
@@ -2113,23 +2120,28 @@ export function detectBulkWatchedStreamingBatches(
       itemCount: bestBucket.count,
       totalRows: group.rows.length,
       latestBatchTs: bestBucket.maxTs,
-      isLatestActivityBulk: bestDay === latestGroupDay,
+      severity,
+      // Apenas anomalias reais (severity === 'high') perdem peso em "Assistidos recentemente".
+      isLatestActivityBulk: severity === 'high' && bestDay === latestGroupDay,
     };
     items.push(entry);
     byGroupId[group.id] = entry;
   }
 
   items.sort((a, b) => {
-    if (a.isJellyfin !== b.isJellyfin) return a.isJellyfin ? -1 : 1;
+    if (a.severity !== b.severity) return a.severity === 'high' ? -1 : 1;
     if (a.isLatestActivityBulk !== b.isLatestActivityBulk) return a.isLatestActivityBulk ? -1 : 1;
-    if (b.latestBatchTs !== a.latestBatchTs) return b.latestBatchTs - a.latestBatchTs;
     if (b.itemCount !== a.itemCount) return b.itemCount - a.itemCount;
+    if (a.isJellyfin !== b.isJellyfin) return a.isJellyfin ? -1 : 1;
+    if (b.latestBatchTs !== a.latestBatchTs) return b.latestBatchTs - a.latestBatchTs;
     return a.title.localeCompare(b.title, 'pt-BR');
   });
 
   return {
     count: items.length,
     jellyfinCount: items.filter((x) => x.isJellyfin).length,
+    highSeverityCount: items.filter((x) => x.severity === 'high').length,
+    normalBingeCount: items.filter((x) => x.severity === 'normal_binge').length,
     items,
     byGroupId,
   };
@@ -3958,14 +3970,20 @@ export function isCompatibleCachedAnimeMatch(
       if (gFolded.startsWith(`${cFolded} `) && isSafeAnimePrefixFallback(cFolded, gFolded)) return true;
       if (cFolded.startsWith(`${gFolded} `) && isSafeAnimePrefixFallback(gFolded, cFolded)) return true;
     }
-    // Check token overlap for genuine bilingual synonyms (e.g. "Cyberpunk: Mercenários" -> "Cyberpunk: Edgerunners")
-    const gWords = gFolded.split(' ').filter((w) => w.length >= 4);
-    const cWords = cFolded.split(' ').filter((w) => w.length >= 4);
-    if (gWords.length > 0 && cWords.length > 0 && gWords[0] === cWords[0]) {
-      if (DISTINCT_EDITION_QUALIFIER_RE.test(gNorm) !== DISTINCT_EDITION_QUALIFIER_RE.test(cNorm)) {
-        continue;
+    // Only allow bilingual subtitle fallback when both titles share the exact same pre-colon franchise prefix
+    // (e.g. "Cyberpunk: Mercenários" -> "Cyberpunk: Edgerunners"), never generic first-word or suffix collisions
+    // (e.g. "Choco Gekijou" must never match "Choco Gekijouuma" or "Choco Bar").
+    const gColonIdx = groupTitle.indexOf(':');
+    const cColonIdx = rawTarget.indexOf(':');
+    if (gColonIdx >= 4 && cColonIdx >= 4) {
+      const gPrefix = normalizeZeroTokens(collapseTitleKey(groupTitle.slice(0, gColonIdx)));
+      const cPrefix = normalizeZeroTokens(collapseTitleKey(rawTarget.slice(0, cColonIdx)));
+      if (gPrefix && cPrefix && (gPrefix === cPrefix || foldRomajiSpellingKey(gPrefix) === foldRomajiSpellingKey(cPrefix))) {
+        if (DISTINCT_EDITION_QUALIFIER_RE.test(gNorm) !== DISTINCT_EDITION_QUALIFIER_RE.test(cNorm)) {
+          continue;
+        }
+        return true;
       }
-      return true;
     }
   }
   return false;
@@ -4891,7 +4909,7 @@ export function resolveEffectiveAnimeMetadata(
       return {
         userStatus: savedMeta?.userStatus ?? null,
         confirmed: true,
-        episodes: Math.max(publishedSingle, maxObservedEp),
+        episodes: publishedSingle,
         seriesEpisodes: publishedSingle,
         anilistId: matchedMedia?.id ?? cached?.id ?? savedMeta?.anilistId,
         customTitle: savedMeta?.customTitle ?? null,
@@ -7093,6 +7111,7 @@ export interface WatchHistoryGapSample {
   title: string;
   missingCount: number;
   ranges: string[];
+  probableCause?: string;
 }
 
 export interface WatchHistorySortDivergenceSample {
@@ -7202,11 +7221,21 @@ export function analyzeWatchHistoryIntegrity(
     }
     if (missingInGroup > 0) {
       totalMissingEpisodes += missingInGroup;
+      const providers = new Set(rows.map((r) => String(r.provider || '').trim().toLowerCase()).filter(Boolean));
+      const hasUnnumbered = rows.some((r) => r.episode == null || !Number.isInteger(Number(r.episode)));
+      const probableCause = hasUnnumbered
+        ? 'Episódios sem numeração misturados no histórico (podem preencher a lacuna).'
+        : providers.size > 1
+          ? 'Histórico distribuído entre múltiplos streamings com possível episódio não sincronizado.'
+          : missingInGroup >= 5
+            ? 'Trecho não importado ou episódios ainda não marcados na plataforma de origem.'
+            : 'Episódio intermediário não assistido, pulado ou ausente na importação.';
       gapAll.push({
         id: group.id,
         title: group.title || 'Título não identificado',
         missingCount: missingInGroup,
         ranges: ranges.slice(0, 3),
+        probableCause,
       });
     }
 
@@ -7243,7 +7272,8 @@ export function analyzeWatchHistoryIntegrity(
 
     for (const sg of seriesToScan) {
       if (!sg) continue;
-      // (a) Episódios soltos exibidos como cards em Séries
+      // (a) Episódios soltos exibidos como cards em Séries (hífen `<Episódio>-<Série>` e dois-pontos `<Série>: <Episódio>`)
+      let matchedLooseShow: string | null = null;
       if (!isUnidentifiedWatchTitle(sg.title) && !isNonWorkNoiseTitle(sg.title) && /[-–—]/.test(sg.title)) {
         const candidates = extractLooseEpisodeDashCandidates(sg.title);
         const loose = candidates.find(
@@ -7251,13 +7281,25 @@ export function analyzeWatchHistoryIntegrity(
             c.isStrongSignal ||
             (c.tightHyphen && parentKeys.has(normalizeCrossPlatformTitleKey(c.showTitle))),
         );
-        if (loose) {
-          looseAll.push({
-            id: sg.id,
-            title: sg.title,
-            showTitle: loose.showTitle,
-          });
-        }
+        if (loose) matchedLooseShow = loose.showTitle;
+      }
+      if (!matchedLooseShow && !isUnidentifiedWatchTitle(sg.title) && !isNonWorkNoiseTitle(sg.title) && sg.title.includes(':')) {
+        const colonCandidates = extractLooseEpisodeColonCandidates(sg.title);
+        const looseColon = colonCandidates.find(
+          (c) =>
+            c.hasExplicitEpisodeSuffix ||
+            (sg.rows.length <= 2 &&
+              !sg.rows.some((r) => (r.season ?? 0) > 1) &&
+              parentKeys.has(normalizeCrossPlatformTitleKey(c.showTitle))),
+        );
+        if (looseColon) matchedLooseShow = looseColon.showTitle;
+      }
+      if (matchedLooseShow) {
+        looseAll.push({
+          id: sg.id,
+          title: sg.title,
+          showTitle: matchedLooseShow,
+        });
       }
 
       // (b) Filmes com mediaType === 'movie' aparecendo em Séries
@@ -7298,6 +7340,7 @@ export interface PersonPortfolioWork {
   title: string;
   kind: 'ANIME' | 'MANGA' | 'COMIC' | 'MOVIE' | 'TV';
   role: string | null;
+  department?: 'acting' | 'crew';
   year: number | null;
   coverUrl: string | null;
   inCatalog: boolean;
@@ -7317,6 +7360,50 @@ export interface PersonPortfolioSummary {
   badges: string[];
 }
 
+const THANKS_OR_MINOR_ROLE_RE =
+  /\b(?:thanks|special thanks|acknowledg|self|himself|herself|themselves|archive footage|uncredited|cameo|voice\s*\(uncredited\)|extras?|stand[\s-]?in|stunt\s+double|assistant|runner|driver|catering|grip|gaffer|security|publicist|consultant|advisor|adr\b)\b/i;
+
+const DIRECTOR_OR_CREATOR_ROLE_RE =
+  /\b(?:director|diretor|creator|criador|showrunner|writer|roteir|screenplay|story|original creator|manga|author|autor|series composition)\b/i;
+
+function isSecondaryOrThanksRole(role?: string | null): boolean {
+  if (!role) return false;
+  return THANKS_OR_MINOR_ROLE_RE.test(role);
+}
+
+function resolvePersonRoleRelevanceRank(
+  work: Pick<PersonPortfolioWork, 'role' | 'department'>,
+  roleHint?: string | null,
+): number {
+  const role = String(work.role || '').trim();
+  const hint = normalizeSearchText(roleHint || '');
+  const isThanks = isSecondaryOrThanksRole(role);
+  if (isThanks) return 0; // Thanks / créditos secundários sempre por último
+
+  const prefersCreator = /diret|director|criador|creator|writer|roteir|autor|author|showrunner|mangaka|story|compos/.test(hint);
+  const prefersActing = /atriz|ator|act|cast|acting|interpreta|elenco/.test(hint);
+
+  const isDirectorOrCreator = DIRECTOR_OR_CREATOR_ROLE_RE.test(role);
+  const isActing = work.department === 'acting' || (!work.department && !isDirectorOrCreator && Boolean(role));
+
+  if (prefersCreator) {
+    if (isDirectorOrCreator) return 4;
+    if (work.department === 'crew' && !isThanks) return 3;
+    if (isActing) return 2;
+    return 1;
+  }
+  if (prefersActing) {
+    if (isActing) return 4;
+    if (isDirectorOrCreator) return 3;
+    if (work.department === 'crew') return 2;
+    return 1;
+  }
+  // Sem roleHint claro: atuação/direção/criação na frente de outros créditos técnicos
+  if (isActing || isDirectorOrCreator) return 3;
+  if (work.department === 'crew') return 2;
+  return 1;
+}
+
 export function buildPersonPortfolioSummary(params: {
   personName: string;
   roleHint?: string | null;
@@ -7325,8 +7412,33 @@ export function buildPersonPortfolioSummary(params: {
   animeEntries?: LibraryEntry[];
   mangaEntries?: LibraryEntry[];
   comicsEntries?: ComicEntry[];
-  tmdbWatchGroupsByKey?: Map<string, { title: string; completed: boolean; posterUrl?: string | null; year?: number | null }>;
-  manualWatchEntries?: Record<string, { tmdbId: number; mediaType: TmdbMediaType; title: string; watchedDate: string; posterUrl?: string | null; year?: number | null }>;
+  tmdbWatchGroupsByKey?: Map<
+    string,
+    {
+      title: string;
+      ptTitle?: string | null;
+      originalTitle?: string | null;
+      englishTitle?: string | null;
+      completed: boolean;
+      inProgress?: boolean;
+      posterUrl?: string | null;
+      year?: number | null;
+    }
+  >;
+  manualWatchEntries?: Record<
+    string,
+    {
+      tmdbId: number;
+      mediaType: TmdbMediaType;
+      title: string;
+      watchedDate?: string | null;
+      status?: 'CURRENT' | 'COMPLETED';
+      episodesWatched?: number | null;
+      totalEpisodes?: number | null;
+      posterUrl?: string | null;
+      year?: number | null;
+    }
+  >;
   aliases?: Record<string, string>;
 }): PersonPortfolioSummary {
   const {
@@ -7354,22 +7466,44 @@ export function buildPersonPortfolioSummary(params: {
     if (e?.media?.id) mangaById.set(e.media.id, e);
   }
 
-  const manualByTmdbKey = new Map<string, { watchedDate: string; title: string }>();
+  const manualByTmdbKey = new Map<
+    string,
+    {
+      watchedDate: string;
+      title: string;
+      completed: boolean;
+    }
+  >();
   for (const m of Object.values(manualWatchEntries)) {
     if (m?.tmdbId > 0 && (m.mediaType === 'movie' || m.mediaType === 'tv')) {
+      const hasPartial =
+        m.status === 'CURRENT' ||
+        (m.episodesWatched != null &&
+          m.totalEpisodes != null &&
+          m.totalEpisodes > 0 &&
+          m.episodesWatched < m.totalEpisodes);
+      const isCompleted = m.status === 'COMPLETED' || !hasPartial;
       manualByTmdbKey.set(`${m.mediaType}:${m.tmdbId}`, {
-        watchedDate: m.watchedDate,
+        watchedDate: m.watchedDate || '',
         title: m.title,
+        completed: isCompleted,
       });
     }
   }
+
+  const isEntryCompleted = (e?: LibraryEntry): boolean => {
+    if (!e) return false;
+    if (e.status === 'COMPLETED') return true;
+    const total = e.media_type === 'ANIME' ? publishedAnimeCount(e.media) : e.media?.chapters ?? null;
+    return Boolean(total && total > 0 && (e.progress || 0) >= total);
+  };
 
   // Match AniList library entries directly by title/credit ID
   for (const credit of anilistCredits) {
     const key = `anilist:${credit.type}:${credit.id}`;
     const libEntry = credit.type === 'ANIME' ? animeById.get(credit.id) : mangaById.get(credit.id);
     const inCatalog = Boolean(libEntry);
-    const completed = libEntry?.status === 'COMPLETED';
+    const completed = isEntryCompleted(libEntry);
     const title = libEntry ? resolveMediaTitle(libEntry.media, aliases) : credit.title;
     const statusKey = libEntry?.status || '';
     const statusLabel = libEntry && statusKey
@@ -7383,6 +7517,7 @@ export function buildPersonPortfolioSummary(params: {
       title,
       kind: credit.type === 'ANIME' ? 'ANIME' : 'MANGA',
       role: credit.staffRole ?? null,
+      department: 'crew',
       year: credit.year ?? null,
       coverUrl: libEntry?.media.coverImage?.large || libEntry?.media.coverImage?.medium || credit.coverUrl || null,
       inCatalog,
@@ -7392,43 +7527,124 @@ export function buildPersonPortfolioSummary(params: {
     });
   }
 
-  // Match TMDB credits against watch groups / manual watch entries / AniList titles
+  // Match TMDB credits against watch groups (including movies/series without date), manual entries, and AniList titles
   const libByTitleNorm = new Map<string, LibraryEntry>();
   for (const e of [...animeEntries, ...mangaEntries]) {
     if (!e?.media) continue;
-    for (const t of [resolveMediaTitle(e.media, aliases), e.media.title?.english, e.media.title?.romaji]) {
-      const norm = normalizeSearchText(t || '');
-      if (norm && !libByTitleNorm.has(norm)) libByTitleNorm.set(norm, e);
+    const titlesToIndex = [
+      resolveMediaTitle(e.media, aliases),
+      e.media.title?.english,
+      e.media.title?.romaji,
+      e.media.title?.native,
+      ...(Array.isArray(e.media.synonyms) ? e.media.synonyms : []),
+    ];
+    for (const t of titlesToIndex) {
+      const clean = stripAnimeEditionSuffix(t || '');
+      for (const variant of [t, clean]) {
+        const norm = normalizeSearchText(variant || '');
+        if (norm && norm.length >= 2 && !libByTitleNorm.has(norm)) libByTitleNorm.set(norm, e);
+      }
     }
   }
 
+  const watchByTitleNorm = new Map<
+    string,
+    {
+      title: string;
+      completed: boolean;
+      inProgress?: boolean;
+      posterUrl?: string | null;
+      year?: number | null;
+    }
+  >();
+  if (tmdbWatchGroupsByKey) {
+    for (const wg of tmdbWatchGroupsByKey.values()) {
+      for (const t of [wg.title, wg.ptTitle, wg.originalTitle, wg.englishTitle]) {
+        const clean = stripAnimeEditionSuffix(t || '');
+        for (const variant of [t, clean]) {
+          const norm = normalizeSearchText(variant || '');
+          if (norm && norm.length >= 3 && !watchByTitleNorm.has(norm)) {
+            watchByTitleNorm.set(norm, wg);
+          }
+        }
+      }
+    }
+  }
+
+  // Deduplicate TMDB credits by `${mediaType}:${id}`, preferring higher role relevance when a person has cast + crew credits
+  const dedupedTmdbCredits = new Map<string, TmdbPersonCreditItem>();
   for (const credit of tmdbCredits) {
     const tmdbKey = `${credit.mediaType}:${credit.id}`;
+    const existing = dedupedTmdbCredits.get(tmdbKey);
+    if (!existing) {
+      dedupedTmdbCredits.set(tmdbKey, credit);
+      continue;
+    }
+    const existingRank = resolvePersonRoleRelevanceRank(
+      { role: existing.role ?? null, department: existing.department },
+      roleHint,
+    );
+    const nextRank = resolvePersonRoleRelevanceRank(
+      { role: credit.role ?? null, department: credit.department },
+      roleHint,
+    );
+    if (nextRank > existingRank) {
+      dedupedTmdbCredits.set(tmdbKey, {
+        ...credit,
+        posterUrl: credit.posterUrl ?? existing.posterUrl,
+        year: credit.year ?? existing.year,
+        originalTitle: credit.originalTitle ?? existing.originalTitle,
+      });
+    }
+  }
+
+  for (const [tmdbKey, credit] of dedupedTmdbCredits.entries()) {
     const key = `tmdb:${tmdbKey}`;
     if (worksByKey.has(key)) continue;
 
-    const watchHit = tmdbWatchGroupsByKey?.get(tmdbKey);
+    const cleanCreditTitle = stripAnimeEditionSuffix(credit.title || '');
+    const cleanOrigTitle = stripAnimeEditionSuffix(credit.originalTitle || '');
+    const watchHit =
+      tmdbWatchGroupsByKey?.get(tmdbKey) ||
+      watchByTitleNorm.get(normalizeSearchText(credit.title)) ||
+      (cleanCreditTitle ? watchByTitleNorm.get(normalizeSearchText(cleanCreditTitle)) : undefined) ||
+      (credit.originalTitle
+        ? watchByTitleNorm.get(normalizeSearchText(credit.originalTitle))
+        : undefined) ||
+      (cleanOrigTitle ? watchByTitleNorm.get(normalizeSearchText(cleanOrigTitle)) : undefined);
     const manualHit = manualByTmdbKey.get(tmdbKey);
-    const libTitleHit = libByTitleNorm.get(normalizeSearchText(credit.title)) ||
-      (credit.originalTitle ? libByTitleNorm.get(normalizeSearchText(credit.originalTitle)) : undefined);
+    const libTitleHit =
+      libByTitleNorm.get(normalizeSearchText(credit.title)) ||
+      (cleanCreditTitle ? libByTitleNorm.get(normalizeSearchText(cleanCreditTitle)) : undefined) ||
+      (credit.originalTitle
+        ? libByTitleNorm.get(normalizeSearchText(credit.originalTitle))
+        : undefined) ||
+      (cleanOrigTitle ? libByTitleNorm.get(normalizeSearchText(cleanOrigTitle)) : undefined);
 
     const inCatalog = Boolean(watchHit || manualHit || libTitleHit);
     const completed = Boolean(
-      watchHit?.completed || manualHit || libTitleHit?.status === 'COMPLETED',
+      watchHit?.completed || manualHit?.completed || isEntryCompleted(libTitleHit),
     );
     const statusLabel = watchHit?.completed
       ? 'Assistido'
       : manualHit
-        ? `Manual · ${manualHit.watchedDate}`
-        : libTitleHit?.status
-          ? STATUS_LABELS[libTitleHit.status] || libTitleHit.status
-          : null;
+        ? manualHit.completed
+          ? manualHit.watchedDate
+            ? `Manual · ${manualHit.watchedDate}`
+            : 'Assistido (manual)'
+          : 'Em andamento (manual)'
+        : watchHit?.inProgress
+          ? 'Em andamento'
+          : libTitleHit?.status
+            ? STATUS_LABELS[libTitleHit.status] || libTitleHit.status
+            : null;
 
     worksByKey.set(key, {
       key,
       title: credit.title,
       kind: credit.mediaType === 'movie' ? 'MOVIE' : 'TV',
       role: credit.role ?? null,
+      department: credit.department,
       year: credit.year ?? null,
       coverUrl: credit.posterUrl ?? watchHit?.posterUrl ?? null,
       inCatalog,
@@ -7460,6 +7676,7 @@ export function buildPersonPortfolioSummary(params: {
         title: comic.title,
         kind: 'COMIC',
         role,
+        department: 'crew',
         year: comic.year ?? null,
         coverUrl: comic.coverUrl ?? null,
         inCatalog: true,
@@ -7471,8 +7688,14 @@ export function buildPersonPortfolioSummary(params: {
   }
 
   const works = [...worksByKey.values()].sort((a, b) => {
+    const aIsThanks = isSecondaryOrThanksRole(a.role);
+    const bIsThanks = isSecondaryOrThanksRole(b.role);
+    if (aIsThanks !== bIsThanks) return aIsThanks ? 1 : -1;
     if (a.completed !== b.completed) return a.completed ? -1 : 1;
     if (a.inCatalog !== b.inCatalog) return a.inCatalog ? -1 : 1;
+    const rankDiff =
+      resolvePersonRoleRelevanceRank(b, roleHint) - resolvePersonRoleRelevanceRank(a, roleHint);
+    if (rankDiff !== 0) return rankDiff;
     return (b.year ?? 0) - (a.year ?? 0) || a.title.localeCompare(b.title, 'pt-BR');
   });
 

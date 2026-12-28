@@ -1712,27 +1712,52 @@ export function DataAuditView({
           );
         })()}
 
-        {/* Cover Diagnosis KPIs */}
-        {coverDiagnosis.total > 0 && (
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-            <div className="rounded-xl border border-white/[0.07] bg-[#0b1019] p-3.5">
-              <p className="tabular-nums text-xl font-bold text-white">{coverDiagnosis.total}</p>
-              <p className="mt-0.5 text-[11px] text-[#8d9fb6]">Filmes e séries no total</p>
+        {/* Cover & Catalog Integrity KPIs */}
+        {coverDiagnosis.total > 0 && (() => {
+          const seriesMissingTotal = seriesGroups.filter((g) => {
+            const meta = animeMetadata[g.id];
+            const cached = tmdbCoverCache[g.id];
+            const total =
+              (meta?.seriesEpisodes ?? 0) > 0
+                ? meta!.seriesEpisodes!
+                : (meta?.episodes ?? 0) > 0
+                  ? meta!.episodes!
+                  : (cached?.numberOfEpisodes ?? 0) > 0
+                    ? cached!.numberOfEpisodes!
+                    : 0;
+            return total <= 0;
+          }).length;
+          return (
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+              <div className="rounded-xl border border-white/[0.07] bg-[#0b1019] p-3.5">
+                <p className="tabular-nums text-xl font-bold text-white">{coverDiagnosis.total}</p>
+                <p className="mt-0.5 text-[11px] text-[#8d9fb6]">Filmes e séries no total</p>
+              </div>
+              <div className="rounded-xl border border-emerald-500/25 bg-[#0b1019] p-3.5">
+                <p className="tabular-nums text-xl font-bold text-emerald-300">{coverDiagnosis.withCover}</p>
+                <p className="mt-0.5 text-[11px] text-[#8d9fb6]">Com capa carregada</p>
+              </div>
+              <div className="rounded-xl border border-rose-500/25 bg-[#0b1019] p-3.5">
+                <p className="tabular-nums text-xl font-bold text-rose-300">{coverDiagnosis.missingCover}</p>
+                <p className="mt-0.5 text-[11px] text-[#8d9fb6]">Sem capa agora</p>
+              </div>
+              <div className="rounded-xl border border-amber-500/25 bg-[#0b1019] p-3.5">
+                <p className="tabular-nums text-xl font-bold text-amber-300">{seriesMissingTotal}</p>
+                <p className="mt-0.5 text-[11px] text-[#8d9fb6]">Séries sem total de ep.</p>
+              </div>
+              <div className="rounded-xl border border-orange-500/25 bg-[#0b1019] p-3.5">
+                <p className="tabular-nums text-xl font-bold text-orange-300">
+                  {historyIntegrity.looseEpisodeCardsCount}
+                </p>
+                <p className="mt-0.5 text-[11px] text-[#8d9fb6]">Episódios soltos</p>
+              </div>
+              <div className="rounded-xl border border-sky-500/25 bg-[#0b1019] p-3.5">
+                <p className="tabular-nums text-xl font-bold text-sky-300">{coverDiagnosis.outdatedCount}</p>
+                <p className="mt-0.5 text-[11px] text-[#8d9fb6]">Para revalidar (&lt; v{TMDB_MATCHER_VERSION})</p>
+              </div>
             </div>
-            <div className="rounded-xl border border-emerald-500/25 bg-[#0b1019] p-3.5">
-              <p className="tabular-nums text-xl font-bold text-emerald-300">{coverDiagnosis.withCover}</p>
-              <p className="mt-0.5 text-[11px] text-[#8d9fb6]">Com capa carregada</p>
-            </div>
-            <div className="rounded-xl border border-rose-500/25 bg-[#0b1019] p-3.5">
-              <p className="tabular-nums text-xl font-bold text-rose-300">{coverDiagnosis.missingCover}</p>
-              <p className="mt-0.5 text-[11px] text-[#8d9fb6]">Sem capa agora</p>
-            </div>
-            <div className="rounded-xl border border-sky-500/25 bg-[#0b1019] p-3.5">
-              <p className="tabular-nums text-xl font-bold text-sky-300">{coverDiagnosis.outdatedCount}</p>
-              <p className="mt-0.5 text-[11px] text-[#8d9fb6]">Para revalidar (&lt; v{TMDB_MATCHER_VERSION})</p>
-            </div>
-          </div>
-        )}
+          );
+        })()}
 
         {/* Fixed Status Legend */}
         <div
@@ -1998,13 +2023,18 @@ export function DataAuditView({
                       <p className="truncate text-[10px] text-[#8d9fb6]">
                         {sample.missingCount} faltante(s) · {sample.ranges.join(', ')}
                       </p>
+                      {sample.probableCause && (
+                        <p className="mt-0.5 line-clamp-2 text-[10px] text-amber-200/80">
+                          {sample.probableCause}
+                        </p>
+                      )}
                     </div>
                     <button
                       type="button"
                       onClick={() => onOpenAnimeSeries(sample.id)}
                       className="shrink-0 rounded-lg border border-white/10 bg-[#111824] px-2.5 py-1 text-[11px] font-medium text-[#e2e8f0] hover:border-violet-400/50"
                     >
-                      Inspecionar
+                      Inspecionar / Registrar
                     </button>
                   </div>
                 ))}
@@ -2110,27 +2140,30 @@ export function DataAuditView({
         </div>
       </section>
 
-      {/* Compact Jellyfin Bulk-Watched Suspected Batches Block */}
+      {/* Compact Calibrated Bulk-Watched Batches Block */}
       <section className="space-y-3 rounded-2xl border border-amber-400/20 bg-[#111824] p-5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="space-y-0.5">
             <h2 className="font-display text-base font-semibold text-white">
-              Marcação em lote suspeita (Jellyfin)
+              Marcação em lote e maratonas no mesmo dia
             </h2>
             <p className="text-xs text-[#9eb0c7]">
-              3 ou mais registros na mesma obra e dia sem playhead positivo. Itens não confirmados perdem peso em &ldquo;Assistidos recentemente&rdquo; sem apagar eventos originais.
+              Separa anomalias reais (10+ itens no mesmo dia sem playhead, que perdem peso em &ldquo;Assistidos recentemente&rdquo;) de maratonas normais (3–9 episódios, preservadas na ordenação). Nenhum evento original é apagado.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <span className="tabular-nums rounded border border-amber-400/30 bg-amber-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-amber-200">
-              {bulkWatchedBatches.count} obra(s) · {bulkWatchedBatches.jellyfinCount} Jellyfin
+            <span className="tabular-nums rounded border border-rose-400/35 bg-rose-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-rose-200">
+              {bulkWatchedBatches.highSeverityCount} suspeita(s) alta(s)
+            </span>
+            <span className="tabular-nums rounded border border-sky-400/30 bg-sky-500/10 px-2.5 py-0.5 text-[11px] font-semibold text-sky-200">
+              {bulkWatchedBatches.normalBingeCount} maratona(s) (3–9 ep.)
             </span>
           </div>
         </div>
 
         {bulkWatchedBatches.items.length === 0 ? (
           <p className="rounded-xl border border-white/[0.06] bg-[#0b1019] px-4 py-3 text-[11px] text-[#7c8da5]">
-            Nenhuma marcação em lote suspeita detectada no catálogo.
+            Nenhuma marcação em lote detectada no catálogo.
           </p>
         ) : (
           <div className="overflow-hidden rounded-xl border border-white/[0.06] bg-[#0b1019]">
@@ -2147,6 +2180,7 @@ export function DataAuditView({
                     : override?.mode === 'manual' && override.date
                       ? `Manual: ${formatOverrideDateShort(override.date)}`
                       : '';
+                const isHigh = item.severity === 'high';
                 return (
                   <div
                     key={item.groupId}
@@ -2164,6 +2198,15 @@ export function DataAuditView({
                         >
                           {formatWatchProviderLabel(item.provider)}
                         </span>
+                        <span
+                          className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${
+                            isHigh
+                              ? 'border-rose-400/35 bg-rose-500/15 text-rose-200'
+                              : 'border-sky-400/30 bg-sky-500/10 text-sky-200'
+                          }`}
+                        >
+                          {isHigh ? 'Suspeita alta (10+)' : 'Maratona normal'}
+                        </span>
                         {overrideLabel && (
                           <span className="rounded border border-emerald-400/30 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-medium text-emerald-200">
                             {overrideLabel}
@@ -2171,7 +2214,7 @@ export function DataAuditView({
                         )}
                       </div>
                       <p className="tabular-nums mt-0.5 text-[11px] text-[#8d9fb6]">
-                        Lote em {formatIsoDate(item.batchDate)} · {item.itemCount} item(ns) no mesmo dia
+                        {isHigh ? 'Lote' : 'Maratona'} em {formatIsoDate(item.batchDate)} · {item.itemCount} item(ns) no mesmo dia
                       </p>
                     </div>
                     <button

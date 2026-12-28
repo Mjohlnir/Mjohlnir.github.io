@@ -334,7 +334,15 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
         ? resolveEffectiveSeriesMetadata(g.rows, savedMeta, localDossier, tmdbCached)
         : savedMeta;
 
-      const model = isSeries ? computeAnimeWatchProgress(g.rows, effectiveSeriesMeta) : null;
+      const resolvedTitleForProgress =
+        savedMeta?.customTitle?.trim() ||
+        (hasTmdbMatch ? resolvePreferredTmdbTitle(tmdbCached) : '') ||
+        g.title;
+      const model = isSeries
+        ? computeAnimeWatchProgress(g.rows, effectiveSeriesMeta, {
+            groupTitle: resolvedTitleForProgress,
+          })
+        : null;
       const hasIncompleteRow = g.rows.some((r) => r.completed !== true);
       const isMarkedComplete = savedMeta?.userStatus === 'COMPLETED' || model?.complete === true;
       const coverUrl =
@@ -417,7 +425,12 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
         return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? raw : null;
       })();
       const uniqueEpisodeCount = isSeries
-        ? countUniqueCompletedEpisodes(g.rows).count || g.uniqueEpisodeCount || g.rows.length
+        ? countUniqueCompletedEpisodes(g.rows, {
+            excludeMoviesAndSpecials: true,
+            groupTitle: displayTitle,
+          }).count ||
+          g.uniqueEpisodeCount ||
+          g.rows.length
         : g.rows.length;
 
       return {
@@ -434,6 +447,7 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
         effectiveActivityTs: applied.ts,
         effectiveActivityDate: applied.date,
         isDemotedBulk,
+        tmdbCached,
         personalScore,
         popularity: cachedPopularity,
         uniqueEpisodeCount,
@@ -532,9 +546,16 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
         const yearOk =
           yearFilter === 'all' || String(meta.year || '') === yearFilter || g.years.has(yearFilter);
 
+        const tc = item.tmdbCached;
         const haystack = [
           item.displayTitle,
           g.title,
+          item.savedMeta?.customTitle,
+          tc?.title,
+          tc?.ptTitle,
+          tc?.originalTitle,
+          tc?.englishTitle,
+          tc?.collectionName,
           meta.overview,
           meta.libraryName,
           ...meta.genres,

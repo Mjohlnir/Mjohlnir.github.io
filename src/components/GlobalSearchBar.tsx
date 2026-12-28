@@ -12,7 +12,7 @@ import {
   resolveMediaTitle,
   resolveWatchGroupTitle,
 } from '@/src/lib/mediaHelpers';
-import { normalizeSearchText, publishedAnimeCount } from '@/src/lib/progress';
+import { normalizeSearchText, publishedAnimeCount, tokenizeSearchWords } from '@/src/lib/progress';
 import { resolvePreferredTmdbTitle } from '@/src/lib/tmdb';
 import type {
   AnimeCoverCacheItem,
@@ -250,8 +250,10 @@ export function GlobalSearchBar({
           g.title,
           savedMeta?.customTitle,
           cached?.title,
+          cached?.ptTitle,
           cached?.originalTitle,
           cached?.englishTitle,
+          cached?.collectionName,
           ...(cached?.genres || []),
           year,
           provLabels.join(' '),
@@ -295,8 +297,10 @@ export function GlobalSearchBar({
           g.title,
           savedMeta?.customTitle,
           cached?.title,
+          cached?.ptTitle,
           cached?.originalTitle,
           cached?.englishTitle,
+          cached?.collectionName,
           ...(cached?.genres || []),
           year,
           provLabels.join(' '),
@@ -331,7 +335,7 @@ export function GlobalSearchBar({
   ]);
 
   const { grouped, flatResults, totalMatches } = useMemo(() => {
-    const tokens = normalizeSearchText(query).split(' ').filter(Boolean);
+    const tokens = tokenizeSearchWords(query);
     const byCat: Record<GlobalSearchCategory, GlobalSearchItem[]> = {
       anime: [],
       manga: [],
@@ -345,15 +349,16 @@ export function GlobalSearchBar({
     const qNorm = tokens.join(' ');
     const scored: Array<{ item: GlobalSearchItem; score: number }> = [];
     for (const item of searchItems) {
+      const cleanHaystack = tokenizeSearchWords(item.searchText).join(' ');
       let ok = true;
       for (const tok of tokens) {
-        if (!item.searchText.includes(tok)) {
+        if (!cleanHaystack.includes(tok)) {
           ok = false;
           break;
         }
       }
       if (!ok) continue;
-      const titleNorm = normalizeSearchText(item.title);
+      const titleNorm = tokenizeSearchWords(item.title).join(' ');
       const score = titleNorm === qNorm ? 4 : titleNorm.startsWith(qNorm) ? 3 : titleNorm.includes(qNorm) ? 2 : 1;
       scored.push({ item, score });
     }

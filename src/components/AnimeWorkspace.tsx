@@ -729,7 +729,9 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
     const matchedMedia = matchedEntryByGroupId.get(g.id)?.media;
     const rawCached = coverCache[g.id];
     const effectiveMeta = resolveEffectiveAnimeMetadata(g.rows, animeMetadata[g.id], matchedMedia, rawCached);
-    const model = computeAnimeWatchProgress(g.rows, effectiveMeta);
+    const model = computeAnimeWatchProgress(g.rows, effectiveMeta, {
+      groupTitle: animeMetadata[g.id]?.customTitle?.trim() || rawCached?.title || g.title,
+    });
     return model.complete ? 'COMPLETED' : 'CURRENT';
   };
 
@@ -1901,7 +1903,9 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
             matchedMedia,
             cachedForEpisodes,
           );
-          const model = computeAnimeWatchProgress(g.rows, effectiveMeta);
+          const model = computeAnimeWatchProgress(g.rows, effectiveMeta, {
+            groupTitle: displayTitle,
+          });
           const groupStatus = model.complete ? 'COMPLETED' : 'CURRENT';
           const isExpanded = expandedSeries === g.id;
           const provLabels = [

@@ -44,7 +44,16 @@ interface PersonDossierModalProps {
   manualWatchEntries?: ManualWatchEntriesMap;
   tmdbWatchGroupsByKey?: Map<
     string,
-    { title: string; completed: boolean; posterUrl?: string | null; year?: number | null }
+    {
+      title: string;
+      ptTitle?: string | null;
+      originalTitle?: string | null;
+      englishTitle?: string | null;
+      completed: boolean;
+      inProgress?: boolean;
+      posterUrl?: string | null;
+      year?: number | null;
+    }
   >;
   aliases?: Record<string, string>;
   onOpenTmdb?: (tmdbId: number, mediaType: TmdbMediaType) => void;
@@ -250,7 +259,7 @@ export default function PersonDossierModal({
 
               <div className="mt-3 flex flex-wrap items-center gap-2">
                 <span className="border border-ink/15 bg-surface px-2 py-0.5 font-mono text-[10px] uppercase tracking-[0.06em] text-ink">
-                  No catálogo: {portfolio.completedCount}/{portfolio.totalCount} concluídos
+                  {portfolio.completedCount} concluídos · {portfolio.catalogCount} no catálogo / {portfolio.totalCount} créditos
                 </span>
                 {portfolio.badges.map((badge) => (
                   <span

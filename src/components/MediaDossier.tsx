@@ -80,6 +80,7 @@ import {
   extractTmdbSearchQueries,
   fetchTmdbDossierCloud,
   findCrossMediaAnimeMangaMatches,
+  isRichThematicMatch,
   readTmdbCoverCache,
   resolveEffectiveSeriesMetadata,
   resolvePreferredTmdbTitle,
@@ -93,7 +94,9 @@ import {
 import {
   computeAnimeWatchProgress,
   computeMangaProgress,
+  computeManualWatchProgress,
   computeProgress,
+  countUniqueCompletedEpisodes,
   publishedAnimeCount,
 } from '@/src/lib/progress';
 import type {
@@ -121,6 +124,7 @@ import type {
 
 const RELATED_PER_PAGE = 12;
 const MANUAL_WATCH_ORIGIN_LABELS: Record<ManualWatchOrigin, string> = {
+  streaming: 'Streaming (não importado)',
   bluray: 'Blu-ray',
   tv: 'TV',
   cinema: 'Cinema',
@@ -155,6 +159,7 @@ interface MediaDossierProps {
   allAnimeEntries: LibraryEntry[];
   comicsEntries?: ComicEntry[];
   animeGroups?: AnimeSeriesGroup[];
+  allWatchGroups?: AnimeSeriesGroup[];
   aliases: Record<string, string>;
   chapterRefs: Record<string, number>;
   chapterSources: Record<string, ChapterReference>;
@@ -210,6 +215,7 @@ export function MediaDossier({
   allAnimeEntries,
   comicsEntries = [],
   animeGroups = [],
+  allWatchGroups,
   aliases,
   chapterRefs,
   chapterSources,
@@ -249,12 +255,18 @@ export function MediaDossier({
   const [openReviewSignal, setOpenReviewSignal] = useState(0);
   const [relatedPage, setRelatedPage] = useState(0);
   const [crossMediaPage, setCrossMediaPage] = useState(0);
+  const [aniRecsPage, setAniRecsPage] = useState(0);
+  const [similarLocalPage, setSimilarLocalPage] = useState(0);
   const [activePerson, setActivePerson] = useState<PersonDossierTarget | null>(null);
   const [manualWatchOpen, setManualWatchOpen] = useState(false);
-  const [manualWatchOrigin, setManualWatchOrigin] = useState<ManualWatchOrigin>('bluray');
+  const [manualWatchOrigin, setManualWatchOrigin] = useState<ManualWatchOrigin>('streaming');
   const [manualWatchDate, setManualWatchDate] = useState(() =>
     new Date().toISOString().slice(0, 10),
   );
+  const [manualWatchStatus, setManualWatchStatus] = useState<'CURRENT' | 'COMPLETED'>('COMPLETED');
+  const [manualWatchSeason, setManualWatchSeason] = useState<string>('');
+  const [manualWatchEpisodes, setManualWatchEpisodes] = useState<string>('');
+  const [manualWatchTotal, setManualWatchTotal] = useState<string>('');
   const [savingManualWatch, setSavingManualWatch] = useState(false);
   const [details, setDetails] = useState<AniListMedia | null>(null);
   const [hop2Media, setHop2Media] = useState<AniListMedia[]>([]);
@@ -759,6 +771,47 @@ export function MediaDossier({
           if (cancelled) return;
           setDetails(res);
           if (res) {
+            // Propagate resolved canonical cover/title/episodes back to AnimeWorkspace cache so card stays synced
+            if (!readOnly && target.kind === 'crunchyroll' && !isTmdbMode) {
+              const existingCache = animeCoverCache?.[target.group.id];
+              const resolvedTitle = resolveMediaTitle(res, aliases);
+              const nextUrl =
+                res.coverImage?.extraLarge || res.coverImage?.large || existingCache?.url || null;
+              const needsPatch =
+                !existingCache ||
+                existingCache.unmatched ||
+                existingCache.id !== res.id ||
+                (!existingCache.url && Boolean(nextUrl)) ||
+                (existingCache.episodes == null && res.episodes != null) ||
+                !existingCache.title;
+              if (needsPatch) {
+                const syncPatch: AnimeCoverCacheItem = {
+                  ...existingCache,
+                  url: nextUrl,
+                  bannerImage: res.bannerImage || existingCache?.bannerImage,
+                  id: res.id,
+                  title: resolvedTitle || existingCache?.title,
+                  averageScore: res.averageScore ?? existingCache?.averageScore ?? null,
+                  genres: res.genres || existingCache?.genres,
+                  format: res.format || existingCache?.format,
+                  seasonYear: res.seasonYear || existingCache?.seasonYear,
+                  status: res.status || existingCache?.status,
+                  episodes: res.episodes ?? existingCache?.episodes ?? null,
+                  nextAiringEpisode: res.nextAiringEpisode ?? existingCache?.nextAiringEpisode ?? null,
+                  popularity: res.popularity || existingCache?.popularity,
+                  siteUrl: res.siteUrl || existingCache?.siteUrl,
+                  unmatched: false,
+                  matcherVersion: ANIME_MATCHER_VERSION,
+                };
+                if (onUpdateAnimeCoverCacheRef.current) {
+                  onUpdateAnimeCoverCacheRef.current({ [target.group.id]: syncPatch });
+                } else {
+                  const curCache = readAnimeCoverCache();
+                  curCache[target.group.id] = syncPatch;
+                  writeAnimeCoverCache(curCache);
+                }
+              }
+            }
             void loadFullStaff(res, 'ANIME');
             loadHop2Franchise(res);
           }
@@ -900,12 +953,22 @@ export function MediaDossier({
     return pool
       .filter((e) => e.media.id !== target.entry.media.id)
       .map((e) => {
-        const common = (e.media.genres || []).filter((g) => baseGenres.includes(g)).length;
-        return { entry: e, common, rank: common * 15 + (e.media.averageScore || 0) * 0.15 };
+        const matchedGenres = (e.media.genres || []).filter((g) => baseGenres.includes(g));
+        const common = matchedGenres.length;
+        const isRich = isRichThematicMatch(matchedGenres, baseGenres, 0);
+        const specificBonus = matchedGenres.filter(
+          (g) => !['Drama', 'Comedy', 'Action', 'Adventure', 'Slice of Life'].includes(g),
+        ).length;
+        return {
+          entry: e,
+          common,
+          isRich,
+          rank: specificBonus * 22 + (common - specificBonus) * 6 + (e.media.averageScore || 0) * 0.15,
+        };
       })
-      .filter((x) => x.common >= 1)
+      .filter((x) => x.isRich)
       .sort((a, b) => b.rank - a.rank)
-      .slice(0, 12);
+      .slice(0, 36);
   }, [target, allMangaEntries, allAnimeEntries]);
 
   async function handleSearchMatch(queryTitle: string) {
@@ -1435,12 +1498,22 @@ export function MediaDossier({
   const tmdbWatchGroupsByKey = useMemo(() => {
     const map = new Map<
       string,
-      { title: string; completed: boolean; posterUrl?: string | null; year?: number | null }
+      {
+        title: string;
+        ptTitle?: string | null;
+        originalTitle?: string | null;
+        englishTitle?: string | null;
+        completed: boolean;
+        inProgress?: boolean;
+        posterUrl?: string | null;
+        year?: number | null;
+      }
     >();
-    for (const g of animeGroups) {
+    const sourceGroups = allWatchGroups && allWatchGroups.length > 0 ? allWatchGroups : animeGroups;
+    for (const g of sourceGroups) {
       const meta = animeMetadata[g.id];
       const cached = tmdbCoverCache?.[g.id];
-      const tid = meta?.tmdbId && meta.tmdbId > 0 ? meta.tmdbId : (!cached?.unmatched ? cached?.id : 0);
+      const tid = meta?.tmdbId && meta.tmdbId > 0 ? meta.tmdbId : !cached?.unmatched ? cached?.id : 0;
       if (!tid || tid <= 0) continue;
       const mType: TmdbMediaType =
         meta?.tmdbMediaType === 'movie' || meta?.tmdbMediaType === 'tv'
@@ -1450,18 +1523,66 @@ export function MediaDossier({
             : g.rows.some((r) => r.media_kind === 'movie')
               ? 'movie'
               : 'tv';
-      map.set(`${mType}:${tid}`, {
-        title: g.title || cached?.title || '',
-        completed: g.completeCount > 0,
-        posterUrl: cached?.url ?? null,
-        year: cached?.year ?? null,
+      const isMovie = mType === 'movie';
+      const totalEps =
+        (meta?.seriesEpisodes ?? meta?.episodes ?? cached?.numberOfEpisodes ?? 0) > 0
+          ? Number(meta?.seriesEpisodes ?? meta?.episodes ?? cached?.numberOfEpisodes ?? 0)
+          : 0;
+      const uniqueWatched = isMovie
+        ? g.completeCount > 0 || g.rows.length > 0
+          ? 1
+          : 0
+        : countUniqueCompletedEpisodes(g.rows, {
+            excludeMoviesAndSpecials: true,
+            groupTitle: cached?.title || g.title,
+          }).count;
+      const isCompleted =
+        meta?.userStatus === 'COMPLETED' ||
+        (isMovie
+          ? g.completeCount > 0 || g.rows.length > 0
+          : totalEps > 0
+            ? uniqueWatched >= totalEps
+            : g.rows.length > 0 && g.rows.every((r) => r.completed === true));
+      const inProgress = !isCompleted && (uniqueWatched > 0 || g.rows.length > 0);
+      const mapKey = `${mType}:${tid}`;
+      const existing = map.get(mapKey);
+      map.set(mapKey, {
+        title: cached?.title || g.title || existing?.title || '',
+        ptTitle: cached?.ptTitle ?? existing?.ptTitle ?? null,
+        originalTitle: cached?.originalTitle ?? existing?.originalTitle ?? null,
+        englishTitle: cached?.englishTitle ?? existing?.englishTitle ?? null,
+        completed: Boolean(existing?.completed || isCompleted),
+        inProgress: Boolean(existing?.inProgress || inProgress),
+        posterUrl: cached?.url ?? existing?.posterUrl ?? null,
+        year: cached?.year ?? existing?.year ?? null,
       });
     }
     return map;
-  }, [animeGroups, animeMetadata, tmdbCoverCache]);
+  }, [allWatchGroups, animeGroups, animeMetadata, tmdbCoverCache]);
+
+  const linkedAnimeStreamingWatched = useMemo(() => {
+    if (target.kind !== 'anilist' || target.mediaType !== 'ANIME') return 0;
+    const matchedGroups = animeGroups.filter((g) => {
+      const m = animeMetadata[g.id];
+      if (m?.anilistId && m.anilistId === target.entry.anilist_id) return true;
+      const c = animeCoverCache?.[g.id];
+      if (c && !c.unmatched && c.id === target.entry.anilist_id) return true;
+      return false;
+    });
+    if (!matchedGroups.length) return 0;
+    const rows = matchedGroups.flatMap((g) => g.rows);
+    return countUniqueCompletedEpisodes(rows, {
+      excludeMoviesAndSpecials: true,
+      groupTitle: matchedGroups[0]?.title || null,
+    }).count;
+  }, [target, animeGroups, animeMetadata, animeCoverCache]);
 
   const currentManualWatchKey =
-    target.kind === 'tmdb' ? `tmdb:${target.mediaType}:${target.tmdbId}` : null;
+    target.kind === 'tmdb'
+      ? `tmdb:${target.mediaType}:${target.tmdbId}`
+      : target.kind === 'crunchyroll' && isTmdbMode && tmdbDossier?.id
+        ? `tmdb:${tmdbDossier.mediaType}:${tmdbDossier.id}`
+        : null;
   const currentManualWatch = currentManualWatchKey
     ? manualWatchEntries[currentManualWatchKey] ?? null
     : null;
@@ -1883,17 +2004,36 @@ export function MediaDossier({
             <div className="max-w-xl space-y-2">
               {target.kind === 'tmdb' ? (
                 <div className="space-y-2">
-                  {currentManualWatch && (
-                    <div className="inline-flex flex-wrap items-center gap-2 rounded-lg border border-emerald-400/35 bg-emerald-500/10 px-3 py-1.5 text-xs text-emerald-200">
-                      <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>
-                        Assistido ({MANUAL_WATCH_ORIGIN_LABELS[currentManualWatch.origin] || 'Manual'})
-                        {currentManualWatch.watchedDate
-                          ? ` em ${formatIsoDate(currentManualWatch.watchedDate)}`
-                          : ''}
-                      </span>
-                    </div>
-                  )}
+                  {currentManualWatch && (() => {
+                    const manualProg = computeManualWatchProgress(
+                      currentManualWatch,
+                      tmdbDossier?.numberOfEpisodes ?? null,
+                    );
+                    const isPartial = currentManualWatch.status === 'CURRENT';
+                    return (
+                      <div className="space-y-2">
+                        <div className="inline-flex flex-wrap items-center gap-2 rounded-lg border border-emerald-400/35 bg-emerald-500/10 px-3 py-1.5 text-xs text-emerald-200">
+                          <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>
+                            {isPartial ? 'Em andamento' : 'Assistido'} (
+                            {MANUAL_WATCH_ORIGIN_LABELS[currentManualWatch.origin] || 'Manual'})
+                            {currentManualWatch.watchedDate
+                              ? ` em ${formatIsoDate(currentManualWatch.watchedDate)}`
+                              : ''}
+                            {currentManualWatch.season != null
+                              ? ` · T${currentManualWatch.season}`
+                              : ''}
+                          </span>
+                        </div>
+                        {target.mediaType === 'tv' &&
+                          manualProg &&
+                          (currentManualWatch.episodesWatched != null ||
+                            currentManualWatch.totalEpisodes != null) && (
+                            <ProgressBar model={manualProg} unit="episódios assistidos" />
+                          )}
+                      </div>
+                    );
+                  })()}
                   {!readOnly && onSaveManualWatchEntry && currentManualWatchKey && (
                     <div className="space-y-2">
                       {!manualWatchOpen ? (
@@ -1906,6 +2046,34 @@ export function MediaDossier({
                                 currentManualWatch.watchedDate ||
                                   new Date().toISOString().slice(0, 10),
                               );
+                              setManualWatchStatus(currentManualWatch.status ?? 'COMPLETED');
+                              setManualWatchSeason(
+                                currentManualWatch.season != null
+                                  ? String(currentManualWatch.season)
+                                  : '',
+                              );
+                              setManualWatchEpisodes(
+                                currentManualWatch.episodesWatched != null
+                                  ? String(currentManualWatch.episodesWatched)
+                                  : '',
+                              );
+                              setManualWatchTotal(
+                                currentManualWatch.totalEpisodes != null
+                                  ? String(currentManualWatch.totalEpisodes)
+                                  : tmdbDossier?.numberOfEpisodes
+                                    ? String(tmdbDossier.numberOfEpisodes)
+                                    : '',
+                              );
+                            } else {
+                              setManualWatchOrigin('streaming');
+                              setManualWatchStatus('COMPLETED');
+                              setManualWatchSeason('');
+                              setManualWatchEpisodes('');
+                              setManualWatchTotal(
+                                tmdbDossier?.numberOfEpisodes
+                                  ? String(tmdbDossier.numberOfEpisodes)
+                                  : '',
+                              );
                             }
                             setManualWatchOpen(true);
                           }}
@@ -1916,7 +2084,7 @@ export function MediaDossier({
                             : 'Marcar como assistido (manual)'}
                         </button>
                       ) : (
-                        <div className="rounded-xl border border-white/10 bg-[#0b1019] p-3 text-xs">
+                        <div className="space-y-2.5 rounded-xl border border-white/10 bg-[#0b1019] p-3 text-xs">
                           <div className="flex flex-wrap items-end gap-2">
                             <label className="space-y-1">
                               <span className="block text-[10px] text-[#8d9fb6]">Origem</span>
@@ -1927,10 +2095,24 @@ export function MediaDossier({
                                 }
                                 className="rounded-md border border-white/15 bg-[#111824] px-2 py-1 text-xs text-white"
                               >
+                                <option value="streaming">Streaming (não importado)</option>
                                 <option value="bluray">Blu-ray</option>
                                 <option value="tv">TV</option>
                                 <option value="cinema">Cinema</option>
                                 <option value="outro">Outro</option>
+                              </select>
+                            </label>
+                            <label className="space-y-1">
+                              <span className="block text-[10px] text-[#8d9fb6]">Status</span>
+                              <select
+                                value={manualWatchStatus}
+                                onChange={(e) =>
+                                  setManualWatchStatus(e.target.value as 'CURRENT' | 'COMPLETED')
+                                }
+                                className="rounded-md border border-white/15 bg-[#111824] px-2 py-1 text-xs text-white"
+                              >
+                                <option value="COMPLETED">Concluído</option>
+                                <option value="CURRENT">Em andamento</option>
                               </select>
                             </label>
                             <label className="space-y-1">
@@ -1942,12 +2124,68 @@ export function MediaDossier({
                                 className="rounded-md border border-white/15 bg-[#111824] px-2 py-1 text-xs text-white"
                               />
                             </label>
+                          </div>
+
+                          {target.mediaType === 'tv' && (
+                            <div className="flex flex-wrap items-end gap-2">
+                              <label className="space-y-1">
+                                <span className="block text-[10px] text-[#8d9fb6]">Temporada</span>
+                                <input
+                                  type="number"
+                                  min={0}
+                                  max={99}
+                                  placeholder="Ex.: 3"
+                                  value={manualWatchSeason}
+                                  onChange={(e) => setManualWatchSeason(e.target.value)}
+                                  className="w-20 rounded-md border border-white/15 bg-[#111824] px-2 py-1 text-xs text-white tabular-nums"
+                                />
+                              </label>
+                              <label className="space-y-1">
+                                <span className="block text-[10px] text-[#8d9fb6]">Ep. assistidos</span>
+                                <input
+                                  type="number"
+                                  min={0}
+                                  max={9999}
+                                  placeholder="Ex.: 30"
+                                  value={manualWatchEpisodes}
+                                  onChange={(e) => setManualWatchEpisodes(e.target.value)}
+                                  className="w-24 rounded-md border border-white/15 bg-[#111824] px-2 py-1 text-xs text-white tabular-nums"
+                                />
+                              </label>
+                              <label className="space-y-1">
+                                <span className="block text-[10px] text-[#8d9fb6]">Total de ep.</span>
+                                <input
+                                  type="number"
+                                  min={1}
+                                  max={9999}
+                                  placeholder={tmdbDossier?.numberOfEpisodes ? String(tmdbDossier.numberOfEpisodes) : 'Ex.: 46'}
+                                  value={manualWatchTotal}
+                                  onChange={(e) => setManualWatchTotal(e.target.value)}
+                                  className="w-24 rounded-md border border-white/15 bg-[#111824] px-2 py-1 text-xs text-white tabular-nums"
+                                />
+                              </label>
+                            </div>
+                          )}
+
+                          <div className="flex flex-wrap items-center gap-2">
                             <button
                               type="button"
                               disabled={savingManualWatch}
                               onClick={async () => {
                                 setSavingManualWatch(true);
                                 try {
+                                  const seasonNum =
+                                    manualWatchSeason.trim() !== '' && Number.isFinite(Number(manualWatchSeason))
+                                      ? Math.max(0, Math.trunc(Number(manualWatchSeason)))
+                                      : null;
+                                  const epWatchedNum =
+                                    manualWatchEpisodes.trim() !== '' && Number.isFinite(Number(manualWatchEpisodes))
+                                      ? Math.max(0, Math.trunc(Number(manualWatchEpisodes)))
+                                      : null;
+                                  const totalEpNum =
+                                    manualWatchTotal.trim() !== '' && Number.isFinite(Number(manualWatchTotal)) && Number(manualWatchTotal) > 0
+                                      ? Math.trunc(Number(manualWatchTotal))
+                                      : null;
                                   await onSaveManualWatchEntry(
                                     {
                                       key: currentManualWatchKey,
@@ -1966,6 +2204,10 @@ export function MediaDossier({
                                         manualWatchDate ||
                                         new Date().toISOString().slice(0, 10),
                                       origin: manualWatchOrigin,
+                                      status: manualWatchStatus,
+                                      ...(seasonNum != null ? { season: seasonNum } : {}),
+                                      ...(epWatchedNum != null ? { episodesWatched: epWatchedNum } : {}),
+                                      ...(totalEpNum != null ? { totalEpisodes: totalEpNum } : {}),
                                       updatedAt: Date.now(),
                                     },
                                     currentManualWatchKey,
@@ -2033,7 +2275,7 @@ export function MediaDossier({
                             primaryMedia,
                             cachedCrunchyCover,
                           ),
-                      { groupTitle: pageTitle },
+                      { groupTitle: pageTitle, manualEntry: currentManualWatch },
                     )}
                     unit="episódios assistidos"
                   />
@@ -2120,18 +2362,36 @@ export function MediaDossier({
                     </div>
                   )}
                 </>
-              ) : (
-                <ProgressBar
-                  model={computeProgress(
-                    target.entry.progress,
-                    publishedAnimeCount(primaryMedia),
-                    target.entry.status === 'COMPLETED',
-                  )}
-                  unit="episódios assistidos"
-                  entryStatus={target.entry.status}
-                  publicationStatus={primaryMedia?.status}
-                />
-              )}
+              ) : (() => {
+                const effectiveProgress = Math.max(
+                  target.entry.progress || 0,
+                  linkedAnimeStreamingWatched,
+                );
+                const pubTotal = publishedAnimeCount(primaryMedia);
+                const isUnstartedPlanned =
+                  target.entry.status === 'PLANNING' && (target.entry.progress || 0) === 0;
+                const effectiveStatus =
+                  target.entry.status === 'COMPLETED' ||
+                  (!isUnstartedPlanned &&
+                    primaryMedia?.status === 'FINISHED' &&
+                    pubTotal !== null &&
+                    pubTotal > 0 &&
+                    effectiveProgress >= pubTotal)
+                    ? 'COMPLETED'
+                    : target.entry.status || '';
+                return (
+                  <ProgressBar
+                    model={computeProgress(
+                      effectiveProgress,
+                      pubTotal,
+                      effectiveStatus === 'COMPLETED',
+                    )}
+                    unit="episódios assistidos"
+                    entryStatus={effectiveStatus}
+                    publicationStatus={primaryMedia?.status}
+                  />
+                );
+              })()}
             </div>
 
             {target.kind === 'crunchyroll' && !isTmdbMode && !primaryMedia?.id && (
@@ -4096,110 +4356,189 @@ export function MediaDossier({
         );
       })()}
 
-      {/* Community Recommendations from AniList */}
-      {!isTmdbMode && details && (
-        <section className="rounded-2xl border border-white/[0.07] bg-[#111824] p-6">
-          <h2 className="font-display text-lg font-semibold text-white">
-            Recomendações da comunidade AniList
-          </h2>
-          <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4 md:grid-cols-6">
-            {(details.recommendations?.nodes || [])
-              .filter((n) => n.mediaRecommendation)
-              .slice(0, 12)
-              .map((rec, idx) => {
+      {/* Community Recommendations from AniList — open inside Atlas by default + paginated <> */}
+      {!isTmdbMode && details && (() => {
+        const allRecs = (details.recommendations?.nodes || []).filter((n) => n.mediaRecommendation);
+        const totalRecPages = Math.max(1, Math.ceil(allRecs.length / RELATED_PER_PAGE));
+        const safeRecPage = Math.min(aniRecsPage, totalRecPages - 1);
+        const visibleRecs = allRecs.slice(
+          safeRecPage * RELATED_PER_PAGE,
+          (safeRecPage + 1) * RELATED_PER_PAGE,
+        );
+        return (
+          <section className="rounded-2xl border border-white/[0.07] bg-[#111824] p-6" data-section="recomendacoes-anilist">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="font-display text-lg font-semibold text-white">
+                Recomendações da comunidade AniList{allRecs.length > 0 ? ` (${allRecs.length})` : ''}
+              </h2>
+              {totalRecPages > 1 && (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={safeRecPage === 0}
+                    onClick={() => setAniRecsPage((p) => Math.max(0, p - 1))}
+                    aria-label="Página anterior de recomendações AniList"
+                    className="flex h-7 w-7 items-center justify-center rounded-md border border-white/15 text-white transition hover:border-[#43c9bf]/50 disabled:cursor-not-allowed disabled:opacity-35"
+                  >
+                    <ChevronLeft className="h-4 w-4" aria-hidden="true" />
+                  </button>
+                  <span className="tabular-nums text-[11px] text-[#9eb0c7]">
+                    {safeRecPage + 1}/{totalRecPages}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={safeRecPage >= totalRecPages - 1}
+                    onClick={() => setAniRecsPage((p) => Math.min(totalRecPages - 1, p + 1))}
+                    aria-label="Próxima página de recomendações AniList"
+                    className="flex h-7 w-7 items-center justify-center rounded-md border border-white/15 text-white transition hover:border-[#43c9bf]/50 disabled:cursor-not-allowed disabled:opacity-35"
+                  >
+                    <ChevronRight className="h-4 w-4" aria-hidden="true" />
+                  </button>
+                </div>
+              )}
+            </div>
+            <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4 md:grid-cols-6">
+              {visibleRecs.map((rec, idx) => {
                 const node = rec.mediaRecommendation!;
                 const inManga = node.type === 'MANGA' && allMangaEntries.some((x) => x.media.id === node.id);
                 const inAnime = node.type === 'ANIME' && allAnimeEntries.some((x) => x.media.id === node.id);
+                const externalHref = isSafeHttpUrl(node.siteUrl)
+                  ? node.siteUrl!
+                  : `https://anilist.co/${node.type === 'ANIME' ? 'anime' : 'manga'}/${node.id}`;
+                const openInternal = () =>
+                  node.type === 'MANGA'
+                    ? onOpenManga(node.id, inManga ? undefined : node)
+                    : onOpenAnimeAniList(node.id, inAnime ? undefined : node);
                 return (
                   <div
                     key={`${node.id}-${idx}`}
-                    className="flex flex-col overflow-hidden rounded-xl border border-white/[0.08] bg-[#0b1019]"
+                    className="flex flex-col overflow-hidden rounded-xl border border-white/[0.08] bg-[#0b1019] transition hover:border-[#43c9bf]/50"
                   >
-                    <a
-                      href={
-                        isSafeHttpUrl(node.siteUrl)
-                          ? node.siteUrl!
-                          : `https://anilist.co/${node.type === 'ANIME' ? 'anime' : 'manga'}/${node.id}`
-                      }
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="aspect-[2/3] w-full overflow-hidden"
+                    <button
+                      type="button"
+                      onClick={openInternal}
+                      className="flex flex-1 flex-col text-left"
                     >
-                      <MediaImage
-                        src={resolveCoverUrl(node)}
-                        alt={resolveMediaTitle(node, aliases)}
-                        kind={node.type === 'ANIME' ? 'anime' : 'manga'}
-                      />
-                    </a>
-                    <div className="flex flex-1 flex-col justify-between gap-2 p-2.5">
-                      <div>
+                      <div className="aspect-[2/3] w-full overflow-hidden">
+                        <MediaImage
+                          src={resolveCoverUrl(node)}
+                          alt={resolveMediaTitle(node, aliases)}
+                          kind={node.type === 'ANIME' ? 'anime' : 'manga'}
+                        />
+                      </div>
+                      <div className="flex flex-1 flex-col justify-between gap-1.5 p-2.5">
                         <p className="tabular-nums text-[10px] font-medium text-[#43c9bf]">
                           {rec.rating != null ? `Votos: ${rec.rating}` : 'Recomendado'}
                         </p>
-                        <p className="mt-0.5 line-clamp-2 text-xs font-semibold text-white">
+                        <p className="line-clamp-2 text-xs font-semibold text-white">
                           {resolveMediaTitle(node, aliases)}
                         </p>
                       </div>
-                      {(inManga || inAnime) && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            inManga ? onOpenManga(node.id) : onOpenAnimeAniList(node.id)
-                          }
-                          className="rounded border border-[#43c9bf]/40 px-2 py-1 text-[11px] font-medium text-[#43c9bf] hover:bg-[#43c9bf]/10"
-                        >
-                          Ver no Atlas
-                        </button>
-                      )}
+                    </button>
+                    <div className="flex items-center justify-between border-t border-white/[0.06] px-2.5 py-1.5">
+                      <button
+                        type="button"
+                        onClick={openInternal}
+                        className="text-[11px] font-semibold text-[#43c9bf] hover:underline"
+                      >
+                        {inManga || inAnime ? 'Na coleção' : 'Abrir dossiê'}
+                      </button>
+                      <a
+                        href={externalHref}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        aria-label={`Abrir ${resolveMediaTitle(node, aliases)} no AniList`}
+                        className="text-[#7c8da5] hover:text-white"
+                      >
+                        <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                      </a>
                     </div>
                   </div>
                 );
               })}
-            {!(details.recommendations?.nodes || []).filter((n) => n.mediaRecommendation).length && (
-              <p className="col-span-full text-xs text-[#7c8da5]">
-                Nenhuma recomendação da comunidade retornada pelo AniList.
-              </p>
-            )}
-          </div>
-        </section>
-      )}
+              {!allRecs.length && (
+                <p className="col-span-full text-xs text-[#7c8da5]">
+                  Nenhuma recomendação da comunidade retornada pelo AniList.
+                </p>
+              )}
+            </div>
+          </section>
+        );
+      })()}
 
-      {/* Local Similar Works */}
-      {similarLocal.length > 0 && (
-        <section className="rounded-2xl border border-white/[0.07] bg-[#111824] p-6">
-          <h2 className="font-display text-lg font-semibold text-white">
-            Semelhantes na sua biblioteca
-          </h2>
-          <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4 md:grid-cols-6">
-            {similarLocal.map(({ entry, common }) => (
-              <button
-                key={entry.media.id}
-                type="button"
-                onClick={() =>
-                  entry.media_type === 'ANIME'
-                    ? onOpenAnimeAniList(entry.media.id)
-                    : onOpenManga(entry.media.id)
-                }
-                className="flex flex-col overflow-hidden rounded-xl border border-white/[0.07] bg-[#0b1019] text-left transition hover:border-[#eab56b]/50"
-              >
-                <div className="aspect-[2/3] w-full">
-                  <MediaImage
-                    src={resolveCoverUrl(entry.media)}
-                    alt={resolveMediaTitle(entry.media, aliases)}
-                    kind={entry.media_type === 'ANIME' ? 'anime' : 'manga'}
-                  />
+      {/* Local Similar Works — paginated <> beyond 12 */}
+      {similarLocal.length > 0 && (() => {
+        const totalSimPages = Math.max(1, Math.ceil(similarLocal.length / RELATED_PER_PAGE));
+        const safeSimPage = Math.min(similarLocalPage, totalSimPages - 1);
+        const visibleSimilar = similarLocal.slice(
+          safeSimPage * RELATED_PER_PAGE,
+          (safeSimPage + 1) * RELATED_PER_PAGE,
+        );
+        return (
+          <section className="rounded-2xl border border-white/[0.07] bg-[#111824] p-6" data-section="semelhantes-local">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="font-display text-lg font-semibold text-white">
+                Semelhantes na sua biblioteca ({similarLocal.length})
+              </h2>
+              {totalSimPages > 1 && (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={safeSimPage === 0}
+                    onClick={() => setSimilarLocalPage((p) => Math.max(0, p - 1))}
+                    aria-label="Página anterior de semelhantes"
+                    className="flex h-7 w-7 items-center justify-center rounded-md border border-white/15 text-white transition hover:border-[#eab56b]/50 disabled:cursor-not-allowed disabled:opacity-35"
+                  >
+                    <ChevronLeft className="h-4 w-4" aria-hidden="true" />
+                  </button>
+                  <span className="tabular-nums text-[11px] text-[#9eb0c7]">
+                    {safeSimPage + 1}/{totalSimPages}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={safeSimPage >= totalSimPages - 1}
+                    onClick={() => setSimilarLocalPage((p) => Math.min(totalSimPages - 1, p + 1))}
+                    aria-label="Próxima página de semelhantes"
+                    className="flex h-7 w-7 items-center justify-center rounded-md border border-white/15 text-white transition hover:border-[#eab56b]/50 disabled:cursor-not-allowed disabled:opacity-35"
+                  >
+                    <ChevronRight className="h-4 w-4" aria-hidden="true" />
+                  </button>
                 </div>
-                <div className="p-2.5">
-                  <p className="line-clamp-2 text-xs font-semibold text-white">
-                    {resolveMediaTitle(entry.media, aliases)}
-                  </p>
-                  <p className="mt-1 text-[11px] text-[#8d9fb6]">{common} gêneros em comum</p>
-                </div>
-              </button>
-            ))}
-          </div>
-        </section>
-      )}
+              )}
+            </div>
+            <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4 md:grid-cols-6">
+              {visibleSimilar.map(({ entry, common }) => (
+                <button
+                  key={entry.media.id}
+                  type="button"
+                  onClick={() =>
+                    entry.media_type === 'ANIME'
+                      ? onOpenAnimeAniList(entry.media.id)
+                      : onOpenManga(entry.media.id)
+                  }
+                  className="flex flex-col overflow-hidden rounded-xl border border-white/[0.07] bg-[#0b1019] text-left transition hover:border-[#eab56b]/50"
+                >
+                  <div className="aspect-[2/3] w-full">
+                    <MediaImage
+                      src={resolveCoverUrl(entry.media)}
+                      alt={resolveMediaTitle(entry.media, aliases)}
+                      kind={entry.media_type === 'ANIME' ? 'anime' : 'manga'}
+                    />
+                  </div>
+                  <div className="p-2.5">
+                    <p className="line-clamp-2 text-xs font-semibold text-white">
+                      {resolveMediaTitle(entry.media, aliases)}
+                    </p>
+                    <p className="mt-1 text-[11px] text-[#8d9fb6]">
+                      {common === 1 ? '1 tema em comum' : `${common} temas em comum`}
+                    </p>
+                  </div>
+                </button>
+              ))}
+            </div>
+          </section>
+        );
+      })()}
 
       {/* Embedded Trailer moved to the very last section */}
       {(trailerEmbedUrl || trailerUrl) && (

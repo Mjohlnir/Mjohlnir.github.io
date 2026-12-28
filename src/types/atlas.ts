@@ -389,6 +389,7 @@ export interface TmdbCoverCacheItem {
   lastQueryCleaned?: string;
   endpointsTried?: string[];
   lastError?: string | null;
+  collectionName?: string;
   matcherVersion?: number;
 }
 
@@ -686,7 +687,7 @@ export interface ComicEntry {
   updatedAt: string;
 }
 
-export type ManualWatchOrigin = 'bluray' | 'tv' | 'cinema' | 'outro';
+export type ManualWatchOrigin = 'streaming' | 'bluray' | 'tv' | 'cinema' | 'outro';
 
 export interface ManualWatchEntry {
   key: string;
@@ -697,6 +698,10 @@ export interface ManualWatchEntry {
   posterUrl?: string | null;
   watchedDate: string;
   origin: ManualWatchOrigin;
+  status?: 'CURRENT' | 'COMPLETED';
+  season?: number | null;
+  episodesWatched?: number | null;
+  totalEpisodes?: number | null;
   updatedAt?: number;
 }
 
