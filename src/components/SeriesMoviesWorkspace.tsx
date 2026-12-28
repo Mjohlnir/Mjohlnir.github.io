@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronDown,
   ChevronUp,
@@ -13,6 +13,12 @@ import {
 } from 'lucide-react';
 import { BannerHeader, type BannerOption } from '@/src/components/BannerHeader';
 import { MediaImage } from '@/src/components/MediaImage';
+import {
+  consumePendingScrollRestore,
+  readWorkspaceViewState,
+  saveWorkspaceViewState,
+  scheduleWindowScrollRestore,
+} from '@/src/lib/viewState';
 import { ProgressBar } from '@/src/components/ProgressBar';
 import { loadSavedJellyfinSession } from '@/src/lib/jellyfin';
 import { loadSavedPlexSession } from '@/src/lib/plex';
@@ -81,6 +87,7 @@ interface SeriesMoviesWorkspaceProps {
   onUploadBanner: (file: File) => Promise<void>;
   onOpenGroup: (seriesId: string) => void;
   readOnly?: boolean;
+  viewStateScope?: string;
 }
 
 function formatDurationMinutes(totalMs: number): string {
@@ -104,9 +111,17 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
   onUploadBanner,
   onOpenGroup,
   readOnly = false,
+  viewStateScope,
 }: SeriesMoviesWorkspaceProps) {
   const isSeries = mode === 'series';
+  const viewStateSection = isSeries ? 'series' : 'filmes';
   const storageKey = isSeries ? 'atlas-series-layout' : 'atlas-filmes-layout';
+  const initialViewState = useMemo(
+    () => readWorkspaceViewState(viewStateScope, viewStateSection),
+    [viewStateScope, viewStateSection],
+  );
+  const initialFilters = initialViewState?.filters ?? {};
+
   const attemptedTmdbRef = useRef<Set<string>>(new Set());
   const attemptedManualIdRef = useRef<Map<string, number>>(new Map());
   const transientRetriesRef = useRef<Map<string, number>>(new Map());
@@ -128,17 +143,46 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
     return 'large';
   });
 
-  const [statusFilter, setStatusFilter] = useState('all');
-  const [query, setQuery] = useState('');
-  const [genreFilter, setGenreFilter] = useState('');
-  const [yearFilter, setYearFilter] = useState('all');
-  const [libraryFilter, setLibraryFilter] = useState('');
-  const [platformFilter, setPlatformFilter] = useState('all');
-  const [sort, setSort] = useState<'recent' | 'rating' | 'alpha' | 'count' | 'year'>('recent');
-  const [showMoreFilters, setShowMoreFilters] = useState(false);
-  const [visibleLimit, setVisibleLimit] = useState(48);
+  const [statusFilter, setStatusFilter] = useState(() =>
+    typeof initialFilters.statusFilter === 'string' ? initialFilters.statusFilter : 'all',
+  );
+  const [query, setQuery] = useState(() =>
+    typeof initialFilters.query === 'string' ? initialFilters.query : '',
+  );
+  const [genreFilter, setGenreFilter] = useState(() =>
+    typeof initialFilters.genreFilter === 'string' ? initialFilters.genreFilter : '',
+  );
+  const [yearFilter, setYearFilter] = useState(() =>
+    typeof initialFilters.yearFilter === 'string' ? initialFilters.yearFilter : 'all',
+  );
+  const [libraryFilter, setLibraryFilter] = useState(() =>
+    typeof initialFilters.libraryFilter === 'string' ? initialFilters.libraryFilter : '',
+  );
+  const [platformFilter, setPlatformFilter] = useState(() =>
+    typeof initialFilters.platformFilter === 'string' ? initialFilters.platformFilter : 'all',
+  );
+  const [sort, setSort] = useState<'recent' | 'rating' | 'alpha' | 'count' | 'year'>(() => {
+    const saved = initialFilters.sort;
+    return saved === 'recent' ||
+      saved === 'rating' ||
+      saved === 'alpha' ||
+      saved === 'count' ||
+      saved === 'year'
+      ? saved
+      : 'recent';
+  });
+  const [showMoreFilters, setShowMoreFilters] = useState(() =>
+    Boolean(initialViewState?.showMoreFilters),
+  );
+  const [visibleLimit, setVisibleLimit] = useState(() =>
+    typeof initialViewState?.visibleLimit === 'number' && initialViewState.visibleLimit >= 48
+      ? initialViewState.visibleLimit
+      : 48,
+  );
   const [tmdbTick, setTmdbTick] = useState(0);
-  const [expandedSeries, setExpandedSeries] = useState<string | null>(null);
+  const [expandedSeries, setExpandedSeries] = useState<string | null>(() =>
+    typeof initialViewState?.expandedSeries === 'string' ? initialViewState.expandedSeries : null,
+  );
   const jellyfinServerUrl = useMemo(
     () => (readOnly ? null : loadSavedJellyfinSession()?.serverUrl || null),
     [readOnly],
@@ -157,16 +201,83 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
     }
   }, [readOnly, layout, storageKey]);
 
+  const prevModeRef = useRef(mode);
   useEffect(() => {
-    setStatusFilter('all');
-    setQuery('');
-    setGenreFilter('');
-    setYearFilter('all');
-    setLibraryFilter('');
-    setPlatformFilter('all');
-    setVisibleLimit(48);
-    setExpandedSeries(null);
-  }, [mode]);
+    if (prevModeRef.current === mode) return;
+    prevModeRef.current = mode;
+    const saved = readWorkspaceViewState(viewStateScope, mode === 'series' ? 'series' : 'filmes');
+    const savedFilters = saved?.filters ?? {};
+    setStatusFilter(typeof savedFilters.statusFilter === 'string' ? savedFilters.statusFilter : 'all');
+    setQuery(typeof savedFilters.query === 'string' ? savedFilters.query : '');
+    setGenreFilter(typeof savedFilters.genreFilter === 'string' ? savedFilters.genreFilter : '');
+    setYearFilter(typeof savedFilters.yearFilter === 'string' ? savedFilters.yearFilter : 'all');
+    setLibraryFilter(typeof savedFilters.libraryFilter === 'string' ? savedFilters.libraryFilter : '');
+    setPlatformFilter(typeof savedFilters.platformFilter === 'string' ? savedFilters.platformFilter : 'all');
+    setSort(
+      savedFilters.sort === 'recent' ||
+        savedFilters.sort === 'rating' ||
+        savedFilters.sort === 'alpha' ||
+        savedFilters.sort === 'count' ||
+        savedFilters.sort === 'year'
+        ? savedFilters.sort
+        : 'recent',
+    );
+    setShowMoreFilters(Boolean(saved?.showMoreFilters));
+    setVisibleLimit(typeof saved?.visibleLimit === 'number' && saved.visibleLimit >= 48 ? saved.visibleLimit : 48);
+    setExpandedSeries(typeof saved?.expandedSeries === 'string' ? saved.expandedSeries : null);
+  }, [mode, viewStateScope]);
+
+  const viewStateRef = useRef({
+    filters: {} as Record<string, string | boolean>,
+    visibleLimit,
+    expandedSeries,
+    showMoreFilters,
+  });
+  viewStateRef.current = {
+    filters: {
+      statusFilter,
+      query,
+      genreFilter,
+      yearFilter,
+      libraryFilter,
+      platformFilter,
+      sort,
+    },
+    visibleLimit,
+    expandedSeries,
+    showMoreFilters,
+  };
+
+  useEffect(() => {
+    if (!viewStateScope) return;
+    saveWorkspaceViewState(viewStateScope, viewStateSection, {
+      filters: viewStateRef.current.filters,
+      visibleLimit,
+      expandedSeries,
+      showMoreFilters,
+    });
+  }, [
+    viewStateScope,
+    viewStateSection,
+    statusFilter,
+    query,
+    genreFilter,
+    yearFilter,
+    libraryFilter,
+    platformFilter,
+    sort,
+    visibleLimit,
+    expandedSeries,
+    showMoreFilters,
+  ]);
+
+  useLayoutEffect(() => {
+    const pendingY = consumePendingScrollRestore(viewStateScope, viewStateSection);
+    if (pendingY !== null) {
+      return scheduleWindowScrollRestore(pendingY);
+    }
+    return undefined;
+  }, [viewStateScope, viewStateSection]);
 
   const ambiguousTitleKeys = useMemo(
     () => buildAmbiguousWatchGroupTitleKeys(groups, animeMetadata, tmdbCoverCache),

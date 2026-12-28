@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useState } from 'react';
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Clock,
   Columns3,
@@ -11,6 +11,12 @@ import {
 import { BannerHeader, type BannerOption } from '@/src/components/BannerHeader';
 import { MediaImage } from '@/src/components/MediaImage';
 import { ProgressBar } from '@/src/components/ProgressBar';
+import {
+  consumePendingScrollRestore,
+  readWorkspaceViewState,
+  saveWorkspaceViewState,
+  scheduleWindowScrollRestore,
+} from '@/src/lib/viewState';
 import {
   applyActivityDateOverride,
   buildActivityDateOverrideKeyForManga,
@@ -53,6 +59,7 @@ interface MangaWorkspaceProps {
   onRefreshChapterSources: () => Promise<void>;
   onRefreshMissingStaff?: () => Promise<void>;
   onOpenManga: (id: number) => void;
+  viewStateScope?: string;
 }
 
 export const MangaWorkspace = memo(function MangaWorkspace({
@@ -69,7 +76,14 @@ export const MangaWorkspace = memo(function MangaWorkspace({
   onRefreshChapterSources,
   onRefreshMissingStaff,
   onOpenManga,
+  viewStateScope,
 }: MangaWorkspaceProps) {
+  const initialViewState = useMemo(
+    () => readWorkspaceViewState(viewStateScope, 'mangas'),
+    [viewStateScope],
+  );
+  const initialFilters = initialViewState?.filters ?? {};
+
   const [layout, setLayout] = useState<LayoutMode>(() => {
     try {
       const saved = localStorage.getItem('manga-atlas-layout');
@@ -82,23 +96,106 @@ export const MangaWorkspace = memo(function MangaWorkspace({
     return 'large';
   });
 
-  const [query, setQuery] = useState('');
-  const [status, setStatus] = useState('');
-  const [genre, setGenre] = useState('');
-  const [format, setFormat] = useState('');
-  const [country, setCountry] = useState('');
-  const [publication, setPublication] = useState('');
-  const [tag, setTag] = useState('');
-  const [creator, setCreator] = useState('');
-  const [year, setYear] = useState('');
-  const [ratingFilter, setRatingFilter] = useState('');
-  const [sort, setSort] = useState('personal');
-  const [visibleLimit, setVisibleLimit] = useState(48);
-  const [showMoreFilters, setShowMoreFilters] = useState(false);
+  const [query, setQuery] = useState(() =>
+    typeof initialFilters.query === 'string' ? initialFilters.query : '',
+  );
+  const [status, setStatus] = useState(() =>
+    typeof initialFilters.status === 'string' ? initialFilters.status : '',
+  );
+  const [genre, setGenre] = useState(() =>
+    typeof initialFilters.genre === 'string' ? initialFilters.genre : '',
+  );
+  const [format, setFormat] = useState(() =>
+    typeof initialFilters.format === 'string' ? initialFilters.format : '',
+  );
+  const [country, setCountry] = useState(() =>
+    typeof initialFilters.country === 'string' ? initialFilters.country : '',
+  );
+  const [publication, setPublication] = useState(() =>
+    typeof initialFilters.publication === 'string' ? initialFilters.publication : '',
+  );
+  const [tag, setTag] = useState(() =>
+    typeof initialFilters.tag === 'string' ? initialFilters.tag : '',
+  );
+  const [creator, setCreator] = useState(() =>
+    typeof initialFilters.creator === 'string' ? initialFilters.creator : '',
+  );
+  const [year, setYear] = useState(() =>
+    typeof initialFilters.year === 'string' ? initialFilters.year : '',
+  );
+  const [ratingFilter, setRatingFilter] = useState(() =>
+    typeof initialFilters.ratingFilter === 'string' ? initialFilters.ratingFilter : '',
+  );
+  const [sort, setSort] = useState(() =>
+    typeof initialFilters.sort === 'string' ? initialFilters.sort : 'personal',
+  );
+  const [visibleLimit, setVisibleLimit] = useState(() =>
+    typeof initialViewState?.visibleLimit === 'number' && initialViewState.visibleLimit >= 48
+      ? initialViewState.visibleLimit
+      : 48,
+  );
+  const [showMoreFilters, setShowMoreFilters] = useState(() =>
+    Boolean(initialViewState?.showMoreFilters),
+  );
 
   const [refreshingChapters, setRefreshingChapters] = useState(false);
   const [refreshingStaff, setRefreshingStaff] = useState(false);
   const [chapterStatusMsg, setChapterStatusMsg] = useState('');
+
+  const viewStateRef = useRef({
+    filters: {} as Record<string, string | boolean>,
+    visibleLimit,
+    showMoreFilters,
+  });
+  viewStateRef.current = {
+    filters: {
+      query,
+      status,
+      genre,
+      format,
+      country,
+      publication,
+      tag,
+      creator,
+      year,
+      ratingFilter,
+      sort,
+    },
+    visibleLimit,
+    showMoreFilters,
+  };
+
+  useEffect(() => {
+    if (!viewStateScope) return;
+    saveWorkspaceViewState(viewStateScope, 'mangas', {
+      filters: viewStateRef.current.filters,
+      visibleLimit,
+      showMoreFilters,
+    });
+  }, [
+    viewStateScope,
+    query,
+    status,
+    genre,
+    format,
+    country,
+    publication,
+    tag,
+    creator,
+    year,
+    ratingFilter,
+    sort,
+    visibleLimit,
+    showMoreFilters,
+  ]);
+
+  useLayoutEffect(() => {
+    const pendingY = consumePendingScrollRestore(viewStateScope, 'mangas');
+    if (pendingY !== null) {
+      return scheduleWindowScrollRestore(pendingY);
+    }
+    return undefined;
+  }, [viewStateScope]);
 
   useEffect(() => {
     try {

@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronDown,
   ChevronUp,
@@ -13,6 +13,12 @@ import {
 import { BannerHeader, type BannerOption } from '@/src/components/BannerHeader';
 import { MediaImage } from '@/src/components/MediaImage';
 import { ProgressBar } from '@/src/components/ProgressBar';
+import {
+  consumePendingScrollRestore,
+  readWorkspaceViewState,
+  saveWorkspaceViewState,
+  scheduleWindowScrollRestore,
+} from '@/src/lib/viewState';
 import {
   batchFetchAnimeStreamingAndRelations,
   batchLookupAnimeCovers,
@@ -109,6 +115,7 @@ interface AnimeWorkspaceProps {
   activities?: ActivityItem[];
   activityDateOverrides?: ActivityDateOverridesMap;
   readOnly?: boolean;
+  viewStateScope?: string;
 }
 
 export const AnimeWorkspace = memo(function AnimeWorkspace({
@@ -128,12 +135,22 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
   activities = [],
   activityDateOverrides = {},
   readOnly = false,
+  viewStateScope,
 }: AnimeWorkspaceProps) {
+  const initialViewState = useMemo(
+    () => readWorkspaceViewState(viewStateScope, 'animes'),
+    [viewStateScope],
+  );
+  const initialFilters = initialViewState?.filters ?? {};
+
   const latestActivityByMediaId = useMemo(
     () => buildLatestActivityByMediaId(activities),
     [activities],
   );
-  const [sourceTab, setSourceTab] = useState<'all' | 'anilist' | 'crunchyroll'>('all');
+  const [sourceTab, setSourceTab] = useState<'all' | 'anilist' | 'crunchyroll'>(() => {
+    const saved = initialFilters.sourceTab;
+    return saved === 'all' || saved === 'anilist' || saved === 'crunchyroll' ? saved : 'all';
+  });
   const [layout, setLayout] = useState<LayoutMode>(() => {
     if (readOnly) return 'large';
     try {
@@ -147,19 +164,106 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
     return 'large';
   });
 
-  const [query, setQuery] = useState('');
-  const [yearFilter, setYearFilter] = useState('all');
-  const [statusFilter, setStatusFilter] = useState('all');
-  const [genreFilter, setGenreFilter] = useState('');
-  const [formatFilter, setFormatFilter] = useState('');
-  const [publicationFilter, setPublicationFilter] = useState('');
-  const [tagFilter, setTagFilter] = useState('');
-  const [ratingFilter, setRatingFilter] = useState('');
-  const [platformFilter, setPlatformFilter] = useState('all');
-  const [sort, setSort] = useState('recent');
-  const [visibleLimit, setVisibleLimit] = useState(48);
-  const [expandedSeries, setExpandedSeries] = useState<string | null>(null);
-  const [showMoreFilters, setShowMoreFilters] = useState(false);
+  const [query, setQuery] = useState(() =>
+    typeof initialFilters.query === 'string' ? initialFilters.query : '',
+  );
+  const [yearFilter, setYearFilter] = useState(() =>
+    typeof initialFilters.yearFilter === 'string' ? initialFilters.yearFilter : 'all',
+  );
+  const [statusFilter, setStatusFilter] = useState(() =>
+    typeof initialFilters.statusFilter === 'string' ? initialFilters.statusFilter : 'all',
+  );
+  const [genreFilter, setGenreFilter] = useState(() =>
+    typeof initialFilters.genreFilter === 'string' ? initialFilters.genreFilter : '',
+  );
+  const [formatFilter, setFormatFilter] = useState(() =>
+    typeof initialFilters.formatFilter === 'string' ? initialFilters.formatFilter : '',
+  );
+  const [publicationFilter, setPublicationFilter] = useState(() =>
+    typeof initialFilters.publicationFilter === 'string' ? initialFilters.publicationFilter : '',
+  );
+  const [tagFilter, setTagFilter] = useState(() =>
+    typeof initialFilters.tagFilter === 'string' ? initialFilters.tagFilter : '',
+  );
+  const [ratingFilter, setRatingFilter] = useState(() =>
+    typeof initialFilters.ratingFilter === 'string' ? initialFilters.ratingFilter : '',
+  );
+  const [platformFilter, setPlatformFilter] = useState(() =>
+    typeof initialFilters.platformFilter === 'string' ? initialFilters.platformFilter : 'all',
+  );
+  const [sort, setSort] = useState(() =>
+    typeof initialFilters.sort === 'string' ? initialFilters.sort : 'recent',
+  );
+  const [visibleLimit, setVisibleLimit] = useState(() =>
+    typeof initialViewState?.visibleLimit === 'number' && initialViewState.visibleLimit >= 48
+      ? initialViewState.visibleLimit
+      : 48,
+  );
+  const [expandedSeries, setExpandedSeries] = useState<string | null>(() =>
+    typeof initialViewState?.expandedSeries === 'string' ? initialViewState.expandedSeries : null,
+  );
+  const [showMoreFilters, setShowMoreFilters] = useState(() =>
+    Boolean(initialViewState?.showMoreFilters),
+  );
+
+  const viewStateRef = useRef({
+    filters: {} as Record<string, string | boolean>,
+    visibleLimit,
+    expandedSeries,
+    showMoreFilters,
+  });
+  viewStateRef.current = {
+    filters: {
+      sourceTab,
+      query,
+      yearFilter,
+      statusFilter,
+      genreFilter,
+      formatFilter,
+      publicationFilter,
+      tagFilter,
+      ratingFilter,
+      platformFilter,
+      sort,
+    },
+    visibleLimit,
+    expandedSeries,
+    showMoreFilters,
+  };
+
+  useEffect(() => {
+    if (!viewStateScope) return;
+    saveWorkspaceViewState(viewStateScope, 'animes', {
+      filters: viewStateRef.current.filters,
+      visibleLimit,
+      expandedSeries,
+      showMoreFilters,
+    });
+  }, [
+    viewStateScope,
+    sourceTab,
+    query,
+    yearFilter,
+    statusFilter,
+    genreFilter,
+    formatFilter,
+    publicationFilter,
+    tagFilter,
+    ratingFilter,
+    platformFilter,
+    sort,
+    visibleLimit,
+    expandedSeries,
+    showMoreFilters,
+  ]);
+
+  useLayoutEffect(() => {
+    const pendingY = consumePendingScrollRestore(viewStateScope, 'animes');
+    if (pendingY !== null) {
+      return scheduleWindowScrollRestore(pendingY);
+    }
+    return undefined;
+  }, [viewStateScope]);
 
   const [localCoverCache, setLocalCoverCache] = useState<Record<string, AnimeCoverCacheItem>>(() =>
     readOnly ? {} : readAnimeCoverCache(),

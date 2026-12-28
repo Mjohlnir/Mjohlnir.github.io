@@ -12213,6 +12213,214 @@ test('Prompt 10 Etapa 2: colisão movie/tv TMDB ID, fim de Episódio ?, Ψ→psi
   assert.ok(portfolio.badges.includes('Diretor/Criador recorrente'));
 });
 
+test('Prompt 11 Etapa 2: viewState persiste filtros/scroll por escopo, pilha de retorno de dossiês e chaves estáveis de workspace', async () => {
+  const fs = await import('node:fs');
+  const React = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const viewState = loadTsModule('src/lib/viewState.ts');
+  const { MediaDossier } = loadTsModule('src/components/MediaDossier.tsx');
+
+  // 1) Mock sessionStorage to test persistence & quota/private-mode resilience
+  const backingMap = new Map();
+  const prevDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
+  Object.defineProperty(globalThis, 'sessionStorage', {
+    configurable: true,
+    value: {
+      get length() {
+        return backingMap.size;
+      },
+      key(i) {
+        return [...backingMap.keys()][i] ?? null;
+      },
+      getItem(k) {
+        return backingMap.has(k) ? backingMap.get(k) : null;
+      },
+      setItem(k, v) {
+        backingMap.set(k, String(v));
+      },
+      removeItem(k) {
+        backingMap.delete(k);
+      },
+    },
+  });
+
+  try {
+    viewState.clearAllWorkspaceViewStates();
+    assert.equal(viewState.VIEW_STATE_PREFIX, 'atlas-view-state-v1:');
+
+    viewState.saveWorkspaceViewState('main:user-1', 'animes', {
+      scrollY: 1420,
+      filters: { sourceTab: 'crunchyroll', query: 'haikyu', sort: 'recent' },
+      visibleLimit: 96,
+      expandedSeries: 'cr-haikyu',
+      showMoreFilters: true,
+      originContext: 'animes',
+    });
+
+    // Partial update (filters only) must NOT overwrite scrollY
+    viewState.saveWorkspaceViewState('main:user-1', 'animes', {
+      filters: { sourceTab: 'crunchyroll', query: 'haikyu!!', sort: 'recent' },
+    });
+
+    const mainSaved = viewState.readWorkspaceViewState('main:user-1', 'animes');
+    assert.equal(mainSaved.scrollY, 1420);
+    assert.equal(mainSaved.filters.sourceTab, 'crunchyroll');
+    assert.equal(mainSaved.filters.query, 'haikyu!!');
+    assert.equal(mainSaved.visibleLimit, 96);
+    assert.equal(mainSaved.expandedSeries, 'cr-haikyu');
+    assert.equal(mainSaved.showMoreFilters, true);
+    assert.equal(mainSaved.originContext, 'animes');
+
+    // Mirror saved in sessionStorage under prefix
+    assert.ok(backingMap.has('atlas-view-state-v1:main:user-1:animes'));
+
+    // Namespace isolation: shared:<slug> does NOT see main:<uid>
+    assert.equal(viewState.readWorkspaceViewState('shared:mjohlnir', 'animes'), null);
+    viewState.saveWorkspaceViewState('shared:mjohlnir', 'animes', {
+      scrollY: 320,
+      filters: { sourceTab: 'all', query: 'frieren' },
+      visibleLimit: 48,
+    });
+    assert.equal(viewState.readWorkspaceViewState('main:user-1', 'animes').scrollY, 1420);
+    assert.equal(viewState.readWorkspaceViewState('shared:mjohlnir', 'animes').scrollY, 320);
+
+    // One-shot pending scroll restore semantics
+    viewState.markPendingScrollRestore('main:user-1', 'animes', 1420);
+    assert.equal(viewState.consumePendingScrollRestore('main:user-1', 'animes'), 1420);
+    assert.equal(viewState.consumePendingScrollRestore('main:user-1', 'animes'), null);
+
+    // clearWorkspaceViewStatesForScope clears only target scope
+    viewState.clearWorkspaceViewStatesForScope('shared:mjohlnir');
+    assert.equal(viewState.readWorkspaceViewState('shared:mjohlnir', 'animes'), null);
+    assert.equal(viewState.readWorkspaceViewState('main:user-1', 'animes').scrollY, 1420);
+
+    // clearAllWorkspaceViewStates wipes everything
+    viewState.markPendingScrollRestore('main:user-1', 'animes', 500);
+    viewState.clearAllWorkspaceViewStates();
+    assert.equal(viewState.readWorkspaceViewState('main:user-1', 'animes'), null);
+    assert.equal(viewState.consumePendingScrollRestore('main:user-1', 'animes'), null);
+    assert.equal(backingMap.size, 0);
+
+    // Resilience when sessionStorage throws (private mode / quota exceeded)
+    Object.defineProperty(globalThis, 'sessionStorage', {
+      configurable: true,
+      value: {
+        get length() {
+          throw new Error('blocked');
+        },
+        key() {
+          throw new Error('blocked');
+        },
+        getItem() {
+          throw new Error('blocked');
+        },
+        setItem() {
+          throw new Error('quota');
+        },
+        removeItem() {
+          throw new Error('blocked');
+        },
+      },
+    });
+    assert.doesNotThrow(() => {
+      viewState.saveWorkspaceViewState('main:priv', 'mangas', { scrollY: 880, visibleLimit: 72 });
+      assert.equal(viewState.readWorkspaceViewState('main:priv', 'mangas').scrollY, 880);
+      viewState.clearAllWorkspaceViewStates();
+    });
+  } finally {
+    if (prevDescriptor) {
+      Object.defineProperty(globalThis, 'sessionStorage', prevDescriptor);
+    } else {
+      delete globalThis.sessionStorage;
+    }
+  }
+
+  // 2) MediaDossier renders backLabel prop and default fallback
+  const dummyEntry = {
+    media_type: 'MANGA',
+    anilist_id: 42,
+    status: 'CURRENT',
+    progress: 10,
+    score: 8,
+    media: {
+      id: 42,
+      type: 'MANGA',
+      title: { romaji: 'Obra B', english: 'Obra B' },
+      genres: ['Action'],
+    },
+  };
+  const customBackHtml = renderToStaticMarkup(
+    React.createElement(MediaDossier, {
+      target: { kind: 'anilist', mediaType: 'MANGA', entry: dummyEntry },
+      allMangaEntries: [dummyEntry],
+      allAnimeEntries: [],
+      aliases: {},
+      chapterRefs: {},
+      chapterSources: {},
+      animeMetadata: {},
+      mangaRatings: {},
+      animeRatings: {},
+      backLabel: 'Voltar para Obra Anterior',
+      initialScrollY: 640,
+      onBack: () => {},
+      onEditModal: () => {},
+      onSaveCrunchyMetadata: async () => {},
+      onOpenManga: () => {},
+      onOpenAnimeAniList: () => {},
+    }),
+  );
+  assert.match(customBackHtml, /Voltar para Obra Anterior/);
+
+  const defaultBackHtml = renderToStaticMarkup(
+    React.createElement(MediaDossier, {
+      target: { kind: 'anilist', mediaType: 'MANGA', entry: dummyEntry },
+      allMangaEntries: [dummyEntry],
+      allAnimeEntries: [],
+      aliases: {},
+      chapterRefs: {},
+      chapterSources: {},
+      animeMetadata: {},
+      mangaRatings: {},
+      animeRatings: {},
+      onBack: () => {},
+      onEditModal: () => {},
+      onSaveCrunchyMetadata: async () => {},
+      onOpenManga: () => {},
+      onOpenAnimeAniList: () => {},
+    }),
+  );
+  assert.match(defaultBackHtml, /Voltar para a biblioteca/);
+
+  // 3) Static contract checks for App.tsx and workspaces
+  const appSrc = fs.readFileSync('src/App.tsx', 'utf8');
+  assert.equal((appSrc.match(/key="series"/g) || []).length, 2, 'Ambas instâncias de SeriesMoviesWorkspace (series) devem ter key="series"');
+  assert.equal((appSrc.match(/key="movie"/g) || []).length, 2, 'Ambas instâncias de SeriesMoviesWorkspace (movie) devem ter key="movie"');
+  assert.match(appSrc, /dossierHistoryStack/);
+  assert.match(appSrc, /sharedDossierHistoryStack/);
+  assert.match(appSrc, /clearAllWorkspaceViewStates\(\)/);
+  assert.match(appSrc, /clearWorkspaceViewStatesForScope\(/);
+  assert.match(appSrc, /if \(!dossierTarget\)/);
+  assert.match(appSrc, /if \(!sharedDossierTarget\)/);
+  assert.match(appSrc, /backLabel=\{mainBackLabel\}/);
+  assert.match(appSrc, /backLabel=\{sharedBackLabel\}/);
+  assert.match(appSrc, /initialScrollY=\{dossierInitialScrollY\}/);
+  assert.match(appSrc, /initialScrollY=\{sharedDossierInitialScrollY\}/);
+  assert.match(appSrc, /viewStateScope=\{mainViewStateScope\}/);
+  assert.match(appSrc, /viewStateScope=\{sharedViewStateScope\}/);
+
+  for (const file of [
+    'src/components/MangaWorkspace.tsx',
+    'src/components/AnimeWorkspace.tsx',
+    'src/components/SeriesMoviesWorkspace.tsx',
+  ]) {
+    const src = fs.readFileSync(file, 'utf8');
+    assert.match(src, /readWorkspaceViewState\(/, `${file} deve hidratar via readWorkspaceViewState`);
+    assert.match(src, /consumePendingScrollRestore\(/, `${file} deve consumir restore pendente`);
+    assert.match(src, /scheduleWindowScrollRestore\(/, `${file} deve restaurar rolagem com scheduleWindowScrollRestore`);
+    assert.match(src, /useLayoutEffect\(/, `${file} deve restaurar rolagem em useLayoutEffect`);
+  }
+});
+
 
 
 

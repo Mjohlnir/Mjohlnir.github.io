@@ -165,6 +165,8 @@ interface MediaDossierProps {
   mangaRatings: Record<string, Record<string, number>>;
   animeRatings: Record<string, Record<string, number>>;
   onBack: () => void;
+  backLabel?: string;
+  initialScrollY?: number | null;
   onEditModal: (target: ModalTarget) => void;
   onSaveCrunchyMetadata: (seriesId: string, patch: AnimeSeriesMetadata) => Promise<void>;
   onReclassifyWatchGroup?: (groupId: string, nextKind: WatchMediaKind | null) => Promise<void>;
@@ -218,6 +220,8 @@ export function MediaDossier({
   mangaRatings,
   animeRatings,
   onBack,
+  backLabel,
+  initialScrollY = null,
   onEditModal,
   onSaveCrunchyMetadata,
   onReclassifyWatchGroup,
@@ -474,7 +478,15 @@ export function MediaDossier({
 
   useEffect(() => {
     if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
-      window.scrollTo(0, 0);
+      const targetTop =
+        typeof initialScrollY === 'number' && Number.isFinite(initialScrollY) && initialScrollY > 0
+          ? Math.round(initialScrollY)
+          : 0;
+      try {
+        window.scrollTo({ top: targetTop, behavior: 'instant' as ScrollBehavior });
+      } catch {
+        window.scrollTo(0, targetTop);
+      }
     }
     setDetails(null);
     setHop2Media([]);
@@ -1471,7 +1483,7 @@ export function MediaDossier({
           className="inline-flex items-center gap-2 rounded-lg border border-white/10 bg-[#111824] px-3.5 py-2 text-xs font-semibold text-[#e2e8f0] transition hover:border-[#eab56b]/50"
         >
           <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
-          Voltar para a biblioteca
+          {backLabel || 'Voltar para a biblioteca'}
         </button>
 
         <span className="text-xs font-semibold tracking-[0.18em] text-[#eab56b]">

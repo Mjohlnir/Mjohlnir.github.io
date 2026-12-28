@@ -146,6 +146,15 @@ import {
   setTmdbWorkerStatus,
   type TmdbDiagnosticDetail,
 } from '@/src/lib/tmdbLog';
+import {
+  clearAllWorkspaceViewStates,
+  clearWorkspaceViewStatesForScope,
+  getCurrentWindowScrollY,
+  markPendingScrollRestore,
+  readWorkspaceViewState,
+  saveWorkspaceViewState,
+  type ViewStateSection,
+} from '@/src/lib/viewState';
 import type {
   ActivityDateOverride,
   ActivityDateOverridesMap,
@@ -185,6 +194,43 @@ interface CloudActivitiesCache {
   oldestUserActivityAt?: number;
   windowRepairV2?: boolean;
   activities: ActivityItem[];
+}
+
+interface DossierHistoryEntry {
+  target: ModalTarget;
+  scrollY: number;
+  label: string;
+}
+
+function isViewStateSection(
+  value: MainSection | null | undefined,
+): value is 'mangas' | 'animes' | 'series' | 'filmes' {
+  return value === 'mangas' || value === 'animes' || value === 'series' || value === 'filmes';
+}
+
+function getDossierDisplayLabel(
+  target: ModalTarget,
+  metaMap: Record<string, AnimeSeriesMetadata>,
+  animeCache: Record<string, AnimeCoverCacheItem>,
+  aliasesMap: Record<string, string>,
+): string {
+  if (target.kind === 'crunchyroll') {
+    return (
+      resolveWatchGroupTitle(
+        target.group,
+        metaMap[target.group.id],
+        null,
+        animeCache[target.group.id],
+        aliasesMap,
+      ) ||
+      target.group.title ||
+      'obra anterior'
+    );
+  }
+  if (target.kind === 'tmdb') {
+    return target.preview?.title || 'obra anterior';
+  }
+  return resolveMediaTitle(target.entry.media, aliasesMap) || 'obra anterior';
 }
 
 const SECTION_META: Record<MainSection, { title: string; subtitle: string }> = {
@@ -495,6 +541,8 @@ export default function App() {
   const [sharedError, setSharedError] = useState<string | null>(null);
   const [sharedSection, setSharedSection] = useState<MainSection>('perfil');
   const [sharedDossierTarget, setSharedDossierTarget] = useState<ModalTarget | null>(null);
+  const [sharedDossierHistoryStack, setSharedDossierHistoryStack] = useState<DossierHistoryEntry[]>([]);
+  const [sharedDossierInitialScrollY, setSharedDossierInitialScrollY] = useState<number | null>(null);
   const [sharedTagFilter, setSharedTagFilter] = useState<string | null>(null);
 
   // Persistent account state
@@ -534,10 +582,15 @@ export default function App() {
   const [accountHydratedForUid, setAccountHydratedForUid] = useState('');
   const [modalTarget, setModalTarget] = useState<ModalTarget | null>(null);
   const [dossierTarget, setDossierTarget] = useState<ModalTarget | null>(null);
+  const [dossierHistoryStack, setDossierHistoryStack] = useState<DossierHistoryEntry[]>([]);
+  const [dossierInitialScrollY, setDossierInitialScrollY] = useState<number | null>(null);
   const [globalTagFilter, setGlobalTagFilter] = useState<string | null>(null);
 
   const toastCounter = useRef(0);
   const loadedUserId = useRef('');
+  const dossierOriginSectionRef = useRef<ViewStateSection | null>(null);
+  const sharedDossierOriginSectionRef = useRef<ViewStateSection | null>(null);
+  const prevSharedSlugRef = useRef<string | null>(null);
   const autoActivityAttemptedKey = useRef('');
   const autoStaffAttemptedKey = useRef('');
   const mangaEntriesRef = useRef<LibraryEntry[]>([]);
@@ -1448,6 +1501,11 @@ export default function App() {
         loadedUserId.current = '';
         autoActivityAttemptedKey.current = '';
         autoStaffAttemptedKey.current = '';
+        dossierOriginSectionRef.current = null;
+        clearAllWorkspaceViewStates();
+        setDossierTarget(null);
+        setDossierHistoryStack([]);
+        setDossierInitialScrollY(null);
         setGoogleProviderToken(null);
         setUserRole('member');
         setUserPermissions(null);
@@ -1467,6 +1525,13 @@ export default function App() {
         return;
       }
       if (loadedUserId.current !== nextUser.id) {
+        if (loadedUserId.current) {
+          dossierOriginSectionRef.current = null;
+          clearAllWorkspaceViewStates();
+          setDossierTarget(null);
+          setDossierHistoryStack([]);
+          setDossierInitialScrollY(null);
+        }
         loadedUserId.current = nextUser.id;
         void syncRoleAndInvite(nextUser);
         void loadAccountData(nextUser.id);
@@ -1479,6 +1544,14 @@ export default function App() {
   }, [loadAccountData]);
 
   useEffect(() => {
+    const prevSlug = prevSharedSlugRef.current;
+    if (prevSlug && prevSlug !== sharedSlug) {
+      clearWorkspaceViewStatesForScope(`shared:${prevSlug}`);
+    }
+    prevSharedSlugRef.current = sharedSlug;
+    sharedDossierOriginSectionRef.current = null;
+    setSharedDossierHistoryStack([]);
+    setSharedDossierInitialScrollY(null);
     if (!sharedSlug) return;
     let active = true;
     setSharedLoading(true);
@@ -2788,12 +2861,69 @@ export default function App() {
     pushToast('Avaliações exportadas.', 'success');
   }
 
+  const mainViewStateScope = user?.id ? `main:${user.id}` : undefined;
+  const sharedViewStateScope = sharedSlug ? `shared:${sharedSlug}` : undefined;
+
+  function navigateToDossier(nextTarget: ModalTarget) {
+    if (!dossierTarget) {
+      if (isViewStateSection(section) && mainViewStateScope) {
+        const currentScrollY = getCurrentWindowScrollY();
+        saveWorkspaceViewState(mainViewStateScope, section, {
+          scrollY: currentScrollY,
+          originContext: section,
+        });
+        dossierOriginSectionRef.current = section;
+      } else {
+        dossierOriginSectionRef.current = null;
+      }
+      setDossierInitialScrollY(null);
+    } else {
+      const currentLabel = getDossierDisplayLabel(
+        dossierTarget,
+        animeMetadata,
+        animeCoverCache,
+        aliases,
+      );
+      const currentScrollY = getCurrentWindowScrollY();
+      setDossierHistoryStack((prev) => [
+        ...prev,
+        { target: dossierTarget, scrollY: currentScrollY, label: currentLabel },
+      ]);
+      setDossierInitialScrollY(null);
+    }
+    setDossierTarget(nextTarget);
+  }
+
+  function handleBackFromDossier() {
+    if (dossierHistoryStack.length > 0) {
+      const previous = dossierHistoryStack[dossierHistoryStack.length - 1];
+      setDossierHistoryStack((prev) => prev.slice(0, -1));
+      setDossierInitialScrollY(previous.scrollY);
+      setDossierTarget(previous.target);
+      return;
+    }
+    setDossierInitialScrollY(null);
+    setDossierTarget(null);
+    const origin = dossierOriginSectionRef.current;
+    dossierOriginSectionRef.current = null;
+    if (origin && mainViewStateScope) {
+      const saved = readWorkspaceViewState(mainViewStateScope, origin);
+      markPendingScrollRestore(mainViewStateScope, origin, saved?.scrollY ?? 0);
+    }
+  }
+
+  function clearMainDossierStack() {
+    dossierOriginSectionRef.current = null;
+    setDossierHistoryStack([]);
+    setDossierInitialScrollY(null);
+  }
+
   function openMangaDossier(id: number, discoverMedia?: AniListMedia) {
     const existing = mangaEntries.find((e) => e.media.id === id);
     if (existing) {
-      setDossierTarget({ kind: 'anilist', mediaType: 'MANGA', entry: existing });
+      navigateToDossier({ kind: 'anilist', mediaType: 'MANGA', entry: existing });
     } else if (discoverMedia) {
-      setDossierTarget({
+      navigateToDossier({
         kind: 'anilist',
         mediaType: 'MANGA',
         entry: {
@@ -2811,9 +2941,9 @@ export default function App() {
   function openAnimeAniListDossier(id: number, discoverMedia?: AniListMedia) {
     const existing = animeEntries.find((e) => e.media.id === id);
     if (existing) {
-      setDossierTarget({ kind: 'anilist', mediaType: 'ANIME', entry: existing });
+      navigateToDossier({ kind: 'anilist', mediaType: 'ANIME', entry: existing });
     } else if (discoverMedia) {
-      setDossierTarget({
+      navigateToDossier({
         kind: 'anilist',
         mediaType: 'ANIME',
         entry: {
@@ -2831,7 +2961,7 @@ export default function App() {
   function openAnimeSeriesDossier(seriesId: string) {
     const group = animeGroups.find((g) => g.id === seriesId);
     if (group) {
-      setDossierTarget({ kind: 'crunchyroll', group });
+      navigateToDossier({ kind: 'crunchyroll', group });
     }
   }
 
@@ -2873,10 +3003,10 @@ export default function App() {
       return false;
     });
     if (existingGroup) {
-      setDossierTarget({ kind: 'crunchyroll', group: existingGroup });
+      navigateToDossier({ kind: 'crunchyroll', group: existingGroup });
       return;
     }
-    setDossierTarget({ kind: 'tmdb', mediaType, tmdbId, preview });
+    navigateToDossier({ kind: 'tmdb', mediaType, tmdbId, preview });
   }
 
   async function handleReclassifyWatchGroup(groupId: string, nextKind: WatchMediaKind | null) {
@@ -2957,6 +3087,12 @@ export default function App() {
   }, [sharedProfile, sharedClassification.animeOnlyGroups]);
 
   const exitSharedMode = () => {
+    if (sharedSlug) {
+      clearWorkspaceViewStatesForScope(`shared:${sharedSlug}`);
+    }
+    sharedDossierOriginSectionRef.current = null;
+    setSharedDossierHistoryStack([]);
+    setSharedDossierInitialScrollY(null);
     try {
       const url = new URL(window.location.href);
       url.searchParams.delete('share');
@@ -3012,11 +3148,62 @@ export default function App() {
     const spReviews = sharedProfile.reviews || [];
     const spOwnerName = sharedProfile.owner.displayName || 'Usuário Atlas';
 
+    const navigateToSharedDossier = (nextTarget: ModalTarget) => {
+      if (!sharedDossierTarget) {
+        if (isViewStateSection(effectiveSection) && sharedViewStateScope) {
+          const currentScrollY = getCurrentWindowScrollY();
+          saveWorkspaceViewState(sharedViewStateScope, effectiveSection, {
+            scrollY: currentScrollY,
+            originContext: effectiveSection,
+          });
+          sharedDossierOriginSectionRef.current = effectiveSection;
+        } else {
+          sharedDossierOriginSectionRef.current = null;
+        }
+        setSharedDossierInitialScrollY(null);
+      } else {
+        const currentLabel = getDossierDisplayLabel(
+          sharedDossierTarget,
+          spMeta,
+          spAnimeCache,
+          spAliases,
+        );
+        const currentScrollY = getCurrentWindowScrollY();
+        setSharedDossierHistoryStack((prev) => [
+          ...prev,
+          { target: sharedDossierTarget, scrollY: currentScrollY, label: currentLabel },
+        ]);
+        setSharedDossierInitialScrollY(null);
+      }
+      setSharedDossierTarget(nextTarget);
+    };
+    const handleBackFromSharedDossier = () => {
+      if (sharedDossierHistoryStack.length > 0) {
+        const previous = sharedDossierHistoryStack[sharedDossierHistoryStack.length - 1];
+        setSharedDossierHistoryStack((prev) => prev.slice(0, -1));
+        setSharedDossierInitialScrollY(previous.scrollY);
+        setSharedDossierTarget(previous.target);
+        return;
+      }
+      setSharedDossierInitialScrollY(null);
+      setSharedDossierTarget(null);
+      const origin = sharedDossierOriginSectionRef.current;
+      sharedDossierOriginSectionRef.current = null;
+      if (origin && sharedViewStateScope) {
+        const saved = readWorkspaceViewState(sharedViewStateScope, origin);
+        markPendingScrollRestore(sharedViewStateScope, origin, saved?.scrollY ?? 0);
+      }
+    };
+    const sharedBackLabel =
+      sharedDossierHistoryStack.length > 0
+        ? `Voltar para ${sharedDossierHistoryStack[sharedDossierHistoryStack.length - 1].label}`
+        : 'Voltar para a biblioteca';
+
     const openSharedManga = (id: number, discoverMedia?: AniListMedia) => {
       const existing = spMangas.find((e) => e.media.id === id);
-      if (existing) setSharedDossierTarget({ kind: 'anilist', mediaType: 'MANGA', entry: existing });
+      if (existing) navigateToSharedDossier({ kind: 'anilist', mediaType: 'MANGA', entry: existing });
       else if (discoverMedia) {
-        setSharedDossierTarget({
+        navigateToSharedDossier({
           kind: 'anilist',
           mediaType: 'MANGA',
           entry: { media_type: 'MANGA', anilist_id: discoverMedia.id, media: discoverMedia, status: 'DISCOVER', progress: 0, score: 0 },
@@ -3025,9 +3212,9 @@ export default function App() {
     };
     const openSharedAnimeAniList = (id: number, discoverMedia?: AniListMedia) => {
       const existing = spAnimes.find((e) => e.media.id === id);
-      if (existing) setSharedDossierTarget({ kind: 'anilist', mediaType: 'ANIME', entry: existing });
+      if (existing) navigateToSharedDossier({ kind: 'anilist', mediaType: 'ANIME', entry: existing });
       else if (discoverMedia) {
-        setSharedDossierTarget({
+        navigateToSharedDossier({
           kind: 'anilist',
           mediaType: 'ANIME',
           entry: { media_type: 'ANIME', anilist_id: discoverMedia.id, media: discoverMedia, status: 'DISCOVER', progress: 0, score: 0 },
@@ -3040,7 +3227,7 @@ export default function App() {
       const group =
         allMergedShared.find((g) => g.id === seriesId) ||
         sharedWatchGroups.find((g) => g.id === seriesId);
-      if (group) setSharedDossierTarget({ kind: 'crunchyroll', group });
+      if (group) navigateToSharedDossier({ kind: 'crunchyroll', group });
     };
     const openSharedTmdb = (tmdbId: number, mediaType: TmdbMediaType, preview?: TmdbSummaryItem) => {
       const matchTmdb = (g: AnimeSeriesGroup) => {
@@ -3068,8 +3255,8 @@ export default function App() {
         return false;
       };
       const group = allMergedShared.find(matchTmdb) || sharedWatchGroups.find(matchTmdb);
-      if (group) setSharedDossierTarget({ kind: 'crunchyroll', group });
-      else setSharedDossierTarget({ kind: 'tmdb', mediaType, tmdbId, preview });
+      if (group) navigateToSharedDossier({ kind: 'crunchyroll', group });
+      else navigateToSharedDossier({ kind: 'tmdb', mediaType, tmdbId, preview });
     };
 
     const spMetaTitle = sharedDossierTarget
@@ -3111,6 +3298,9 @@ export default function App() {
           <SidebarNav
             section={effectiveSection}
             onSelectSection={(next) => {
+              sharedDossierOriginSectionRef.current = null;
+              setSharedDossierHistoryStack([]);
+              setSharedDossierInitialScrollY(null);
               setSharedDossierTarget(null);
               setSharedTagFilter(null);
               setSharedSection(next);
@@ -3204,13 +3394,18 @@ export default function App() {
                   tmdbCoverCache={spTmdbCache}
                   mangaRatings={sharedProfile.mangaRatings || {}}
                   animeRatings={sharedProfile.animeRatings || {}}
-                  onBack={() => setSharedDossierTarget(null)}
+                  onBack={handleBackFromSharedDossier}
+                  backLabel={sharedBackLabel}
+                  initialScrollY={sharedDossierInitialScrollY}
                   onEditModal={() => {}}
                   onSaveCrunchyMetadata={noopAsync}
                   onOpenManga={(id, dm) => openSharedManga(id, dm)}
                   onOpenAnimeAniList={(id, dm) => openSharedAnimeAniList(id, dm)}
                   onOpenTmdb={openSharedTmdb}
                   onSelectTag={(tag) => {
+                    sharedDossierOriginSectionRef.current = null;
+                    setSharedDossierHistoryStack([]);
+                    setSharedDossierInitialScrollY(null);
                     setSharedDossierTarget(null);
                     setSharedTagFilter(tag);
                   }}
@@ -3287,6 +3482,7 @@ export default function App() {
                 />
               ) : effectiveSection === 'mangas' ? (
                 <MangaWorkspace
+                  viewStateScope={sharedViewStateScope}
                   entries={spMangas}
                   aliases={spAliases}
                   chapterRefs={sharedProfile.chapterRefs || {}}
@@ -3301,6 +3497,7 @@ export default function App() {
                 />
               ) : effectiveSection === 'animes' ? (
                 <AnimeWorkspace
+                  viewStateScope={sharedViewStateScope}
                   animeEntries={spAnimes}
                   animeLastSync={sharedProfile.lastSync?.anime || null}
                   watchEvents={sharedClassification.animeOnlyWatchEvents}
@@ -3319,6 +3516,8 @@ export default function App() {
                 />
               ) : effectiveSection === 'series' ? (
                 <SeriesMoviesWorkspace
+                  key="series"
+                  viewStateScope={sharedViewStateScope}
                   mode="series"
                   groups={sharedClassification.seriesGroups}
                   animeMetadata={spMeta}
@@ -3332,6 +3531,8 @@ export default function App() {
                 />
               ) : effectiveSection === 'filmes' ? (
                 <SeriesMoviesWorkspace
+                  key="movie"
+                  viewStateScope={sharedViewStateScope}
                   mode="movie"
                   groups={sharedClassification.movieGroups}
                   animeMetadata={spMeta}
@@ -3474,11 +3675,17 @@ export default function App() {
       }
     : SECTION_META[section];
 
+  const mainBackLabel =
+    dossierHistoryStack.length > 0
+      ? `Voltar para ${dossierHistoryStack[dossierHistoryStack.length - 1].label}`
+      : 'Voltar para a biblioteca';
+
   return (
     <div className="flex min-h-screen flex-col bg-[#090d14] text-[#eef2f7] lg:flex-row">
       <SidebarNav
         section={section}
         onSelectSection={(next) => {
+          clearMainDossierStack();
           setDossierTarget(null);
           setGlobalTagFilter(null);
           setSection(next);
@@ -3580,7 +3787,9 @@ export default function App() {
               tmdbCoverCache={tmdbCoverCache}
               mangaRatings={mangaRatings}
               animeRatings={animeRatings}
-              onBack={() => setDossierTarget(null)}
+              onBack={handleBackFromDossier}
+              backLabel={mainBackLabel}
+              initialScrollY={dossierInitialScrollY}
               onEditModal={(target) => setModalTarget(target)}
               onSaveCrunchyMetadata={async (seriesId, patch) => {
                 const saved = await saveAnimeSeriesMetadata(user.id, seriesId, patch);
@@ -3599,6 +3808,7 @@ export default function App() {
                 const lib = await loadLibraryEntries(user.id);
                 setMangaEntries(lib.mangas);
                 setAnimeEntries(lib.animes);
+                clearMainDossierStack();
                 setDossierTarget(null);
                 pushToast('Obra removida da biblioteca local.', 'success');
               }}
@@ -3606,6 +3816,7 @@ export default function App() {
               onOpenAnimeAniList={(id, discoverMedia) => openAnimeAniListDossier(id, discoverMedia)}
               onOpenTmdb={openTmdbDossier}
               onSelectTag={(tag) => {
+                clearMainDossierStack();
                 setDossierTarget(null);
                 setGlobalTagFilter(tag);
               }}
@@ -3708,6 +3919,7 @@ export default function App() {
             />
           ) : section === 'mangas' ? (
             <MangaWorkspace
+              viewStateScope={mainViewStateScope}
               entries={mangaEntries}
               aliases={aliases}
               chapterRefs={chapterRefs}
@@ -3730,6 +3942,7 @@ export default function App() {
             />
           ) : section === 'animes' ? (
             <AnimeWorkspace
+              viewStateScope={mainViewStateScope}
               animeEntries={animeEntries}
               animeLastSync={animeLastSync}
               watchEvents={watchGroupClassification.animeOnlyWatchEvents}
@@ -3754,6 +3967,8 @@ export default function App() {
             />
           ) : section === 'series' ? (
             <SeriesMoviesWorkspace
+              key="series"
+              viewStateScope={mainViewStateScope}
               mode="series"
               groups={watchGroupClassification.seriesGroups}
               animeMetadata={animeMetadata}
@@ -3773,6 +3988,8 @@ export default function App() {
             />
           ) : section === 'filmes' ? (
             <SeriesMoviesWorkspace
+              key="movie"
+              viewStateScope={mainViewStateScope}
               mode="movie"
               groups={watchGroupClassification.movieGroups}
               animeMetadata={animeMetadata}
@@ -3830,12 +4047,12 @@ export default function App() {
                 if (item.category === 'manga' && item.anilistId) {
                   const entry = mangaEntries.find((e) => e.anilist_id === item.anilistId);
                   if (entry) {
-                    setDossierTarget({ kind: 'anilist', mediaType: 'MANGA', entry });
+                    navigateToDossier({ kind: 'anilist', mediaType: 'MANGA', entry });
                   }
                 } else if (item.category === 'anime' && item.anilistId) {
                   const entry = animeEntries.find((e) => e.anilist_id === item.anilistId);
                   if (entry) {
-                    setDossierTarget({ kind: 'anilist', mediaType: 'ANIME', entry });
+                    navigateToDossier({ kind: 'anilist', mediaType: 'ANIME', entry });
                   }
                 } else if (item.groupId) {
                   const allGroups = [
@@ -3845,7 +4062,7 @@ export default function App() {
                   ];
                   const found = allGroups.find((g) => g.id === item.groupId);
                   if (found) {
-                    setDossierTarget({ kind: 'crunchyroll', group: found });
+                    navigateToDossier({ kind: 'crunchyroll', group: found });
                   }
                 } else if (item.category === 'comic') {
                   setSection('quadrinhos');
@@ -4230,6 +4447,7 @@ export default function App() {
                 type="button"
                 onClick={() => {
                   setProfileEditOpen(false);
+                  clearMainDossierStack();
                   setDossierTarget(null);
                   setSection('perfil');
                 }}
@@ -4321,7 +4539,7 @@ export default function App() {
         }}
         onOpenDossier={(t) => {
           setModalTarget(null);
-          setDossierTarget(t);
+          navigateToDossier(t);
         }}
       />
 
