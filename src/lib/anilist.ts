@@ -1336,23 +1336,60 @@ export async function batchLookupAnimeCovers(
   titles: string[],
 ): Promise<Record<string, AniListMedia[]>> {
   if (!titles.length) return {};
-  const searchTerms = titles.map((t) => extractAnimeSearchQueries(t)[0] || t);
-  const q = `query { ${searchTerms
-    .map(
-      (term, idx) =>
-        `a${idx}: Page(perPage:8){media(search:${JSON.stringify(term)},type:ANIME){id countryOfOrigin title{english romaji native} synonyms coverImage{extraLarge large} siteUrl averageScore bannerImage genres format seasonYear status episodes nextAiringEpisode{episode} popularity externalLinks{url site type}}}`,
-    )
-    .join(' ')} }`;
+  const primaryTerms = titles.map((t) => extractAnimeSearchQueries(t)[0] || t);
+  const queryFields = (terms: string[]) =>
+    `query { ${terms
+      .map(
+        (term, idx) =>
+          `a${idx}: Page(perPage:8){media(search:${JSON.stringify(term)},type:ANIME){id countryOfOrigin title{english romaji native} synonyms coverImage{extraLarge large} siteUrl averageScore bannerImage genres format seasonYear status episodes nextAiringEpisode{episode} popularity externalLinks{url site type}}}`,
+      )
+      .join(' ')} }`;
 
-  const sig = searchTerms.map((t) => t.trim().toLowerCase()).join('|');
-  const data = await anilistQuery<Record<string, { media?: AniListMedia[] }>>(q, {}, {
-    persistKey: `anime-covers:v2:${sig}`,
-    ttlMs: ANILIST_DAILY_TTL_MS,
-  });
+  const sig = primaryTerms.map((t) => t.trim().toLowerCase()).join('|');
+  const data = await anilistQuery<Record<string, { media?: AniListMedia[] }>>(
+    queryFields(primaryTerms),
+    {},
+    {
+      persistKey: `anime-covers:v2:${sig}`,
+      ttlMs: ANILIST_DAILY_TTL_MS,
+    },
+  );
   const out: Record<string, AniListMedia[]> = {};
+  const fallbackTargets: Array<{ title: string; term: string }> = [];
   titles.forEach((t, idx) => {
-    out[t] = data[`a${idx}`]?.media || [];
+    const hits = data[`a${idx}`]?.media || [];
+    out[t] = hits;
+    if (!hits.length) {
+      const queries = extractAnimeSearchQueries(t).slice(0, 2);
+      const second = queries[1];
+      if (second && second.trim().toLowerCase() !== (primaryTerms[idx] || '').trim().toLowerCase()) {
+        fallbackTargets.push({ title: t, term: second });
+      }
+    }
   });
+
+  if (fallbackTargets.length > 0) {
+    try {
+      const fbTerms = fallbackTargets.map((f) => f.term);
+      const fbSig = fbTerms.map((t) => t.trim().toLowerCase()).join('|');
+      const fbData = await anilistQuery<Record<string, { media?: AniListMedia[] }>>(
+        queryFields(fbTerms),
+        {},
+        {
+          persistKey: `anime-covers-fb:v2:${fbSig}`,
+          ttlMs: ANILIST_DAILY_TTL_MS,
+        },
+      );
+      fallbackTargets.forEach((f, idx) => {
+        const fbHits = fbData[`a${idx}`]?.media || [];
+        if (fbHits.length > 0) {
+          out[f.title] = fbHits;
+        }
+      });
+    } catch {
+      // Keep primary (empty) results if secondary fallback fails
+    }
+  }
   return out;
 }
 

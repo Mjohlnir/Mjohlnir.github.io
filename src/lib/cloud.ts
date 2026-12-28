@@ -66,12 +66,17 @@ async function fetchAllRows<T = Record<string, unknown>>(
   table: string,
   userId: string,
   orderColumn?: string,
-  tieBreakerColumn?: string,
+  tieBreakerColumn?: string | string[],
   options?: { columns?: string; pageSize?: number },
 ): Promise<T[]> {
   const db = getSupabase();
   const columns = options?.columns || '*';
   const pageSize = Math.max(100, Math.min(options?.pageSize ?? 500, 1000));
+  const tieBreakers = Array.isArray(tieBreakerColumn)
+    ? tieBreakerColumn
+    : tieBreakerColumn
+      ? [tieBreakerColumn]
+      : [];
   const result: T[] = [];
   for (let offset = 0; offset < 50000; offset += pageSize) {
     let query = db
@@ -82,8 +87,8 @@ async function fetchAllRows<T = Record<string, unknown>>(
     if (orderColumn) {
       query = query.order(orderColumn, { ascending: false, nullsFirst: false });
     }
-    if (tieBreakerColumn) {
-      query = query.order(tieBreakerColumn, { ascending: true });
+    for (const tb of tieBreakers) {
+      query = query.order(tb, { ascending: true });
     }
     const { data, error } = await query;
     if (error) throw error;
@@ -241,7 +246,7 @@ export async function loadLibraryEntries(userId: string): Promise<{
 }> {
   const db = getSupabase();
   const [rows, syncRes, hiddenPref] = await Promise.all([
-    fetchAllRows<RawDbLibraryRow>('library_entries', userId, 'media_type', 'anilist_id', {
+    fetchAllRows<RawDbLibraryRow>('library_entries', userId, 'updated_at', ['media_type', 'anilist_id'], {
       columns: 'media_type,anilist_id,status,progress,personal_score,payload',
       pageSize: 500,
     }),

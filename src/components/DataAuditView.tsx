@@ -1,17 +1,23 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
+  Ban,
   Check,
   CheckCircle2,
+  ChevronDown,
   Copy,
+  ExternalLink,
+  Film,
   Info,
   Link2,
   RefreshCw,
   Search,
   Terminal,
   Trash2,
+  Tv,
   UserPlus,
+  X,
 } from 'lucide-react';
 import {
   createAdminInvite,
@@ -32,12 +38,18 @@ import {
   isUnidentifiedWatchTitle,
   resolvePrimaryStreamingProvider,
 } from '@/src/lib/mediaHelpers';
-import { runUnifiedTmdbSearchPipeline, TMDB_MATCHER_VERSION } from '@/src/lib/tmdb';
+import {
+  fetchTmdbDossierCloud,
+  readCachedTmdbDossier,
+  runUnifiedTmdbSearchPipeline,
+  TMDB_MATCHER_VERSION,
+} from '@/src/lib/tmdb';
 import {
   clearTmdbLogs,
   formatTmdbDiagnosticLine,
   getTmdbLogSnapshot,
   subscribeTmdbLog,
+  type TmdbDiagnosticDetail,
 } from '@/src/lib/tmdbLog';
 import type {
   ActivityDateOverridesMap,
@@ -46,42 +58,236 @@ import type {
   AtlasInviteRecord,
   AuditIssue,
   TmdbCoverCacheItem,
+  TmdbDossier,
+  TmdbMediaType,
   TmdbSummaryItem,
 } from '@/src/types/atlas';
 
-export function detectMultiStreamingConflict(group: AnimeSeriesGroup): string | null {
-  const providers = new Set<string>();
-  const years = new Set<number>();
-  const kinds = new Set<'movie' | 'series'>();
+export interface StreamingPlatformBreakdown {
+  provider: string;
+  label: string;
+  kinds: Array<'movie' | 'series'>;
+  years: number[];
+}
+
+export function getMultiStreamingBreakdown(group: AnimeSeriesGroup): StreamingPlatformBreakdown[] {
+  const byProvider = new Map<
+    string,
+    { kinds: Set<'movie' | 'series'>; years: Set<number> }
+  >();
 
   for (const r of group.rows || []) {
     const prov = String(r.provider || 'crunchyroll').trim().toLowerCase() || 'crunchyroll';
-    providers.add(prov);
-    if (r.production_year != null && Number.isInteger(r.production_year)) {
-      years.add(Number(r.production_year));
+    let entry = byProvider.get(prov);
+    if (!entry) {
+      entry = { kinds: new Set(), years: new Set() };
+      byProvider.set(prov, entry);
     }
     if (r.media_kind === 'movie' || r.media_kind === 'series') {
-      kinds.add(r.media_kind);
+      entry.kinds.add(r.media_kind);
+    }
+    if (r.production_year != null && Number.isInteger(r.production_year)) {
+      entry.years.add(Number(r.production_year));
     }
   }
 
-  if (providers.size < 2) return null;
+  return [...byProvider.entries()].map(([provider, info]) => ({
+    provider,
+    label: formatWatchProviderLabel(provider),
+    kinds: [...info.kinds].sort(),
+    years: [...info.years].sort((a, b) => a - b),
+  }));
+}
+
+export function detectMultiStreamingConflict(group: AnimeSeriesGroup): string | null {
+  const breakdown = getMultiStreamingBreakdown(group);
+  if (breakdown.length < 2) return null;
+
+  const years = new Set<number>();
+  const kinds = new Set<'movie' | 'series'>();
+  for (const b of breakdown) {
+    for (const k of b.kinds) kinds.add(k);
+    for (const y of b.years) years.add(y);
+  }
 
   const reasons: string[] = [];
   if (kinds.has('movie') && kinds.has('series')) {
-    reasons.push('media_kind conflitante (movie vs. series)');
+    const kindByPlatform = breakdown
+      .filter((b) => b.kinds.length > 0)
+      .map((b) => `${b.label}: ${b.kinds.join('/')}`)
+      .join(' · ');
+    reasons.push(
+      `media_kind conflitante (movie vs. series)${kindByPlatform ? ` — ${kindByPlatform}` : ''}`,
+    );
   }
   if (years.size >= 2) {
     const sorted = [...years].sort((a, b) => a - b);
     const diff = sorted[sorted.length - 1] - sorted[0];
     if (diff >= 2) {
-      reasons.push(`anos divergentes (${sorted[0]} vs. ${sorted[sorted.length - 1]})`);
+      const yearByPlatform = breakdown
+        .filter((b) => b.years.length > 0)
+        .map((b) => `${b.label}: ${b.years.join('/')}`)
+        .join(' · ');
+      reasons.push(
+        `anos divergentes (${sorted[0]} vs. ${sorted[sorted.length - 1]})${yearByPlatform ? ` — ${yearByPlatform}` : ''}`,
+      );
     }
   }
 
   if (!reasons.length) return null;
-  const provList = [...providers].map((p) => formatWatchProviderLabel(p)).join(' + ');
+  const provList = breakdown.map((b) => b.label).join(' + ');
   return `Conflito em ${provList}: ${reasons.join(' · ')}`;
+}
+
+export interface ParsedCandidateSummary {
+  title: string;
+  year: number | null;
+  mediaType: TmdbMediaType;
+  id: number;
+  extraCount: number;
+}
+
+export function parseCandidateSummaryDisplay(summary?: string | null): ParsedCandidateSummary | null {
+  const clean = String(summary || '').trim();
+  if (!clean) return null;
+  const match = clean.match(/^(.*?)(?:\s+\((\d{4})\))?\s+\[(movie|tv)\s+#(\d+)\](?:\s+\+(\d+))?$/);
+  if (!match) return null;
+  const title = match[1].trim();
+  const id = Number(match[4]);
+  if (!title || !Number.isSafeInteger(id) || id <= 0) return null;
+  return {
+    title,
+    year: match[2] ? Number(match[2]) : null,
+    mediaType: match[3] === 'tv' ? 'tv' : 'movie',
+    id,
+    extraCount: match[5] ? Number(match[5]) : 0,
+  };
+}
+
+export type ParsedTmdbQueryInput =
+  | { kind: 'id'; id: number; mediaType: TmdbMediaType | null }
+  | { kind: 'title'; query: string };
+
+export function parseTmdbQueryInput(raw: string): ParsedTmdbQueryInput {
+  const clean = String(raw || '').trim();
+  if (!clean) return { kind: 'title', query: '' };
+
+  const urlMatch = clean.match(/themoviedb\.org\/(movie|tv)\/(\d+)/i);
+  if (urlMatch) {
+    const id = Number(urlMatch[2]);
+    if (Number.isSafeInteger(id) && id > 0) {
+      return { kind: 'id', id, mediaType: urlMatch[1].toLowerCase() === 'tv' ? 'tv' : 'movie' };
+    }
+  }
+
+  const prefixedMatch = clean.match(/^(movie|tv|filme|serie|série)\s*[:#/-]\s*(\d+)$/i);
+  if (prefixedMatch) {
+    const id = Number(prefixedMatch[2]);
+    if (Number.isSafeInteger(id) && id > 0) {
+      const token = prefixedMatch[1].toLowerCase();
+      return {
+        kind: 'id',
+        id,
+        mediaType: token === 'tv' || token === 'serie' || token === 'série' ? 'tv' : 'movie',
+      };
+    }
+  }
+
+  const bareDigits = clean.match(/^#?(\d{1,9})$/);
+  if (bareDigits) {
+    const id = Number(bareDigits[1]);
+    if (Number.isSafeInteger(id) && id > 0) {
+      return { kind: 'id', id, mediaType: null };
+    }
+  }
+
+  return { kind: 'title', query: clean };
+}
+
+export function splitTechnicalDetail(
+  rawDetail: string,
+  diag?: TmdbDiagnosticDetail | null,
+  candidateSummary?: string | null,
+): { primaryText: string; technicalLines: string[] } {
+  const parsedCand = parseCandidateSummaryDisplay(candidateSummary);
+  let primary = String(rawDetail || '').trim();
+  const technicalLines: string[] = [];
+
+  const embeddedIdx = primary.search(/(?:\s*·\s*|\s*\|\s*)query_raw=/);
+  if (embeddedIdx >= 0) {
+    const embedded = primary.slice(embeddedIdx).replace(/^(?:\s*·\s*|\s*\|\s*)/, '').trim();
+    primary = primary.slice(0, embeddedIdx).trim();
+    if (embedded) {
+      for (const part of embedded.split(/\s*\|\s*/)) {
+        const trimmed = part.trim();
+        if (trimmed) technicalLines.push(trimmed);
+      }
+    }
+  } else if (primary.startsWith('query_raw=')) {
+    for (const part of primary.split(/\s*\|\s*/)) {
+      const trimmed = part.trim();
+      if (trimmed) technicalLines.push(trimmed);
+    }
+    primary = '';
+  }
+
+  if (diag && technicalLines.length === 0) {
+    const endpoints = diag.endpoints_tried.length > 0 ? diag.endpoints_tried.join(', ') : 'nenhum';
+    technicalLines.push(`query_raw="${diag.query_raw}"`);
+    if (diag.query_cleaned && diag.query_cleaned !== diag.query_raw) {
+      technicalLines.push(`query_cleaned="${diag.query_cleaned}"`);
+    }
+    technicalLines.push(`endpoints_tried=[${endpoints}]`);
+    technicalLines.push(`candidates_count=${diag.candidates_count}`);
+    technicalLines.push(`http_status=${diag.http_status_or_error ?? 'none'}`);
+  } else if (technicalLines.length > 0) {
+    for (let i = 0; i < technicalLines.length; i++) {
+      technicalLines[i] = technicalLines[i].replace(/^http_status_or_error=/, 'http_status=');
+    }
+  }
+
+  if (parsedCand) {
+    const yearPart = parsedCand.year ? ` (${parsedCand.year})` : '';
+    const extraPart = parsedCand.extraCount > 0 ? ` · +${parsedCand.extraCount} opção(ões)` : '';
+    const label = `${parsedCand.title}${yearPart} · ${parsedCand.mediaType} #${parsedCand.id}${extraPart}`;
+    if (!primary.includes(`#${parsedCand.id}`)) {
+      primary = primary ? `${label} — ${primary}` : label;
+    } else if (primary.startsWith('candidate_found') || primary.startsWith('ambiguous_review')) {
+      primary = `${label}`;
+    } else if (primary.startsWith('Candidato encontrado para revisão:')) {
+      primary = `Sugestão: ${label}`;
+    } else if (primary.startsWith('Revisão ambígua')) {
+      primary = `${label} (múltiplos candidatos)`;
+    }
+  }
+
+  if (!primary) {
+    primary = technicalLines.length > 0 ? 'Sem título encontrado — veja os detalhes técnicos.' : '';
+  }
+
+  return { primaryText: primary, technicalLines };
+}
+
+function getKeyCrewMembers(dossier: TmdbDossier): Array<{ name: string; role: string }> {
+  const priorityJobs = new Set([
+    'Creator',
+    'Showrunner',
+    'Director',
+    'Series Director',
+    'Screenplay',
+    'Writer',
+  ]);
+  const seen = new Set<string>();
+  const out: Array<{ name: string; role: string }> = [];
+  for (const member of dossier.crew || []) {
+    if (!member?.name || !member.job || !priorityJobs.has(member.job)) continue;
+    const key = `${member.name}:${member.job}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ name: member.name, role: member.job });
+    if (out.length >= 3) break;
+  }
+  return out;
 }
 
 type CoverDiagnosisReason =
@@ -146,6 +352,396 @@ const COVER_REASON_META: Record<
   },
 };
 
+export interface TmdbQuickLinkTarget {
+  id: string;
+  group: AnimeSeriesGroup;
+  title: string;
+  kind: 'Filme' | 'Série';
+  expectedType: TmdbMediaType;
+  provider: string;
+  candidateSummary?: string | null;
+}
+
+export interface TmdbQuickLinkModalProps {
+  target: TmdbQuickLinkTarget;
+  query: string;
+  onQueryChange: (value: string) => void;
+  manualIdType: TmdbMediaType;
+  onManualIdTypeChange: (value: TmdbMediaType) => void;
+  candidates: TmdbSummaryItem[];
+  selectedKey: string | null;
+  onSelectCandidate: (cand: TmdbSummaryItem) => void;
+  selectedDossier: TmdbDossier | null;
+  selectedDossierLoading: boolean;
+  loading: boolean;
+  error: string;
+  saving: boolean;
+  rejecting: boolean;
+  rejectedKeys: string[];
+  onSubmitSearch: () => void;
+  onConfirmLink: () => void;
+  onRejectSuggestion?: () => void;
+  onClose: () => void;
+}
+
+export function TmdbQuickLinkModal({
+  target,
+  query,
+  onQueryChange,
+  manualIdType,
+  onManualIdTypeChange,
+  candidates,
+  selectedKey,
+  onSelectCandidate,
+  selectedDossier,
+  selectedDossierLoading,
+  loading,
+  error,
+  saving,
+  rejecting,
+  rejectedKeys,
+  onSubmitSearch,
+  onConfirmLink,
+  onRejectSuggestion,
+  onClose,
+}: TmdbQuickLinkModalProps) {
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const breakdown = useMemo(() => getMultiStreamingBreakdown(target.group), [target.group]);
+  const parsedInput = useMemo(() => parseTmdbQueryInput(query), [query]);
+  const needsManualTypePicker = parsedInput.kind === 'id' && parsedInput.mediaType === null;
+  const selectedCand = useMemo(
+    () => candidates.find((c) => `${c.mediaType}:${c.id}` === selectedKey) ?? null,
+    [candidates, selectedKey],
+  );
+  const rejectedSet = useMemo(() => new Set(rejectedKeys), [rejectedKeys]);
+  const keyCrew = useMemo(
+    () => (selectedDossier ? getKeyCrewMembers(selectedDossier) : []),
+    [selectedDossier],
+  );
+  const topCast = useMemo(
+    () => (selectedDossier?.cast || []).slice(0, 5),
+    [selectedDossier],
+  );
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && !saving) onClose();
+      }}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="tmdb-link-modal-title"
+        className="flex max-h-[90vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-violet-400/35 bg-[#0f1622] shadow-2xl"
+      >
+        {/* Header */}
+        <div className="flex items-start justify-between gap-3 border-b border-white/[0.08] bg-[#111824] px-5 py-4">
+          <div className="min-w-0 space-y-1.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <Link2 className="h-4 w-4 shrink-0 text-violet-300" aria-hidden="true" />
+              <h2
+                id="tmdb-link-modal-title"
+                className="font-display text-base font-semibold text-white"
+              >
+                Vincular TMDB
+              </h2>
+              <span className="rounded border border-white/10 bg-white/[0.05] px-1.5 py-0.5 text-[10px] font-semibold text-[#cbd5e1]">
+                {target.kind} ({target.expectedType})
+              </span>
+            </div>
+            <p className="truncate text-sm font-semibold text-white">{target.title}</p>
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[#9eb0c7]">
+              {breakdown.length > 0 ? (
+                breakdown.map((b) => (
+                  <span
+                    key={b.provider}
+                    className="rounded border border-white/10 bg-[#0b1019] px-2 py-0.5 text-[10px] text-[#cbd5e1]"
+                  >
+                    <strong className="font-semibold text-white">{b.label}</strong>
+                    {b.kinds.length > 0 ? `: ${b.kinds.join('/')}` : ''}
+                    {b.years.length > 0 ? ` (${b.years.join(', ')})` : ''}
+                  </span>
+                ))
+              ) : (
+                <span>Origem: {target.provider}</span>
+              )}
+            </div>
+          </div>
+          <button
+            type="button"
+            aria-label="Fechar modal"
+            disabled={saving}
+            onClick={onClose}
+            className="shrink-0 rounded-lg border border-white/10 bg-[#0b1019] px-2.5 py-1.5 text-[11px] font-semibold text-[#cbd5e1] hover:border-white/25 hover:text-white disabled:opacity-50"
+          >
+            <span className="inline-flex items-center gap-1">
+              <X className="h-3.5 w-3.5" aria-hidden="true" />
+              Fechar
+            </span>
+          </button>
+        </div>
+
+        {/* Body */}
+        <div className="flex-1 space-y-4 overflow-y-auto px-5 py-4">
+          <form
+            className="space-y-2 rounded-xl border border-white/[0.08] bg-[#0b1019] p-3"
+            onSubmit={(e) => {
+              e.preventDefault();
+              onSubmitSearch();
+            }}
+          >
+            <label
+              htmlFor="tmdb-quick-link-query"
+              className="block text-[11px] font-semibold text-[#cbd5e1]"
+            >
+              Buscar outro ID/título
+            </label>
+            <div className="flex flex-wrap gap-2">
+              <input
+                ref={inputRef}
+                id="tmdb-quick-link-query"
+                type="text"
+                value={query}
+                onChange={(e) => onQueryChange(e.target.value)}
+                placeholder="Título, ID (ex.: 550, tv:1399) ou URL themoviedb.org…"
+                className="min-w-0 flex-1 rounded-lg border border-white/10 bg-[#070b11] px-3 py-1.5 text-xs text-white placeholder:text-[#64748b]"
+              />
+              {needsManualTypePicker && (
+                <select
+                  aria-label="Tipo do ID do TMDB"
+                  value={manualIdType}
+                  onChange={(e) =>
+                    onManualIdTypeChange(e.target.value === 'tv' ? 'tv' : 'movie')
+                  }
+                  className="rounded-lg border border-violet-400/40 bg-[#070b11] px-2.5 py-1.5 text-xs text-white"
+                >
+                  <option value="movie">Filme (movie)</option>
+                  <option value="tv">Série (tv)</option>
+                </select>
+              )}
+              <button
+                type="submit"
+                disabled={loading || query.trim().length < 1}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-violet-400/40 bg-violet-400/15 px-3 py-1.5 text-xs font-semibold text-violet-200 hover:bg-violet-400/25 disabled:opacity-50"
+              >
+                <Search className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{loading ? 'Buscando…' : 'Buscar'}</span>
+              </button>
+            </div>
+            {needsManualTypePicker && (
+              <p className="text-[10px] text-violet-200/80">
+                ID numérico detectado (#{parsedInput.id}) — confirme se é Filme (movie) ou Série (tv) antes de buscar.
+              </p>
+            )}
+          </form>
+
+          {error && (
+            <p className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+              {error}
+            </p>
+          )}
+
+          {loading && candidates.length === 0 ? (
+            <p className="py-6 text-center text-xs text-[#9eb0c7]">
+              Consultando candidatos no TMDB…
+            </p>
+          ) : candidates.length === 0 ? (
+            <p className="rounded-xl border border-white/[0.06] bg-[#0b1019] px-4 py-6 text-center text-xs text-[#8d9fb6]">
+              Nenhum candidato carregado. Use o campo &ldquo;Buscar outro ID/título&rdquo; acima (título, ID numérico ou link do TMDB).
+            </p>
+          ) : (
+            <div className="space-y-2">
+              {candidates.map((cand) => {
+                const candKey = `${cand.mediaType}:${cand.id}`;
+                const isSelected = selectedKey === candKey;
+                const isRejected = rejectedSet.has(candKey);
+                const tmdbHref = `https://www.themoviedb.org/${cand.mediaType}/${cand.id}`;
+                const synopsis =
+                  (isSelected ? selectedDossier?.overview : null) ||
+                  cand.overview ||
+                  '';
+
+                return (
+                  <div
+                    key={candKey}
+                    className={`rounded-xl border p-3 transition ${
+                      isSelected
+                        ? 'border-violet-400 bg-violet-400/10'
+                        : isRejected
+                          ? 'border-rose-500/25 bg-[#0b1019]/60 opacity-75'
+                          : 'border-white/[0.08] bg-[#0b1019] hover:border-white/20'
+                    }`}
+                  >
+                    <div className="flex gap-3">
+                      <button
+                        type="button"
+                        onClick={() => onSelectCandidate(cand)}
+                        className="flex min-w-0 flex-1 gap-3 text-left"
+                      >
+                        <div className="h-24 w-16 shrink-0 overflow-hidden rounded-lg border border-white/10 bg-[#070b11]">
+                          {isSafeHttpUrl(cand.posterUrl) ? (
+                            <img
+                              src={cand.posterUrl!}
+                              alt={cand.title}
+                              className="h-full w-full object-cover"
+                            />
+                          ) : (
+                            <div className="flex h-full w-full items-center justify-center text-[#64748b]">
+                              {cand.mediaType === 'movie' ? (
+                                <Film className="h-5 w-5" aria-hidden="true" />
+                              ) : (
+                                <Tv className="h-5 w-5" aria-hidden="true" />
+                              )}
+                            </div>
+                          )}
+                        </div>
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="text-xs font-semibold text-white">
+                              {cand.title}
+                            </span>
+                            {cand.year ? (
+                              <span className="tabular-nums text-[11px] font-medium text-[#9eb0c7]">
+                                ({cand.year})
+                              </span>
+                            ) : null}
+                            <span className="rounded border border-white/10 bg-white/[0.05] px-1.5 py-0.5 text-[10px] font-semibold text-violet-200">
+                              {cand.mediaType}
+                            </span>
+                            <span className="font-mono text-[10px] text-[#7c8da5]">
+                              #{cand.id}
+                            </span>
+                            {isRejected && (
+                              <span className="rounded border border-rose-500/35 bg-rose-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-rose-200">
+                                Rejeitada antes
+                              </span>
+                            )}
+                          </div>
+                          {cand.originalTitle && cand.originalTitle !== cand.title && (
+                            <p className="truncate text-[10px] text-[#7c8da5]">
+                              Original: {cand.originalTitle}
+                            </p>
+                          )}
+                          <p className="line-clamp-2 text-[11px] leading-relaxed text-[#9eb0c7]">
+                            {synopsis || 'Sem sinopse carregada na busca.'}
+                          </p>
+                        </div>
+                      </button>
+                      <div className="flex shrink-0 flex-col items-end justify-between gap-2">
+                        <a
+                          href={tmdbHref}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-[#111824] px-2 py-1 text-[10px] font-medium text-sky-300 hover:border-sky-400/40"
+                        >
+                          <span>TMDB</span>
+                          <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                        </a>
+                        <button
+                          type="button"
+                          onClick={() => onSelectCandidate(cand)}
+                          className={`rounded-md px-2.5 py-1 text-[10px] font-semibold transition ${
+                            isSelected
+                              ? 'bg-violet-400 text-[#120b24]'
+                              : 'border border-white/15 bg-[#111824] text-[#e2e8f0] hover:border-violet-400/50'
+                          }`}
+                        >
+                          {isSelected ? 'Selecionado' : 'Selecionar'}
+                        </button>
+                      </div>
+                    </div>
+
+                    {isSelected && (
+                      <div className="mt-2.5 border-t border-white/[0.08] pt-2 text-[11px] text-[#9eb0c7]">
+                        {selectedDossierLoading ? (
+                          <p className="text-[10px] text-[#8d9fb6]">
+                            Carregando elenco e criadores principais…
+                          </p>
+                        ) : selectedDossier ? (
+                          <div className="space-y-1">
+                            {keyCrew.length > 0 && (
+                              <p>
+                                <span className="font-semibold text-[#cbd5e1]">
+                                  Criação/Direção:{' '}
+                                </span>
+                                {keyCrew.map((c) => `${c.name} (${c.role})`).join(', ')}
+                              </p>
+                            )}
+                            {topCast.length > 0 && (
+                              <p>
+                                <span className="font-semibold text-[#cbd5e1]">Elenco: </span>
+                                {topCast.map((c) => c.name).join(', ')}
+                              </p>
+                            )}
+                            {keyCrew.length === 0 && topCast.length === 0 && (
+                              <p className="text-[10px] text-[#7c8da5]">
+                                Elenco/criadores não informados no dossiê do TMDB.
+                              </p>
+                            )}
+                          </div>
+                        ) : (
+                          <p className="text-[10px] text-[#7c8da5]">
+                            Detalhes extras indisponíveis no momento.
+                          </p>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* Footer actions */}
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.08] bg-[#111824] px-5 py-3.5">
+          <div className="flex flex-wrap items-center gap-2">
+            {onRejectSuggestion && (
+              <button
+                type="button"
+                disabled={saving || rejecting}
+                onClick={onRejectSuggestion}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 py-1.5 text-xs font-semibold text-rose-200 hover:bg-rose-500/20 disabled:opacity-50"
+              >
+                <Ban className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{rejecting ? 'Rejeitando…' : 'Rejeitar sugestão'}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => inputRef.current?.focus()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#0b1019] px-3 py-1.5 text-xs font-semibold text-[#cbd5e1] hover:border-white/25 hover:text-white"
+            >
+              <Search className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Buscar outro ID/título</span>
+            </button>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={saving}
+              onClick={onClose}
+              className="rounded-lg border border-white/10 bg-[#0b1019] px-3 py-1.5 text-xs font-medium text-[#cbd5e1] hover:text-white disabled:opacity-50"
+            >
+              Cancelar
+            </button>
+            <button
+              type="button"
+              disabled={!selectedCand || saving}
+              onClick={onConfirmLink}
+              className="rounded-lg bg-violet-400 px-4 py-1.5 text-xs font-bold text-[#120b24] transition hover:brightness-105 disabled:opacity-45"
+            >
+              {saving ? 'Vinculando…' : 'Confirmar vínculo'}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 interface DataAuditViewProps {
   issues: AuditIssue[];
   onRefreshMissingStaff: () => Promise<void>;
@@ -153,7 +749,13 @@ interface DataAuditViewProps {
   onReprocessMissingTmdb?: () => Promise<void>;
   onRetestReviewItems?: () => Promise<void>;
   onCancelReprocessTmdb?: () => void;
-  onQuickLinkTmdb?: (groupId: string, candidate: TmdbSummaryItem) => Promise<void>;
+  onQuickLinkTmdb?: (
+    groupId: string,
+    candidate: TmdbSummaryItem,
+    preloadedDossier?: TmdbDossier | null,
+  ) => Promise<void>;
+  onRejectTmdbSuggestion?: (groupId: string, candidateKey?: string) => Promise<void>;
+  rejectedTmdbSuggestions?: Record<string, string[]>;
   movieGroups?: AnimeSeriesGroup[];
   seriesGroups?: AnimeSeriesGroup[];
   animeMetadata?: Record<string, AnimeSeriesMetadata>;
@@ -174,6 +776,8 @@ export function DataAuditView({
   onRetestReviewItems,
   onCancelReprocessTmdb,
   onQuickLinkTmdb,
+  onRejectTmdbSuggestion,
+  rejectedTmdbSuggestions = {},
   movieGroups = [],
   seriesGroups = [],
   animeMetadata = {},
@@ -202,12 +806,19 @@ export function DataAuditView({
   const [tmdbSnap, setTmdbSnap] = useState(() => getTmdbLogSnapshot());
   const [copiedTmdbLog, setCopiedTmdbLog] = useState(false);
   const [timerNowMs, setTimerNowMs] = useState(() => Date.now());
-  const [activeQuickLinkId, setActiveQuickLinkId] = useState<string | null>(null);
+  const [quickLinkTarget, setQuickLinkTarget] = useState<TmdbQuickLinkTarget | null>(null);
   const [quickLinkQuery, setQuickLinkQuery] = useState('');
+  const [quickLinkManualIdType, setQuickLinkManualIdType] = useState<TmdbMediaType>('movie');
   const [quickLinkCandidates, setQuickLinkCandidates] = useState<TmdbSummaryItem[]>([]);
+  const [quickLinkSelectedKey, setQuickLinkSelectedKey] = useState<string | null>(null);
+  const [quickLinkSelectedDossier, setQuickLinkSelectedDossier] = useState<TmdbDossier | null>(null);
+  const [quickLinkDossierLoading, setQuickLinkDossierLoading] = useState(false);
   const [quickLinkLoading, setQuickLinkLoading] = useState(false);
   const [quickLinkError, setQuickLinkError] = useState('');
-  const [quickLinkSavingId, setQuickLinkSavingId] = useState<number | null>(null);
+  const [quickLinkSaving, setQuickLinkSaving] = useState(false);
+  const [quickLinkRejecting, setQuickLinkRejecting] = useState(false);
+  const quickLinkReqSeqRef = useRef(0);
+  const quickLinkDossierSeqRef = useRef(0);
   const [showAllBulkBatches, setShowAllBulkBatches] = useState(false);
 
   useEffect(() => {
@@ -222,6 +833,17 @@ export function DataAuditView({
     const id = window.setInterval(() => setTimerNowMs(Date.now()), 1000);
     return () => window.clearInterval(id);
   }, [isTmdbRunActive]);
+
+  useEffect(() => {
+    if (!quickLinkTarget) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !quickLinkSaving) {
+        setQuickLinkTarget(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [quickLinkTarget, quickLinkSaving]);
 
   const formatTimerDuration = (ms: number): string => {
     const totalSec = Math.max(0, Math.round(ms / 1000));
@@ -331,14 +953,20 @@ export function DataAuditView({
     };
     const items: Array<{
       id: string;
+      group: AnimeSeriesGroup;
+      expectedType: TmdbMediaType;
       title: string;
       kind: 'Filme' | 'Série';
       provider: string;
       reason: CoverDiagnosisReason;
       detail: string;
+      primaryDetail: string;
+      technicalLines: string[];
+      candidateSummary?: string | null;
     }> = [];
 
     for (const { group, kind } of allGroups) {
+      const expectedType: TmdbMediaType = kind === 'Filme' ? 'movie' : 'tv';
       const savedMeta = animeMetadata[group.id];
       const cached = tmdbCoverCache[group.id];
       const outcome = tmdbSnap.outcomes[group.id];
@@ -424,7 +1052,33 @@ export function DataAuditView({
 
       if (reason) {
         reasonCounts[reason]++;
-        items.push({ id: group.id, title: group.title, kind, provider, reason, detail });
+        const diagForItem: TmdbDiagnosticDetail | null =
+          outcome?.diagnostic ||
+          (cached?.lastQueryRaw || (Array.isArray(cached?.endpointsTried) && cached.endpointsTried.length > 0)
+            ? {
+                query_raw: cached.lastQueryRaw || group.title,
+                query_cleaned: cached.lastQueryCleaned || group.title,
+                endpoints_tried: cached.endpointsTried || [],
+                candidates_count: cached.candidatesCount ?? 0,
+                http_status_or_error: cached.lastError ?? null,
+                review_status:
+                  cached.reviewStatus || (cached.unmatched ? 'unmatched' : 'matched'),
+              }
+            : null);
+        const split = splitTechnicalDetail(detail, diagForItem, cached?.candidateSummary ?? null);
+        items.push({
+          id: group.id,
+          group,
+          expectedType,
+          title: group.title,
+          kind,
+          provider,
+          reason,
+          detail,
+          primaryDetail: split.primaryText,
+          technicalLines: split.technicalLines,
+          candidateSummary: cached?.candidateSummary ?? null,
+        });
       }
     }
 
@@ -480,11 +1134,15 @@ export function DataAuditView({
       group: AnimeSeriesGroup;
       title: string;
       kind: 'Filme' | 'Série';
-      expectedType: 'movie' | 'tv';
+      expectedType: TmdbMediaType;
       provider: string;
       tag: 'Ambíguo' | 'Candidato' | 'Conflito streaming';
       badgeClass: string;
       detail: string;
+      primaryDetail: string;
+      technicalLines: string[];
+      candidateSummary?: string | null;
+      suggestedRejected: boolean;
     }> = [];
 
     for (const { group, kind, expectedType } of allGroups) {
@@ -503,8 +1161,29 @@ export function DataAuditView({
       const hasTmdbPoster = Boolean(cached && !cached.unmatched && isSafeHttpUrl(cached.url));
       const hasThumb = Boolean(getGroupLatestThumbnail(group.rows));
       const hasAnyCover = hasTmdbPoster || hasThumb;
+      const parsedSuggested = parseCandidateSummaryDisplay(cached?.candidateSummary ?? null);
+      const rejectedForGroup = rejectedTmdbSuggestions[group.id] || [];
+      const suggestedRejected = Boolean(
+        rejectedForGroup.includes('*') ||
+          (parsedSuggested &&
+            rejectedForGroup.includes(`${parsedSuggested.mediaType}:${parsedSuggested.id}`)),
+      );
+      const diagForExc: TmdbDiagnosticDetail | null =
+        outcome?.diagnostic ||
+        (cached?.lastQueryRaw || (Array.isArray(cached?.endpointsTried) && cached.endpointsTried.length > 0)
+          ? {
+              query_raw: cached.lastQueryRaw || group.title,
+              query_cleaned: cached.lastQueryCleaned || group.title,
+              endpoints_tried: cached.endpointsTried || [],
+              candidates_count: cached.candidatesCount ?? 0,
+              http_status_or_error: cached.lastError ?? null,
+              review_status:
+                cached.reviewStatus || (cached.unmatched ? 'unmatched' : 'matched'),
+            }
+          : null);
 
       if (conflictMsg) {
+        const split = splitTechnicalDetail(conflictMsg, null, null);
         out.push({
           id: group.id,
           group,
@@ -515,8 +1194,16 @@ export function DataAuditView({
           tag: 'Conflito streaming',
           badgeClass: 'bg-rose-500/15 text-rose-200 border-rose-500/35',
           detail: conflictMsg,
+          primaryDetail: split.primaryText,
+          technicalLines: split.technicalLines,
+          candidateSummary: cached?.candidateSummary ?? null,
+          suggestedRejected,
         });
       } else if (!hasAnyCover && (isAmbiguous || isCandidate)) {
+        const rawDetail =
+          outcome?.detail ||
+          `${cached?.candidatesCount ?? 0} candidato(s) no TMDB aguardando escolha${cached?.candidateSummary ? `: ${cached.candidateSummary}` : ''}`;
+        const split = splitTechnicalDetail(rawDetail, diagForExc, cached?.candidateSummary ?? null);
         out.push({
           id: group.id,
           group,
@@ -526,15 +1213,17 @@ export function DataAuditView({
           provider,
           tag: isAmbiguous ? 'Ambíguo' : 'Candidato',
           badgeClass: 'bg-cyan-500/15 text-cyan-200 border-cyan-500/35',
-          detail:
-            outcome?.detail ||
-            `${cached?.candidatesCount ?? 0} candidato(s) no TMDB aguardando escolha${cached?.candidateSummary ? `: ${cached.candidateSummary}` : ''}`,
+          detail: rawDetail,
+          primaryDetail: split.primaryText,
+          technicalLines: split.technicalLines,
+          candidateSummary: cached?.candidateSummary ?? null,
+          suggestedRejected,
         });
       }
     }
 
     return out.sort((a, b) => a.title.localeCompare(b.title, 'pt-BR'));
-  }, [movieGroups, seriesGroups, animeMetadata, tmdbCoverCache, tmdbSnap.outcomes]);
+  }, [movieGroups, seriesGroups, animeMetadata, tmdbCoverCache, tmdbSnap.outcomes, rejectedTmdbSuggestions]);
 
   const retestReviewCount = useMemo(() => {
     const allGroups = [...movieGroups, ...seriesGroups];
@@ -568,43 +1257,178 @@ export function DataAuditView({
     return count;
   }, [movieGroups, seriesGroups, animeMetadata, tmdbCoverCache]);
 
+  const loadSelectedCandidateDossier = useCallback(async (cand: TmdbSummaryItem) => {
+    const seq = ++quickLinkDossierSeqRef.current;
+    const cached = readCachedTmdbDossier(cand.mediaType, cand.id);
+    if (cached) {
+      setQuickLinkSelectedDossier(cached);
+      setQuickLinkDossierLoading(false);
+      return;
+    }
+    setQuickLinkSelectedDossier(null);
+    setQuickLinkDossierLoading(true);
+    try {
+      const res = await fetchTmdbDossierCloud(cand.id, cand.mediaType);
+      if (seq !== quickLinkDossierSeqRef.current) return;
+      setQuickLinkSelectedDossier(res.dossier ?? null);
+    } catch {
+      if (seq !== quickLinkDossierSeqRef.current) return;
+      setQuickLinkSelectedDossier(null);
+    } finally {
+      if (seq === quickLinkDossierSeqRef.current) {
+        setQuickLinkDossierLoading(false);
+      }
+    }
+  }, []);
+
+  const handleSelectQuickLinkCandidate = useCallback(
+    (cand: TmdbSummaryItem) => {
+      setQuickLinkSelectedKey(`${cand.mediaType}:${cand.id}`);
+      void loadSelectedCandidateDossier(cand);
+    },
+    [loadSelectedCandidateDossier],
+  );
+
+  function buildSuggestedSeedCandidate(
+    target: TmdbQuickLinkTarget,
+  ): TmdbSummaryItem | null {
+    const parsed = parseCandidateSummaryDisplay(target.candidateSummary);
+    if (!parsed) return null;
+    const rejectedForGroup = rejectedTmdbSuggestions[target.id] || [];
+    const key = `${parsed.mediaType}:${parsed.id}`;
+    if (rejectedForGroup.includes('*') || rejectedForGroup.includes(key)) return null;
+    const cachedDossier = readCachedTmdbDossier(parsed.mediaType, parsed.id);
+    return {
+      id: parsed.id,
+      mediaType: parsed.mediaType,
+      title: cachedDossier?.title || parsed.title,
+      ptTitle: cachedDossier?.ptTitle ?? null,
+      originalTitle: cachedDossier?.originalTitle ?? null,
+      englishTitle: cachedDossier?.englishTitle ?? null,
+      originalLanguage: cachedDossier?.originalLanguage ?? null,
+      overview: cachedDossier?.overview ?? null,
+      posterUrl: cachedDossier?.posterUrl ?? null,
+      year: cachedDossier?.year ?? parsed.year,
+    };
+  }
+
   async function runQuickLinkSearch(
-    group: AnimeSeriesGroup,
-    expectedType: 'movie' | 'tv',
+    target: TmdbQuickLinkTarget,
     queryText: string,
+    overrideIdType?: TmdbMediaType,
+    seedCandidate?: TmdbSummaryItem | null,
   ) {
-    const clean = queryText.trim();
+    const parsed = parseTmdbQueryInput(queryText);
+    const reqSeq = ++quickLinkReqSeqRef.current;
+
+    if (parsed.kind === 'id') {
+      const lookupType: TmdbMediaType = parsed.mediaType ?? overrideIdType ?? target.expectedType;
+      setQuickLinkLoading(true);
+      setQuickLinkError('');
+      try {
+        const res = await fetchTmdbDossierCloud(parsed.id, lookupType);
+        if (reqSeq !== quickLinkReqSeqRef.current) return;
+        if (!res.configured) {
+          setQuickLinkCandidates([]);
+          setQuickLinkError('TMDB não configurado no servidor.');
+        } else if (res.dossier) {
+          const d = res.dossier;
+          const summary: TmdbSummaryItem = {
+            id: d.id,
+            mediaType: d.mediaType,
+            title: d.title,
+            ptTitle: d.ptTitle ?? null,
+            originalTitle: d.originalTitle ?? null,
+            englishTitle: d.englishTitle ?? null,
+            originalLanguage: d.originalLanguage ?? null,
+            originCountries: d.originCountries,
+            overview: d.overview ?? null,
+            posterUrl: d.posterUrl ?? null,
+            backdropUrl: d.backdropUrl ?? null,
+            releaseDate: d.releaseDate ?? null,
+            year: d.year ?? null,
+            voteAverage: d.voteAverage ?? null,
+            voteCount: d.voteCount ?? null,
+          };
+          setQuickLinkCandidates([summary]);
+          setQuickLinkSelectedKey(`${summary.mediaType}:${summary.id}`);
+          setQuickLinkSelectedDossier(d);
+          setQuickLinkDossierLoading(false);
+        } else {
+          setQuickLinkCandidates([]);
+          setQuickLinkSelectedKey(null);
+          setQuickLinkSelectedDossier(null);
+          setQuickLinkError(
+            res.error ||
+              `ID #${parsed.id} não encontrado como ${lookupType}. Tente alternar entre Filme e Série.`,
+          );
+        }
+      } catch (err) {
+        if (reqSeq !== quickLinkReqSeqRef.current) return;
+        setQuickLinkError(err instanceof Error ? err.message : 'Falha ao consultar ID no TMDB.');
+      } finally {
+        if (reqSeq === quickLinkReqSeqRef.current) setQuickLinkLoading(false);
+      }
+      return;
+    }
+
+    const clean = parsed.query;
     if (clean.length < 2) return;
     setQuickLinkLoading(true);
     setQuickLinkError('');
     try {
-      const baseMeta = aggregateWatchGroupMeta(group);
-      const cached = tmdbCoverCache[group.id];
+      const baseMeta = aggregateWatchGroupMeta(target.group);
+      const cached = tmdbCoverCache[target.id];
       const res = await runUnifiedTmdbSearchPipeline({
         title: clean,
         year: baseMeta.year ?? null,
-        expectedType,
+        expectedType: target.expectedType,
         originalTitle: cached?.originalTitle ?? null,
         originalLanguage: cached?.originalLanguage ?? null,
         mode: 'manual',
       });
+      if (reqSeq !== quickLinkReqSeqRef.current) return;
       if (!res.configured) {
-        setQuickLinkCandidates([]);
+        setQuickLinkCandidates(seedCandidate ? [seedCandidate] : []);
         setQuickLinkError('TMDB não configurado no servidor.');
       } else if (res.searchFailed && res.candidates.length === 0) {
-        setQuickLinkCandidates([]);
-        setQuickLinkError(res.diagnostic.http_status_or_error || res.error || 'Erro ao buscar no TMDB.');
+        setQuickLinkCandidates(seedCandidate ? [seedCandidate] : []);
+        setQuickLinkError(
+          res.diagnostic.http_status_or_error || res.error || 'Erro ao buscar no TMDB.',
+        );
       } else {
-        setQuickLinkCandidates(res.candidates.slice(0, 6));
-        if (res.candidates.length === 0) {
+        const list = res.candidates.slice(0, 8);
+        if (
+          seedCandidate &&
+          !list.some((c) => c.mediaType === seedCandidate.mediaType && c.id === seedCandidate.id)
+        ) {
+          list.unshift(seedCandidate);
+        }
+        setQuickLinkCandidates(list);
+        if (list.length === 0) {
           setQuickLinkError('Nenhum candidato encontrado para este título.');
         }
       }
     } catch (err) {
+      if (reqSeq !== quickLinkReqSeqRef.current) return;
       setQuickLinkError(err instanceof Error ? err.message : 'Falha ao buscar no TMDB.');
     } finally {
-      setQuickLinkLoading(false);
+      if (reqSeq === quickLinkReqSeqRef.current) setQuickLinkLoading(false);
     }
+  }
+
+  function openQuickLinkModal(target: TmdbQuickLinkTarget) {
+    quickLinkDossierSeqRef.current++;
+    const seed = buildSuggestedSeedCandidate(target);
+    setQuickLinkTarget(target);
+    setQuickLinkQuery(target.title);
+    setQuickLinkManualIdType(target.expectedType);
+    setQuickLinkCandidates(seed ? [seed] : []);
+    setQuickLinkSelectedKey(null);
+    setQuickLinkSelectedDossier(null);
+    setQuickLinkDossierLoading(false);
+    setQuickLinkError('');
+    void runQuickLinkSearch(target, target.title, target.expectedType, seed);
   }
 
   const filteredCoverItems = useMemo(
@@ -910,6 +1734,37 @@ export function DataAuditView({
           </div>
         )}
 
+        {/* Fixed Status Legend */}
+        <div
+          aria-label="Legenda dos status de revisão TMDB"
+          className="grid grid-cols-1 gap-2 rounded-xl border border-white/[0.07] bg-[#0b1019] px-3.5 py-2.5 text-[11px] text-[#9eb0c7] sm:grid-cols-2 lg:grid-cols-4"
+        >
+          <div className="flex items-start gap-2">
+            <span className="mt-0.5 shrink-0 rounded border border-cyan-500/35 bg-cyan-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-cyan-200">
+              Candidato
+            </span>
+            <span>Sugestão encontrada abaixo do limiar automático; aguarda confirmação.</span>
+          </div>
+          <div className="flex items-start gap-2">
+            <span className="mt-0.5 shrink-0 rounded border border-cyan-500/35 bg-cyan-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-cyan-200">
+              Ambíguo
+            </span>
+            <span>Mais de uma obra parecida no TMDB; exige escolha manual.</span>
+          </div>
+          <div className="flex items-start gap-2">
+            <span className="mt-0.5 shrink-0 rounded border border-rose-500/35 bg-rose-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-rose-200">
+              Conflito streaming
+            </span>
+            <span>Plataformas divergem em tipo (movie vs. series) ou ano; exibe cada uma.</span>
+          </div>
+          <div className="flex items-start gap-2">
+            <span className="mt-0.5 shrink-0 rounded border border-rose-500/30 bg-rose-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-rose-200">
+              Sem resultado (v{TMDB_MATCHER_VERSION})
+            </span>
+            <span>Buscou em movie/tv/multi na v{TMDB_MATCHER_VERSION} e retornou 0 resultados.</span>
+          </div>
+        </div>
+
         {/* Short Human Exceptions Queue (conflicts & ambiguous/candidate items only) */}
         <div className="space-y-2.5 rounded-xl border border-cyan-400/25 bg-[#0b1019] p-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -929,124 +1784,73 @@ export function DataAuditView({
             </p>
           ) : (
             <div className="max-h-80 divide-y divide-white/[0.06] overflow-y-auto rounded-lg border border-white/[0.06] bg-[#070b11]">
-              {exceptionQueue.map((exc) => {
-                const isOpen = activeQuickLinkId === exc.id;
-                return (
-                  <div key={exc.id} className="space-y-2 px-3.5 py-2.5 text-xs">
-                    <div className="flex flex-wrap items-center justify-between gap-2.5">
-                      <div className="min-w-0 flex-1 space-y-0.5">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="truncate font-semibold text-white">{exc.title}</span>
-                          <span className="text-[10px] font-medium text-[#7c8da5]">
-                            {exc.kind} · {exc.provider}
-                          </span>
-                          <span
-                            className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${exc.badgeClass}`}
-                          >
-                            {exc.tag}
-                          </span>
-                        </div>
-                        <p className="text-[11px] text-[#8d9fb6]">{exc.detail}</p>
-                      </div>
-                      <div className="flex shrink-0 items-center gap-1.5">
-                        {onQuickLinkTmdb && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              if (isOpen) {
-                                setActiveQuickLinkId(null);
-                                return;
-                              }
-                              setActiveQuickLinkId(exc.id);
-                              setQuickLinkQuery(exc.title);
-                              setQuickLinkCandidates([]);
-                              setQuickLinkError('');
-                              void runQuickLinkSearch(exc.group, exc.expectedType, exc.title);
-                            }}
-                            className="inline-flex items-center gap-1 rounded-lg border border-violet-400/40 bg-violet-400/15 px-2.5 py-1 text-[11px] font-semibold text-violet-200 hover:bg-violet-400/25"
-                          >
-                            <Link2 className="h-3 w-3" aria-hidden="true" />
-                            <span>{isOpen ? 'Fechar' : 'Vincular TMDB'}</span>
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => onOpenAnimeSeries(exc.id)}
-                          className="rounded-lg border border-white/10 bg-[#111824] px-2.5 py-1 text-[11px] font-medium text-[#e2e8f0] hover:border-violet-400/50"
+              {exceptionQueue.map((exc) => (
+                <div key={exc.id} className="space-y-1.5 px-3.5 py-2.5 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2.5">
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="truncate font-semibold text-white">{exc.title}</span>
+                        <span className="text-[10px] font-medium text-[#7c8da5]">
+                          {exc.kind} · {exc.provider}
+                        </span>
+                        <span
+                          className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${exc.badgeClass}`}
                         >
-                          Inspecionar
-                        </button>
-                      </div>
-                    </div>
-
-                    {isOpen && onQuickLinkTmdb && (
-                      <div className="space-y-2 rounded-lg border border-white/10 bg-[#0b1019] p-2.5">
-                        <form
-                          className="flex flex-wrap gap-2"
-                          onSubmit={(e) => {
-                            e.preventDefault();
-                            void runQuickLinkSearch(exc.group, exc.expectedType, quickLinkQuery);
-                          }}
-                        >
-                          <input
-                            type="text"
-                            value={quickLinkQuery}
-                            onChange={(e) => setQuickLinkQuery(e.target.value)}
-                            placeholder="Buscar título no TMDB…"
-                            className="min-w-0 flex-1 rounded-md border border-white/10 bg-[#070b11] px-2.5 py-1 text-[11px] text-white"
-                          />
-                          <button
-                            type="submit"
-                            disabled={quickLinkLoading}
-                            className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-[#111824] px-2.5 py-1 text-[11px] font-semibold text-[#e2e8f0] hover:border-violet-400/50 disabled:opacity-50"
-                          >
-                            <Search className="h-3 w-3" aria-hidden="true" />
-                            <span>{quickLinkLoading ? 'Buscando…' : 'Buscar'}</span>
-                          </button>
-                        </form>
-                        {quickLinkError && (
-                          <p className="text-[11px] text-amber-200">{quickLinkError}</p>
+                          {exc.tag}
+                        </span>
+                        {exc.suggestedRejected && (
+                          <span className="rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-200">
+                            Sugestão rejeitada
+                          </span>
                         )}
-                        {quickLinkCandidates.length > 0 && (
-                          <div className="divide-y divide-white/[0.06] rounded-md border border-white/[0.06]">
-                            {quickLinkCandidates.map((cand) => (
-                              <div
-                                key={`${cand.mediaType}:${cand.id}`}
-                                className="flex items-center justify-between gap-2 px-2.5 py-1.5 text-[11px]"
-                              >
-                                <div className="min-w-0 flex-1 truncate">
-                                  <span className="font-semibold text-white">{cand.title}</span>
-                                  {cand.year ? <span className="text-[#8d9fb6]"> ({cand.year})</span> : null}
-                                  <span className="ml-1.5 text-[10px] text-[#7c8da5]">
-                                    [{cand.mediaType} #{cand.id}]
-                                  </span>
-                                </div>
-                                <button
-                                  type="button"
-                                  disabled={quickLinkSavingId !== null}
-                                  onClick={async () => {
-                                    setQuickLinkSavingId(cand.id);
-                                    try {
-                                      await onQuickLinkTmdb(exc.id, cand);
-                                      setActiveQuickLinkId(null);
-                                      setQuickLinkCandidates([]);
-                                    } finally {
-                                      setQuickLinkSavingId(null);
-                                    }
-                                  }}
-                                  className="shrink-0 rounded-md bg-violet-400 px-2 py-0.5 text-[10px] font-bold text-[#120b24] hover:brightness-105 disabled:opacity-50"
-                                >
-                                  {quickLinkSavingId === cand.id ? 'Salvando…' : 'Vincular'}
-                                </button>
-                              </div>
+                      </div>
+                      <p className="text-[11px] text-[#cbd5e1]">{exc.primaryDetail}</p>
+                      {exc.technicalLines.length > 0 && (
+                        <details className="group pt-0.5">
+                          <summary className="inline-flex cursor-pointer list-none items-center gap-1 text-[10px] font-medium text-[#7c8da5] hover:text-[#cbd5e1]">
+                            <ChevronDown className="h-3 w-3 transition group-open:rotate-180" aria-hidden="true" />
+                            <span>Detalhes técnicos</span>
+                          </summary>
+                          <div className="mt-1 rounded-md border border-white/[0.06] bg-[#0b1019] px-2.5 py-1.5 font-mono text-[10px] leading-relaxed text-[#9eb0c7]">
+                            {exc.technicalLines.map((line, idx) => (
+                              <p key={idx} className="break-all">{line}</p>
                             ))}
                           </div>
-                        )}
-                      </div>
-                    )}
+                        </details>
+                      )}
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      {onQuickLinkTmdb && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            openQuickLinkModal({
+                              id: exc.id,
+                              group: exc.group,
+                              title: exc.title,
+                              kind: exc.kind,
+                              expectedType: exc.expectedType,
+                              provider: exc.provider,
+                              candidateSummary: exc.candidateSummary,
+                            })
+                          }
+                          className="inline-flex items-center gap-1 rounded-lg border border-violet-400/40 bg-violet-400/15 px-2.5 py-1 text-[11px] font-semibold text-violet-200 hover:bg-violet-400/25"
+                        >
+                          <Link2 className="h-3 w-3" aria-hidden="true" />
+                          <span>Vincular TMDB</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => onOpenAnimeSeries(exc.id)}
+                        className="rounded-lg border border-white/10 bg-[#111824] px-2.5 py-1 text-[11px] font-medium text-[#e2e8f0] hover:border-violet-400/50"
+                      >
+                        Inspecionar
+                      </button>
+                    </div>
                   </div>
-                );
-              })}
+                </div>
+              ))}
             </div>
           )}
         </div>
@@ -1102,15 +1906,50 @@ export function DataAuditView({
                         {COVER_REASON_META[item.reason].shortLabel}
                       </span>
                     </div>
-                    <p className="text-[11px] text-[#8d9fb6]">{item.detail}</p>
+                    <p className="text-[11px] text-[#cbd5e1]">{item.primaryDetail}</p>
+                    {item.technicalLines.length > 0 && (
+                      <details className="group pt-0.5">
+                        <summary className="inline-flex cursor-pointer list-none items-center gap-1 text-[10px] font-medium text-[#7c8da5] hover:text-[#cbd5e1]">
+                          <ChevronDown className="h-3 w-3 transition group-open:rotate-180" aria-hidden="true" />
+                          <span>Detalhes técnicos</span>
+                        </summary>
+                        <div className="mt-1 rounded-md border border-white/[0.06] bg-[#070b11] px-2.5 py-1.5 font-mono text-[10px] leading-relaxed text-[#9eb0c7]">
+                          {item.technicalLines.map((line, idx) => (
+                            <p key={idx} className="break-all">{line}</p>
+                          ))}
+                        </div>
+                      </details>
+                    )}
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => onOpenAnimeSeries(item.id)}
-                    className="shrink-0 rounded-lg border border-white/10 bg-[#111824] px-2.5 py-1 text-[11px] font-medium text-[#e2e8f0] hover:border-violet-400/50"
-                  >
-                    Inspecionar
-                  </button>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {onQuickLinkTmdb && item.reason !== 'titulo_invalido' && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          openQuickLinkModal({
+                            id: item.id,
+                            group: item.group,
+                            title: item.title,
+                            kind: item.kind,
+                            expectedType: item.expectedType,
+                            provider: item.provider,
+                            candidateSummary: item.candidateSummary,
+                          })
+                        }
+                        className="inline-flex items-center gap-1 rounded-lg border border-violet-400/35 bg-violet-400/10 px-2.5 py-1 text-[11px] font-semibold text-violet-200 hover:bg-violet-400/20"
+                      >
+                        <Link2 className="h-3 w-3" aria-hidden="true" />
+                        <span>Vincular TMDB</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => onOpenAnimeSeries(item.id)}
+                      className="shrink-0 rounded-lg border border-white/10 bg-[#111824] px-2.5 py-1 text-[11px] font-medium text-[#e2e8f0] hover:border-violet-400/50"
+                    >
+                      Inspecionar
+                    </button>
+                  </div>
                 </div>
               ))}
             </div>
@@ -1651,6 +2490,84 @@ export function DataAuditView({
             </div>
           ))}
         </div>
+      )}
+      {quickLinkTarget && onQuickLinkTmdb && (
+        <TmdbQuickLinkModal
+          target={quickLinkTarget}
+          query={quickLinkQuery}
+          onQueryChange={setQuickLinkQuery}
+          manualIdType={quickLinkManualIdType}
+          onManualIdTypeChange={setQuickLinkManualIdType}
+          candidates={quickLinkCandidates}
+          selectedKey={quickLinkSelectedKey}
+          onSelectCandidate={handleSelectQuickLinkCandidate}
+          selectedDossier={quickLinkSelectedDossier}
+          selectedDossierLoading={quickLinkDossierLoading}
+          loading={quickLinkLoading}
+          error={quickLinkError}
+          saving={quickLinkSaving}
+          rejecting={quickLinkRejecting}
+          rejectedKeys={rejectedTmdbSuggestions[quickLinkTarget.id] || []}
+          onSubmitSearch={() => {
+            void runQuickLinkSearch(quickLinkTarget, quickLinkQuery, quickLinkManualIdType);
+          }}
+          onConfirmLink={async () => {
+            const chosen = quickLinkCandidates.find(
+              (c) => `${c.mediaType}:${c.id}` === quickLinkSelectedKey,
+            );
+            if (!chosen) return;
+            setQuickLinkSaving(true);
+            try {
+              const matchingDossier =
+                quickLinkSelectedDossier &&
+                quickLinkSelectedDossier.id === chosen.id &&
+                quickLinkSelectedDossier.mediaType === chosen.mediaType
+                  ? quickLinkSelectedDossier
+                  : null;
+              await onQuickLinkTmdb(quickLinkTarget.id, chosen, matchingDossier);
+              setQuickLinkTarget(null);
+              setQuickLinkCandidates([]);
+              setQuickLinkSelectedKey(null);
+              setQuickLinkSelectedDossier(null);
+            } finally {
+              setQuickLinkSaving(false);
+            }
+          }}
+          onRejectSuggestion={
+            onRejectTmdbSuggestion
+              ? async () => {
+                  const chosenKey =
+                    quickLinkSelectedKey ||
+                    (() => {
+                      const p = parseCandidateSummaryDisplay(quickLinkTarget.candidateSummary);
+                      return p ? `${p.mediaType}:${p.id}` : '*';
+                    })();
+                  setQuickLinkRejecting(true);
+                  try {
+                    await onRejectTmdbSuggestion(quickLinkTarget.id, chosenKey);
+                    if (chosenKey && chosenKey !== '*') {
+                      setQuickLinkCandidates((prev) =>
+                        prev.filter((c) => `${c.mediaType}:${c.id}` !== chosenKey),
+                      );
+                      if (quickLinkSelectedKey === chosenKey) {
+                        setQuickLinkSelectedKey(null);
+                        setQuickLinkSelectedDossier(null);
+                      }
+                    } else {
+                      setQuickLinkTarget(null);
+                    }
+                  } finally {
+                    setQuickLinkRejecting(false);
+                  }
+                }
+              : undefined
+          }
+          onClose={() => {
+            quickLinkReqSeqRef.current++;
+            quickLinkDossierSeqRef.current++;
+            setQuickLinkTarget(null);
+          }}
+        />
       )}
     </div>
   );

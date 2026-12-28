@@ -14,6 +14,8 @@ import {
   ANIME_MATCHER_VERSION,
   ANIME_STATUS_LABELS,
   computeMean,
+  extractGroupMaxEpisodeHint,
+  extractGroupYearHint,
   findBestAniListCandidate,
   formatFuzzyDate,
   formatIsoDate,
@@ -386,11 +388,14 @@ export function ProfileView({
         const patch: Record<string, AnimeCoverCacheItem> = {};
         for (const item of missingList) {
           const candidates = res[item.title] || [];
+          const grp = animeGroups.find((g) => g.id === item.seriesId);
           const match = findBestAniListCandidate(
             item.title,
             candidates,
             aliases,
             item.season,
+            grp ? extractGroupYearHint(grp, item.title) : null,
+            grp ? extractGroupMaxEpisodeHint(grp.rows) : null,
           );
           if (match) {
             patch[item.seriesId] = {

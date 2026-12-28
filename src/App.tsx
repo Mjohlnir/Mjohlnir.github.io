@@ -165,6 +165,7 @@ import type {
   MainSection,
   MediaType,
   TmdbCoverCacheItem,
+  TmdbDossier,
   TmdbMediaType,
   TmdbSummaryItem,
   ToastMessage,
@@ -268,6 +269,7 @@ function buildStableAnimeCacheForClassify(
         url: null,
         id: item.id,
         ...(item.title ? { title: item.title } : {}),
+        ...(typeof item.matcherVersion === 'number' ? { matcherVersion: item.matcherVersion } : {}),
       };
     }
   }
@@ -331,6 +333,8 @@ function classifyCatalogWatchGroups(params: {
     params.tmdbCoverCache,
     params.animeCoverCache,
     params.manualTmdbMeta,
+    params.animeEntries,
+    params.aliases,
   );
   const mergedGroups = consolidateLooseEpisodeWatchGroups(
     mergedById,
@@ -508,6 +512,7 @@ export default function App() {
   const [tmdbCoverCache, setTmdbCoverCache] = useState<Record<string, TmdbCoverCacheItem>>(readTmdbCoverCache);
   const [categoryOverrides, setCategoryOverrides] = useState<Record<string, WatchMediaKind>>({});
   const [activityDateOverrides, setActivityDateOverrides] = useState<ActivityDateOverridesMap>({});
+  const [rejectedTmdbSuggestions, setRejectedTmdbSuggestions] = useState<Record<string, string[]>>({});
   const [banners, setBanners] = useState<Record<BannerScope, BannerPreference>>({
     profile: { mode: 'automatic' },
     mangas: { mode: 'automatic' },
@@ -981,6 +986,7 @@ export default function App() {
             'aliases',
             'chapter_refs',
             'media_category_overrides',
+            'tmdb_review_rejections',
             'profile_banner',
             'mangas_banner',
             'animes_banner',
@@ -1006,6 +1012,16 @@ export default function App() {
         const savedChapterRefs = (lightPrefs.chapter_refs as Record<string, number>) || {};
         const savedCategoryOverrides =
           (lightPrefs.media_category_overrides as Record<string, WatchMediaKind>) || {};
+        const rawRejectedTmdb = lightPrefs.tmdb_review_rejections;
+        const savedRejectedTmdb: Record<string, string[]> = {};
+        if (rawRejectedTmdb && typeof rawRejectedTmdb === 'object' && !Array.isArray(rawRejectedTmdb)) {
+          for (const [k, v] of Object.entries(rawRejectedTmdb as Record<string, unknown>)) {
+            if (Array.isArray(v)) {
+              const cleaned = v.filter((item): item is string => typeof item === 'string' && item.trim().length > 0);
+              if (cleaned.length > 0) savedRejectedTmdb[k] = [...new Set(cleaned)].slice(0, 30);
+            }
+          }
+        }
 
         const rawBanners: Record<BannerScope, BannerPreference> = {
           profile: (lightPrefs.profile_banner as BannerPreference) || { mode: 'automatic' },
@@ -1052,6 +1068,7 @@ export default function App() {
         setAnimeMetadata(animeMeta);
         setComics(savedComics);
         setActivityDateOverrides(savedDateOverrides);
+        setRejectedTmdbSuggestions(savedRejectedTmdb);
         setBanners(rawBanners);
 
         if (!lib.mangas.length && !lib.animes.length && !watch.length) {
@@ -1429,6 +1446,7 @@ export default function App() {
         setWatchEvents([]);
         setCategoryOverrides({});
         setActivityDateOverrides({});
+        setRejectedTmdbSuggestions({});
         clearPreferenceFingerprintCache();
         setActivities([]);
         setActivityLastSyncedAt(null);
@@ -2613,7 +2631,11 @@ export default function App() {
     }
   }
 
-  async function handleQuickLinkTmdb(groupId: string, candidate: TmdbSummaryItem) {
+  async function handleQuickLinkTmdb(
+    groupId: string,
+    candidate: TmdbSummaryItem,
+    preloadedDossier?: TmdbDossier | null,
+  ) {
     if (!user) return;
     const curMeta = animeMetadata[groupId] || { userStatus: null };
     const saved = await saveAnimeSeriesMetadata(user.id, groupId, {
@@ -2623,9 +2645,18 @@ export default function App() {
     });
     setAnimeMetadata((prev) => ({ ...prev, [groupId]: saved }));
 
-    const dossierRes = await fetchTmdbDossierCloud(candidate.id, candidate.mediaType);
-    if (dossierRes.dossier) {
-      const built = buildTmdbCoverCacheItem(dossierRes.dossier);
+    const matchedPreloaded =
+      preloadedDossier &&
+      preloadedDossier.id === candidate.id &&
+      preloadedDossier.mediaType === candidate.mediaType
+        ? preloadedDossier
+        : null;
+    const dossier =
+      matchedPreloaded ||
+      (await fetchTmdbDossierCloud(candidate.id, candidate.mediaType)).dossier;
+
+    if (dossier) {
+      const built = buildTmdbCoverCacheItem(dossier);
       const groupObj =
         watchGroupClassification.movieGroups.find((g) => g.id === groupId) ||
         watchGroupClassification.seriesGroups.find((g) => g.id === groupId);
@@ -2654,8 +2685,42 @@ export default function App() {
           matcherVersion: TMDB_MATCHER_VERSION,
         },
       });
+      recordTmdbGroupOutcome(
+        groupId,
+        'saved',
+        candidate.posterUrl
+          ? `Vínculo manual salvo (#${candidate.id} ${candidate.title})`
+          : `Vínculo manual salvo (#${candidate.id} ${candidate.title}) sem imagem de pôster`,
+      );
     }
+
+    const existingRejects = rejectedTmdbSuggestions[groupId];
+    if (existingRejects?.length) {
+      const candKey = `${candidate.mediaType}:${candidate.id}`;
+      const remaining = existingRejects.filter((k) => k !== candKey && k !== '*');
+      const nextRejects = { ...rejectedTmdbSuggestions };
+      if (remaining.length > 0) nextRejects[groupId] = remaining;
+      else delete nextRejects[groupId];
+      setRejectedTmdbSuggestions(nextRejects);
+      void setPreference(user.id, 'tmdb_review_rejections', nextRejects).catch(() => {});
+    }
+
     pushToast(`Vinculado manualmente ao TMDB: ${candidate.title}.`, 'success');
+  }
+
+  async function handleRejectTmdbSuggestion(groupId: string, candidateKey?: string) {
+    if (!user) return;
+    const keyToStore = String(candidateKey || '*').trim() || '*';
+    const current = rejectedTmdbSuggestions[groupId] || [];
+    if (current.includes(keyToStore)) {
+      pushToast('Sugestão já marcada como rejeitada.', 'info');
+      return;
+    }
+    const nextList = [...new Set([...current, keyToStore])].slice(0, 30);
+    const nextMap = { ...rejectedTmdbSuggestions, [groupId]: nextList };
+    setRejectedTmdbSuggestions(nextMap);
+    await setPreference(user.id, 'tmdb_review_rejections', nextMap);
+    pushToast('Sugestão TMDB rejeitada.', 'info');
   }
 
   async function handleSaveChapterRef(id: number, count: number | null) {
@@ -3174,6 +3239,7 @@ export default function App() {
                   animeCoverCache={spAnimeCache}
                   aliases={spAliases}
                   readOnly
+                  activities={sharedProfile.activities || []}
                   activityDateOverrides={spDateOverrides}
                   bannerPref={sharedProfile.banners?.animes || { mode: 'automatic' }}
                   onSaveBanner={noopAsync}
@@ -3790,6 +3856,8 @@ export default function App() {
               onRetestReviewItems={() => handleReprocessMissingTmdb({ scope: 'review_and_unmatched' })}
               onCancelReprocessTmdb={handleCancelTmdbReprocess}
               onQuickLinkTmdb={handleQuickLinkTmdb}
+              onRejectTmdbSuggestion={handleRejectTmdbSuggestion}
+              rejectedTmdbSuggestions={rejectedTmdbSuggestions}
               movieGroups={watchGroupClassification.movieGroups}
               seriesGroups={watchGroupClassification.seriesGroups}
               animeMetadata={animeMetadata}

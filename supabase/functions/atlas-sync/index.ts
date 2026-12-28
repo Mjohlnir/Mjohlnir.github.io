@@ -2790,15 +2790,35 @@ Deno.serve(async (req: Request) => {
           ? [tieBreakerCol]
           : [];
       for (let from = 0; from < maxRows; from += pageSize) {
-        let q = admin.from(table).select(columns).eq('user_id', ownerId);
-        if (orderCol) q = q.order(orderCol, { ascending: false, nullsFirst: false });
-        for (const tb of tieBreakers) {
-          q = q.order(tb, { ascending: true });
+        let batch: Array<Record<string, unknown>> | null = null;
+        let lastErr: unknown = null;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          let q = admin.from(table).select(columns).eq('user_id', ownerId);
+          if (orderCol) q = q.order(orderCol, { ascending: false, nullsFirst: false });
+          for (const tb of tieBreakers) {
+            q = q.order(tb, { ascending: true });
+          }
+          q = q.range(from, from + pageSize - 1);
+          const { data, error } = await q;
+          if (!error) {
+            batch = (data || []) as Array<Record<string, unknown>>;
+            lastErr = null;
+            break;
+          }
+          lastErr = error;
+          if (attempt === 0) {
+            await new Promise((resolve) => setTimeout(resolve, 250));
+          }
         }
-        q = q.range(from, from + pageSize - 1);
-        const { data, error } = await q;
-        if (error) break;
-        const batch = (data || []) as Array<Record<string, unknown>>;
+        if (lastErr || batch === null) {
+          throw new Error(
+            `Falha ao carregar ${table} (offset ${from}): ${
+              lastErr && typeof lastErr === 'object' && 'message' in lastErr
+                ? String((lastErr as { message?: unknown }).message || 'erro desconhecido')
+                : 'erro desconhecido'
+            }`,
+          );
+        }
         out.push(...batch);
         if (batch.length < pageSize) break;
       }

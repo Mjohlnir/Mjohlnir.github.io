@@ -3482,11 +3482,31 @@ function parsePrimeOrSeasonTitle(rawSeries: string): {
   return null;
 }
 
+const ROMAJI_FOLD_RE = /ou|oo|uu/g;
+const LATIN_ONLY_FOR_ROMAJI_RE = /^[a-z0-9\s]+$/;
+
+/**
+ * Normalização fonética leve de romaji EXCLUSIVAMENTE para chaves internas de
+ * comparação/deduplicação de animes (`ou`->`o`, `oo`->`o`, `uu`->`u`).
+ * Exige chave >= 6 chars e >= 2 tokens (ou >= 10 chars) para evitar colisões em
+ * palavras ocidentais curtas (ex.: "you"/"yu", "soul"/"sol", "door"/"dor").
+ * Nunca altera títulos exibidos (`resolveMediaTitle`), `pickBestEnglishSynonym` nem `group.id`.
+ */
+export function foldRomajiSpellingKey(raw: string): string {
+  const clean = String(raw || '').replace(/\s+/g, ' ').trim();
+  if (clean.length < 6) return clean;
+  if (!LATIN_ONLY_FOR_ROMAJI_RE.test(clean)) return clean;
+  const tokens = clean.split(' ');
+  if (tokens.length < 2 && clean.length < 10) return clean;
+  return clean.replace(ROMAJI_FOLD_RE, (m) => (m === 'uu' ? 'u' : 'o'));
+}
+
 function normalizeCrossPlatformTitleKey(title: string): string {
-  return collapseTitleKey(title)
+  const base = collapseTitleKey(title)
     .replace(/\bzero\b/g, '0')
     .replace(/\s+/g, ' ')
     .trim();
+  return foldRomajiSpellingKey(base);
 }
 
 function providerPriorityRank(provider?: string | null): number {
@@ -3870,26 +3890,65 @@ function isSafeAnimePrefixFallback(baseKey: string, longerKey: string): boolean 
   return true;
 }
 
+const SHORT_SPINOFF_MATCH_RE =
+  /\b(?:shorts?|mini[\s-]?anime|chibi|petit|puchi|theater|theatre|gekijou|recap)\b/i;
+
+function isShortOrMiniTitle(norm: string): boolean {
+  return SHORT_SPINOFF_MATCH_RE.test(norm);
+}
+
 export function isCompatibleCachedAnimeMatch(
   groupTitle: string,
   cachedTitle?: string | null,
+  aliases: Record<string, string> = {},
+  matchedMedia?: Partial<AniListMedia> | null,
 ): boolean {
-  if (!groupTitle || !cachedTitle) return true;
-  const gNorm = normalizeZeroTokens(collapseTitleKey(groupTitle));
-  const cNorm = normalizeZeroTokens(collapseTitleKey(cachedTitle));
-  if (!gNorm || !cNorm) return true;
-  if (gNorm === cNorm) return true;
+  if (!groupTitle || (!cachedTitle && !matchedMedia)) return true;
   if (NON_ANIME_LIVE_ACTION_RE.test(groupTitle)) return false;
-  if (gNorm.startsWith(`${cNorm} `)) return isSafeAnimePrefixFallback(cNorm, gNorm);
-  if (cNorm.startsWith(`${gNorm} `)) return isSafeAnimePrefixFallback(gNorm, cNorm);
-  // Check token overlap for genuine bilingual synonyms (e.g. "Cyberpunk: Mercenários" -> "Cyberpunk: Edgerunners")
-  const gWords = gNorm.split(' ').filter((w) => w.length >= 4);
-  const cWords = cNorm.split(' ').filter((w) => w.length >= 4);
-  if (gWords.length > 0 && cWords.length > 0 && gWords[0] === cWords[0]) {
-    if (DISTINCT_EDITION_QUALIFIER_RE.test(gNorm) !== DISTINCT_EDITION_QUALIFIER_RE.test(cNorm)) {
-      return false;
+  const gNorm = normalizeZeroTokens(collapseTitleKey(groupTitle));
+  if (!gNorm) return true;
+  const gFolded = foldRomajiSpellingKey(gNorm);
+  const gIsShort = isShortOrMiniTitle(gNorm);
+
+  const targets: string[] = [];
+  if (cachedTitle) targets.push(cachedTitle);
+  if (matchedMedia) {
+    if (matchedMedia.id != null && aliases[String(matchedMedia.id)]) {
+      targets.push(aliases[String(matchedMedia.id)]);
     }
-    return true;
+    if (matchedMedia.title?.english) targets.push(matchedMedia.title.english);
+    if (matchedMedia.title?.romaji) targets.push(matchedMedia.title.romaji);
+    if (matchedMedia.title?.native) targets.push(matchedMedia.title.native);
+    if (Array.isArray(matchedMedia.synonyms)) {
+      for (const s of matchedMedia.synonyms) {
+        if (s) targets.push(s);
+      }
+    }
+  }
+  if (!targets.length) return true;
+
+  for (const rawTarget of targets) {
+    const cNorm = normalizeZeroTokens(collapseTitleKey(rawTarget));
+    if (!cNorm) continue;
+    const cFolded = foldRomajiSpellingKey(cNorm);
+    const cIsShort = isShortOrMiniTitle(cNorm);
+    if (gIsShort !== cIsShort) continue;
+    if (gNorm === cNorm || (gFolded && cFolded && gFolded === cFolded)) return true;
+    if (gNorm.startsWith(`${cNorm} `) && isSafeAnimePrefixFallback(cNorm, gNorm)) return true;
+    if (cNorm.startsWith(`${gNorm} `) && isSafeAnimePrefixFallback(gNorm, cNorm)) return true;
+    if (gFolded && cFolded) {
+      if (gFolded.startsWith(`${cFolded} `) && isSafeAnimePrefixFallback(cFolded, gFolded)) return true;
+      if (cFolded.startsWith(`${gFolded} `) && isSafeAnimePrefixFallback(gFolded, cFolded)) return true;
+    }
+    // Check token overlap for genuine bilingual synonyms (e.g. "Cyberpunk: Mercenários" -> "Cyberpunk: Edgerunners")
+    const gWords = gFolded.split(' ').filter((w) => w.length >= 4);
+    const cWords = cFolded.split(' ').filter((w) => w.length >= 4);
+    if (gWords.length > 0 && cWords.length > 0 && gWords[0] === cWords[0]) {
+      if (DISTINCT_EDITION_QUALIFIER_RE.test(gNorm) !== DISTINCT_EDITION_QUALIFIER_RE.test(cNorm)) {
+        continue;
+      }
+      return true;
+    }
   }
   return false;
 }
@@ -4080,9 +4139,16 @@ function scoreAnimeTitleMatch(
   if (!candidateTitles.length) return 0;
 
   let best = 0;
+  const fullFolded = foldRomajiSpellingKey(fullCollapsed);
   for (const cand of candidateTitles) {
     const candCollapsed = collapseNormalizedKey(cand);
-    if (fullNorm && (cand === fullNorm || (fullCollapsed && candCollapsed === fullCollapsed))) {
+    const candFolded = foldRomajiSpellingKey(candCollapsed);
+    if (
+      fullNorm &&
+      (cand === fullNorm ||
+        (fullCollapsed && candCollapsed === fullCollapsed) ||
+        (fullFolded && candFolded && candFolded === fullFolded))
+    ) {
       best = Math.max(best, 100);
       continue;
     }
@@ -4090,13 +4156,24 @@ function scoreAnimeTitleMatch(
       const v = variants[i];
       if (!v) continue;
       const vCollapsed = collapseNormalizedKey(v);
-      if (cand === v || (vCollapsed && candCollapsed === vCollapsed)) {
+      const vFolded = foldRomajiSpellingKey(vCollapsed);
+      if (
+        cand === v ||
+        (vCollapsed && candCollapsed === vCollapsed) ||
+        (vFolded && candFolded && candFolded === vFolded)
+      ) {
         best = Math.max(best, i === 0 ? 94 : 88);
       } else if (vCollapsed && candCollapsed) {
         if (candCollapsed.startsWith(`${vCollapsed} `) && isSafeAnimePrefixFallback(vCollapsed, candCollapsed)) {
           best = Math.max(best, 80);
         } else if (vCollapsed.startsWith(`${candCollapsed} `) && isSafeAnimePrefixFallback(candCollapsed, vCollapsed)) {
           best = Math.max(best, 80);
+        } else if (vFolded && candFolded) {
+          if (candFolded.startsWith(`${vFolded} `) && isSafeAnimePrefixFallback(vFolded, candFolded)) {
+            best = Math.max(best, 80);
+          } else if (vFolded.startsWith(`${candFolded} `) && isSafeAnimePrefixFallback(candFolded, vFolded)) {
+            best = Math.max(best, 80);
+          }
         }
       }
     }
@@ -4109,6 +4186,12 @@ function scoreAnimeTitleMatch(
     /(?:season\s*[2-9]|[2-9](?:nd|rd|th)\s+season)/i.test(t);
 
   const candCombined = candidateTitles.join(' | ');
+  const queryIsShort = isShortOrMiniTitle(fullNorm);
+  const candIsShort = isShortOrMiniTitle(candCombined);
+  if (queryIsShort !== candIsShort) {
+    best -= 40;
+  }
+
   const queryWantsMovie = /\b(?:0|zero|movie|film|filme|the movie)\b/i.test(fullNorm);
   if (queryWantsMovie) {
     if (media.format === 'MOVIE') best += 12;
@@ -4317,15 +4400,19 @@ function getAnimeEntryIndex(
         }
       }
       const cKey = collapseNormalizedKey(cand);
-      if (cKey && !seenCollapsedExact.has(cKey)) {
-        seenCollapsedExact.add(cKey);
-        collapsedTitles.push(cKey);
-        pushToMap(collapsedExactMap, cKey, item);
-        if (cKey.length >= 6) {
-          for (const prefix of extractWordPrefixes(cKey, 6)) {
-            if (!seenCollapsedPrefix.has(prefix)) {
-              seenCollapsedPrefix.add(prefix);
-              pushToMap(collapsedPrefixMap, prefix, item);
+      const cFolded = foldRomajiSpellingKey(cKey);
+      const keysToIndex = cFolded && cFolded !== cKey ? [cKey, cFolded] : [cKey];
+      for (const idxKey of keysToIndex) {
+        if (idxKey && !seenCollapsedExact.has(idxKey)) {
+          seenCollapsedExact.add(idxKey);
+          collapsedTitles.push(idxKey);
+          pushToMap(collapsedExactMap, idxKey, item);
+          if (idxKey.length >= 6) {
+            for (const prefix of extractWordPrefixes(idxKey, 6)) {
+              if (!seenCollapsedPrefix.has(prefix)) {
+                seenCollapsedPrefix.add(prefix);
+                pushToMap(collapsedPrefixMap, prefix, item);
+              }
             }
           }
         }
@@ -4356,10 +4443,17 @@ function scoreIndexedAnimeMatch(
 ): number {
   let best = 0;
   const fullCollapsed = collapseNormalizedKey(fullNorm);
+  const fullFolded = foldRomajiSpellingKey(fullCollapsed);
   for (const candRaw of item.candidateTitles) {
     const cand = normalizeZeroTokens(candRaw);
     const candCollapsed = collapseNormalizedKey(cand);
-    if (fullNorm && (cand === fullNorm || (fullCollapsed && candCollapsed === fullCollapsed))) {
+    const candFolded = foldRomajiSpellingKey(candCollapsed);
+    if (
+      fullNorm &&
+      (cand === fullNorm ||
+        (fullCollapsed && candCollapsed === fullCollapsed) ||
+        (fullFolded && candFolded && candFolded === fullFolded))
+    ) {
       best = Math.max(best, 100);
       continue;
     }
@@ -4367,13 +4461,24 @@ function scoreIndexedAnimeMatch(
       const v = variants[i];
       if (!v) continue;
       const vCollapsed = collapseNormalizedKey(v);
-      if (cand === v || (vCollapsed && candCollapsed === vCollapsed)) {
+      const vFolded = foldRomajiSpellingKey(vCollapsed);
+      if (
+        cand === v ||
+        (vCollapsed && candCollapsed === vCollapsed) ||
+        (vFolded && candFolded && candFolded === vFolded)
+      ) {
         best = Math.max(best, i === 0 ? 94 : 88);
       } else if (v.length >= 10 && vCollapsed && candCollapsed) {
         if (candCollapsed.startsWith(`${vCollapsed} `) && isSafeAnimePrefixFallback(vCollapsed, candCollapsed)) {
           best = Math.max(best, 80);
         } else if (vCollapsed.startsWith(`${candCollapsed} `) && isSafeAnimePrefixFallback(candCollapsed, vCollapsed)) {
           best = Math.max(best, 80);
+        } else if (vFolded && candFolded) {
+          if (candFolded.startsWith(`${vFolded} `) && isSafeAnimePrefixFallback(vFolded, candFolded)) {
+            best = Math.max(best, 80);
+          } else if (vFolded.startsWith(`${candFolded} `) && isSafeAnimePrefixFallback(candFolded, vFolded)) {
+            best = Math.max(best, 80);
+          }
         }
       }
     }
@@ -4382,6 +4487,10 @@ function scoreIndexedAnimeMatch(
   if (best <= 0) return 0;
 
   const media = item.entry.media;
+  if (isShortOrMiniTitle(fullNorm) !== isShortOrMiniTitle(item.candCombined)) {
+    best -= 40;
+  }
+
   const queryWantsMovie = /\b(?:0|zero|movie|film|filme|the movie)\b/i.test(fullNorm);
   if (queryWantsMovie) {
     if (media.format === 'MOVIE') best += 12;
@@ -4401,6 +4510,13 @@ function scoreIndexedAnimeMatch(
     if (seasonRe.test(item.candCombined)) {
       best += 12;
     }
+  } else if (
+    !isSequelNormalizedTitle(fullNorm) &&
+    isSequelNormalizedTitle(item.candCombined) &&
+    item.entry.status === 'PLANNING' &&
+    (item.entry.progress || 0) === 0
+  ) {
+    best -= 35;
   }
 
   const candYear = getMediaReleaseYear(media);
@@ -4472,31 +4588,40 @@ export function findBestAnimeEntryForSeries(
   // O(1) indexed fallback: punctuation-stripped franchise/subtitle match (e.g. "Yu-Gi-Oh! Duel Monsters" -> "Yu-Gi-Oh!")
   // Strictly guarded against matching distinct movies/editions/unrelated titles!
   const collapsedFull = collapseNormalizedKey(fullNorm);
+  const foldedFull = foldRomajiSpellingKey(collapsedFull);
   if (collapsedFull.length >= 6) {
     const fallbackCandidates = new Set<IndexedAnimeEntry>();
-    const exactCollapsed = index.collapsedExactMap.get(collapsedFull);
-    if (exactCollapsed) for (const item of exactCollapsed) fallbackCandidates.add(item);
-    const prefixCollapsed = index.collapsedPrefixMap.get(collapsedFull);
-    if (prefixCollapsed) for (const item of prefixCollapsed) fallbackCandidates.add(item);
-    for (const prefix of extractWordPrefixes(collapsedFull, 6)) {
-      const exactPrefix = index.collapsedExactMap.get(prefix);
-      if (exactPrefix) for (const item of exactPrefix) fallbackCandidates.add(item);
+    for (const lookupKey of foldedFull && foldedFull !== collapsedFull ? [collapsedFull, foldedFull] : [collapsedFull]) {
+      const exactCollapsed = index.collapsedExactMap.get(lookupKey);
+      if (exactCollapsed) for (const item of exactCollapsed) fallbackCandidates.add(item);
+      const prefixCollapsed = index.collapsedPrefixMap.get(lookupKey);
+      if (prefixCollapsed) for (const item of prefixCollapsed) fallbackCandidates.add(item);
+      for (const prefix of extractWordPrefixes(lookupKey, 6)) {
+        const exactPrefix = index.collapsedExactMap.get(prefix);
+        if (exactPrefix) for (const item of exactPrefix) fallbackCandidates.add(item);
+      }
     }
 
     if (fallbackCandidates.size > 0) {
       const queryIsSequel = isSequelNormalizedTitle(collapsedFull);
+      const queryIsShort = isShortOrMiniTitle(collapsedFull);
       let fallbackBest: LibraryEntry | null = null;
       let fallbackScore = 0;
       for (const item of fallbackCandidates) {
         let localBest = 0;
         for (const cKeyRaw of item.collapsedTitles) {
           const cKey = normalizeZeroTokens(cKeyRaw);
-          if (cKey === collapsedFull) {
+          const cFolded = foldRomajiSpellingKey(cKey);
+          if (cKey === collapsedFull || (foldedFull && cFolded && cFolded === foldedFull)) {
             localBest = Math.max(localBest, 96);
           } else if (
             cKey.length >= 6 &&
             ((collapsedFull.startsWith(`${cKey} `) && isSafeAnimePrefixFallback(cKey, collapsedFull)) ||
-              (cKey.startsWith(`${collapsedFull} `) && isSafeAnimePrefixFallback(collapsedFull, cKey)))
+              (cKey.startsWith(`${collapsedFull} `) && isSafeAnimePrefixFallback(collapsedFull, cKey)) ||
+              (foldedFull &&
+                cFolded &&
+                ((foldedFull.startsWith(`${cFolded} `) && isSafeAnimePrefixFallback(cFolded, foldedFull)) ||
+                  (cFolded.startsWith(`${foldedFull} `) && isSafeAnimePrefixFallback(foldedFull, cFolded)))))
           ) {
             if (isSequelNormalizedTitle(cKey) === queryIsSequel) {
               localBest = Math.max(localBest, 82);
@@ -4504,6 +4629,9 @@ export function findBestAnimeEntryForSeries(
           }
         }
         if (localBest > 0) {
+          if (queryIsShort !== isShortOrMiniTitle(item.candCombined)) {
+            localBest -= 40;
+          }
           const fmt = item.entry.media.format;
           const queryWantsMovie = /\b(?:0|zero|movie|film|filme|the movie)\b/i.test(collapsedFull);
           if (queryWantsMovie && fmt === 'MOVIE') {
@@ -4512,6 +4640,14 @@ export function findBestAnimeEntryForSeries(
             localBest -= 25;
           } else if (expectedSeason != null && expectedSeason <= 1 && (fmt === 'MOVIE' || fmt === 'SPECIAL' || fmt === 'OVA')) {
             localBest -= 10;
+          } else if (
+            expectedSeason == null &&
+            !queryIsSequel &&
+            isSequelNormalizedTitle(item.candCombined) &&
+            item.entry.status === 'PLANNING' &&
+            (item.entry.progress || 0) === 0
+          ) {
+            localBest -= 35;
           }
           const candYear = getMediaReleaseYear(item.entry.media);
           if (effYear && candYear) {
@@ -4552,15 +4688,13 @@ export function resolveMatchedAnimeEntryForGroup(
   const observedEpCount = extractGroupMaxEpisodeHint(group.rows);
   const singleSeason = inferGroupSingleSeason(group.rows);
   const isMultiSeasonGroup = singleSeason == null;
-  if (
-    cachedCover &&
-    !cachedCover.unmatched &&
-    cachedCover.id &&
-    ((cachedCover.matcherVersion ?? 1) >= ANIME_MATCHER_VERSION ||
-      isCompatibleCachedAnimeMatch(candidateTitle, cachedCover.title))
-  ) {
+  const candidateIsSequel = isSequelNormalizedTitle(normalizeSearchText(candidateTitle));
+  if (cachedCover && !cachedCover.unmatched && cachedCover.id) {
     const byCache = index.entryByIdMap.get(cachedCover.id);
-    if (byCache) {
+    const cacheCompatible =
+      (cachedCover.matcherVersion ?? 1) >= ANIME_MATCHER_VERSION ||
+      isCompatibleCachedAnimeMatch(candidateTitle, cachedCover.title, aliases, byCache?.media);
+    if (byCache && cacheCompatible) {
       const cachedYear = getMediaReleaseYear(byCache.media);
       const yearMismatch = Boolean(expectedYear && cachedYear && Math.abs(expectedYear - cachedYear) >= 2);
       const epOverflow = Boolean(
@@ -4571,7 +4705,21 @@ export function resolveMatchedAnimeEntryForGroup(
           byCache.media.episodes > 0 &&
           observedEpCount > byCache.media.episodes + 2,
       );
-      if (!yearMismatch && !epOverflow) return byCache;
+      const planningSequelMismatch = Boolean(
+        isMultiSeasonGroup &&
+          !expectedYear &&
+          !candidateIsSequel &&
+          byCache.status === 'PLANNING' &&
+          (byCache.progress || 0) === 0 &&
+          isSequelNormalizedTitle(
+            normalizeSearchText(
+              [byCache.media.title?.english, byCache.media.title?.romaji, ...(byCache.media.synonyms || [])]
+                .filter(Boolean)
+                .join(' | '),
+            ),
+          ),
+      );
+      if (!yearMismatch && !epOverflow && !planningSequelMismatch) return byCache;
     }
   }
   if (isUnidentifiedWatchTitle(candidateTitle)) return null;
@@ -4698,21 +4846,34 @@ export function resolveEffectiveAnimeMetadata(
       };
     }
     const nonNullSeasons = new Set<number>();
+    let maxNonNullSeason = 0;
     for (const r of rows) {
       if (r.season != null && Number.isFinite(Number(r.season))) {
-        nonNullSeasons.add(Number(r.season));
+        const sNum = Number(r.season);
+        nonNullSeasons.add(sNum);
+        if (sNum > maxNonNullSeason) maxNonNullSeason = sNum;
       }
     }
     if (
       publishedSingle &&
       publishedSingle > 0 &&
-      nonNullSeasons.size <= 1 &&
-      publishedSingle >= maxObservedEp
+      (nonNullSeasons.size <= 1 || maxNonNullSeason <= 1) &&
+      (maxObservedEp === 0 || publishedSingle >= maxObservedEp)
     ) {
       return {
         userStatus: savedMeta?.userStatus ?? null,
         confirmed: true,
         episodes: publishedSingle,
+        seriesEpisodes: publishedSingle,
+        anilistId: matchedMedia?.id ?? cached?.id ?? savedMeta?.anilistId,
+        customTitle: savedMeta?.customTitle ?? null,
+      };
+    }
+    if (publishedSingle && publishedSingle > 0 && nonNullSeasons.size === 0 && maxObservedEp > 0) {
+      return {
+        userStatus: savedMeta?.userStatus ?? null,
+        confirmed: true,
+        episodes: Math.max(publishedSingle, maxObservedEp),
         seriesEpisodes: publishedSingle,
         anilistId: matchedMedia?.id ?? cached?.id ?? savedMeta?.anilistId,
         customTitle: savedMeta?.customTitle ?? null,
@@ -4804,6 +4965,8 @@ export function mergeWatchGroupsByResolvedIds(
   tmdbCoverCache: Record<string, { id?: number; mediaType?: string; unmatched?: boolean }> = {},
   animeCoverCache: Record<string, { id?: number; unmatched?: boolean }> = {},
   animeMetadata?: Record<string, Pick<AnimeSeriesMetadata, 'anilistId' | 'tmdbId'> | undefined>,
+  animeEntries?: LibraryEntry[],
+  aliases: Record<string, string> = {},
 ): AnimeSeriesGroup[] {
   if (!groups.length) return groups;
 
@@ -4853,12 +5016,24 @@ export function mergeWatchGroupsByResolvedIds(
       keys.push(`tmdb:${mType}:${resolvedTmdbId}`);
     }
 
-    const resolvedAniListId =
+    let resolvedAniListId =
       manualMeta?.anilistId && manualMeta.anilistId > 0
         ? manualMeta.anilistId
         : anime && !anime.unmatched && anime.id && anime.id > 0
           ? anime.id
           : 0;
+    if (resolvedAniListId <= 0 && animeEntries?.length) {
+      const matchedEntry = resolveMatchedAnimeEntryForGroup(
+        g,
+        animeEntries,
+        aliases,
+        undefined,
+        anime as AnimeCoverCacheItem | undefined,
+      );
+      if (matchedEntry?.anilist_id && matchedEntry.anilist_id > 0) {
+        resolvedAniListId = matchedEntry.anilist_id;
+      }
+    }
     if (resolvedAniListId > 0) {
       keys.push(`anilist:${resolvedAniListId}`);
     }

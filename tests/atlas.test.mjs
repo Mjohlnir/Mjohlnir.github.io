@@ -10958,7 +10958,7 @@ test('108. Systemic parity: cache compaction/merge, Union-Find dedupe, multi-sea
   const cloudSrc = fs.readFileSync(path.join(process.cwd(), 'src/lib/cloud.ts'), 'utf8');
   assert.match(cloudSrc, /export function compactAnimeCoverCacheForSync\(/);
   assert.match(cloudSrc, /compactAnimeCoverCacheForSync\(cache, 2500\)/);
-  assert.match(cloudSrc, /fetchAllRows<RawDbLibraryRow>\('library_entries', userId, 'media_type', 'anilist_id'/);
+  assert.match(cloudSrc, /fetchAllRows<RawDbLibraryRow>\('library_entries', userId, 'updated_at', \['media_type', 'anilist_id'\]/);
   assert.doesNotMatch(cloudSrc, /\.slice\(0,\s*600\)/);
 
   // Unit test compactAnimeCoverCacheForSync logic via cloud.ts module when loadable
@@ -11180,6 +11180,511 @@ test('108. Systemic parity: cache compaction/merge, Union-Find dedupe, multi-sea
   assert.match(roHtml, /<button[^>]*disabled=""[^>]*>[\s\S]{0,800}Somente leitura<\/button>/);
   const ownerHtml = renderToStaticMarkup(React.createElement(ProfileView, { ...baseProfileProps, readOnly: false }));
   assert.match(ownerHtml, /Atualizar feed/);
+});
+
+test('109. Systemic anime dedupe, romaji folding, PLANNING protection, SHORTS guard, cover queue drain, and shared fetch retry', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const React = (await import('react')).default;
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const mh = await loadTsModule('src/lib/mediaHelpers.ts');
+
+  const mkRow = (id, seriesId, series, title, extra = {}) => ({
+    id,
+    episode_id: id,
+    series_id: seriesId,
+    series,
+    title,
+    season: extra.season !== undefined ? extra.season : 1,
+    episode: extra.episode !== undefined ? extra.episode : 1,
+    date: extra.date ?? '2026-12-10T20:00:00Z',
+    completed: extra.completed !== undefined ? extra.completed : true,
+    metadata: true,
+    provider: extra.provider ?? 'crunchyroll',
+    media_kind: extra.media_kind,
+  });
+
+  // (a) Romaji spelling folding equivalence without breaking Prompt 7 KR/CN/TW English priority or short words
+  assert.equal(mh.foldRomajiSpellingKey('shokugeki no souma'), mh.foldRomajiSpellingKey('shokugeki no soma'));
+  assert.equal(mh.foldRomajiSpellingKey('yuu yuu hakusho'), mh.foldRomajiSpellingKey('yu yu hakusho'));
+  assert.equal(mh.foldRomajiSpellingKey('soul'), 'soul', 'short single words must not fold');
+  assert.equal(mh.foldRomajiSpellingKey('you'), 'you', 'short single words must not fold');
+
+  const shokugekiEntry = {
+    media_type: 'ANIME',
+    anilist_id: 20923,
+    status: 'COMPLETED',
+    progress: 24,
+    score: 9,
+    media: {
+      id: 20923,
+      type: 'ANIME',
+      format: 'TV',
+      status: 'FINISHED',
+      episodes: 24,
+      seasonYear: 2015,
+      countryOfOrigin: 'JP',
+      title: { romaji: 'Shokugeki no Souma', english: 'Food Wars!', native: '食戟のソーマ' },
+    },
+  };
+  const yuyuEntry = {
+    media_type: 'ANIME',
+    anilist_id: 392,
+    status: 'COMPLETED',
+    progress: 112,
+    score: 9,
+    media: {
+      id: 392,
+      type: 'ANIME',
+      format: 'TV',
+      status: 'FINISHED',
+      episodes: 112,
+      seasonYear: 1992,
+      countryOfOrigin: 'JP',
+      title: { romaji: 'Yuu☆Yuu☆Hakusho', english: 'Yu Yu Hakusho: Ghost Files', native: '幽☆遊☆白書' },
+      synonyms: ['Yu Yu Hakusho'],
+    },
+  };
+  const krWebtoon = {
+    id: 140001,
+    type: 'MANGA',
+    countryOfOrigin: 'KR',
+    title: { romaji: 'Geomjega Namgungsegareul Seuneun Beop', english: "The Sword Emperor's Rise of Namgung", native: '검제가 남궁세가를 세우는 법' },
+  };
+  assert.equal(mh.resolveMediaTitle(krWebtoon, {}), "The Sword Emperor's Rise of Namgung");
+  assert.equal(mh.findBestAnimeEntryForSeries('Shokugeki no Soma', [shokugekiEntry])?.anilist_id, 20923);
+  assert.equal(mh.findBestAnimeEntryForSeries('Yu Yu Hakusho', [yuyuEntry])?.anilist_id, 392);
+  assert.equal(mh.findBestAnimeEntryForSeries('Yuu☆Yuu☆Hakusho', [yuyuEntry])?.anilist_id, 392);
+
+  // (b) mergeWatchGroupsByResolvedIds collapses via animeEntries + aliases even without animeCoverCache[g.id];
+  //     isCompatibleCachedAnimeMatch accepts romaji/english/alias via matchedMedia
+  const gSoma = {
+    id: 'cr:shokugeki-soma',
+    title: 'Shokugeki no Soma',
+    rows: [mkRow('s1', 'cr:shokugeki-soma', 'Shokugeki no Soma', 'Ep 1', { provider: 'crunchyroll' })],
+    latestDate: '2026-12-01T00:00:00Z',
+    completeCount: 1,
+    uniqueEpisodeCount: 1,
+    years: new Set(['2026']),
+  };
+  const gFoodWars = {
+    id: 'nf:food-wars',
+    title: 'Food Wars!',
+    rows: [mkRow('s2', 'nf:food-wars', 'Food Wars!', 'Ep 2', { provider: 'netflix', episode: 2 })],
+    latestDate: '2026-12-02T00:00:00Z',
+    completeCount: 1,
+    uniqueEpisodeCount: 1,
+    years: new Set(['2026']),
+  };
+  const mergedWithoutCache = mh.mergeWatchGroupsByResolvedIds(
+    [gSoma, gFoodWars],
+    {},
+    {},
+    {},
+    [shokugekiEntry],
+    {},
+  );
+  assert.equal(mergedWithoutCache.length, 1, 'groups matching same AniList entry must merge even without cover cache');
+  assert.equal(mergedWithoutCache[0].rows.length, 2);
+  assert.equal(
+    mh.isCompatibleCachedAnimeMatch('Food Wars!', 'Shokugeki no Souma', {}, shokugekiEntry.media),
+    true,
+  );
+  assert.equal(
+    mh.isCompatibleCachedAnimeMatch('Shokugeki no Soma', 'Meu Alias Custom', { '20923': 'Meu Alias Custom' }, shokugekiEntry.media),
+    true,
+  );
+  assert.equal(
+    mh.isCompatibleCachedAnimeMatch('Shokugeki no Soma', 'Shokugeki no Souma'),
+    true,
+  );
+
+  // (c) PLANNING entries with progress 0 (Tondemo Skill 2, Frieren 2nd Season) must NOT flip to COMPLETED via watchedOverride
+  //     and multi-season base groups must NOT bind to PLANNING sequels
+  const frierenS2 = {
+    media_type: 'ANIME',
+    anilist_id: 182255,
+    status: 'PLANNING',
+    progress: 0,
+    score: 0,
+    media: {
+      id: 182255,
+      type: 'ANIME',
+      format: 'TV',
+      status: 'FINISHED',
+      episodes: 10,
+      seasonYear: 2026,
+      countryOfOrigin: 'JP',
+      title: { romaji: 'Sousou no Frieren 2nd Season', english: 'Frieren Season 2' },
+    },
+  };
+  const tondemoS2 = {
+    media_type: 'ANIME',
+    anilist_id: 170577,
+    status: 'PLANNING',
+    progress: 0,
+    score: 0,
+    media: {
+      id: 170577,
+      type: 'ANIME',
+      format: 'TV',
+      status: 'FINISHED',
+      episodes: 12,
+      seasonYear: 2025,
+      countryOfOrigin: 'JP',
+      title: { romaji: 'Tondemo Skill de Isekai Hourou Meshi 2', english: 'Campfire Cooking Season 2' },
+    },
+  };
+  const baseMultiSeasonGroup = {
+    id: 'cr:frieren-multi',
+    title: 'Sousou no Frieren',
+    rows: [
+      mkRow('f1', 'cr:frieren-multi', 'Sousou no Frieren', 'Ep 1', { season: 1, episode: 1 }),
+      mkRow('f2', 'cr:frieren-multi', 'Sousou no Frieren', 'Ep 2', { season: 2, episode: 2 }),
+    ],
+    latestDate: '2026-12-03T00:00:00Z',
+    completeCount: 2,
+    uniqueEpisodeCount: 2,
+    years: new Set(['2026']),
+  };
+  assert.equal(
+    mh.resolveMatchedAnimeEntryForGroup(baseMultiSeasonGroup, [frierenS2], {}, undefined, {
+      id: 182255,
+      url: null,
+      matcherVersion: mh.ANIME_MATCHER_VERSION,
+    }),
+    null,
+    'multi-season base group must not bind to PLANNING sequel via epOverflow bypass',
+  );
+  const { AnimeWorkspace } = loadTsModule('src/components/AnimeWorkspace.tsx');
+  const plannedHtml = renderToStaticMarkup(
+    React.createElement(AnimeWorkspace, {
+      animeEntries: [frierenS2, tondemoS2],
+      animeLastSync: null,
+      watchEvents: Array.from({ length: 12 }, (_, idx) =>
+        mkRow(`t-${idx + 1}`, 'cr:tondemo-s2', 'Tondemo Skill de Isekai Hourou Meshi 2', `Ep ${idx + 1}`, {
+          episode: idx + 1,
+        }),
+      ),
+      animeGroups: [
+        {
+          id: 'cr:tondemo-s2',
+          title: 'Tondemo Skill de Isekai Hourou Meshi 2',
+          rows: Array.from({ length: 12 }, (_, idx) =>
+            mkRow(`t-${idx + 1}`, 'cr:tondemo-s2', 'Tondemo Skill de Isekai Hourou Meshi 2', `Ep ${idx + 1}`, {
+              episode: idx + 1,
+            }),
+          ),
+          latestDate: '2026-12-10T00:00:00Z',
+          completeCount: 12,
+          uniqueEpisodeCount: 12,
+          years: new Set(['2026']),
+        },
+      ],
+      animeMetadata: {},
+      animeCoverCache: {},
+      aliases: {},
+      bannerPref: { mode: 'automatic' },
+      readOnly: true,
+      onSaveBanner: async () => {},
+      onUploadBanner: async () => {},
+      onOpenAnimeSeries: () => {},
+      onOpenAnimeAniList: () => {},
+    }),
+  );
+  assert.match(plannedHtml, /Planejado \(2\)/, 'PLANNING progress-0 entries must remain in Planejado despite watchedOverride');
+
+  // (d) SHORTS guard prevents Re:ZERO SHORTS from stealing the main TV series match/total
+  const rezeroMain = {
+    media_type: 'ANIME',
+    anilist_id: 21355,
+    status: 'COMPLETED',
+    progress: 25,
+    score: 9,
+    media: {
+      id: 21355,
+      type: 'ANIME',
+      format: 'TV',
+      status: 'FINISHED',
+      episodes: 25,
+      seasonYear: 2016,
+      countryOfOrigin: 'JP',
+      title: {
+        romaji: 'Re:Zero kara Hajimeru Isekai Seikatsu',
+        english: 'Re:ZERO -Starting Life in Another World-',
+      },
+    },
+  };
+  assert.equal(
+    mh.findBestAnimeEntryForSeries('Re:ZERO -Starting Life in Another World- SHORTS', [rezeroMain]),
+    null,
+    'SHORTS title must not bind to main TV series entry',
+  );
+  assert.equal(
+    mh.isCompatibleCachedAnimeMatch(
+      'Re:ZERO -Starting Life in Another World- SHORTS',
+      'Re:ZERO -Starting Life in Another World-',
+    ),
+    false,
+  );
+
+  // (e) Source contracts: App passes activities to shared AnimeWorkspace and keeps matcherVersion,
+  //     AnimeWorkspace drains lookupTick queue (preserving CR badges), ProfileView passes hints,
+  //     anilist.ts supports 2-query fallback, and get_shared_profile has retry/throw (no silent break / no count exact)
+  const appSrc = fs.readFileSync(path.join(process.cwd(), 'src/App.tsx'), 'utf8');
+  assert.match(appSrc, /matcherVersion: item\.matcherVersion/);
+  assert.match(appSrc, /effectiveSection === 'animes' \? \(\s*<AnimeWorkspace[\s\S]*?activities=\{sharedProfile\.activities \|\| \[\]\}/);
+  assert.match(appSrc, /mergeWatchGroupsByResolvedIds\(\s*params\.groups,\s*params\.tmdbCoverCache,\s*params\.animeCoverCache,\s*params\.manualTmdbMeta,\s*params\.animeEntries,\s*params\.aliases,/);
+
+  const animeSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/AnimeWorkspace.tsx'), 'utf8');
+  assert.match(animeSrc, /const \[lookupTick, setLookupTick\] = useState\(0\)/);
+  assert.match(animeSrc, /setLookupTick\(\(t\) => t \+ 1\)/);
+  assert.match(animeSrc, /const providerPillClass =/);
+  assert.match(animeSrc, /const providerTextClass =/);
+  assert.match(animeSrc, /wl\.provider === 'crunchyroll' \? 'CR'/);
+
+  const profileSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/ProfileView.tsx'), 'utf8');
+  assert.match(profileSrc, /extractGroupYearHint\(grp, item\.title\)/);
+  assert.match(profileSrc, /extractGroupMaxEpisodeHint\(grp\.rows\)/);
+
+  const anilistSrc = fs.readFileSync(path.join(process.cwd(), 'src/lib/anilist.ts'), 'utf8');
+  assert.match(anilistSrc, /extractAnimeSearchQueries\(t\)\.slice\(0,\s*2\)/);
+
+  const edgeSrc = fs.readFileSync(path.join(process.cwd(), 'supabase/functions/atlas-sync/index.ts'), 'utf8');
+  const sharedStart = edgeSrc.indexOf("action === 'get_shared_profile'");
+  const sharedEnd = edgeSrc.indexOf("action === 'profile_status'", sharedStart);
+  assert.ok(sharedStart > 0 && sharedEnd > sharedStart);
+  const sharedSlice = edgeSrc.slice(sharedStart, sharedEnd);
+  assert.doesNotMatch(sharedSlice, /if\s*\(error\)\s*break;/);
+  assert.match(sharedSlice, /for \(let attempt = 0; attempt < 2; attempt\+\+\)/);
+  assert.match(sharedSlice, /throw new Error\(/);
+  assert.doesNotMatch(sharedSlice, /count:\s*['"]exact['"]/);
+});
+
+test('Prompt 9: legenda fixa, conflito por plataforma, detalhes técnicos recolhíveis e modal Vincular TMDB', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const React = (await import('react')).default;
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const {
+    DataAuditView,
+    TmdbQuickLinkModal,
+    detectMultiStreamingConflict,
+    parseCandidateSummaryDisplay,
+    parseTmdbQueryInput,
+    splitTechnicalDetail,
+  } = loadTsModule('src/components/DataAuditView.tsx');
+  const { TMDB_MATCHER_VERSION } = loadTsModule('src/lib/tmdb.ts');
+
+  assert.equal(TMDB_MATCHER_VERSION, 10);
+
+  // (a) detectMultiStreamingConflict mostra qual plataforma marcou movie vs series e quais anos
+  const conflictGroup = {
+    id: 'g-conflict-plat',
+    title: 'Plataforma Divergente',
+    rows: [
+      { id: 'r1', provider: 'disneyplus', media_kind: 'movie', production_year: 2020 },
+      { id: 'r2', provider: 'primevideo', media_kind: 'series', production_year: 2024 },
+    ],
+    completeCount: 2,
+    uniqueEpisodeCount: 2,
+    years: new Set(['2020', '2024']),
+    latestDate: '2026-12-20T12:00:00Z',
+  };
+  const conflictMsg = detectMultiStreamingConflict(conflictGroup);
+  assert.ok(conflictMsg);
+  assert.match(conflictMsg, /media_kind conflitante/);
+  assert.match(conflictMsg, /Disney\+.*movie/);
+  assert.match(conflictMsg, /Prime Video.*series/);
+  assert.match(conflictMsg, /anos divergentes \(2020 vs\. 2024\)/);
+  assert.match(conflictMsg, /Disney\+.*2020/);
+  assert.match(conflictMsg, /Prime Video.*2024/);
+
+  // (b) parseCandidateSummaryDisplay + splitTechnicalDetail destacam título/ano e recolhem telemetria
+  const parsedCand = parseCandidateSummaryDisplay('Dark Matter (2024) [tv #196322] +2');
+  assert.deepEqual(parsedCand, {
+    title: 'Dark Matter',
+    year: 2024,
+    mediaType: 'tv',
+    id: 196322,
+    extraCount: 2,
+  });
+  const split = splitTechnicalDetail(
+    '0 candidatos após movie/tv/multi · query_raw="Dark Matter" | query_cleaned="Dark Matter" | endpoints_tried=[movie,tv,multi] | candidates_count=0 | http_status_or_error=HTTP 429',
+    null,
+    'Dark Matter (2024) [tv #196322] +2',
+  );
+  assert.match(split.primaryText, /Dark Matter \(2024\) · tv #196322/);
+  assert.doesNotMatch(split.primaryText, /query_raw=/);
+  assert.doesNotMatch(split.primaryText, /endpoints_tried=/);
+  assert.ok(split.technicalLines.some((l) => l.startsWith('query_raw=')));
+  assert.ok(split.technicalLines.some((l) => l.startsWith('endpoints_tried=')));
+  assert.ok(split.technicalLines.some((l) => l.startsWith('http_status=')));
+
+  // (c) Legenda fixa abaixo dos KPIs + bloco <details> Detalhes técnicos
+  const unmatchedGroup = {
+    id: 'g-unm-diag',
+    title: 'Sem Retorno Obra',
+    rows: [{ id: 'u1', provider: 'netflix', media_kind: 'movie', production_year: 2023 }],
+    completeCount: 1,
+    uniqueEpisodeCount: 1,
+    years: new Set(['2023']),
+    latestDate: '2026-12-20T12:00:00Z',
+  };
+  const auditHtml = renderToStaticMarkup(
+    React.createElement(DataAuditView, {
+      issues: [],
+      onRefreshMissingStaff: async () => {},
+      onRefreshChapterSources: async () => {},
+      onQuickLinkTmdb: async () => {},
+      onRejectTmdbSuggestion: async () => {},
+      movieGroups: [conflictGroup, unmatchedGroup],
+      seriesGroups: [],
+      animeMetadata: {},
+      tmdbCoverCache: {
+        'g-unm-diag': {
+          url: null,
+          unmatched: true,
+          reviewStatus: 'unmatched',
+          candidatesCount: 0,
+          lastQueryRaw: 'Sem Retorno Obra',
+          lastQueryCleaned: 'Sem Retorno Obra',
+          endpointsTried: ['/search/movie', '/search/tv', '/search/multi'],
+          lastError: 'HTTP 502',
+          matcherVersion: 10,
+        },
+      },
+      onOpenManga: () => {},
+      onOpenAnimeAniList: () => {},
+      onOpenAnimeSeries: () => {},
+      adminInvitesEnabled: false,
+      initialInvites: [],
+    }),
+  );
+  const legendIdx = auditHtml.indexOf('Legenda dos status de revisão TMDB');
+  const queueIdx = auditHtml.indexOf('Fila de exceções curtas (1)');
+  assert.ok(legendIdx > 0 && queueIdx > legendIdx, 'Legenda fixa deve ficar acima da fila de exceções');
+  const legendSlice = auditHtml.slice(legendIdx, queueIdx);
+  assert.match(legendSlice, /Candidato/);
+  assert.match(legendSlice, /Ambíguo/);
+  assert.match(legendSlice, /Conflito streaming/);
+  assert.match(legendSlice, /Sem resultado \(v10\)/);
+  assert.doesNotMatch(legendSlice, /Todos \(/);
+  assert.match(auditHtml, /<details[^>]*>[\s\S]*?Detalhes técnicos[\s\S]*?query_raw=/);
+  assert.match(auditHtml, /endpoints_tried=\[\/search\/movie,\s*\/search\/tv,\s*\/search\/multi\]/);
+  assert.match(auditHtml, /http_status=HTTP 502/);
+
+  // (d) parseTmdbQueryInput + SSR do modal TmdbQuickLinkModal
+  assert.deepEqual(parseTmdbQueryInput('550'), { kind: 'id', id: 550, mediaType: null });
+  assert.deepEqual(parseTmdbQueryInput('tv:1399'), { kind: 'id', id: 1399, mediaType: 'tv' });
+  assert.deepEqual(
+    parseTmdbQueryInput('https://www.themoviedb.org/movie/603-the-matrix'),
+    { kind: 'id', id: 603, mediaType: 'movie' },
+  );
+  assert.deepEqual(parseTmdbQueryInput('Dark Matter'), { kind: 'title', query: 'Dark Matter' });
+
+  const baseCand = {
+    id: 196322,
+    mediaType: 'tv',
+    title: 'Dark Matter',
+    year: 2024,
+    posterUrl: 'https://image.tmdb.org/t/p/w500/test.jpg',
+    overview: 'Um físico é sequestrado para uma realidade alternativa.',
+  };
+  const modalHtmlNumeric = renderToStaticMarkup(
+    React.createElement(TmdbQuickLinkModal, {
+      target: {
+        id: conflictGroup.id,
+        group: conflictGroup,
+        title: conflictGroup.title,
+        kind: 'Filme',
+        expectedType: 'movie',
+        provider: 'Disney+',
+      },
+      query: '550',
+      onQueryChange: () => {},
+      manualIdType: 'movie',
+      onManualIdTypeChange: () => {},
+      candidates: [baseCand],
+      selectedKey: null,
+      onSelectCandidate: () => {},
+      selectedDossier: null,
+      selectedDossierLoading: false,
+      loading: false,
+      error: '',
+      saving: false,
+      rejecting: false,
+      rejectedKeys: [],
+      onSubmitSearch: () => {},
+      onConfirmLink: () => {},
+      onRejectSuggestion: () => {},
+      onClose: () => {},
+    }),
+  );
+  assert.match(modalHtmlNumeric, /role="dialog"/);
+  assert.match(modalHtmlNumeric, /aria-modal="true"/);
+  assert.match(modalHtmlNumeric, /https:\/\/www\.themoviedb\.org\/tv\/196322/);
+  assert.match(modalHtmlNumeric, /Confirmar vínculo/);
+  assert.match(modalHtmlNumeric, /Rejeitar sugestão/);
+  assert.match(modalHtmlNumeric, /Buscar outro ID\/título/);
+  assert.match(modalHtmlNumeric, /Tipo do ID do TMDB/);
+  assert.match(modalHtmlNumeric, /Um físico é sequestrado/);
+  assert.match(modalHtmlNumeric, /disabled=""[^>]*>Confirmar vínculo<\/button>/);
+
+  const modalHtmlSelected = renderToStaticMarkup(
+    React.createElement(TmdbQuickLinkModal, {
+      target: {
+        id: conflictGroup.id,
+        group: conflictGroup,
+        title: conflictGroup.title,
+        kind: 'Filme',
+        expectedType: 'movie',
+        provider: 'Disney+',
+      },
+      query: 'Dark Matter',
+      onQueryChange: () => {},
+      manualIdType: 'tv',
+      onManualIdTypeChange: () => {},
+      candidates: [baseCand],
+      selectedKey: 'tv:196322',
+      onSelectCandidate: () => {},
+      selectedDossier: {
+        ...baseCand,
+        genres: ['Sci-Fi'],
+        tmdbUrl: 'https://www.themoviedb.org/tv/196322',
+        cast: [{ id: 1, name: 'Joel Edgerton' }, { id: 2, name: 'Jennifer Connelly' }],
+        crew: [{ id: 3, name: 'Blake Crouch', job: 'Creator' }],
+        recommendations: [],
+        similar: [],
+      },
+      selectedDossierLoading: false,
+      loading: false,
+      error: '',
+      saving: false,
+      rejecting: false,
+      rejectedKeys: [],
+      onSubmitSearch: () => {},
+      onConfirmLink: () => {},
+      onRejectSuggestion: () => {},
+      onClose: () => {},
+    }),
+  );
+  assert.match(modalHtmlSelected, /Blake Crouch \(Creator\)/);
+  assert.match(modalHtmlSelected, /Joel Edgerton, Jennifer Connelly/);
+  assert.doesNotMatch(modalHtmlSelected, /disabled=""[^>]*>Confirmar vínculo<\/button>/);
+
+  // (e) Isolamento estrito em user.id e saveAnimeSeriesMetadata intacto
+  const appSrc = fs.readFileSync(path.join(process.cwd(), 'src/App.tsx'), 'utf8');
+  assert.match(appSrc, /'tmdb_review_rejections'/);
+  assert.match(appSrc, /setPreference\(user\.id, 'tmdb_review_rejections'/);
+  assert.match(appSrc, /handleRejectTmdbSuggestion/);
+  assert.match(appSrc, /saveAnimeSeriesMetadata\(user\.id, groupId/);
+  const cloudSrc = fs.readFileSync(path.join(process.cwd(), 'src/lib/cloud.ts'), 'utf8');
+  const saveMetaStart = cloudSrc.indexOf('export async function saveAnimeSeriesMetadata(');
+  const saveMetaEnd = cloudSrc.indexOf('export const ACTIVITY_DATE_OVERRIDES_KEY', saveMetaStart);
+  const saveMetaSlice = cloudSrc.slice(saveMetaStart, saveMetaEnd);
+  assert.doesNotMatch(saveMetaSlice, /rejected/);
+  assert.match(saveMetaSlice, /`anime-progress:\$\{seriesId\}`/);
 });
 
 

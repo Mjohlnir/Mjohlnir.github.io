@@ -169,6 +169,7 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
   const attemptedSeriesTotalRef = useRef<Set<string>>(new Set());
   const attemptedExternalMetaRef = useRef<Set<number>>(new Set());
   const [seriesTotalTick, setSeriesTotalTick] = useState(0);
+  const [lookupTick, setLookupTick] = useState(0);
   const [externalMetaTick, setExternalMetaTick] = useState(0);
   const [externalMetaCache, setExternalMetaCache] = useState<Record<number, CachedAnimeExternalMeta>>(() =>
     readOnly ? {} : readCachedAnimeExternalMeta(),
@@ -415,29 +416,30 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
   // Enrich Crunchyroll/Jellyfin series covers & metadata progressively, reusing local animeEntries first
   useEffect(() => {
     if (readOnly || !animeGroups.length) return;
-    const missing = animeGroups
-      .filter((g) => {
-        const candidateTitle = animeMetadata[g.id]?.customTitle?.trim() || g.title;
-        if (isUnidentifiedWatchTitle(candidateTitle)) return false;
-        if (matchedEntryByGroupId.get(g.id)) return false;
-        if (attemptedGroupLookupRef.current.has(g.id)) return false;
-        const cached = coverCache[g.id];
-        if (!cached) return true;
-        if (
-          !cached.unmatched &&
-          (cached.matcherVersion ?? 1) < ANIME_MATCHER_VERSION &&
-          !isCompatibleCachedAnimeMatch(candidateTitle, cached.title)
-        ) {
-          return true;
-        }
-        return false;
-      })
-      .slice(0, 4);
+    const candidates = animeGroups.filter((g) => {
+      const candidateTitle = animeMetadata[g.id]?.customTitle?.trim() || g.title;
+      if (isUnidentifiedWatchTitle(candidateTitle)) return false;
+      if (matchedEntryByGroupId.get(g.id)) return false;
+      if (attemptedGroupLookupRef.current.has(g.id)) return false;
+      const cached = coverCache[g.id];
+      if (!cached) return true;
+      if (
+        !cached.unmatched &&
+        (cached.matcherVersion ?? 1) < ANIME_MATCHER_VERSION &&
+        !isCompatibleCachedAnimeMatch(candidateTitle, cached.title, aliases)
+      ) {
+        return true;
+      }
+      return false;
+    });
+    const missing = candidates.slice(0, 4);
     if (!missing.length) return;
+    const hasMore = candidates.length > missing.length;
 
     for (const g of missing) attemptedGroupLookupRef.current.add(g.id);
 
     let cancelled = false;
+    let timerId: number | undefined;
     const queryTitles = missing.map((g) => animeMetadata[g.id]?.customTitle?.trim() || g.title);
     batchLookupAnimeCovers(queryTitles)
       .then((res) => {
@@ -446,10 +448,10 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
         for (let i = 0; i < missing.length; i++) {
           const g = missing[i];
           const qTitle = queryTitles[i];
-          const candidates = res[qTitle] || [];
+          const candidatesList = res[qTitle] || [];
           const match = findBestAniListCandidate(
             qTitle,
-            candidates,
+            candidatesList,
             aliases,
             inferGroupSingleSeason(g.rows),
             extractGroupYearHint(g, qTitle),
@@ -493,12 +495,18 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
       })
       .catch(() => {
         // silent fallback to episode thumbnails
+      })
+      .finally(() => {
+        if (!cancelled && hasMore) {
+          timerId = window.setTimeout(() => setLookupTick((t) => t + 1), 900);
+        }
       });
 
     return () => {
       cancelled = true;
+      if (timerId) window.clearTimeout(timerId);
     };
-  }, [readOnly, animeGroups, coverCache, matchedEntryByGroupId, animeMetadata, aliases, onUpdateAnimeCoverCache]);
+  }, [readOnly, animeGroups, coverCache, matchedEntryByGroupId, animeMetadata, aliases, onUpdateAnimeCoverCache, lookupTick]);
 
   // Progressive whole-series episode total lookup for multi-season Crunchyroll/Jellyfin series
   useEffect(() => {
@@ -733,9 +741,11 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
         const m = e.media;
         const watchedOverride = streamingByAniListId.get(e.anilist_id)?.watchedCount || 0;
         const pubTotal = publishedAnimeCount(m);
+        const isUnstartedPlanned = e.status === 'PLANNING' && (e.progress || 0) === 0;
         const effectiveStatus =
           e.status === 'COMPLETED' ||
-          (m.status === 'FINISHED' &&
+          (!isUnstartedPlanned &&
+            m.status === 'FINISHED' &&
             pubTotal !== null &&
             pubTotal > 0 &&
             Math.max(e.progress || 0, watchedOverride) >= pubTotal)
@@ -959,9 +969,11 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
     for (const e of animeEntries) {
       const watchedOverride = streamingByAniListId.get(e.anilist_id)?.watchedCount || 0;
       const pubTotal = publishedAnimeCount(e.media);
+      const isUnstartedPlanned = e.status === 'PLANNING' && (e.progress || 0) === 0;
       const eff =
         e.status === 'COMPLETED' ||
-        (e.media.status === 'FINISHED' &&
+        (!isUnstartedPlanned &&
+          e.media.status === 'FINISHED' &&
           pubTotal !== null &&
           pubTotal > 0 &&
           Math.max(e.progress || 0, watchedOverride) >= pubTotal)
@@ -1448,9 +1460,11 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
             streamingInfo?.watchedCount || 0,
           );
           const pubTotal = publishedAnimeCount(m);
+          const isUnstartedPlanned = e.status === 'PLANNING' && (e.progress || 0) === 0;
           const effectiveStatus =
             e.status === 'COMPLETED' ||
-            (m.status === 'FINISHED' &&
+            (!isUnstartedPlanned &&
+              m.status === 'FINISHED' &&
               pubTotal !== null &&
               pubTotal > 0 &&
               effectiveProgress >= pubTotal)
@@ -1657,11 +1671,20 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
           );
           const matchedMedia = matchedEntryByGroupId.get(g.id)?.media;
           const rawCached = coverCache[g.id];
+          const sameMatchedId = Boolean(
+            rawCached?.id && matchedMedia?.id && rawCached.id === matchedMedia.id,
+          );
           const isStaleTitleMismatch = Boolean(
             rawCached &&
               !rawCached.unmatched &&
+              !sameMatchedId &&
               (rawCached.matcherVersion ?? 1) < ANIME_MATCHER_VERSION &&
-              !isCompatibleCachedAnimeMatch(animeMetadata[g.id]?.customTitle?.trim() || g.title, rawCached.title),
+              !isCompatibleCachedAnimeMatch(
+                animeMetadata[g.id]?.customTitle?.trim() || g.title,
+                rawCached.title,
+                aliases,
+                matchedMedia,
+              ),
           );
           const cached = isStaleTitleMismatch ? undefined : rawCached;
           const displayTitle = resolveWatchGroupTitle(
