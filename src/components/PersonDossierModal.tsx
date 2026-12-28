@@ -1,0 +1,415 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  ChevronLeft,
+  ChevronRight,
+  ExternalLink,
+  Loader2,
+  UserRound,
+  X,
+} from 'lucide-react';
+import { fetchAniListStaffDossier } from '@/src/lib/anilist';
+import { buildPersonPortfolioSummary, type PersonPortfolioWork } from '@/src/lib/mediaHelpers';
+import { fetchTmdbPersonCloud } from '@/src/lib/tmdb';
+import type {
+  AniListStaffDossier,
+  ComicEntry,
+  LibraryEntry,
+  ManualWatchEntriesMap,
+  TmdbMediaType,
+  TmdbPersonDossier,
+} from '@/src/types/atlas';
+
+export type PersonDossierTarget =
+  | {
+      kind: 'tmdb';
+      id: number;
+      name: string;
+      role?: string | null;
+      photoUrl?: string | null;
+    }
+  | {
+      kind: 'anilist';
+      id: number;
+      name: string;
+      role?: string | null;
+      photoUrl?: string | null;
+    };
+
+interface PersonDossierModalProps {
+  person: PersonDossierTarget | null;
+  onClose: () => void;
+  animeEntries: LibraryEntry[];
+  mangaEntries: LibraryEntry[];
+  comicsEntries?: ComicEntry[];
+  manualWatchEntries?: ManualWatchEntriesMap;
+  tmdbWatchGroupsByKey?: Map<
+    string,
+    { title: string; completed: boolean; posterUrl?: string | null; year?: number | null }
+  >;
+  aliases?: Record<string, string>;
+  onOpenTmdb?: (tmdbId: number, mediaType: TmdbMediaType) => void;
+  onOpenMediaById?: (mediaId: number, type: 'ANIME' | 'MANGA') => void;
+}
+
+const CREDITS_PER_PAGE = 12;
+
+export default function PersonDossierModal({
+  person,
+  onClose,
+  animeEntries,
+  mangaEntries,
+  comicsEntries = [],
+  manualWatchEntries = {},
+  tmdbWatchGroupsByKey,
+  aliases = {},
+  onOpenTmdb,
+  onOpenMediaById,
+}: PersonDossierModalProps) {
+  const [tmdbData, setTmdbData] = useState<TmdbPersonDossier | null>(null);
+  const [anilistData, setAnilistData] = useState<AniListStaffDossier | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [page, setPage] = useState(0);
+
+  useEffect(() => {
+    if (!person) return;
+    setPage(0);
+    setError(null);
+    setTmdbData(null);
+    setAnilistData(null);
+
+    let cancelled = false;
+    setLoading(true);
+
+    if (person.kind === 'tmdb') {
+      fetchTmdbPersonCloud(person.id)
+        .then((res) => {
+          if (cancelled) return;
+          if (res.person) {
+            setTmdbData(res.person);
+          } else {
+            setError(res.error || 'Biografia detalhada não encontrada no TMDB.');
+          }
+        })
+        .catch(() => {
+          if (!cancelled) setError('Não foi possível carregar os dados desta pessoa.');
+        })
+        .finally(() => {
+          if (!cancelled) setLoading(false);
+        });
+    } else {
+      fetchAniListStaffDossier(person.id)
+        .then((data) => {
+          if (cancelled) return;
+          if (data) {
+            setAnilistData(data);
+          } else {
+            setError('Biografia detalhada não encontrada no AniList.');
+          }
+        })
+        .catch(() => {
+          if (!cancelled) setError('Não foi possível carregar os dados desta pessoa.');
+        })
+        .finally(() => {
+          if (!cancelled) setLoading(false);
+        });
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [person]);
+
+  useEffect(() => {
+    if (!person) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [person, onClose]);
+
+  const portfolio = useMemo(() => {
+    if (!person) {
+      return { works: [], catalogCount: 0, completedCount: 0, totalCount: 0, badges: [] };
+    }
+    const tmdbCredits = tmdbData
+      ? [...(tmdbData.crewCredits || []), ...(tmdbData.castCredits || [])]
+      : [];
+    const anilistCredits = anilistData?.credits || [];
+
+    return buildPersonPortfolioSummary({
+      personName: tmdbData?.name || anilistData?.name || person.name,
+      roleHint: person.role || tmdbData?.knownForDepartment || anilistData?.primaryOccupations?.[0] || null,
+      tmdbCredits,
+      anilistCredits,
+      animeEntries,
+      mangaEntries,
+      comicsEntries,
+      tmdbWatchGroupsByKey,
+      manualWatchEntries,
+      aliases,
+    });
+  }, [
+    person,
+    tmdbData,
+    anilistData,
+    animeEntries,
+    mangaEntries,
+    comicsEntries,
+    tmdbWatchGroupsByKey,
+    manualWatchEntries,
+    aliases,
+  ]);
+
+  if (!person) return null;
+
+  const displayName = tmdbData?.name || anilistData?.name || person.name;
+  const photoUrl = tmdbData?.profileUrl || anilistData?.imageUrl || person.photoUrl || null;
+  const biography =
+    tmdbData?.biography?.trim() ||
+    anilistData?.description?.trim() ||
+    null;
+  const externalUrl = tmdbData?.tmdbUrl || anilistData?.siteUrl || null;
+  const subtitleParts = [
+    person.role || tmdbData?.knownForDepartment || anilistData?.primaryOccupations?.slice(0, 2).join(', '),
+    tmdbData?.placeOfBirth || anilistData?.homeTown,
+    tmdbData?.birthday ? `Nasc. ${tmdbData.birthday}` : null,
+  ].filter(Boolean);
+
+  const totalPages = Math.max(1, Math.ceil(portfolio.works.length / CREDITS_PER_PAGE));
+  const safePage = Math.min(page, totalPages - 1);
+  const visibleWorks = portfolio.works.slice(
+    safePage * CREDITS_PER_PAGE,
+    (safePage + 1) * CREDITS_PER_PAGE,
+  );
+
+  const handleOpenWork = (work: PersonPortfolioWork) => {
+    if (work.tmdbId && work.tmdbMediaType && onOpenTmdb) {
+      onClose();
+      onOpenTmdb(work.tmdbId, work.tmdbMediaType);
+      return;
+    }
+    if (work.anilistId && (work.kind === 'ANIME' || work.kind === 'MANGA') && onOpenMediaById) {
+      onClose();
+      onOpenMediaById(work.anilistId, work.kind);
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-[90] flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs"
+      role="dialog"
+      aria-modal="true"
+      aria-label={`Ficha de ${displayName}`}
+      onClick={onClose}
+    >
+      <div
+        className="relative max-h-[88vh] w-full max-w-3xl overflow-y-auto rounded-xl border border-ink/15 bg-paper shadow-2xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <button
+          type="button"
+          onClick={onClose}
+          aria-label="Fechar ficha"
+          className="absolute right-4 top-4 z-10 flex h-8 w-8 items-center justify-center rounded-md border border-ink/15 bg-surface text-muted transition hover:border-ink/40 hover:text-ink"
+        >
+          <X className="h-4 w-4" />
+        </button>
+
+        <div className="p-6 md:p-8">
+          <div className="flex flex-col gap-5 sm:flex-row sm:items-start">
+            <div className="h-32 w-24 shrink-0 overflow-hidden rounded-lg border border-ink/12 bg-surface">
+              {photoUrl ? (
+                <img
+                  src={photoUrl}
+                  alt={displayName}
+                  className="h-full w-full object-cover"
+                  loading="lazy"
+                />
+              ) : (
+                <div className="flex h-full w-full items-center justify-center text-muted">
+                  <UserRound className="h-8 w-8" />
+                </div>
+              )}
+            </div>
+
+            <div className="min-w-0 flex-1 pr-8">
+              <div className="font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-muted">
+                {person.kind === 'tmdb' ? 'TMDB · Pessoa' : 'AniList · Equipe'}
+              </div>
+              <h2 className="mt-1 font-display text-2xl font-bold leading-tight text-ink">
+                {displayName}
+              </h2>
+              {anilistData?.nativeName && (
+                <p className="mt-0.5 text-xs text-muted">{anilistData.nativeName}</p>
+              )}
+              {subtitleParts.length > 0 && (
+                <p className="mt-1.5 text-xs text-ink/70">{subtitleParts.join(' · ')}</p>
+              )}
+
+              <div className="mt-3 flex flex-wrap items-center gap-2">
+                <span className="border border-ink/15 bg-surface px-2 py-0.5 font-mono text-[10px] uppercase tracking-[0.06em] text-ink">
+                  No catálogo: {portfolio.completedCount}/{portfolio.totalCount} concluídos
+                </span>
+                {portfolio.badges.map((badge) => (
+                  <span
+                    key={badge}
+                    className="border border-amber-500/35 bg-amber-500/10 px-2 py-0.5 font-mono text-[10px] uppercase tracking-[0.06em] text-amber-800 dark:text-amber-300"
+                  >
+                    {badge}
+                  </span>
+                ))}
+                {externalUrl && (
+                  <a
+                    href={externalUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 border border-ink/15 px-2 py-0.5 font-mono text-[10px] uppercase tracking-[0.06em] text-muted transition hover:border-ink/40 hover:text-ink"
+                  >
+                    Perfil externo
+                    <ExternalLink className="h-3 w-3" />
+                  </a>
+                )}
+              </div>
+            </div>
+          </div>
+
+          <div className="mt-5 border-t border-ink/10 pt-4">
+            <h3 className="font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-muted">
+              Biografia
+            </h3>
+            {loading ? (
+              <div className="mt-2 flex items-center gap-2 text-xs text-muted">
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                Carregando biografia e filmografia…
+              </div>
+            ) : biography ? (
+              <p className="mt-2 max-h-40 overflow-y-auto whitespace-pre-line text-sm leading-relaxed text-ink/80">
+                {biography}
+              </p>
+            ) : (
+              <p className="mt-2 text-xs italic text-muted">
+                {error || 'Biografia não informada na fonte externa.'}
+              </p>
+            )}
+          </div>
+
+          <div className="mt-6 border-t border-ink/10 pt-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-muted">
+                Obras e créditos ({portfolio.works.length})
+              </h3>
+              {totalPages > 1 && (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={safePage === 0}
+                    onClick={() => setPage((p) => Math.max(0, p - 1))}
+                    aria-label="Página anterior"
+                    className="flex h-7 w-7 items-center justify-center border border-ink/15 text-ink transition hover:border-ink/40 disabled:cursor-not-allowed disabled:opacity-35"
+                  >
+                    <ChevronLeft className="h-4 w-4" />
+                  </button>
+                  <span className="font-mono text-[10px] text-muted">
+                    {safePage + 1}/{totalPages}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={safePage >= totalPages - 1}
+                    onClick={() => setPage((p) => Math.min(totalPages - 1, p + 1))}
+                    aria-label="Próxima página"
+                    className="flex h-7 w-7 items-center justify-center border border-ink/15 text-ink transition hover:border-ink/40 disabled:cursor-not-allowed disabled:opacity-35"
+                  >
+                    <ChevronRight className="h-4 w-4" />
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {visibleWorks.length === 0 ? (
+              <p className="mt-3 text-xs text-muted">
+                {loading
+                  ? 'Consultando créditos…'
+                  : 'Nenhuma obra encontrada para esta pessoa ainda.'}
+              </p>
+            ) : (
+              <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4">
+                {visibleWorks.map((work) => {
+                  const canOpen = Boolean(
+                    (work.tmdbId && work.tmdbMediaType && onOpenTmdb) ||
+                      (work.anilistId && (work.kind === 'ANIME' || work.kind === 'MANGA') && onOpenMediaById),
+                  );
+                  const kindLabel =
+                    work.kind === 'MOVIE'
+                      ? 'Filme'
+                      : work.kind === 'TV'
+                        ? 'Série'
+                        : work.kind === 'ANIME'
+                          ? 'Anime'
+                          : work.kind === 'MANGA'
+                            ? 'Mangá'
+                            : 'Quadrinho';
+
+                  const cardBody = (
+                    <>
+                      <div className="relative aspect-[2/3] w-full overflow-hidden rounded-md border border-ink/10 bg-surface">
+                        {work.coverUrl ? (
+                          <img
+                            src={work.coverUrl}
+                            alt={work.title}
+                            className="h-full w-full object-cover transition duration-300 group-hover:scale-105"
+                            loading="lazy"
+                          />
+                        ) : (
+                          <div className="flex h-full items-center justify-center px-2 text-center font-mono text-[10px] text-muted">
+                            Sem capa
+                          </div>
+                        )}
+                        {work.inCatalog && (
+                          <span
+                            className={`absolute left-1.5 top-1.5 border px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase tracking-[0.04em] ${
+                              work.completed
+                                ? 'border-emerald-500/50 bg-emerald-950/85 text-emerald-200'
+                                : 'border-amber-500/45 bg-ink/85 text-amber-200'
+                            }`}
+                          >
+                            {work.completed ? 'Concluído' : 'No catálogo'}
+                          </span>
+                        )}
+                      </div>
+                      <div className="mt-1.5 truncate text-xs font-semibold text-ink">
+                        {work.title}
+                      </div>
+                      <div className="truncate font-mono text-[10px] text-muted">
+                        {[kindLabel, work.year, work.role].filter(Boolean).join(' · ')}
+                      </div>
+                    </>
+                  );
+
+                  if (canOpen) {
+                    return (
+                      <button
+                        key={work.key}
+                        type="button"
+                        onClick={() => handleOpenWork(work)}
+                        className="group text-left transition hover:opacity-95"
+                      >
+                        {cardBody}
+                      </button>
+                    );
+                  }
+                  return (
+                    <div key={work.key} className="group text-left">
+                      {cardBody}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

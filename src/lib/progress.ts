@@ -215,41 +215,206 @@ export function computeMangaProgress(
   };
 }
 
-export function countUniqueCompletedEpisodes(rows: WatchEvent[]): {
-  count: number;
-  unidentified: boolean;
-} {
-  const episodes = new Set<string>();
-  let unidentified = false;
+const GENERIC_EPISODE_TITLE_RE =
+  /^(?:(?:epis[oó]dio|episode|ep|cap|cap[ií]tulo|parte|part)\s*\d+(?:\s*[-:]\s*\d+)?|s\d+\s*e\d+|\d+|sem\s+(?:t[ií]tulo|metadados))$/i;
 
-  for (const row of rows) {
-    if (row.completed !== true) continue;
-    const season = toFiniteNumber(row.season);
-    const episode = toFiniteNumber(row.episode);
-    const id = row.episode_id ?? row.id;
+const EXPLICIT_OVA_RECAP_MOVIE_RE =
+  /\b(?:ova|oad|oav|recap|resumo|compilation|theatrical)\b|\bthe\s+movie\b|\bmovie\s*[:\-–—#]?\s*\d+\b|^\s*movie\s*[:\-–—]|\bfilme\s*(?:\d+|[:\-–—]|$)/i;
 
-    if (season !== null && season >= 0 && episode !== null && episode >= 0) {
-      episodes.add(`number:${season}:${episode}`);
-    } else if (id !== null && id !== undefined && id !== '') {
-      episodes.add(`id:${String(id)}`);
-    } else {
-      unidentified = true;
+const EXPLICIT_STANDALONE_SPECIAL_RE =
+  /^\s*(?:special|especial)\s*(?:\d+|[:\-–—].*)?$|\b(?:tv|ova|web)\s+special\b/i;
+
+function normalizeTitleForComparison(raw?: string | null): string {
+  return String(raw ?? '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function normalizeCanonicalEpisodeTitle(raw?: string | null): string | null {
+  const norm = normalizeTitleForComparison(raw);
+  if (!norm || norm.length < 5) return null;
+  if (GENERIC_EPISODE_TITLE_RE.test(norm)) return null;
+  return norm;
+}
+
+export function isStrongMovieOrSpecialWatchRow(
+  row: WatchEvent,
+  context?: {
+    groupTitle?: string | null;
+    seasonUniqueEpisodes?: Map<number, number>;
+  },
+): boolean {
+  if (!row) return false;
+  if (row.media_kind === 'movie') return true;
+  const season = toFiniteNumber(row.season);
+  if (season !== null && season === 0) return true;
+
+  const rawTitle = String(row.title ?? '').trim();
+  const normTitle = normalizeTitleForComparison(rawTitle);
+  const isGenericEpTitle = !normTitle || GENERIC_EPISODE_TITLE_RE.test(normTitle);
+
+  if (!isGenericEpTitle && rawTitle) {
+    if (EXPLICIT_OVA_RECAP_MOVIE_RE.test(rawTitle)) return true;
+    if (EXPLICIT_STANDALONE_SPECIAL_RE.test(rawTitle)) return true;
+  }
+
+  // Feature-length playback (>= 55 min) without a generic episode label indicates a movie/special
+  const durationMs = toFiniteNumber(row.duration_ms);
+  if (durationMs !== null && durationMs >= 55 * 60 * 1000 && !isGenericEpTitle) {
+    return true;
+  }
+
+  // Standalone single-episode high season (e.g., Crunchyroll mapping a movie to S7 E1)
+  // whose title starts with the series base title and carries a feature subtitle.
+  if (
+    season !== null &&
+    season > 1 &&
+    !isGenericEpTitle &&
+    context?.seasonUniqueEpisodes &&
+    (context.seasonUniqueEpisodes.get(season) ?? 0) === 1
+  ) {
+    const baseCandidates = [context.groupTitle, row.series]
+      .map((s) => normalizeTitleForComparison(s))
+      .filter((s) => s.length >= 3);
+    for (const base of baseCandidates) {
+      if (normTitle.startsWith(`${base} `) && normTitle.length > base.length + 3) {
+        const suffix = normTitle.slice(base.length + 1).trim();
+        if (!/^(?:season|temporada|part|parte|cour|s\d+|ep\s*\d+|episodio\s*\d+)/i.test(suffix)) {
+          return true;
+        }
+      }
     }
   }
 
-  return { count: episodes.size, unidentified };
+  return false;
+}
+
+export function buildSeasonUniqueEpisodeCounts(rows: WatchEvent[]): Map<number, number> {
+  const bySeason = new Map<number, Set<string>>();
+  for (const row of rows) {
+    const season = toFiniteNumber(row.season);
+    if (season === null || season < 0) continue;
+    const ep = toFiniteNumber(row.episode);
+    const key = ep !== null && ep >= 0 ? `ep:${ep}` : `id:${String(row.episode_id ?? row.id ?? '')}`;
+    const set = bySeason.get(season) ?? new Set<string>();
+    set.add(key);
+    bySeason.set(season, set);
+  }
+  const counts = new Map<number, number>();
+  for (const [season, set] of bySeason.entries()) {
+    counts.set(season, set.size);
+  }
+  return counts;
+}
+
+export function normalizeProviderKey(provider?: string | null): string {
+  const p = String(provider ?? '').trim().toLowerCase();
+  return p || 'crunchyroll';
+}
+
+export function countUniqueCompletedEpisodes(
+  rows: WatchEvent[],
+  options?: { excludeMoviesAndSpecials?: boolean; groupTitle?: string | null },
+): {
+  count: number;
+  unidentified: boolean;
+} {
+  const seasonUniqueEpisodes = buildSeasonUniqueEpisodeCounts(rows);
+  const ctx = { groupTitle: options?.groupTitle, seasonUniqueEpisodes };
+  const candidateRows = options?.excludeMoviesAndSpecials
+    ? rows.filter((r) => !isStrongMovieOrSpecialWatchRow(r, ctx))
+    : rows;
+  // If every single row in a group is classified as movie/special (e.g., an OVA-only group),
+  // fall back to counting all completed rows so progress does not drop to zero.
+  const effectiveRows = candidateRows.length > 0 ? candidateRows : rows;
+
+  const completedRows = effectiveRows.filter((r) => r.completed === true);
+  if (completedRows.length === 0) {
+    return { count: 0, unidentified: false };
+  }
+
+  // Union-find / cluster slots for canonical cross-provider deduplication:
+  // - Same (season, episode) across any rows => same canonical episode.
+  // - Same non-generic normalized episode title across DIFFERENT providers => same canonical episode.
+  const slots: Array<{
+    providers: Set<string>;
+    seasonEpKeys: Set<string>;
+    titles: Set<string>;
+    ids: Set<string>;
+  }> = [];
+  let unidentified = false;
+
+  for (const row of completedRows) {
+    const provider = normalizeProviderKey(row.provider);
+    const season = toFiniteNumber(row.season);
+    const episode = toFiniteNumber(row.episode);
+    const seasonEpKey =
+      season !== null && season >= 0 && episode !== null && episode >= 0
+        ? `number:${season}:${episode}`
+        : null;
+    const normTitle = normalizeCanonicalEpisodeTitle(row.title);
+    const rawId = row.episode_id ?? row.id;
+    const idKey = rawId !== null && rawId !== undefined && rawId !== '' ? `id:${String(rawId)}` : null;
+
+    if (!seasonEpKey && !idKey) {
+      unidentified = true;
+      continue;
+    }
+
+    let matchedSlot =
+      (seasonEpKey ? slots.find((s) => s.seasonEpKeys.has(seasonEpKey)) : undefined) ||
+      (normTitle
+        ? slots.find((s) => s.titles.has(normTitle) && !s.providers.has(provider))
+        : undefined) ||
+      (!seasonEpKey && idKey ? slots.find((s) => s.ids.has(idKey)) : undefined);
+
+    if (!matchedSlot) {
+      matchedSlot = {
+        providers: new Set<string>(),
+        seasonEpKeys: new Set<string>(),
+        titles: new Set<string>(),
+        ids: new Set<string>(),
+      };
+      slots.push(matchedSlot);
+    }
+
+    matchedSlot.providers.add(provider);
+    if (seasonEpKey) matchedSlot.seasonEpKeys.add(seasonEpKey);
+    if (normTitle) matchedSlot.titles.add(normTitle);
+    if (idKey) matchedSlot.ids.add(idKey);
+  }
+
+  return { count: slots.length, unidentified };
 }
 
 export function computeAnimeWatchProgress(
   rows: WatchEvent[],
   metadata?: AnimeSeriesMetadata | null,
+  options?: { groupTitle?: string | null },
 ): ProgressModel {
-  const { count, unidentified } = countUniqueCompletedEpisodes(rows);
-  const seasons = new Set(rows.map((row) => toFiniteNumber(row.season)));
+  const seasonUniqueEpisodes = buildSeasonUniqueEpisodeCounts(rows);
+  const ctx = { groupTitle: options?.groupTitle, seasonUniqueEpisodes };
+  const tvRows = rows.filter((row) => !isStrongMovieOrSpecialWatchRow(row, ctx));
+  const hasTvRows = tvRows.length > 0;
+  const scopedRows = hasTvRows ? tvRows : rows;
+
+  const { count, unidentified } = countUniqueCompletedEpisodes(rows, {
+    excludeMoviesAndSpecials: hasTvRows,
+    groupTitle: options?.groupTitle,
+  });
+  const seasons = new Set(
+    scopedRows
+      .map((row) => toFiniteNumber(row.season))
+      .filter((s): s is number => s !== null && s >= 0),
+  );
 
   const reported = [
     ...new Set(
-      rows
+      scopedRows
         .map((row) => toPositiveNumber(row.series_total_episodes))
         .filter((value): value is number => value !== null),
     ),
@@ -267,12 +432,13 @@ export function computeAnimeWatchProgress(
       : null;
   const seriesWideEpisodes = toPositiveNumber(metadata?.seriesEpisodes);
 
-  const total =
-    reported.length === 1
-      ? reported[0]
-      : hasScope
-        ? toPositiveNumber(metadata?.episodes)
-        : wholeSeriesConfirmedTotal ?? seriesWideEpisodes;
+  const confirmedMetadataTotal = hasScope
+    ? toPositiveNumber(metadata?.episodes)
+    : seasons.size > 1 && seriesWideEpisodes !== null
+      ? seriesWideEpisodes
+      : wholeSeriesConfirmedTotal ?? seriesWideEpisodes;
+  const singleReported = reported.length === 1 ? reported[0] : null;
+  const total = confirmedMetadataTotal ?? singleReported;
 
   const complete = metadata?.userStatus === 'COMPLETED';
   const base = computeProgress(count, unidentified ? null : total, complete);

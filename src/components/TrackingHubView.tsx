@@ -371,7 +371,10 @@ export function TrackingHubView({
       const matchedGroups = groupsByAniListId.get(entry.anilist_id) ?? [];
       const streamingRows = matchedGroups.flatMap((g) => g.rows);
       const watchedFromStreaming = streamingRows.length
-        ? countUniqueCompletedEpisodes(streamingRows).count
+        ? countUniqueCompletedEpisodes(streamingRows, {
+            excludeMoviesAndSpecials: true,
+            groupTitle: matchedGroups[0]?.title || entry.media.title?.english || entry.media.title?.romaji || null,
+          }).count
         : 0;
       const effectiveProgress = Math.max(entry.progress || 0, watchedFromStreaming);
 

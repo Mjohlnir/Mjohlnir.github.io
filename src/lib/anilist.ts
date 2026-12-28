@@ -1,5 +1,11 @@
 import { extractAnimeSearchQueries } from '@/src/lib/mediaHelpers';
-import type { ActivityItem, AniListMedia, MediaType } from '@/src/types/atlas';
+import type {
+  ActivityItem,
+  AniListMedia,
+  AniListStaffCreditItem,
+  AniListStaffDossier,
+  MediaType,
+} from '@/src/types/atlas';
 
 const ANILIST_ENDPOINT = 'https://graphql.anilist.co';
 
@@ -1066,7 +1072,7 @@ function airedEpisodeCountForNode(node?: {
 
 export async function fetchMainlineSeriesEpisodes(rootId: number): Promise<number | null> {
   if (!Number.isSafeInteger(rootId) || rootId <= 0) return null;
-  const cacheKey = `series-eps:v1:${rootId}`;
+  const cacheKey = `series-eps:v2:${rootId}`;
   const persisted = readPersistedQueryEntry<number>(cacheKey);
   if (persisted !== null && persisted > 0) return persisted;
 
@@ -1090,7 +1096,7 @@ export async function fetchMainlineSeriesEpisodes(rootId: number): Promise<numbe
   const queue: number[] = [rootId];
   let steps = 0;
 
-  while (queue.length > 0 && steps < 6) {
+  while (queue.length > 0 && steps < 12) {
     const id = queue.shift()!;
     if (visited.has(id)) continue;
     visited.add(id);
@@ -1125,10 +1131,11 @@ export async function fetchMainlineSeriesEpisodes(rootId: number): Promise<numbe
       const target = edge?.node;
       if (!target?.id || target.type !== 'ANIME') continue;
       if (rel !== 'PREQUEL' && rel !== 'SEQUEL') continue;
-      if (target.format && !MAINLINE_SERIES_FORMATS.has(target.format)) continue;
-      if (!mainlineNodes.has(target.id)) {
+      const isMainline = !target.format || MAINLINE_SERIES_FORMATS.has(target.format);
+      if (isMainline && !mainlineNodes.has(target.id)) {
         mainlineNodes.set(target.id, target);
       }
+      // Continue traversing through OVA/SPECIAL/MOVIE bridges without summing their episodes.
       if (!visited.has(target.id)) {
         queue.push(target.id);
       }
@@ -1597,3 +1604,136 @@ export async function batchFetchAnimeStreamingAndRelations(
   return result;
 }
 
+const ANILIST_STAFF_DOSSIER_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+const STAFF_DOSSIER_QUERY = `
+  query AtlasStaffDossier($id: Int!) {
+    Staff(id: $id) {
+      id
+      name {
+        full
+        native
+      }
+      description(asHtml: false)
+      image {
+        large
+        medium
+      }
+      siteUrl
+      primaryOccupations
+      homeTown
+      staffMedia(page: 1, perPage: 48, sort: [START_DATE_DESC, POPULARITY_DESC]) {
+        edges {
+          staffRole
+          node {
+            id
+            type
+            format
+            averageScore
+            siteUrl
+            seasonYear
+            startDate {
+              year
+            }
+            coverImage {
+              large
+              medium
+            }
+            title {
+              romaji
+              english
+              native
+            }
+          }
+        }
+      }
+    }
+  }
+`;
+
+export async function fetchAniListStaffDossier(
+  staffId: number,
+  options: { skipCache?: boolean } = {},
+): Promise<AniListStaffDossier | null> {
+  if (!Number.isFinite(staffId) || staffId <= 0) return null;
+  const cleanId = Math.trunc(staffId);
+
+  const data = await anilistQuery<{
+    Staff?: {
+      id?: number;
+      name?: { full?: string | null; native?: string | null } | null;
+      description?: string | null;
+      image?: { large?: string | null; medium?: string | null } | null;
+      siteUrl?: string | null;
+      primaryOccupations?: Array<string | null> | null;
+      homeTown?: string | null;
+      staffMedia?: {
+        edges?: Array<{
+          staffRole?: string | null;
+          node?: {
+            id?: number;
+            type?: MediaType;
+            format?: string | null;
+            averageScore?: number | null;
+            siteUrl?: string | null;
+            seasonYear?: number | null;
+            startDate?: { year?: number | null } | null;
+            coverImage?: { large?: string | null; medium?: string | null } | null;
+            title?: { romaji?: string | null; english?: string | null; native?: string | null } | null;
+          } | null;
+        } | null> | null;
+      } | null;
+    } | null;
+  }>(
+    STAFF_DOSSIER_QUERY,
+    { id: cleanId },
+    {
+      persistKey: `staff-dossier:v1:${cleanId}`,
+      ttlMs: ANILIST_STAFF_DOSSIER_TTL_MS,
+      skipCache: options.skipCache,
+    },
+  );
+
+  const staff = data?.Staff;
+  if (!staff?.id) return null;
+
+  const seen = new Set<string>();
+  const credits: AniListStaffCreditItem[] = [];
+  for (const edge of staff.staffMedia?.edges ?? []) {
+    const node = edge?.node;
+    if (!node?.id || !node.type) continue;
+    const key = `${node.type}:${node.id}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const title =
+      node.title?.english?.trim() ||
+      node.title?.romaji?.trim() ||
+      node.title?.native?.trim() ||
+      `#${node.id}`;
+    credits.push({
+      id: node.id,
+      type: node.type,
+      title,
+      year: node.seasonYear ?? node.startDate?.year ?? null,
+      format: node.format ?? null,
+      coverUrl: node.coverImage?.large ?? node.coverImage?.medium ?? null,
+      averageScore: typeof node.averageScore === 'number' ? node.averageScore : null,
+      staffRole: edge?.staffRole ?? null,
+      siteUrl: node.siteUrl ?? null,
+    });
+  }
+
+  return {
+    id: staff.id,
+    name: staff.name?.full?.trim() || staff.name?.native?.trim() || `Staff #${staff.id}`,
+    nativeName: staff.name?.native ?? null,
+    description: staff.description ?? null,
+    imageUrl: staff.image?.large ?? staff.image?.medium ?? null,
+    siteUrl: staff.siteUrl ?? null,
+    primaryOccupations: Array.isArray(staff.primaryOccupations)
+      ? staff.primaryOccupations.filter((o): o is string => Boolean(o && o.trim()))
+      : [],
+    homeTown: staff.homeTown ?? null,
+    credits,
+  };
+}

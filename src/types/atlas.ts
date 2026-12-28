@@ -686,3 +686,71 @@ export interface ComicEntry {
   updatedAt: string;
 }
 
+export type ManualWatchOrigin = 'bluray' | 'tv' | 'cinema' | 'outro';
+
+export interface ManualWatchEntry {
+  key: string;
+  mediaType: TmdbMediaType;
+  tmdbId: number;
+  title: string;
+  year?: number | null;
+  posterUrl?: string | null;
+  watchedDate: string;
+  origin: ManualWatchOrigin;
+  updatedAt?: number;
+}
+
+export type ManualWatchEntriesMap = Record<string, ManualWatchEntry>;
+
+export interface TmdbPersonCreditItem {
+  id: number;
+  mediaType: TmdbMediaType;
+  title: string;
+  originalTitle?: string | null;
+  year: number | null;
+  releaseDate: string | null;
+  posterUrl: string | null;
+  voteAverage: number | null;
+  role?: string | null;
+  department?: 'acting' | 'crew';
+  episodeCount?: number | null;
+}
+
+export interface TmdbPersonDossier {
+  id: number;
+  name: string;
+  biography: string | null;
+  profileUrl: string | null;
+  birthday: string | null;
+  deathday: string | null;
+  placeOfBirth: string | null;
+  knownForDepartment: string | null;
+  imdbId: string | null;
+  tmdbUrl: string;
+  castCredits: TmdbPersonCreditItem[];
+  crewCredits: TmdbPersonCreditItem[];
+}
+
+export interface AniListStaffCreditItem {
+  id: number;
+  type: MediaType;
+  title: string;
+  year: number | null;
+  format: string | null;
+  coverUrl: string | null;
+  averageScore: number | null;
+  staffRole: string | null;
+  siteUrl: string | null;
+}
+
+export interface AniListStaffDossier {
+  id: number;
+  name: string;
+  nativeName: string | null;
+  description: string | null;
+  imageUrl: string | null;
+  siteUrl: string | null;
+  primaryOccupations: string[];
+  homeTown: string | null;
+  credits: AniListStaffCreditItem[];
+}

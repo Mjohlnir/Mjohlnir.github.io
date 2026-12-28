@@ -1,14 +1,26 @@
-import { countUniqueCompletedEpisodes, normalizeSearchText, publishedAnimeCount } from '@/src/lib/progress';
+import {
+  buildSeasonUniqueEpisodeCounts,
+  countUniqueCompletedEpisodes,
+  isStrongMovieOrSpecialWatchRow,
+  normalizeCanonicalEpisodeTitle,
+  normalizeProviderKey,
+  normalizeSearchText,
+  publishedAnimeCount,
+} from '@/src/lib/progress';
 import type {
   ActivityDateOverride,
   ActivityDateOverridesMap,
   ActivityItem,
   AniListMedia,
+  AniListStaffCreditItem,
   AnimeCoverCacheItem,
   AnimeSeriesGroup,
   AnimeSeriesMetadata,
+  ComicEntry,
   FuzzyDate,
   LibraryEntry,
+  TmdbMediaType,
+  TmdbPersonCreditItem,
   WatchEvent,
 } from '@/src/types/atlas';
 
@@ -3748,7 +3760,10 @@ export function groupWatchEventsBySeries(events: WatchEvent[]): AnimeSeriesGroup
 
     if (peers.length <= 1) {
       consumedIds.add(g.id);
-      g.uniqueEpisodeCount = countUniqueCompletedEpisodes(g.rows).count;
+      g.uniqueEpisodeCount = countUniqueCompletedEpisodes(g.rows, {
+        excludeMoviesAndSpecials: true,
+        groupTitle: g.title,
+      }).count;
       finalGroups.push(g);
       continue;
     }
@@ -3812,7 +3827,10 @@ export function groupWatchEventsBySeries(events: WatchEvent[]): AnimeSeriesGroup
       title,
       rows: combinedRows,
       completeCount,
-      uniqueEpisodeCount: countUniqueCompletedEpisodes(combinedRows).count,
+      uniqueEpisodeCount: countUniqueCompletedEpisodes(combinedRows, {
+        excludeMoviesAndSpecials: true,
+        groupTitle: title,
+      }).count,
       years: combinedYears,
       latestDate,
     });
@@ -4964,7 +4982,10 @@ export function mergeWatchGroupsByResolvedIds(
   groups: AnimeSeriesGroup[],
   tmdbCoverCache: Record<string, { id?: number; mediaType?: string; unmatched?: boolean }> = {},
   animeCoverCache: Record<string, { id?: number; unmatched?: boolean }> = {},
-  animeMetadata?: Record<string, Pick<AnimeSeriesMetadata, 'anilistId' | 'tmdbId'> | undefined>,
+  animeMetadata?: Record<
+    string,
+    Pick<AnimeSeriesMetadata, 'anilistId' | 'tmdbId' | 'tmdbMediaType'> | undefined
+  >,
   animeEntries?: LibraryEntry[],
   aliases: Record<string, string> = {},
 ): AnimeSeriesGroup[] {
@@ -5006,10 +5027,10 @@ export function mergeWatchGroupsByResolvedIds(
           : 0;
     if (resolvedTmdbId > 0) {
       const mType =
-        tmdb?.mediaType === 'tv'
-          ? 'tv'
-          : tmdb?.mediaType === 'movie'
-            ? 'movie'
+        manualMeta?.tmdbMediaType === 'tv' || manualMeta?.tmdbMediaType === 'movie'
+          ? manualMeta.tmdbMediaType
+          : tmdb?.mediaType === 'tv' || tmdb?.mediaType === 'movie'
+            ? tmdb.mediaType
             : isMovieWatchGroup(g)
               ? 'movie'
               : 'tv';
@@ -5099,7 +5120,10 @@ export function mergeWatchGroupsByResolvedIds(
       title: primary.title,
       rows: combinedRows,
       completeCount,
-      uniqueEpisodeCount: countUniqueCompletedEpisodes(combinedRows).count,
+      uniqueEpisodeCount: countUniqueCompletedEpisodes(combinedRows, {
+        excludeMoviesAndSpecials: true,
+        groupTitle: primary.title,
+      }).count,
       years: combinedYears,
       latestDate,
     });
@@ -5310,7 +5334,10 @@ export function consolidateLooseEpisodeWatchGroups(
       title: anchor.showTitle,
       rows: combinedRows,
       completeCount,
-      uniqueEpisodeCount: countUniqueCompletedEpisodes(combinedRows).count,
+      uniqueEpisodeCount: countUniqueCompletedEpisodes(combinedRows, {
+        excludeMoviesAndSpecials: true,
+        groupTitle: anchor.showTitle,
+      }).count,
       years: combinedYears,
       latestDate,
     });
@@ -5345,7 +5372,10 @@ export function consolidateLooseEpisodeWatchGroups(
         ...synth,
         rows,
         completeCount,
-        uniqueEpisodeCount: countUniqueCompletedEpisodes(rows).count,
+        uniqueEpisodeCount: countUniqueCompletedEpisodes(rows, {
+          excludeMoviesAndSpecials: true,
+          groupTitle: synth.title,
+        }).count,
         years,
         latestDate,
       });
@@ -5376,7 +5406,10 @@ export function consolidateLooseEpisodeWatchGroups(
       ...g,
       rows,
       completeCount,
-      uniqueEpisodeCount: countUniqueCompletedEpisodes(rows).count,
+      uniqueEpisodeCount: countUniqueCompletedEpisodes(rows, {
+        excludeMoviesAndSpecials: true,
+        groupTitle: g.title,
+      }).count,
       years,
       latestDate,
     });
@@ -5776,6 +5809,7 @@ export type WatchLinkProvider =
 export interface WatchLinkItem {
   provider: WatchLinkProvider;
   label: string;
+  shortLabel?: string;
   url: string;
   direct: boolean;
 }
@@ -6108,35 +6142,237 @@ export function buildWatchGroupExternalLinks(params: {
   return dedupedLinks;
 }
 
+export function formatCompactWatchProviderLabel(provider?: string | null): string {
+  const key = normalizeProviderKey(provider);
+  if (key === 'crunchyroll') return 'CR';
+  if (key === 'jellyfin') return 'Jellyfin';
+  if (key === 'plex') return 'Plex';
+  if (key === 'netflix') return 'Netflix';
+  if (key === 'primevideo') return 'Prime';
+  if (key === 'disneyplus') return 'Disney+';
+  if (key === 'max') return 'Max';
+  if (key === 'letterboxd') return 'Letterboxd';
+  return formatWatchProviderLabel(key);
+}
+
+export interface ConsolidatedWatchEpisodeRow {
+  key: string;
+  bucket: 'tv' | 'special';
+  displaySeason: number | null;
+  displayEpisode: number | null;
+  title: string | null;
+  date: string | null;
+  completed: boolean;
+  metadata: boolean;
+  providers: string[];
+  rows: WatchEvent[];
+  primaryRow: WatchEvent;
+}
+
+export function consolidateWatchEpisodeRows(
+  rows: WatchEvent[],
+  groupTitle?: string | null,
+): ConsolidatedWatchEpisodeRow[] {
+  if (!rows.length) return [];
+  const seasonUniqueEpisodes = buildSeasonUniqueEpisodeCounts(rows);
+  const ctx = { groupTitle, seasonUniqueEpisodes };
+
+  interface Cluster {
+    bucket: 'tv' | 'special';
+    rows: WatchEvent[];
+    providers: Set<string>;
+    seasonEpKeys: Set<string>;
+    titles: Set<string>;
+  }
+
+  const clusters: Cluster[] = [];
+
+  for (const row of rows) {
+    const bucket: 'tv' | 'special' = isStrongMovieOrSpecialWatchRow(row, ctx) ? 'special' : 'tv';
+    const provider = normalizeProviderKey(row.provider);
+    const season =
+      row.season != null && Number.isFinite(Number(row.season)) && Number(row.season) >= 0
+        ? Number(row.season)
+        : null;
+    const episode =
+      row.episode != null && Number.isFinite(Number(row.episode)) && Number(row.episode) >= 0
+        ? Number(row.episode)
+        : null;
+    const seasonEpKey = season !== null && episode !== null ? `${season}:${episode}` : null;
+    const normTitle = normalizeCanonicalEpisodeTitle(row.title);
+
+    // Match cross-provider duplicate episodes in the same bucket by:
+    // (a) identical (season, episode), OR
+    // (b) identical specific non-generic normalized title across DIFFERENT providers.
+    let target =
+      (seasonEpKey
+        ? clusters.find((c) => c.bucket === bucket && c.seasonEpKeys.has(seasonEpKey))
+        : undefined) ||
+      (normTitle
+        ? clusters.find(
+            (c) =>
+              c.bucket === bucket &&
+              c.titles.has(normTitle) &&
+              !c.providers.has(provider),
+          )
+        : undefined);
+
+    if (!target) {
+      target = {
+        bucket,
+        rows: [],
+        providers: new Set<string>(),
+        seasonEpKeys: new Set<string>(),
+        titles: new Set<string>(),
+      };
+      clusters.push(target);
+    }
+
+    target.rows.push(row);
+    target.providers.add(provider);
+    if (seasonEpKey) target.seasonEpKeys.add(seasonEpKey);
+    if (normTitle) target.titles.add(normTitle);
+  }
+
+  return clusters.map((cluster, idx) => {
+    const sortedByCanonicalSeason = cluster.rows.slice().sort((a, b) => {
+      const sa =
+        a.season != null && Number.isFinite(Number(a.season)) && Number(a.season) > 0
+          ? Number(a.season)
+          : Number.MAX_SAFE_INTEGER;
+      const sb =
+        b.season != null && Number.isFinite(Number(b.season)) && Number(b.season) > 0
+          ? Number(b.season)
+          : Number.MAX_SAFE_INTEGER;
+      if (sa !== sb) return sa - sb;
+      return providerPriorityRank(normalizeProviderKey(a.provider)) -
+        providerPriorityRank(normalizeProviderKey(b.provider));
+    });
+
+    const canonicalRow = sortedByCanonicalSeason[0] || cluster.rows[0];
+    const latestRow = cluster.rows.slice().sort(compareWatchEventsByDayAndEpisode)[0] || canonicalRow;
+    const completed = cluster.rows.some((r) => r.completed === true);
+    const metadata = cluster.rows.some((r) => Boolean(r.metadata));
+
+    const displaySeason =
+      canonicalRow.season != null &&
+      Number.isFinite(Number(canonicalRow.season)) &&
+      Number(canonicalRow.season) >= 0
+        ? Number(canonicalRow.season)
+        : null;
+    const displayEpisode =
+      canonicalRow.episode != null &&
+      Number.isFinite(Number(canonicalRow.episode)) &&
+      Number(canonicalRow.episode) >= 0
+        ? Number(canonicalRow.episode)
+        : null;
+
+    const bestTitle =
+      cluster.rows
+        .map((r) => (r.title ? String(r.title).trim() : ''))
+        .find((t) => normalizeCanonicalEpisodeTitle(t) !== null) ||
+      cluster.rows.map((r) => (r.title ? String(r.title).trim() : '')).find(Boolean) ||
+      null;
+
+    const providers = [...cluster.providers].sort(
+      (a, b) => providerPriorityRank(a) - providerPriorityRank(b),
+    );
+
+    const primaryRow: WatchEvent = {
+      ...canonicalRow,
+      date: latestRow.date ?? canonicalRow.date,
+      completed,
+      metadata,
+      title: bestTitle ?? canonicalRow.title,
+    };
+
+    const key =
+      cluster.rows.length === 1
+        ? String(cluster.rows[0].id)
+        : `merged:${cluster.bucket}:${displaySeason ?? 'x'}:${displayEpisode ?? 'x'}:${idx}:${cluster.rows[0].id}`;
+
+    return {
+      key,
+      bucket: cluster.bucket,
+      displaySeason,
+      displayEpisode,
+      title: bestTitle,
+      date: latestRow.date ?? null,
+      completed,
+      metadata,
+      providers,
+      rows: cluster.rows,
+      primaryRow,
+    };
+  });
+}
+
+export function classifyWatchGroupSeasons(
+  rows: WatchEvent[],
+  groupTitle?: string | null,
+): { realSeasons: number[]; specialCount: number } {
+  const consolidated = consolidateWatchEpisodeRows(rows, groupTitle);
+  const seasonSet = new Set<number>();
+  let specialCount = 0;
+  for (const item of consolidated) {
+    if (item.bucket === 'special') {
+      specialCount += 1;
+    } else if (item.displaySeason !== null && item.displaySeason >= 0) {
+      seasonSet.add(item.displaySeason);
+    }
+  }
+  return {
+    realSeasons: [...seasonSet].sort((a, b) => a - b),
+    specialCount,
+  };
+}
+
+export interface SeasonWatchLinkGroup {
+  season: number;
+  key: string;
+  label: string;
+  isSpecial: boolean;
+  links: WatchLinkItem[];
+}
+
 export function buildAnimeSeasonWatchLinks(params: {
   group: AnimeSeriesGroup;
   resolvedTitle?: string | null;
   jellyfinServerUrl?: string | null;
   plexServerUrl?: string | null;
-}): Array<{ season: number; links: WatchLinkItem[] }> {
+}): SeasonWatchLinkGroup[] {
   const { group, resolvedTitle, jellyfinServerUrl, plexServerUrl } = params;
   const title = !isUnidentifiedWatchTitle(resolvedTitle)
     ? resolvedTitle!
     : !isUnidentifiedWatchTitle(group.title)
       ? group.title
       : '';
+
+  const consolidated = consolidateWatchEpisodeRows(group.rows, title);
   const bySeason = new Map<number, WatchEvent[]>();
-  for (const r of group.rows) {
-    if (r.season != null && Number.isFinite(Number(r.season)) && Number(r.season) >= 0) {
-      const s = Number(r.season);
-      const arr = bySeason.get(s) ?? [];
-      arr.push(arr.length >= 0 ? r : r);
-      bySeason.set(s, arr);
+  const specialRows: WatchEvent[] = [];
+
+  for (const entry of consolidated) {
+    if (entry.bucket === 'special') {
+      specialRows.push(...entry.rows);
+    } else if (entry.displaySeason !== null && entry.displaySeason >= 0) {
+      const arr = bySeason.get(entry.displaySeason) ?? [];
+      arr.push(...entry.rows);
+      bySeason.set(entry.displaySeason, arr);
     }
   }
-  const seasons = [...bySeason.keys()].sort((a, b) => a - b);
+
   const jfBase = extractJellyfinBaseUrl(group.rows, jellyfinServerUrl);
 
-  return seasons.map((seasonNum) => {
-    const sRows = bySeason.get(seasonNum) || [];
+  const buildLinksForRows = (
+    sRows: WatchEvent[],
+    seasonNum: number,
+    isSpecial: boolean,
+  ): WatchLinkItem[] => {
     const links: WatchLinkItem[] = [];
     const hasCr = sRows.some(isCrunchyrollRow);
     const hasJf = sRows.some((r) => r.provider === 'jellyfin');
+    const seasonTag = isSpecial ? 'Especiais' : `T${seasonNum}`;
 
     if (hasCr) {
       const explicit = sRows.find((r) => isCrunchyrollRow(r) && isSafeHttpUrl(r.series_url))?.series_url;
@@ -6148,12 +6384,19 @@ export function buildAnimeSeasonWatchLinks(params: {
         (realSeriesId
           ? `https://www.crunchyroll.com/pt-br/series/${encodeURIComponent(realSeriesId.trim())}`
           : null);
-      const searchQ = title ? (seasonNum > 1 ? `${title} Season ${seasonNum}` : title) : '';
+      const searchQ = title
+        ? isSpecial
+          ? title
+          : seasonNum > 1
+            ? `${title} Season ${seasonNum}`
+            : title
+        : '';
       const url = directUrl || buildCrunchyrollSearchUrl(searchQ);
       if (url && isSafeHttpUrl(url)) {
         links.push({
           provider: 'crunchyroll',
-          label: `Assistir T${seasonNum} (CR)`,
+          label: isSpecial ? 'Assistir Especiais (CR)' : `Assistir T${seasonNum} (CR)`,
+          shortLabel: 'CR',
           url,
           direct: Boolean(directUrl),
         });
@@ -6165,12 +6408,13 @@ export function buildAnimeSeasonWatchLinks(params: {
       const seriesId = sRows.find((r) => r.provider === 'jellyfin' && r.series_id)?.series_id || group.id;
       const directUrl =
         buildJellyfinItemUrl(jfBase, seasonId) || buildJellyfinItemUrl(jfBase, seriesId);
-      const searchQ = title ? `${title} S${seasonNum}` : '';
+      const searchQ = title ? (isSpecial ? title : `${title} S${seasonNum}`) : '';
       const url = directUrl || buildJellyfinSearchUrl(jfBase, searchQ || title);
       if (url && isSafeHttpUrl(url)) {
         links.push({
           provider: 'jellyfin',
-          label: directUrl ? `Assistir T${seasonNum} (Jellyfin)` : `Buscar T${seasonNum} (Jellyfin)`,
+          label: directUrl ? `Assistir ${seasonTag} (Jellyfin)` : `Buscar ${seasonTag} (Jellyfin)`,
+          shortLabel: 'Jellyfin',
           url,
           direct: Boolean(directUrl),
         });
@@ -6186,12 +6430,13 @@ export function buildAnimeSeasonWatchLinks(params: {
         buildPlexItemUrl(plexServerUrl, null, seasonId) ||
         explicit ||
         buildPlexItemUrl(plexServerUrl, null, seriesId);
-      const searchQ = title ? `${title} S${seasonNum}` : '';
+      const searchQ = title ? (isSpecial ? title : `${title} S${seasonNum}`) : '';
       const url = directUrl || buildPlexSearchUrl(plexServerUrl, searchQ || title);
       if (url && isSafeHttpUrl(url)) {
         links.push({
           provider: 'plex',
-          label: directUrl ? `Assistir T${seasonNum} (Plex)` : `Buscar T${seasonNum} (Plex)`,
+          label: directUrl ? `Assistir ${seasonTag} (Plex)` : `Buscar ${seasonTag} (Plex)`,
+          shortLabel: 'Plex',
           url,
           direct: Boolean(directUrl),
         });
@@ -6204,15 +6449,48 @@ export function buildAnimeSeasonWatchLinks(params: {
       if (url && isSafeHttpUrl(url)) {
         links.push({
           provider: sp,
-          label: `T${seasonNum} (${formatWatchProviderLabel(sp)})`,
+          label: `${seasonTag} (${formatWatchProviderLabel(sp)})`,
+          shortLabel: formatCompactWatchProviderLabel(sp),
           url,
           direct: false,
         });
       }
     }
 
-    return { season: seasonNum, links };
-  });
+    links.sort((a, b) => providerPriorityRank(a.provider) - providerPriorityRank(b.provider));
+    return links;
+  };
+
+  const result: SeasonWatchLinkGroup[] = [];
+  const seasons = [...bySeason.keys()].sort((a, b) => a - b);
+  for (const seasonNum of seasons) {
+    const sRows = bySeason.get(seasonNum) || [];
+    const links = buildLinksForRows(sRows, seasonNum, false);
+    if (links.length > 0) {
+      result.push({
+        season: seasonNum,
+        key: `T${seasonNum}`,
+        label: `T${seasonNum}`,
+        isSpecial: false,
+        links,
+      });
+    }
+  }
+
+  if (specialRows.length > 0) {
+    const links = buildLinksForRows(specialRows, 0, true);
+    if (links.length > 0) {
+      result.push({
+        season: 0,
+        key: 'specials',
+        label: 'Filmes / Especiais',
+        isSpecial: true,
+        links,
+      });
+    }
+  }
+
+  return result;
 }
 
 function detectStreamingProviderFromUrl(url: string): WatchLinkProvider | null {
@@ -6319,6 +6597,8 @@ const SEASON_SERIES_FORMATS = new Set(['TV', 'TV_SHORT', 'ONA']);
 
 export function extractBaseFranchiseTitleKey(rawTitle: string): string | null {
   const cleaned = stripAnimeEditionSuffix(String(rawTitle || ''))
+    .replace(/[Ψψ]/g, 'psi')
+    .replace(/×/g, 'x')
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase()
@@ -7012,4 +7292,216 @@ export function analyzeWatchHistoryIntegrity(
     moviesInSeriesSamples: moviesInSeriesAll.slice(0, 5),
   };
 }
+
+export interface PersonPortfolioWork {
+  key: string;
+  title: string;
+  kind: 'ANIME' | 'MANGA' | 'COMIC' | 'MOVIE' | 'TV';
+  role: string | null;
+  year: number | null;
+  coverUrl: string | null;
+  inCatalog: boolean;
+  completed: boolean;
+  statusLabel: string | null;
+  anilistId?: number;
+  tmdbId?: number;
+  tmdbMediaType?: TmdbMediaType;
+  comicId?: string;
+}
+
+export interface PersonPortfolioSummary {
+  works: PersonPortfolioWork[];
+  catalogCount: number;
+  completedCount: number;
+  totalCount: number;
+  badges: string[];
+}
+
+export function buildPersonPortfolioSummary(params: {
+  personName: string;
+  roleHint?: string | null;
+  tmdbCredits?: TmdbPersonCreditItem[];
+  anilistCredits?: AniListStaffCreditItem[];
+  animeEntries?: LibraryEntry[];
+  mangaEntries?: LibraryEntry[];
+  comicsEntries?: ComicEntry[];
+  tmdbWatchGroupsByKey?: Map<string, { title: string; completed: boolean; posterUrl?: string | null; year?: number | null }>;
+  manualWatchEntries?: Record<string, { tmdbId: number; mediaType: TmdbMediaType; title: string; watchedDate: string; posterUrl?: string | null; year?: number | null }>;
+  aliases?: Record<string, string>;
+}): PersonPortfolioSummary {
+  const {
+    personName,
+    roleHint,
+    tmdbCredits = [],
+    anilistCredits = [],
+    animeEntries = [],
+    mangaEntries = [],
+    comicsEntries = [],
+    tmdbWatchGroupsByKey,
+    manualWatchEntries = {},
+    aliases = {},
+  } = params;
+
+  const normPerson = normalizeSearchText(personName);
+  const worksByKey = new Map<string, PersonPortfolioWork>();
+  const animeById = new Map<number, LibraryEntry>();
+  const mangaById = new Map<number, LibraryEntry>();
+
+  for (const e of animeEntries) {
+    if (e?.media?.id) animeById.set(e.media.id, e);
+  }
+  for (const e of mangaEntries) {
+    if (e?.media?.id) mangaById.set(e.media.id, e);
+  }
+
+  const manualByTmdbKey = new Map<string, { watchedDate: string; title: string }>();
+  for (const m of Object.values(manualWatchEntries)) {
+    if (m?.tmdbId > 0 && (m.mediaType === 'movie' || m.mediaType === 'tv')) {
+      manualByTmdbKey.set(`${m.mediaType}:${m.tmdbId}`, {
+        watchedDate: m.watchedDate,
+        title: m.title,
+      });
+    }
+  }
+
+  // Match AniList library entries directly by title/credit ID
+  for (const credit of anilistCredits) {
+    const key = `anilist:${credit.type}:${credit.id}`;
+    const libEntry = credit.type === 'ANIME' ? animeById.get(credit.id) : mangaById.get(credit.id);
+    const inCatalog = Boolean(libEntry);
+    const completed = libEntry?.status === 'COMPLETED';
+    const title = libEntry ? resolveMediaTitle(libEntry.media, aliases) : credit.title;
+    const statusKey = libEntry?.status || '';
+    const statusLabel = libEntry && statusKey
+      ? libEntry.media_type === 'ANIME'
+        ? ANIME_STATUS_LABELS[statusKey] || statusKey
+        : MANGA_STATUS_LABELS[statusKey] || statusKey
+      : null;
+
+    worksByKey.set(key, {
+      key,
+      title,
+      kind: credit.type === 'ANIME' ? 'ANIME' : 'MANGA',
+      role: credit.staffRole ?? null,
+      year: credit.year ?? null,
+      coverUrl: libEntry?.media.coverImage?.large || libEntry?.media.coverImage?.medium || credit.coverUrl || null,
+      inCatalog,
+      completed,
+      statusLabel,
+      anilistId: credit.id,
+    });
+  }
+
+  // Match TMDB credits against watch groups / manual watch entries / AniList titles
+  const libByTitleNorm = new Map<string, LibraryEntry>();
+  for (const e of [...animeEntries, ...mangaEntries]) {
+    if (!e?.media) continue;
+    for (const t of [resolveMediaTitle(e.media, aliases), e.media.title?.english, e.media.title?.romaji]) {
+      const norm = normalizeSearchText(t || '');
+      if (norm && !libByTitleNorm.has(norm)) libByTitleNorm.set(norm, e);
+    }
+  }
+
+  for (const credit of tmdbCredits) {
+    const tmdbKey = `${credit.mediaType}:${credit.id}`;
+    const key = `tmdb:${tmdbKey}`;
+    if (worksByKey.has(key)) continue;
+
+    const watchHit = tmdbWatchGroupsByKey?.get(tmdbKey);
+    const manualHit = manualByTmdbKey.get(tmdbKey);
+    const libTitleHit = libByTitleNorm.get(normalizeSearchText(credit.title)) ||
+      (credit.originalTitle ? libByTitleNorm.get(normalizeSearchText(credit.originalTitle)) : undefined);
+
+    const inCatalog = Boolean(watchHit || manualHit || libTitleHit);
+    const completed = Boolean(
+      watchHit?.completed || manualHit || libTitleHit?.status === 'COMPLETED',
+    );
+    const statusLabel = watchHit?.completed
+      ? 'Assistido'
+      : manualHit
+        ? `Manual · ${manualHit.watchedDate}`
+        : libTitleHit?.status
+          ? STATUS_LABELS[libTitleHit.status] || libTitleHit.status
+          : null;
+
+    worksByKey.set(key, {
+      key,
+      title: credit.title,
+      kind: credit.mediaType === 'movie' ? 'MOVIE' : 'TV',
+      role: credit.role ?? null,
+      year: credit.year ?? null,
+      coverUrl: credit.posterUrl ?? watchHit?.posterUrl ?? null,
+      inCatalog,
+      completed,
+      statusLabel,
+      tmdbId: credit.id,
+      tmdbMediaType: credit.mediaType,
+    });
+  }
+
+  // Also scan comics entries by writer/artist/staffCredits normalized name
+  if (normPerson.length >= 3) {
+    for (const comic of comicsEntries) {
+      if (!comic?.id) continue;
+      const writers = Array.isArray(comic.writers) ? comic.writers : [];
+      const artists = Array.isArray(comic.artists) ? comic.artists : [];
+      const staff = Array.isArray(comic.staffCredits) ? comic.staffCredits : [];
+
+      const matchedWriter = writers.some((w) => normalizeSearchText(w) === normPerson);
+      const matchedArtist = artists.some((a) => normalizeSearchText(a) === normPerson);
+      const matchedStaff = staff.find((s) => normalizeSearchText(s.name) === normPerson);
+
+      if (!matchedWriter && !matchedArtist && !matchedStaff) continue;
+
+      const key = `comic:${comic.id}`;
+      const role = matchedStaff?.role || (matchedWriter && matchedArtist ? 'Roteiro e Arte' : matchedWriter ? 'Roteiro' : 'Arte');
+      worksByKey.set(key, {
+        key,
+        title: comic.title,
+        kind: 'COMIC',
+        role,
+        year: comic.year ?? null,
+        coverUrl: comic.coverUrl ?? null,
+        inCatalog: true,
+        completed: comic.status === 'COMPLETED',
+        statusLabel: comic.status === 'COMPLETED' ? 'Concluído' : comic.status === 'CURRENT' ? 'Lendo' : null,
+        comicId: comic.id,
+      });
+    }
+  }
+
+  const works = [...worksByKey.values()].sort((a, b) => {
+    if (a.completed !== b.completed) return a.completed ? -1 : 1;
+    if (a.inCatalog !== b.inCatalog) return a.inCatalog ? -1 : 1;
+    return (b.year ?? 0) - (a.year ?? 0) || a.title.localeCompare(b.title, 'pt-BR');
+  });
+
+  const catalogCount = works.filter((w) => w.inCatalog).length;
+  const completedCount = works.filter((w) => w.completed).length;
+  const totalCount = works.length;
+
+  const badges: string[] = [];
+  if (completedCount >= 1) badges.push('Concluído');
+  else if (catalogCount >= 1) badges.push('No catálogo');
+
+  if (catalogCount >= 10) badges.push('Coleção 10+');
+  else if (catalogCount >= 5) badges.push('Coleção 5+');
+  else if (catalogCount >= 3) badges.push('Coleção 3+');
+
+  if (catalogCount >= 2 && roleHint) {
+    const low = roleHint.toLowerCase();
+    if (/diret|director|criador|creator/.test(low)) badges.push('Diretor/Criador recorrente');
+    else if (/roteir|writer|autor|story|original creator/.test(low)) badges.push('Autor recorrente');
+    else if (/compos|music/.test(low)) badges.push('Compositor recorrente');
+  }
+
+  return {
+    works,
+    catalogCount,
+    completedCount,
+    totalCount,
+    badges,
+  };
+}
+
 

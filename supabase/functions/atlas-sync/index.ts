@@ -2180,7 +2180,7 @@ async function fetchAndCacheTmdbDossier(
   tmdbId: number,
   mediaType: 'movie' | 'tv',
 ): Promise<Record<string, unknown>> {
-  const cacheKey = `tmdb:v5:${mediaType}:${tmdbId}`;
+  const cacheKey = `tmdb:v6:${mediaType}:${tmdbId}`;
   const { data: cached } = await readAtlasCacheSafe(admin, cacheKey, 'payload,expires_at');
   if (cached?.payload && cached.expires_at && Date.parse(String(cached.expires_at)) > Date.now()) {
     return cached.payload as Record<string, unknown>;
@@ -2231,6 +2231,7 @@ async function fetchAndCacheTmdbDossier(
 
   const { isBrazilian } = isBrazilianOrJapaneseTmdb(originalLanguage, originCountries);
 
+  let englishSeasonOverviews = new Map<number, string>();
   // Para obras estrangeiras, busca metadados e pôsteres em inglês (ou sem texto).
   // Para obras brasileiras, preserva título e pôster em português do Brasil.
   if (!isBrazilian) {
@@ -2245,6 +2246,15 @@ async function fetchAndCacheTmdbDossier(
       }
       if (!tagline && typeof enRaw.tagline === 'string' && enRaw.tagline.trim()) {
         tagline = enRaw.tagline.trim();
+      }
+      if (mediaType === 'tv' && Array.isArray(enRaw.seasons)) {
+        for (const es of enRaw.seasons as Array<Record<string, unknown>>) {
+          const sn = Number(es?.season_number);
+          const ov = typeof es?.overview === 'string' ? es.overview.trim() : '';
+          if (Number.isFinite(sn) && ov) {
+            englishSeasonOverviews.set(sn, ov);
+          }
+        }
       }
       const enName = String(enRaw.title || enRaw.name || '').trim();
       if (enName) englishTitle = enName;
@@ -2410,15 +2420,19 @@ async function fetchAndCacheTmdbDossier(
   const seasons =
     mediaType === 'tv' && Array.isArray(raw.seasons)
       ? (raw.seasons as Array<Record<string, unknown>>)
-          .map((s) => ({
-            id: Number(s.id),
-            seasonNumber: Number(s.season_number ?? 0),
-            name: String(s.name || `Temporada ${s.season_number ?? ''}`).trim(),
-            episodeCount: Number(s.episode_count ?? 0),
-            airDate: typeof s.air_date === 'string' && s.air_date ? s.air_date : null,
-            posterUrl: tmdbImg(s.poster_path, 'w342'),
-            overview: typeof s.overview === 'string' && s.overview.trim() ? s.overview.trim() : null,
-          }))
+          .map((s) => {
+            const seasonNumber = Number(s.season_number ?? 0);
+            const ptOverview = typeof s.overview === 'string' && s.overview.trim() ? s.overview.trim() : null;
+            return {
+              id: Number(s.id),
+              seasonNumber,
+              name: String(s.name || `Temporada ${s.season_number ?? ''}`).trim(),
+              episodeCount: Number(s.episode_count ?? 0),
+              airDate: typeof s.air_date === 'string' && s.air_date ? s.air_date : null,
+              posterUrl: tmdbImg(s.poster_path, 'w342'),
+              overview: ptOverview || englishSeasonOverviews.get(seasonNumber) || null,
+            };
+          })
           .filter((s) => s.episodeCount > 0 || s.seasonNumber > 0)
           .sort((a, b) => a.seasonNumber - b.seasonNumber)
       : [];
@@ -2447,12 +2461,12 @@ async function fetchAndCacheTmdbDossier(
   const recs = (((raw.recommendations as { results?: Array<Record<string, unknown>> })?.results) || [])
     .map((r) => normalizeTmdbSummary(r, mediaType))
     .filter((x): x is Record<string, unknown> => x !== null)
-    .slice(0, 12);
+    .slice(0, 20);
 
   const sim = (((raw.similar as { results?: Array<Record<string, unknown>> })?.results) || [])
     .map((r) => normalizeTmdbSummary(r, mediaType))
     .filter((x): x is Record<string, unknown> => x !== null)
-    .slice(0, 12);
+    .slice(0, 20);
 
   const releaseDate =
     typeof raw.release_date === 'string' && raw.release_date
@@ -4070,6 +4084,153 @@ Deno.serve(async (req: Request) => {
       }
       const dossier = await fetchAndCacheTmdbDossier(admin, tmdbId, mediaType);
       return Response.json({ ok: true, configured: true, dossier }, { headers });
+    }
+
+    if (action === 'tmdb_person') {
+      if (!getTmdbAuth()) {
+        return Response.json(
+          {
+            ok: false,
+            configured: false,
+            code: 'TMDB_NOT_CONFIGURED',
+            error: 'Token TMDB não configurado no servidor.',
+          },
+          { headers },
+        );
+      }
+      const personId = Number(body.personId);
+      if (!Number.isSafeInteger(personId) || personId <= 0) {
+        return Response.json({ error: 'Identificador de pessoa TMDB inválido.' }, { status: 400, headers });
+      }
+      const personCacheKey = `tmdb:person:v1:${personId}`;
+      const { data: cachedPerson } = await readAtlasCacheSafe(admin, personCacheKey, 'payload,expires_at');
+      if (
+        cachedPerson?.payload &&
+        cachedPerson.expires_at &&
+        Date.parse(String(cachedPerson.expires_at)) > Date.now()
+      ) {
+        return Response.json({ ok: true, configured: true, person: cachedPerson.payload }, { headers });
+      }
+      const rawPerson = await tmdbFetch<Record<string, unknown>>(`/person/${personId}`, {
+        language: 'pt-BR',
+        append_to_response: 'combined_credits,external_ids',
+      });
+      let biography =
+        typeof rawPerson.biography === 'string' && rawPerson.biography.trim()
+          ? rawPerson.biography.trim()
+          : null;
+      if (!biography) {
+        try {
+          const enPerson = await tmdbFetch<Record<string, unknown>>(`/person/${personId}`, {
+            language: 'en-US',
+          });
+          if (typeof enPerson.biography === 'string' && enPerson.biography.trim()) {
+            biography = enPerson.biography.trim();
+          }
+        } catch {
+          // keep pt-BR response if en-US fails
+        }
+      }
+      const cc = (rawPerson.combined_credits as {
+        cast?: Array<Record<string, unknown>>;
+        crew?: Array<Record<string, unknown>>;
+      }) || {};
+      const mapCredit = (
+        c: Record<string, unknown>,
+        department: 'acting' | 'crew',
+      ): Record<string, unknown> | null => {
+        const mType = c.media_type === 'tv' ? 'tv' : c.media_type === 'movie' ? 'movie' : null;
+        const cid = Number(c.id);
+        if (!mType || !Number.isSafeInteger(cid) || cid <= 0) return null;
+        const title = String(c.title || c.name || c.original_title || c.original_name || '').trim();
+        if (!title) return null;
+        const releaseDate =
+          typeof c.release_date === 'string' && c.release_date
+            ? c.release_date
+            : typeof c.first_air_date === 'string' && c.first_air_date
+              ? c.first_air_date
+              : null;
+        const ym = releaseDate?.match(/^(\d{4})/);
+        return {
+          id: cid,
+          mediaType: mType,
+          title,
+          originalTitle: String(c.original_title || c.original_name || '').trim() || null,
+          year: ym ? Number(ym[1]) : null,
+          releaseDate,
+          posterUrl: tmdbImg(c.poster_path, 'w342'),
+          voteAverage:
+            c.vote_average != null && Number.isFinite(Number(c.vote_average)) && Number(c.vote_average) > 0
+              ? Math.round(Number(c.vote_average) * 10) / 10
+              : null,
+          role:
+            department === 'acting'
+              ? typeof c.character === 'string' && c.character.trim()
+                ? c.character.trim()
+                : null
+              : typeof c.job === 'string' && c.job.trim()
+                ? c.job.trim()
+                : null,
+          department,
+          episodeCount:
+            c.episode_count != null && Number.isFinite(Number(c.episode_count))
+              ? Number(c.episode_count)
+              : null,
+          _pop: Number.isFinite(Number(c.popularity)) ? Number(c.popularity) : 0,
+        };
+      };
+      const dedupeCredits = (items: Array<Record<string, unknown> | null>) => {
+        const seen = new Map<string, Record<string, unknown>>();
+        for (const item of items) {
+          if (!item) continue;
+          const k = `${item.mediaType}:${item.id}`;
+          const prev = seen.get(k);
+          if (!prev) {
+            seen.set(k, item);
+          } else if (item.role && !String(prev.role || '').includes(String(item.role))) {
+            prev.role = prev.role ? `${prev.role} · ${item.role}` : item.role;
+          }
+        }
+        return [...seen.values()]
+          .sort((a, b) => Number(b._pop || 0) - Number(a._pop || 0) || Number(b.year || 0) - Number(a.year || 0))
+          .slice(0, 48)
+          .map(({ _pop, ...rest }) => rest);
+      };
+      const extIds = (rawPerson.external_ids as Record<string, unknown>) || {};
+      const personPayload = {
+        id: personId,
+        name: String(rawPerson.name || 'Pessoa').trim(),
+        biography,
+        profileUrl: tmdbImg(rawPerson.profile_path, 'w342'),
+        birthday: typeof rawPerson.birthday === 'string' && rawPerson.birthday ? rawPerson.birthday : null,
+        deathday: typeof rawPerson.deathday === 'string' && rawPerson.deathday ? rawPerson.deathday : null,
+        placeOfBirth:
+          typeof rawPerson.place_of_birth === 'string' && rawPerson.place_of_birth
+            ? rawPerson.place_of_birth
+            : null,
+        knownForDepartment:
+          typeof rawPerson.known_for_department === 'string' && rawPerson.known_for_department
+            ? rawPerson.known_for_department
+            : null,
+        imdbId:
+          typeof extIds.imdb_id === 'string' && /^nm\d{5,12}$/.test(extIds.imdb_id)
+            ? extIds.imdb_id
+            : null,
+        tmdbUrl: `https://www.themoviedb.org/person/${personId}`,
+        castCredits: dedupeCredits((cc.cast || []).map((c) => mapCredit(c, 'acting'))),
+        crewCredits: dedupeCredits((cc.crew || []).map((c) => mapCredit(c, 'crew'))),
+      };
+      const nowIso = new Date().toISOString();
+      const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+      await upsertAtlasCacheSafe(admin, {
+        cache_key: personCacheKey,
+        media_type: 'TMDB_PERSON',
+        anilist_id: personId,
+        payload: personPayload,
+        expires_at: expiresAt,
+        updated_at: nowIso,
+      });
+      return Response.json({ ok: true, configured: true, person: personPayload }, { headers });
     }
 
     if (action === 'get_share_settings') {

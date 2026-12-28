@@ -163,6 +163,8 @@ import type {
   ComicEntry,
   LibraryEntry,
   MainSection,
+  ManualWatchEntriesMap,
+  ManualWatchEntry,
   MediaType,
   TmdbCoverCacheItem,
   TmdbDossier,
@@ -512,6 +514,7 @@ export default function App() {
   const [tmdbCoverCache, setTmdbCoverCache] = useState<Record<string, TmdbCoverCacheItem>>(readTmdbCoverCache);
   const [categoryOverrides, setCategoryOverrides] = useState<Record<string, WatchMediaKind>>({});
   const [activityDateOverrides, setActivityDateOverrides] = useState<ActivityDateOverridesMap>({});
+  const [manualWatchEntries, setManualWatchEntries] = useState<ManualWatchEntriesMap>({});
   const [rejectedTmdbSuggestions, setRejectedTmdbSuggestions] = useState<Record<string, string[]>>({});
   const [banners, setBanners] = useState<Record<BannerScope, BannerPreference>>({
     profile: { mode: 'automatic' },
@@ -987,6 +990,7 @@ export default function App() {
             'chapter_refs',
             'media_category_overrides',
             'tmdb_review_rejections',
+            'manual_watch_entries',
             'profile_banner',
             'mangas_banner',
             'animes_banner',
@@ -1022,6 +1026,12 @@ export default function App() {
             }
           }
         }
+
+        const rawManualWatch = lightPrefs.manual_watch_entries;
+        const savedManualWatch: ManualWatchEntriesMap =
+          rawManualWatch && typeof rawManualWatch === 'object' && !Array.isArray(rawManualWatch)
+            ? (rawManualWatch as ManualWatchEntriesMap)
+            : {};
 
         const rawBanners: Record<BannerScope, BannerPreference> = {
           profile: (lightPrefs.profile_banner as BannerPreference) || { mode: 'automatic' },
@@ -1068,6 +1078,7 @@ export default function App() {
         setAnimeMetadata(animeMeta);
         setComics(savedComics);
         setActivityDateOverrides(savedDateOverrides);
+        setManualWatchEntries(savedManualWatch);
         setRejectedTmdbSuggestions(savedRejectedTmdb);
         setBanners(rawBanners);
 
@@ -1446,6 +1457,7 @@ export default function App() {
         setWatchEvents([]);
         setCategoryOverrides({});
         setActivityDateOverrides({});
+        setManualWatchEntries({});
         setRejectedTmdbSuggestions({});
         clearPreferenceFingerprintCache();
         setActivities([]);
@@ -2831,9 +2843,34 @@ export default function App() {
     const existingGroup = animeGroups.find((g) => {
       const kind = watchGroupClassification.kindById[g.id];
       if (kind !== 'series' && kind !== 'movie') return false;
+      const expectedKind: WatchMediaKind = mediaType === 'movie' ? 'movie' : 'series';
       const meta = animeMetadata[g.id];
       const cached = tmdbCoverCache[g.id];
-      return meta?.tmdbId === tmdbId || (!cached?.unmatched && cached?.id === tmdbId);
+      if (meta?.tmdbId === tmdbId) {
+        const metaType: TmdbMediaType | null =
+          meta.tmdbMediaType === 'movie' || meta.tmdbMediaType === 'tv'
+            ? meta.tmdbMediaType
+            : cached?.mediaType === 'movie' || cached?.mediaType === 'tv'
+              ? cached.mediaType
+              : kind === 'movie'
+                ? 'movie'
+                : kind === 'series'
+                  ? 'tv'
+                  : null;
+        return metaType === mediaType;
+      }
+      if (!cached?.unmatched && cached?.id === tmdbId) {
+        const cachedType: TmdbMediaType | null =
+          cached.mediaType === 'movie' || cached.mediaType === 'tv'
+            ? cached.mediaType
+            : kind === 'movie'
+              ? 'movie'
+              : kind === 'series'
+                ? 'tv'
+                : null;
+        return cachedType === mediaType && kind === expectedKind;
+      }
+      return false;
     });
     if (existingGroup) {
       setDossierTarget({ kind: 'crunchyroll', group: existingGroup });
@@ -2866,6 +2903,19 @@ export default function App() {
     }
     const saved = await saveActivityDateOverrides(user.id, next);
     setActivityDateOverrides(saved);
+  }
+
+  async function handleSaveManualWatchEntry(entry: ManualWatchEntry | null, key: string) {
+    if (!user || !key) return;
+    const next: ManualWatchEntriesMap = { ...manualWatchEntries };
+    if (!entry) {
+      delete next[key];
+    } else {
+      next[key] = entry;
+    }
+    await setPreference(user.id, 'manual_watch_entries', next);
+    setManualWatchEntries(next);
+    pushToast(entry ? 'Registro manual salvo.' : 'Registro manual removido.', 'success');
   }
 
   const sharedWatchGroups = useMemo(
@@ -2996,7 +3046,26 @@ export default function App() {
       const matchTmdb = (g: AnimeSeriesGroup) => {
         const meta = spMeta[g.id];
         const cached = spTmdbCache[g.id];
-        return meta?.tmdbId === tmdbId || (!cached?.unmatched && cached?.id === tmdbId);
+        const kind = sharedClassification.kindById[g.id];
+        const inferredFromKind: TmdbMediaType | null =
+          kind === 'movie' ? 'movie' : kind === 'series' ? 'tv' : null;
+        if (meta?.tmdbId === tmdbId) {
+          const metaType: TmdbMediaType | null =
+            meta.tmdbMediaType === 'movie' || meta.tmdbMediaType === 'tv'
+              ? meta.tmdbMediaType
+              : cached?.mediaType === 'movie' || cached?.mediaType === 'tv'
+                ? cached.mediaType
+                : inferredFromKind;
+          return metaType === mediaType;
+        }
+        if (!cached?.unmatched && cached?.id === tmdbId) {
+          const cachedType: TmdbMediaType | null =
+            cached.mediaType === 'movie' || cached.mediaType === 'tv'
+              ? cached.mediaType
+              : inferredFromKind;
+          return cachedType === mediaType;
+        }
+        return false;
       };
       const group = allMergedShared.find(matchTmdb) || sharedWatchGroups.find(matchTmdb);
       if (group) setSharedDossierTarget({ kind: 'crunchyroll', group });
@@ -3125,6 +3194,7 @@ export default function App() {
                   }
                   allMangaEntries={spMangas}
                   allAnimeEntries={spAnimes}
+                  comicsEntries={sharedProfile.comics || []}
                   animeGroups={sharedClassification.animeOnlyGroups}
                   aliases={spAliases}
                   chapterRefs={sharedProfile.chapterRefs || {}}
@@ -3500,6 +3570,7 @@ export default function App() {
               }
               allMangaEntries={mangaEntries}
               allAnimeEntries={animeEntries}
+              comicsEntries={comics}
               animeGroups={watchGroupClassification.animeOnlyGroups}
               aliases={aliases}
               chapterRefs={chapterRefs}
@@ -3518,6 +3589,8 @@ export default function App() {
               onReclassifyWatchGroup={handleReclassifyWatchGroup}
               activityDateOverrides={activityDateOverrides}
               onSaveActivityDateOverride={handleSaveActivityDateOverride}
+              manualWatchEntries={manualWatchEntries}
+              onSaveManualWatchEntry={handleSaveManualWatchEntry}
               onUpdateAnimeCoverCache={handleUpdateAnimeCoverCache}
               onUpdateTmdbCoverCache={handleUpdateTmdbCoverCache}
               onSaveChapterRef={handleSaveChapterRef}

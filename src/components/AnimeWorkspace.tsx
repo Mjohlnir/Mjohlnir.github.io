@@ -261,8 +261,12 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
         if (g.latestDate && g.latestDate > latestDate) latestDate = g.latestDate;
       }
       const latestDateTs = getEffectiveActivityTimestamp({ rows });
+      const primaryGroupTitle = groupsList[0]?.title || null;
       map.set(id, {
-        watchedCount: countUniqueCompletedEpisodes(rows).count,
+        watchedCount: countUniqueCompletedEpisodes(rows, {
+          excludeMoviesAndSpecials: true,
+          groupTitle: primaryGroupTitle,
+        }).count,
         providers,
         groups: groupsList,
         latestDate,

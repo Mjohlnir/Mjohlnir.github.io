@@ -561,6 +561,7 @@ export async function invokeAtlasSyncEdge<T = Record<string, unknown>>(
     | 'franchise_relations'
     | 'tmdb_search'
     | 'tmdb_dossier'
+    | 'tmdb_person'
     | 'profile_status'
     | 'redeem_invite'
     | 'admin_list_invites'

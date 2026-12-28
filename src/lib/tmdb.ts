@@ -12,19 +12,23 @@ import { countUniqueCompletedEpisodes, normalizeSearchText } from '@/src/lib/pro
 import type { TmdbDiagnosticDetail, TmdbReviewStatus } from '@/src/lib/tmdbLog';
 import type {
   AnimeSeriesMetadata,
+  ComicEntry,
   LibraryEntry,
   TmdbCoverCacheItem,
   TmdbCoverSeasonSummary,
   TmdbDossier,
   TmdbMediaType,
+  TmdbPersonDossier,
   TmdbSummaryItem,
   WatchEvent,
 } from '@/src/types/atlas';
 
 export const TMDB_COVER_CACHE_KEY = 'atlas-tmdb-covers-v1';
-export const TMDB_DOSSIER_CACHE_KEY = 'atlas-tmdb-dossiers-v5';
+export const TMDB_DOSSIER_CACHE_KEY = 'atlas-tmdb-dossiers-v6';
+export const TMDB_PERSON_CACHE_KEY = 'atlas-tmdb-persons-v1';
 export const TMDB_MATCHER_VERSION = 10;
 const TMDB_DOSSIER_TTL_MS = 24 * 60 * 60 * 1000;
+const TMDB_PERSON_TTL_MS = 24 * 60 * 60 * 1000;
 
 const LATIN_TITLE_RE = /^[\x20-\x7E\u00C0-\u024F\u2010-\u2027]+$/;
 
@@ -554,8 +558,9 @@ function mapTmdbGenresToAniList(tmdbGenres: string[]): string[] {
 }
 
 export interface CrossMediaLibraryMatch {
-  entry: LibraryEntry;
-  mediaType: 'ANIME' | 'MANGA';
+  entry?: LibraryEntry;
+  comic?: ComicEntry;
+  mediaType: 'ANIME' | 'MANGA' | 'COMIC';
   title: string;
   matchedGenres: string[];
   reason: string;
@@ -567,6 +572,7 @@ export function findCrossMediaAnimeMangaMatches({
   title,
   animeEntries,
   mangaEntries,
+  comicsEntries = [],
   aliases = {},
   limit = 12,
 }: {
@@ -574,11 +580,13 @@ export function findCrossMediaAnimeMangaMatches({
   title?: string;
   animeEntries: LibraryEntry[];
   mangaEntries: LibraryEntry[];
+  comicsEntries?: ComicEntry[];
   aliases?: Record<string, string>;
   limit?: number;
 }): CrossMediaLibraryMatch[] {
   const targetGenres = mapTmdbGenresToAniList(genres);
-  if (!targetGenres.length) return [];
+  const rawGenreTerms = genres.map((g) => normalizeSearchText(g)).filter(Boolean);
+  if (!targetGenres.length && !rawGenreTerms.length) return [];
 
   const titleNorm = normalizeSearchText(stripTitleNoise(title || '').clean);
   const combined: LibraryEntry[] = [...animeEntries, ...mangaEntries];
@@ -632,7 +640,55 @@ export function findCrossMediaAnimeMangaMatches({
     });
   }
 
-  return results.sort((a, b) => b.score - a.score).slice(0, limit);
+  for (const comic of comicsEntries) {
+    if (!comic?.id || !comic.title) continue;
+    const key = `COMIC:${comic.id}`;
+    if (seenIds.has(key)) continue;
+    seenIds.add(key);
+
+    const comicGenresRaw = Array.isArray(comic.genres) ? comic.genres : [];
+    const comicConcepts = Array.isArray(comic.concepts) ? comic.concepts : [];
+    const allComicTerms = [...comicGenresRaw, ...comicConcepts];
+    const mappedComicGenres = mapTmdbGenresToAniList(allComicTerms);
+    const matchedGenres = targetGenres.filter((g) => mappedComicGenres.includes(g));
+    const comicNorm = normalizeSearchText(comic.title);
+    const titleAffinity =
+      titleNorm.length >= 5 && (comicNorm.includes(titleNorm) || titleNorm.includes(comicNorm))
+        ? 40
+        : 0;
+    if (matchedGenres.length === 0 && titleAffinity === 0) continue;
+
+    const isRichMatch =
+      titleAffinity > 0 ||
+      matchedGenres.length >= 2 ||
+      (targetGenres.length === 1 && matchedGenres.length === 1) ||
+      matchedGenres.some((g) => !['Drama', 'Comedy'].includes(g));
+    if (!isRichMatch) continue;
+
+    const userScore = comic.rating && comic.rating > 0 ? comic.rating : 0;
+    const rank =
+      matchedGenres.length * 18 +
+      titleAffinity +
+      userScore * 1.4 +
+      (comic.status === 'COMPLETED' ? 3 : 0);
+    const translated = matchedGenres.slice(0, 3).map(translateGenre).join(', ');
+    results.push({
+      comic,
+      mediaType: 'COMIC',
+      title: comic.title,
+      matchedGenres,
+      reason:
+        titleAffinity > 0 && matchedGenres.length === 0
+          ? 'Título / franquia semelhante'
+          : matchedGenres.length === 1
+            ? `Quadrinho · Tema semelhante: ${translated}`
+            : `Quadrinho · ${matchedGenres.length} temas em comum: ${translated}`,
+      score: rank,
+    });
+  }
+
+  const effectiveLimit = Number.isFinite(limit) && limit > 0 ? Math.trunc(limit) : 12;
+  return results.sort((a, b) => b.score - a.score).slice(0, effectiveLimit);
 }
 
 export function readTmdbCoverCache(): Record<string, TmdbCoverCacheItem> {
@@ -832,7 +888,10 @@ export function resolveEffectiveSeriesMetadata(
     (hasDossier ? tmdbDossier!.lastAiredEpisode : tmdbCached?.lastAiredEpisode) ?? null;
   const lastAirDate = (hasDossier ? tmdbDossier!.lastAirDate : tmdbCached?.lastAirDate) ?? null;
 
-  const watchedCount = countUniqueCompletedEpisodes(rows).count;
+  const watchedCount = countUniqueCompletedEpisodes(rows, {
+    excludeMoviesAndSpecials: true,
+    groupTitle: tmdbDossier?.title || tmdbCached?.title || savedMeta?.customTitle || rows[0]?.series || null,
+  }).count;
   const singleSeason = inferGroupSingleSeason(rows);
 
   if (singleSeason !== null) {
@@ -1240,6 +1299,112 @@ export async function fetchTmdbDossierCloud(
   return {
     configured: true,
     dossier: res.data.dossier ?? null,
+    ...(res.data.error ? { error: res.data.error } : {}),
+  };
+}
+
+const tmdbPersonMemoryCache = new Map<string, { fetchedAt: number; person: TmdbPersonDossier }>();
+
+function getParsedTmdbPersonStore(): Record<
+  string,
+  { fetchedAt: number; person: TmdbPersonDossier }
+> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const rawStr = localStorage.getItem(TMDB_PERSON_CACHE_KEY) || '';
+    if (!rawStr) return {};
+    const parsed = JSON.parse(rawStr) as Record<string, { fetchedAt: number; person: TmdbPersonDossier }>;
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export function readCachedTmdbPerson(personId: number): TmdbPersonDossier | null {
+  const key = String(Math.trunc(personId));
+  const mem = tmdbPersonMemoryCache.get(key);
+  if (mem?.person && mem.fetchedAt && Date.now() - mem.fetchedAt <= TMDB_PERSON_TTL_MS) {
+    return mem.person;
+  }
+  if (typeof window === 'undefined') return null;
+  try {
+    const store = getParsedTmdbPersonStore();
+    const entry = store?.[key];
+    if (!entry?.person || !entry.fetchedAt) return null;
+    if (Date.now() - entry.fetchedAt > TMDB_PERSON_TTL_MS) return null;
+    tmdbPersonMemoryCache.set(key, entry);
+    return entry.person;
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedTmdbPerson(person: TmdbPersonDossier): void {
+  const key = String(Math.trunc(person.id));
+  const record = { fetchedAt: Date.now(), person };
+  tmdbPersonMemoryCache.set(key, record);
+  if (tmdbPersonMemoryCache.size > 100) {
+    const oldestKey = tmdbPersonMemoryCache.keys().next().value;
+    if (oldestKey) tmdbPersonMemoryCache.delete(oldestKey);
+  }
+  if (typeof window === 'undefined') return;
+  try {
+    const raw = getParsedTmdbPersonStore();
+    const entries = Object.entries(raw)
+      .filter(([, v]) => v?.fetchedAt && Date.now() - v.fetchedAt <= TMDB_PERSON_TTL_MS)
+      .slice(-40);
+    const next = Object.fromEntries(entries);
+    next[key] = record;
+    localStorage.setItem(TMDB_PERSON_CACHE_KEY, JSON.stringify(next));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export async function fetchTmdbPersonCloud(
+  personId: number,
+  options: { skipCache?: boolean } = {},
+): Promise<{
+  configured: boolean;
+  person: TmdbPersonDossier | null;
+  error?: string;
+}> {
+  const cleanId = Math.trunc(personId);
+  if (!Number.isFinite(cleanId) || cleanId <= 0) {
+    return { configured: true, person: null, error: 'ID de pessoa inválido.' };
+  }
+  if (!options.skipCache) {
+    const cached = readCachedTmdbPerson(cleanId);
+    if (cached) return { configured: true, person: cached };
+  }
+
+  const res = await invokeAtlasSyncEdge<{
+    ok?: boolean;
+    configured?: boolean;
+    code?: string;
+    person?: TmdbPersonDossier | null;
+    error?: string;
+  }>('tmdb_person', { personId: cleanId });
+
+  if (!res.supported) {
+    return {
+      configured: true,
+      person: null,
+      error: res.error || 'Ficha de pessoa indisponível no servidor.',
+    };
+  }
+  if (res.data.configured === false || res.data.code === 'TMDB_NOT_CONFIGURED') {
+    return { configured: false, person: null, error: res.data.error };
+  }
+  if (res.data.ok === false && res.data.error) {
+    return { configured: true, person: null, error: res.data.error };
+  }
+  if (res.data.person) {
+    writeCachedTmdbPerson(res.data.person);
+  }
+  return {
+    configured: true,
+    person: res.data.person ?? null,
     ...(res.data.error ? { error: res.data.error } : {}),
   };
 }

@@ -4145,7 +4145,7 @@ test('MobLand não rotula título PT-BR como original, convite aceito exibe nome
   const { SidebarNav } = loadTsModule('src/components/SidebarNav.tsx');
   const tmdbHelpers = loadTsModule('src/lib/tmdb.ts');
 
-  assert.equal(tmdbHelpers.TMDB_DOSSIER_CACHE_KEY, 'atlas-tmdb-dossiers-v5');
+  assert.equal(tmdbHelpers.TMDB_DOSSIER_CACHE_KEY, 'atlas-tmdb-dossiers-v6');
   assert.ok(tmdbHelpers.TMDB_MATCHER_VERSION >= 6);
 
   // 1) MobLand dossier must NOT display "Título original: Terra da Máfia"
@@ -6738,11 +6738,11 @@ test('ComicDossier padronizado, remove Assistir episódios, eyebrow FILME, Rings
   assert.equal(classifyWatchGroupKind(rescuedGroups[0], [], {}, {}, {}), 'series');
 
   // 4) TMDB English artwork + PT-BR synopsis + server DB search cache + 429 retry
-  assert.equal(TMDB_DOSSIER_CACHE_KEY, 'atlas-tmdb-dossiers-v5');
+  assert.equal(TMDB_DOSSIER_CACHE_KEY, 'atlas-tmdb-dossiers-v6');
   assert.ok(TMDB_MATCHER_VERSION >= 8);
   const syncSrc = fs.readFileSync('supabase/functions/atlas-sync/index.ts', 'utf8');
   assert.match(syncSrc, /tmdb:search:v6:/);
-  assert.match(syncSrc, /tmdb:v5:/);
+  assert.match(syncSrc, /tmdb:v6:/);
   assert.match(syncSrc, /res\.status === 429/);
   assert.match(syncSrc, /language: 'pt-PT'/);
   assert.match(syncSrc, /const preferredPosterPath = isBrazilian \? raw\.poster_path : englishPosterPath \|\| raw\.poster_path/);
@@ -11685,6 +11685,532 @@ test('Prompt 9: legenda fixa, conflito por plataforma, detalhes técnicos recolh
   const saveMetaSlice = cloudSrc.slice(saveMetaStart, saveMetaEnd);
   assert.doesNotMatch(saveMetaSlice, /rejected/);
   assert.match(saveMetaSlice, /`anime-progress:\$\{seriesId\}`/);
+});
+
+test('Prompt 10: dossiê de animes/séries (Haikyu!!) agrupa temporadas reais, consolida duplicatas cruzadas, separa filmes/especiais e expande BFS de episódios', async () => {
+  const React = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { MediaDossier } = loadTsModule('src/components/MediaDossier.tsx');
+  const { fetchMainlineSeriesEpisodes } = loadTsModule('src/lib/anilist.ts');
+
+  const mkRow = (overrides) =>
+    cloud.normalizeWatchRecord({
+      series_id: 'jf-haikyu',
+      series: 'Haikyu!!',
+      date: '2026-12-01T20:00:00Z',
+      completed: true,
+      metadata: true,
+      provider: 'jellyfin',
+      series_url: 'https://jf.example.com/web/index.html#!/details?id=jf-haikyu',
+      thumbnail: 'https://jf.example.com/Items/jf-haikyu/Images/Primary',
+      ...overrides,
+    });
+
+  const haikyuRows = [
+    // T1 & T2 Jellyfin (including a normal TV episode containing "Special" and "Movie")
+    mkRow({ id: 'jf:1:1', season: 1, episode: 1, title: 'The End and the Beginning', date: '2026-11-01T20:00:00Z', series_total_episodes: 60 }),
+    mkRow({ id: 'jf:1:2', season: 1, episode: 2, title: 'A Special Movie Night', date: '2026-11-02T20:00:00Z' }),
+    mkRow({ id: 'jf:2:1', season: 2, episode: 1, title: 'Let\'s Go to Tokyo!', date: '2026-11-05T20:00:00Z' }),
+    // T3 Jellyfin + CR remapped as T5 (same specific titles => must consolidate into T3)
+    mkRow({ id: 'jf:3:1', season: 3, episode: 1, title: 'Greetings', date: '2026-11-10T20:00:00Z', episode_id: 'jfep31' }),
+    mkRow({
+      id: 'cr:5:1',
+      series_id: 'G6NQ5DWZ6',
+      season: 5,
+      episode: 1,
+      title: 'Greetings',
+      date: '2026-11-11T20:00:00Z',
+      provider: 'crunchyroll',
+      episode_url: 'https://www.crunchyroll.com/pt-br/watch/CR31',
+    }),
+    // T4 Jellyfin + CR remapped as T6
+    mkRow({ id: 'jf:4:1', season: 4, episode: 1, title: 'Introductions', date: '2026-11-15T20:00:00Z', episode_id: 'jfep41' }),
+    mkRow({
+      id: 'cr:6:1',
+      series_id: 'G6NQ5DWZ6',
+      season: 6,
+      episode: 1,
+      title: 'Introductions',
+      date: '2026-11-16T20:00:00Z',
+      provider: 'crunchyroll',
+      episode_url: 'https://www.crunchyroll.com/pt-br/watch/CR41',
+    }),
+    // CR T7 movie "Haikyu!! The Dumpster Battle" (must NOT become T7 EP1 or inflate TV episode count)
+    mkRow({
+      id: 'cr:7:1',
+      series_id: 'G6NQ5DWZ6',
+      season: 7,
+      episode: 1,
+      title: 'Haikyu!! The Dumpster Battle',
+      date: '2026-11-20T20:00:00Z',
+      provider: 'crunchyroll',
+      episode_url: 'https://www.crunchyroll.com/pt-br/watch/CRMOVIE',
+    }),
+  ];
+
+  // (a) Conservative movie classification & non-inflated progress + stale series_total_episodes (60) ignored
+  assert.equal(progress.isStrongMovieOrSpecialWatchRow(haikyuRows[1]), false, 'Episódio comum com Special/Movie no título não deve ser reclassificado');
+  const seasonStats = mediaHelpers.classifyWatchGroupSeasons(haikyuRows, 'Haikyu!!');
+  assert.deepEqual(seasonStats.realSeasons, [1, 2, 3, 4]);
+  assert.equal(seasonStats.specialCount, 1);
+
+  const prog = progress.computeAnimeWatchProgress(
+    haikyuRows,
+    { userStatus: null, confirmed: true, episodes: 25, seriesEpisodes: 85, sourceLabel: 'AniList' },
+    { groupTitle: 'Haikyu!!' },
+  );
+  // 5 unique TV episodes (S1E1, S1E2, S2E1, S3E1 merged, S4E1 merged); movie excluded; stale 60 ignored in favor of 85
+  assert.equal(prog.amount, 5);
+  assert.equal(prog.total, 85);
+
+  // (b) buildAnimeSeasonWatchLinks groups by real season with CR + Jellyfin side by side and separates movie
+  const group = {
+    id: 'jf-haikyu',
+    title: 'Haikyu!!',
+    rows: haikyuRows,
+    uniqueEpisodeCount: 5,
+    completeCount: 8,
+    latestDate: '2026-11-20T20:00:00Z',
+    latestEpisode: null,
+  };
+  const seasonLinks = mediaHelpers.buildAnimeSeasonWatchLinks({
+    group,
+    resolvedTitle: 'Haikyu!!',
+    jellyfinServerUrl: 'https://jf.example.com',
+  });
+  assert.deepEqual(seasonLinks.map((s) => s.key), ['T1', 'T2', 'T3', 'T4', 'specials']);
+  const t3Links = seasonLinks.find((s) => s.key === 'T3');
+  assert.ok(t3Links && t3Links.links.some((l) => l.shortLabel === 'CR') && t3Links.links.some((l) => l.shortLabel === 'Jellyfin'));
+  const specialsGroup = seasonLinks.find((s) => s.key === 'specials');
+  assert.equal(specialsGroup?.label, 'Filmes / Especiais');
+
+  // (c) MediaDossier SSR renders grouped Assistir temporada + consolidated Histórico de episódios with toggles & source filters
+  const dossierHtml = renderToStaticMarkup(
+    React.createElement(MediaDossier, {
+      target: { kind: 'crunchyroll', group },
+      allMangaEntries: [],
+      allAnimeEntries: [],
+      aliases: {},
+      chapterRefs: {},
+      chapterSources: {},
+      animeMetadata: {},
+      mangaRatings: {},
+      animeRatings: {},
+      onBack: () => {},
+      onEditModal: () => {},
+      onSaveCrunchyMetadata: async () => {},
+      onOpenManga: () => {},
+      onOpenAnimeAniList: () => {},
+    }),
+  );
+  assert.match(dossierHtml, /Assistir temporada:/);
+  assert.match(dossierHtml, /data-season-group="T1"/);
+  assert.match(dossierHtml, /data-season-group="T3"/);
+  assert.match(dossierHtml, /data-season-group="T4"/);
+  assert.match(dossierHtml, /data-season-group="specials"/);
+  assert.doesNotMatch(dossierHtml, /data-season-group="T5"/);
+  assert.doesNotMatch(dossierHtml, /data-season-group="T6"/);
+  assert.doesNotMatch(dossierHtml, /data-season-group="T7"/);
+  assert.match(dossierHtml, /Histórico de episódios/);
+  assert.match(dossierHtml, /Por temporada/);
+  assert.match(dossierHtml, /Cronológico/);
+  assert.match(dossierHtml, /max-h-96 overflow-y-auto/);
+  assert.match(dossierHtml, /Filme \/ Especial/);
+  assert.doesNotMatch(dossierHtml, /Temporada 7 · Episódio 1/);
+  // Merged "Greetings" row appears exactly once (not duplicated between T3 and T5)
+  const greetingsOccurrences = (dossierHtml.match(/Greetings/g) || []).length;
+  assert.equal(greetingsOccurrences, 1);
+
+  // (d) fetchMainlineSeriesEpisodes traverses > 6 nodes through an intermediate MOVIE/OVA bridge without adding movie/OVA episodes
+  const nodes = {
+    90001: { id: 90001, type: 'ANIME', format: 'TV', status: 'FINISHED', episodes: 25, relations: { edges: [{ relationType: 'SEQUEL', node: { id: 90002, type: 'ANIME', format: 'TV', status: 'FINISHED', episodes: 25 } }] } },
+    90002: { id: 90002, type: 'ANIME', format: 'TV', status: 'FINISHED', episodes: 25, relations: { edges: [{ relationType: 'SEQUEL', node: { id: 90003, type: 'ANIME', format: 'OVA', status: 'FINISHED', episodes: 2 } }] } },
+    90003: { id: 90003, type: 'ANIME', format: 'OVA', status: 'FINISHED', episodes: 2, relations: { edges: [{ relationType: 'SEQUEL', node: { id: 90004, type: 'ANIME', format: 'TV', status: 'FINISHED', episodes: 10 } }] } },
+    90004: { id: 90004, type: 'ANIME', format: 'TV', status: 'FINISHED', episodes: 10, relations: { edges: [{ relationType: 'SEQUEL', node: { id: 90005, type: 'ANIME', format: 'SPECIAL', status: 'FINISHED', episodes: 3 } }] } },
+    90005: { id: 90005, type: 'ANIME', format: 'SPECIAL', status: 'FINISHED', episodes: 3, relations: { edges: [{ relationType: 'SEQUEL', node: { id: 90006, type: 'ANIME', format: 'TV', status: 'FINISHED', episodes: 13 } }] } },
+    90006: { id: 90006, type: 'ANIME', format: 'TV', status: 'FINISHED', episodes: 13, relations: { edges: [{ relationType: 'SEQUEL', node: { id: 90007, type: 'ANIME', format: 'MOVIE', status: 'FINISHED', episodes: 1 } }] } },
+    90007: { id: 90007, type: 'ANIME', format: 'MOVIE', status: 'FINISHED', episodes: 1, relations: { edges: [{ relationType: 'SEQUEL', node: { id: 90008, type: 'ANIME', format: 'TV', status: 'FINISHED', episodes: 12 } }] } },
+    90008: { id: 90008, type: 'ANIME', format: 'TV', status: 'FINISHED', episodes: 12, relations: { edges: [] } },
+  };
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (_url, init) => {
+    const body = JSON.parse(String(init?.body || '{}'));
+    const id = body?.variables?.id;
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: () => 'application/json' },
+      json: async () => ({ data: { Media: nodes[id] || null } }),
+    };
+  };
+  try {
+    const total = await fetchMainlineSeriesEpisodes(90001);
+    // Only TV nodes summed: 25 + 25 + 10 + 13 + 12 = 85 (OVA=2, SPECIAL=3, MOVIE=1 excluded!)
+    assert.equal(total, 85);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('Prompt 10 Etapa 2: colisão movie/tv TMDB ID, fim de Episódio ?, Ψ→psi interno, ordem de seções, paginação >12, registro manual e portfólio de pessoa', async () => {
+  const React = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { MediaDossier } = loadTsModule('src/components/MediaDossier.tsx');
+  const tmdb = loadTsModule('src/lib/tmdb.ts');
+
+  // (a) Greek Psi & multiplication x folded in extractBaseFranchiseTitleKey only
+  assert.equal(
+    mediaHelpers.extractBaseFranchiseTitleKey('Saiki Kusuo no Ψ-nan 2'),
+    mediaHelpers.extractBaseFranchiseTitleKey('Saiki Kusuo no Psi-nan'),
+  );
+  assert.equal(
+    mediaHelpers.extractBaseFranchiseTitleKey('Hunter×Hunter'),
+    mediaHelpers.extractBaseFranchiseTitleKey('HunterxHunter'),
+  );
+
+  // (b) mergeWatchGroupsByResolvedIds keeps movie/1892 (Return of the Jedi) separate from tv/1892 (Fresh Prince)
+  const movieGroup = {
+    id: 'movie-1892',
+    title: 'Return of the Jedi',
+    rows: [
+      cloud.normalizeWatchRecord({
+        id: 'm1892-1',
+        series_id: 'movie-1892',
+        series: 'Return of the Jedi',
+        media_kind: 'movie',
+        date: '2026-10-01T20:00:00Z',
+        completed: true,
+        provider: 'disneyplus',
+      }),
+    ],
+    completeCount: 1,
+    uniqueEpisodeCount: 1,
+    years: new Set(['2026']),
+    latestDate: '2026-10-01T20:00:00Z',
+  };
+  const tvGroup = {
+    id: 'tv-1892',
+    title: 'The Fresh Prince of Bel-Air',
+    rows: [
+      cloud.normalizeWatchRecord({
+        id: 'tv1892-1',
+        series_id: 'tv-1892',
+        series: 'The Fresh Prince of Bel-Air',
+        media_kind: 'series',
+        season: 1,
+        episode: 1,
+        date: '2026-10-02T20:00:00Z',
+        completed: true,
+        provider: 'max',
+      }),
+    ],
+    completeCount: 1,
+    uniqueEpisodeCount: 1,
+    years: new Set(['2026']),
+    latestDate: '2026-10-02T20:00:00Z',
+  };
+  const merged = mediaHelpers.mergeWatchGroupsByResolvedIds(
+    [movieGroup, tvGroup],
+    {
+      'movie-1892': { id: 1892, mediaType: 'movie', unmatched: false },
+      'tv-1892': { id: 1892, mediaType: 'tv', unmatched: false },
+    },
+    {},
+    {
+      'movie-1892': { tmdbId: 1892, tmdbMediaType: 'movie' },
+      'tv-1892': { tmdbId: 1892, tmdbMediaType: 'tv' },
+    },
+  );
+  assert.equal(merged.length, 2, 'movie/1892 e tv/1892 não devem ser fundidos');
+
+  // Also confirm openTmdbDossier and openSharedTmdb in App.tsx verify mediaType alongside tmdbId
+  const fs = require('node:fs');
+  const appSrc = fs.readFileSync(path.join(process.cwd(), 'src/App.tsx'), 'utf8');
+  const openTmdbSlice = appSrc.slice(
+    appSrc.indexOf('function openTmdbDossier('),
+    appSrc.indexOf('async function handleReclassifyWatchGroup('),
+  );
+  assert.match(openTmdbSlice, /metaType === mediaType/);
+  assert.match(openTmdbSlice, /cachedType === mediaType/);
+  const openSharedSlice = appSrc.slice(
+    appSrc.indexOf('const openSharedTmdb ='),
+    appSrc.indexOf('const spMetaTitle ='),
+  );
+  assert.match(openSharedSlice, /metaType === mediaType/);
+  assert.match(openSharedSlice, /cachedType === mediaType/);
+
+  // (c) Episode history does NOT display "Episódio ?" when title exists
+  const untitledEpGroup = {
+    id: 'jf-ep-test',
+    title: 'Show Teste',
+    rows: [
+      cloud.normalizeWatchRecord({
+        id: 'ep-no-num',
+        series_id: 'jf-ep-test',
+        series: 'Show Teste',
+        season: 2,
+        episode: null,
+        title: 'Piloto Especial Sem Número',
+        date: '2026-11-10T20:00:00Z',
+        completed: true,
+        metadata: true,
+        provider: 'netflix',
+      }),
+    ],
+    completeCount: 1,
+    uniqueEpisodeCount: 1,
+    years: new Set(['2026']),
+    latestDate: '2026-11-10T20:00:00Z',
+  };
+  const epHtml = renderToStaticMarkup(
+    React.createElement(MediaDossier, {
+      target: { kind: 'crunchyroll', group: untitledEpGroup },
+      allMangaEntries: [],
+      allAnimeEntries: [],
+      aliases: {},
+      chapterRefs: {},
+      chapterSources: {},
+      animeMetadata: {},
+      mangaRatings: {},
+      animeRatings: {},
+      onBack: () => {},
+      onEditModal: () => {},
+      onSaveCrunchyMetadata: async () => {},
+      onOpenManga: () => {},
+      onOpenAnimeAniList: () => {},
+    }),
+  );
+  assert.doesNotMatch(epHtml, /Episódio \?/);
+  assert.match(epHtml, /Piloto Especial Sem Número/);
+
+  // (d) TMDB MediaDossier section order, season overview fallback, pagination beyond 12, manual watch form
+  const relatedItems = Array.from({ length: 16 }, (_, i) => ({
+    id: 5000 + i,
+    mediaType: 'movie',
+    title: `Relacionado ${i + 1}`,
+    year: 2020,
+    posterUrl: null,
+    voteAverage: 7.5,
+  }));
+  const sampleTmdbDossier = {
+    id: 1892,
+    mediaType: 'tv',
+    title: 'Série Teste',
+    originalTitle: 'Test Series',
+    year: 2022,
+    overview: 'Sinopse principal da série.',
+    genres: ['Sci-Fi & Fantasy', 'Action & Adventure'],
+    tmdbUrl: 'https://www.themoviedb.org/tv/1892',
+    imdbId: 'tt1234567',
+    posterUrl: null,
+    backdropUrl: null,
+    trailerUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+    numberOfEpisodes: 20,
+    seasons: [
+      { id: 1, seasonNumber: 1, name: 'Temporada 1', episodeCount: 10, airDate: '2022-01-01', overview: 'Resumo T1.' },
+      { id: 2, seasonNumber: 2, name: 'Temporada 2', episodeCount: 10, airDate: '2023-01-01', overview: null },
+    ],
+    crew: [{ id: 101, name: 'Diretor Teste', job: 'Director', profileUrl: null }],
+    cast: [{ id: 201, name: 'Ator Teste', character: 'Herói', profileUrl: null }],
+    recommendations: relatedItems,
+    similar: [],
+  };
+
+  const tmdbHtml = renderToStaticMarkup(
+    React.createElement(MediaDossier, {
+      target: { kind: 'tmdb', mediaType: 'tv', tmdbId: 1892 },
+      initialTmdbDossier: sampleTmdbDossier,
+      allMangaEntries: [],
+      allAnimeEntries: [],
+      comicsEntries: [
+        {
+          id: 'hq-1',
+          title: 'Quadrinho Fantasia',
+          publisher: 'DC',
+          year: 2021,
+          issuesRead: 6,
+          totalIssues: 6,
+          status: 'COMPLETED',
+          rating: 9,
+          coverUrl: null,
+          writers: ['Diretor Teste'],
+          artists: [],
+          genres: ['Fantasy'],
+          description: null,
+          externalId: null,
+          source: 'manual',
+          notes: null,
+          updatedAt: '2026-01-01T00:00:00Z',
+        },
+      ],
+      aliases: {},
+      chapterRefs: {},
+      chapterSources: {},
+      animeMetadata: {},
+      mangaRatings: {},
+      animeRatings: {},
+      onBack: () => {},
+      onEditModal: () => {},
+      onSaveCrunchyMetadata: async () => {},
+      onSaveManualWatchEntry: async () => {},
+      onOpenManga: () => {},
+      onOpenAnimeAniList: () => {},
+      onOpenTmdb: () => {},
+    }),
+  );
+
+  // Manual watch button present when editable
+  assert.match(tmdbHtml, /Marcar como assistido \(manual\)/);
+  // Fallback for missing season.overview
+  assert.match(tmdbHtml, /Sinopse desta temporada não informada pelo TMDB\./);
+  // Order: Equipe < Elenco < Referências < Relacionados < Temas semelhantes < Trailer
+  const idxEquipe = tmdbHtml.indexOf('data-section="equipe"');
+  const idxElenco = tmdbHtml.indexOf('data-section="elenco"');
+  const idxRefs = tmdbHtml.indexOf('data-section="referencias"');
+  const idxRel = tmdbHtml.indexOf('data-section="relacionados-tmdb"');
+  const idxThemes = tmdbHtml.indexOf('data-section="temas-semelhantes"');
+  const idxTrailer = tmdbHtml.indexOf('data-section="trailer"');
+  assert.ok(idxEquipe > 0 && idxElenco > idxEquipe, 'Equipe deve vir antes de Elenco');
+  assert.ok(idxRefs > idxElenco, 'Referências deve vir após Elenco');
+  assert.ok(idxRel > idxRefs, 'Relacionados deve vir após Referências');
+  assert.ok(idxThemes > idxRel, 'Temas semelhantes deve vir após Relacionados');
+  assert.ok(idxTrailer > idxThemes, 'Trailer oficial deve ser a última seção');
+  // Pagination shows 1/2 for 16 related items (12 per page)
+  assert.match(tmdbHtml, /1\/2/);
+  assert.match(tmdbHtml, /Relacionado 12/);
+  assert.doesNotMatch(tmdbHtml, /Relacionado 13/);
+  // Comic cross-media match rendered
+  assert.match(tmdbHtml, /Quadrinho Fantasia/);
+
+  // Manual watch button hidden in readOnly mode
+  const readOnlyHtml = renderToStaticMarkup(
+    React.createElement(MediaDossier, {
+      target: { kind: 'tmdb', mediaType: 'tv', tmdbId: 1892 },
+      initialTmdbDossier: sampleTmdbDossier,
+      allMangaEntries: [],
+      allAnimeEntries: [],
+      aliases: {},
+      chapterRefs: {},
+      chapterSources: {},
+      animeMetadata: {},
+      mangaRatings: {},
+      animeRatings: {},
+      onBack: () => {},
+      onEditModal: () => {},
+      onSaveCrunchyMetadata: async () => {},
+      onSaveManualWatchEntry: async () => {},
+      onOpenManga: () => {},
+      onOpenAnimeAniList: () => {},
+      readOnly: true,
+    }),
+  );
+  assert.doesNotMatch(readOnlyHtml, /Marcar como assistido \(manual\)/);
+
+  // (e) findCrossMediaAnimeMangaMatches supports comicsEntries and limit > 12
+  const manyAnime = Array.from({ length: 15 }, (_, i) => ({
+    id: `a-${i}`,
+    media_type: 'ANIME',
+    anilist_id: 700 + i,
+    status: 'COMPLETED',
+    score: 8,
+    progress: 12,
+    media: {
+      id: 700 + i,
+      type: 'ANIME',
+      title: { romaji: `Fantasy Anime ${i}` },
+      genres: ['Fantasy', 'Adventure'],
+      averageScore: 80,
+    },
+  }));
+  const crossMatches = tmdb.findCrossMediaAnimeMangaMatches({
+    genres: ['Sci-Fi & Fantasy', 'Action & Adventure'],
+    title: 'Teste',
+    animeEntries: manyAnime,
+    mangaEntries: [],
+    comicsEntries: [
+      {
+        id: 'hq-99',
+        title: 'Epic Fantasy HQ',
+        publisher: 'Image',
+        year: 2022,
+        issuesRead: 10,
+        totalIssues: 10,
+        status: 'COMPLETED',
+        rating: 9,
+        coverUrl: null,
+        writers: ['Autor'],
+        artists: [],
+        genres: ['Fantasy'],
+        description: null,
+        externalId: null,
+        source: 'manual',
+        notes: null,
+        updatedAt: '2026-01-01T00:00:00Z',
+      },
+    ],
+    limit: 36,
+  });
+  assert.equal(crossMatches.length, 16);
+  assert.ok(crossMatches.some((m) => m.mediaType === 'COMIC' && m.title === 'Epic Fantasy HQ'));
+
+  // (f) buildPersonPortfolioSummary aggregates TMDB, AniList, manual watch, and comics with X/Y and badges
+  const portfolio = mediaHelpers.buildPersonPortfolioSummary({
+    personName: 'Diretor Teste',
+    roleHint: 'Director',
+    tmdbCredits: [
+      { id: 10, mediaType: 'movie', title: 'Filme A', year: 2020, releaseDate: '2020-01-01', posterUrl: null, voteAverage: 8 },
+      { id: 11, mediaType: 'movie', title: 'Filme B', year: 2021, releaseDate: '2021-01-01', posterUrl: null, voteAverage: 7 },
+    ],
+    manualWatchEntries: {
+      'tmdb:movie:10': { tmdbId: 10, mediaType: 'movie', title: 'Filme A', watchedDate: '2026-01-10', origin: 'bluray' },
+    },
+    comicsEntries: [
+      {
+        id: 'hq-1',
+        title: 'Quadrinho Fantasia',
+        publisher: 'DC',
+        year: 2021,
+        issuesRead: 6,
+        totalIssues: 6,
+        status: 'COMPLETED',
+        rating: 9,
+        coverUrl: null,
+        writers: ['Diretor Teste'],
+        artists: [],
+        genres: ['Fantasy'],
+        description: null,
+        externalId: null,
+        source: 'manual',
+        notes: null,
+        updatedAt: '2026-01-01T00:00:00Z',
+      },
+      {
+        id: 'hq-2',
+        title: 'Quadrinho 2',
+        publisher: 'DC',
+        year: 2022,
+        issuesRead: 1,
+        totalIssues: 10,
+        status: 'CURRENT',
+        rating: 8,
+        coverUrl: null,
+        writers: ['Diretor Teste'],
+        artists: [],
+        genres: ['Fantasy'],
+        description: null,
+        externalId: null,
+        source: 'manual',
+        notes: null,
+        updatedAt: '2026-01-01T00:00:00Z',
+      },
+    ],
+  });
+  assert.equal(portfolio.totalCount, 4);
+  assert.equal(portfolio.catalogCount, 3);
+  assert.equal(portfolio.completedCount, 2);
+  assert.ok(portfolio.badges.includes('Concluído'));
+  assert.ok(portfolio.badges.includes('Coleção 3+'));
+  assert.ok(portfolio.badges.includes('Diretor/Criador recorrente'));
 });
 
 
