@@ -11,6 +11,7 @@ import {
 import { countUniqueCompletedEpisodes, normalizeSearchText } from '@/src/lib/progress';
 import type { TmdbDiagnosticDetail, TmdbReviewStatus } from '@/src/lib/tmdbLog';
 import type {
+  AnimeSeriesGroup,
   AnimeSeriesMetadata,
   ComicEntry,
   LibraryEntry,
@@ -560,11 +561,40 @@ function mapTmdbGenresToAniList(tmdbGenres: string[]): string[] {
 export interface CrossMediaLibraryMatch {
   entry?: LibraryEntry;
   comic?: ComicEntry;
-  mediaType: 'ANIME' | 'MANGA' | 'COMIC';
+  tmdbGroup?: AnimeSeriesGroup;
+  tmdbCache?: TmdbCoverCacheItem;
+  mediaType: 'ANIME' | 'MANGA' | 'COMIC' | 'SERIES' | 'MOVIE';
   title: string;
   matchedGenres: string[];
   reason: string;
   score: number;
+}
+
+const THEMATIC_KEYWORD_RULES: Array<{ label: string; re: RegExp }> = [
+  { label: 'Culinária', re: /\b(?:culin[aá]ri|gastron|cooking|chef|kitchen|cozinha|restaurante|restaurant|food|comida|ramen|bakery)\b/i },
+  { label: 'Medicina', re: /\b(?:medic|cirurg|surgery|surgeon|hospital|doctor|m[eé]dic|clinic|paciente|patient|sa[uú]de|health|sutura|enferm|nurse)\b/i },
+  { label: 'Música', re: /\b(?:m[uú]sic|music|banda|band|orchestra|orquestra|jazz|rock|idol|piano|guitar|cantor|singer)\b/i },
+  { label: 'Esportes', re: /\b(?:esport|sport|futebol|soccer|football|basket|basquet|baseball|beisebol|boxe|boxing|tennis|t[eê]nis|volleyball|v[oô]lei|racing|corrida)\b/i },
+  { label: 'Investigação', re: /\b(?:detetiv|detective|investig|forens|polic|crime|murder|assassinat|serial killer|mist[eé]rio|mystery)\b/i },
+  { label: 'Política', re: /\b(?:pol[ií]tic|politic|empire|imp[eé]rio|throne|trono|war|guerra|militar|military|governo|government|conspira)\b/i },
+  { label: 'Espaço', re: /\b(?:espa[cç]o|space|astronaut|galaxy|gal[aá]xia|alien|planet|planeta|starship|nave|sci[\s-]?fi)\b/i },
+  { label: 'Tecnologia / IA', re: /\b(?:cyber|hacker|intelig[eê]ncia artificial|artificial intelligence|robot|rob[oô]|android|virtual reality|simulac|matrix)\b/i },
+  { label: 'Viagem no tempo', re: /\b(?:time travel|viagem no tempo|time loop|loop temporal|timeloop)\b/i },
+  { label: 'Jornalismo', re: /\b(?:jornal|journalis|reporter|rep[oó]rter|newsroom|imprensa|press)\b/i },
+  { label: 'Direito', re: /\b(?:advogad|lawyer|attorney|court|tribunal|legal|justice|justi[cç]a|promotor|prosecutor)\b/i },
+  { label: 'Economia', re: /\b(?:finan[cç]|finance|wall street|mercado|market|invest|broker|bank|banco|crisis|crise)\b/i },
+  { label: 'Psicológico', re: /\b(?:psicol[oó]g|psycholog|mind|mente|trauma|paranoid|thriller|suspense)\b/i },
+  { label: 'Sobrenatural', re: /\b(?:sobrenatural|supernatural|ghost|fantasm|demon|dem[oô]ni|vampir|zombie|zumbi|occult|oculto|magic|magia)\b/i },
+];
+
+function extractThematicKeywords(parts: Array<string | null | undefined>): string[] {
+  const haystack = parts.filter(Boolean).join(' ');
+  if (!haystack) return [];
+  const found: string[] = [];
+  for (const rule of THEMATIC_KEYWORD_RULES) {
+    if (rule.re.test(haystack)) found.push(rule.label);
+  }
+  return found;
 }
 
 const GENERIC_THEMATIC_GENRES = new Set([
@@ -598,6 +628,8 @@ export function isRichThematicMatch(
 export function findCrossMediaAnimeMangaMatches({
   genres,
   title,
+  overview,
+  keywords,
   animeEntries,
   mangaEntries,
   comicsEntries = [],
@@ -606,6 +638,8 @@ export function findCrossMediaAnimeMangaMatches({
 }: {
   genres: string[];
   title?: string;
+  overview?: string | null;
+  keywords?: string[];
   animeEntries: LibraryEntry[];
   mangaEntries: LibraryEntry[];
   comicsEntries?: ComicEntry[];
@@ -614,7 +648,13 @@ export function findCrossMediaAnimeMangaMatches({
 }): CrossMediaLibraryMatch[] {
   const targetGenres = mapTmdbGenresToAniList(genres);
   const rawGenreTerms = genres.map((g) => normalizeSearchText(g)).filter(Boolean);
-  if (!targetGenres.length && !rawGenreTerms.length) return [];
+  const targetKeywords = extractThematicKeywords([
+    title,
+    overview,
+    ...(keywords || []),
+    ...genres,
+  ]);
+  if (!targetGenres.length && !rawGenreTerms.length && !targetKeywords.length) return [];
 
   const titleNorm = normalizeSearchText(stripTitleNoise(title || '').clean);
   const combined: LibraryEntry[] = [...animeEntries, ...mangaEntries];
@@ -628,19 +668,34 @@ export function findCrossMediaAnimeMangaMatches({
     seenIds.add(key);
 
     const entryGenres = entry.media.genres || [];
+    const entryTags = (entry.media.tags || []).map((t) => t.name);
     const matchedGenres = targetGenres.filter((g) => entryGenres.includes(g));
+    const entryKeywords = extractThematicKeywords([
+      entry.media.title?.english,
+      entry.media.title?.romaji,
+      entry.media.description,
+      ...entryTags,
+      ...entryGenres,
+    ]);
+    const matchedKeywords = targetKeywords.filter((k) => entryKeywords.includes(k));
     const entryTitle = resolveMediaTitle(entry.media, aliases);
     const entryNorm = normalizeSearchText(entryTitle);
     const titleAffinity =
       titleNorm.length >= 5 && (entryNorm.includes(titleNorm) || titleNorm.includes(entryNorm))
         ? 40
         : 0;
-    if (!isRichThematicMatch(matchedGenres, targetGenres, titleAffinity)) continue;
+    if (
+      matchedKeywords.length === 0 &&
+      !isRichThematicMatch(matchedGenres, targetGenres, titleAffinity)
+    ) {
+      continue;
+    }
 
     const specificCount = matchedGenres.filter((g) => !GENERIC_THEMATIC_GENRES.has(g)).length;
     const userScore = entry.score > 0 ? entry.score : 0;
     const commScore = (entry.media.averageScore || 0) / 10;
     const rank =
+      matchedKeywords.length * 42 +
       specificCount * 24 +
       (matchedGenres.length - specificCount) * 8 +
       titleAffinity +
@@ -652,18 +707,23 @@ export function findCrossMediaAnimeMangaMatches({
       (a, b) =>
         Number(!GENERIC_THEMATIC_GENRES.has(b)) - Number(!GENERIC_THEMATIC_GENRES.has(a)),
     );
-    const translated = orderedMatched.slice(0, 3).map(translateGenre).join(', ');
+    const translated = [
+      ...matchedKeywords,
+      ...orderedMatched.map(translateGenre).filter((g) => !matchedKeywords.includes(g)),
+    ].slice(0, 3);
     results.push({
       entry,
       mediaType: entry.media_type === 'ANIME' ? 'ANIME' : 'MANGA',
       title: entryTitle,
       matchedGenres: orderedMatched,
       reason:
-        titleAffinity > 0 && matchedGenres.length === 0
-          ? 'Título / franquia semelhante'
-          : orderedMatched.length === 1
-            ? `Tema semelhante: ${translated}`
-            : `${orderedMatched.length} temas em comum: ${translated}`,
+        matchedKeywords.length > 0
+          ? `Tema específico: ${translated.join(', ')}`
+          : titleAffinity > 0 && matchedGenres.length === 0
+            ? 'Título / franquia semelhante'
+            : orderedMatched.length === 1
+              ? `Tema semelhante: ${translated[0]}`
+              : `${orderedMatched.length} temas em comum: ${translated.join(', ')}`,
       score: rank,
     });
   }
@@ -679,16 +739,29 @@ export function findCrossMediaAnimeMangaMatches({
     const allComicTerms = [...comicGenresRaw, ...comicConcepts];
     const mappedComicGenres = mapTmdbGenresToAniList(allComicTerms);
     const matchedGenres = targetGenres.filter((g) => mappedComicGenres.includes(g));
+    const comicKeywords = extractThematicKeywords([
+      comic.title,
+      comic.description,
+      comic.deck,
+      ...allComicTerms,
+    ]);
+    const matchedKeywords = targetKeywords.filter((k) => comicKeywords.includes(k));
     const comicNorm = normalizeSearchText(comic.title);
     const titleAffinity =
       titleNorm.length >= 5 && (comicNorm.includes(titleNorm) || titleNorm.includes(comicNorm))
         ? 40
         : 0;
-    if (!isRichThematicMatch(matchedGenres, targetGenres, titleAffinity)) continue;
+    if (
+      matchedKeywords.length === 0 &&
+      !isRichThematicMatch(matchedGenres, targetGenres, titleAffinity)
+    ) {
+      continue;
+    }
 
     const specificCount = matchedGenres.filter((g) => !GENERIC_THEMATIC_GENRES.has(g)).length;
     const userScore = comic.rating && comic.rating > 0 ? comic.rating : 0;
     const rank =
+      matchedKeywords.length * 40 +
       specificCount * 22 +
       (matchedGenres.length - specificCount) * 7 +
       titleAffinity +
@@ -698,18 +771,130 @@ export function findCrossMediaAnimeMangaMatches({
       (a, b) =>
         Number(!GENERIC_THEMATIC_GENRES.has(b)) - Number(!GENERIC_THEMATIC_GENRES.has(a)),
     );
-    const translated = orderedMatched.slice(0, 3).map(translateGenre).join(', ');
+    const translated = [
+      ...matchedKeywords,
+      ...orderedMatched.map(translateGenre).filter((g) => !matchedKeywords.includes(g)),
+    ].slice(0, 3);
     results.push({
       comic,
       mediaType: 'COMIC',
       title: comic.title,
       matchedGenres: orderedMatched,
       reason:
-        titleAffinity > 0 && matchedGenres.length === 0
-          ? 'Título / franquia semelhante'
-          : orderedMatched.length === 1
-            ? `Quadrinho · Tema semelhante: ${translated}`
-            : `Quadrinho · ${orderedMatched.length} temas em comum: ${translated}`,
+        matchedKeywords.length > 0
+          ? `Quadrinho · Tema: ${translated.join(', ')}`
+          : titleAffinity > 0 && matchedGenres.length === 0
+            ? 'Título / franquia semelhante'
+            : orderedMatched.length === 1
+              ? `Quadrinho · Tema semelhante: ${translated[0]}`
+              : `Quadrinho · ${orderedMatched.length} temas em comum: ${translated.join(', ')}`,
+      score: rank,
+    });
+  }
+
+  const effectiveLimit = Number.isFinite(limit) && limit > 0 ? Math.trunc(limit) : 12;
+  return results.sort((a, b) => b.score - a.score).slice(0, effectiveLimit);
+}
+
+export function findCrossMediaTmdbMatches({
+  genres,
+  title,
+  overview,
+  keywords,
+  seriesGroups = [],
+  movieGroups = [],
+  tmdbCoverCache = {},
+  excludeGroupId,
+  limit = 12,
+}: {
+  genres: string[];
+  title?: string;
+  overview?: string | null;
+  keywords?: string[];
+  seriesGroups?: AnimeSeriesGroup[];
+  movieGroups?: AnimeSeriesGroup[];
+  tmdbCoverCache?: Record<string, TmdbCoverCacheItem>;
+  excludeGroupId?: string | null;
+  limit?: number;
+}): CrossMediaLibraryMatch[] {
+  const targetGenres = mapTmdbGenresToAniList(genres);
+  const targetKeywords = extractThematicKeywords([
+    title,
+    overview,
+    ...(keywords || []),
+    ...genres,
+  ]);
+  if (!targetGenres.length && !targetKeywords.length) return [];
+
+  const titleNorm = normalizeSearchText(stripTitleNoise(title || '').clean);
+  const candidates: Array<{ group: AnimeSeriesGroup; mediaType: 'SERIES' | 'MOVIE' }> = [
+    ...seriesGroups.map((g) => ({ group: g, mediaType: 'SERIES' as const })),
+    ...movieGroups.map((g) => ({ group: g, mediaType: 'MOVIE' as const })),
+  ];
+  const results: CrossMediaLibraryMatch[] = [];
+  const seen = new Set<string>();
+
+  for (const { group, mediaType } of candidates) {
+    if (!group?.id || group.id === excludeGroupId) continue;
+    const cached = tmdbCoverCache[group.id];
+    if (!cached || cached.unmatched) continue;
+    const dedupKey = `${cached.mediaType || mediaType}:${cached.id || group.id}`;
+    if (seen.has(dedupKey)) continue;
+    seen.add(dedupKey);
+
+    const candidateGenres = mapTmdbGenresToAniList(cached.genres || []);
+    const matchedGenres = targetGenres.filter((g) => candidateGenres.includes(g));
+    const candidateKeywords = extractThematicKeywords([
+      cached.title,
+      cached.ptTitle,
+      cached.originalTitle,
+      cached.englishTitle,
+      cached.collectionName,
+      ...(cached.genres || []),
+    ]);
+    const matchedKeywords = targetKeywords.filter((k) => candidateKeywords.includes(k));
+    const displayTitle = resolvePreferredTmdbTitle(cached) || group.title;
+    const candNorm = normalizeSearchText(displayTitle);
+    const titleAffinity =
+      titleNorm.length >= 5 && (candNorm.includes(titleNorm) || titleNorm.includes(candNorm))
+        ? 40
+        : 0;
+    if (
+      matchedKeywords.length === 0 &&
+      !isRichThematicMatch(matchedGenres, targetGenres, titleAffinity)
+    ) {
+      continue;
+    }
+
+    const specificCount = matchedGenres.filter((g) => !GENERIC_THEMATIC_GENRES.has(g)).length;
+    const rank =
+      matchedKeywords.length * 40 +
+      specificCount * 22 +
+      (matchedGenres.length - specificCount) * 7 +
+      titleAffinity +
+      (cached.voteAverage || 0) * 1.1;
+
+    const orderedMatched = [...matchedGenres].sort(
+      (a, b) =>
+        Number(!GENERIC_THEMATIC_GENRES.has(b)) - Number(!GENERIC_THEMATIC_GENRES.has(a)),
+    );
+    const kindLabel = mediaType === 'MOVIE' ? 'Filme' : 'Série';
+    const translated = [
+      ...matchedKeywords,
+      ...orderedMatched.map(translateGenre).filter((g) => !matchedKeywords.includes(g)),
+    ].slice(0, 3);
+    results.push({
+      tmdbGroup: group,
+      tmdbCache: cached,
+      mediaType,
+      title: displayTitle,
+      matchedGenres: orderedMatched,
+      reason:
+        matchedKeywords.length > 0
+          ? `${kindLabel} · Tema: ${translated.join(', ')}`
+          : titleAffinity > 0 && matchedGenres.length === 0
+            ? `${kindLabel} · Título / franquia semelhante`
+            : `${kindLabel} · ${translated.join(', ')}`,
       score: rank,
     });
   }

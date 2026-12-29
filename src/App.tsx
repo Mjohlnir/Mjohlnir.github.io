@@ -13,6 +13,7 @@ import { ImportView } from '@/src/components/ImportView';
 import { MangaWorkspace } from '@/src/components/MangaWorkspace';
 import { MediaDossier } from '@/src/components/MediaDossier';
 import { MediaModal, type ModalTarget } from '@/src/components/MediaModal';
+import type { PersonDossierTarget } from '@/src/components/PersonDossierModal';
 import { ProfileView } from '@/src/components/ProfileView';
 import { RatingsRankingView } from '@/src/components/RatingsRankingView';
 import { ReviewsHubView } from '@/src/components/ReviewsHubView';
@@ -200,6 +201,7 @@ interface DossierHistoryEntry {
   target: ModalTarget;
   scrollY: number;
   label: string;
+  person?: PersonDossierTarget | null;
 }
 
 function isViewStateSection(
@@ -585,10 +587,13 @@ export default function App() {
   const [dossierTarget, setDossierTarget] = useState<ModalTarget | null>(null);
   const [dossierHistoryStack, setDossierHistoryStack] = useState<DossierHistoryEntry[]>([]);
   const [dossierInitialScrollY, setDossierInitialScrollY] = useState<number | null>(null);
+  const [dossierInitialPerson, setDossierInitialPerson] = useState<PersonDossierTarget | null>(null);
+  const [pendingComicId, setPendingComicId] = useState<string | null>(null);
   const [globalTagFilter, setGlobalTagFilter] = useState<string | null>(null);
 
   const toastCounter = useRef(0);
   const loadedUserId = useRef('');
+  const pendingPersonForNextBackRef = useRef<PersonDossierTarget | null>(null);
   const dossierOriginSectionRef = useRef<ViewStateSection | null>(null);
   const sharedDossierOriginSectionRef = useRef<ViewStateSection | null>(null);
   const prevSharedSlugRef = useRef<string | null>(null);
@@ -2880,6 +2885,8 @@ export default function App() {
   const sharedViewStateScope = sharedSlug ? `shared:${sharedSlug}` : undefined;
 
   function navigateToDossier(nextTarget: ModalTarget) {
+    const rememberedPerson = pendingPersonForNextBackRef.current;
+    pendingPersonForNextBackRef.current = null;
     if (!dossierTarget) {
       if (isViewStateSection(section) && mainViewStateScope) {
         const currentScrollY = getCurrentWindowScrollY();
@@ -2892,6 +2899,7 @@ export default function App() {
         dossierOriginSectionRef.current = null;
       }
       setDossierInitialScrollY(null);
+      setDossierInitialPerson(null);
     } else {
       const currentLabel = getDossierDisplayLabel(
         dossierTarget,
@@ -2902,9 +2910,15 @@ export default function App() {
       const currentScrollY = getCurrentWindowScrollY();
       setDossierHistoryStack((prev) => [
         ...prev,
-        { target: dossierTarget, scrollY: currentScrollY, label: currentLabel },
+        {
+          target: dossierTarget,
+          scrollY: currentScrollY,
+          label: currentLabel,
+          ...(rememberedPerson ? { person: rememberedPerson } : {}),
+        },
       ]);
       setDossierInitialScrollY(null);
+      setDossierInitialPerson(null);
     }
     setDossierTarget(nextTarget);
   }
@@ -2914,10 +2928,12 @@ export default function App() {
       const previous = dossierHistoryStack[dossierHistoryStack.length - 1];
       setDossierHistoryStack((prev) => prev.slice(0, -1));
       setDossierInitialScrollY(previous.scrollY);
+      setDossierInitialPerson(previous.person ?? null);
       setDossierTarget(previous.target);
       return;
     }
     setDossierInitialScrollY(null);
+    setDossierInitialPerson(null);
     setDossierTarget(null);
     const origin = dossierOriginSectionRef.current;
     dossierOriginSectionRef.current = null;
@@ -2929,8 +2945,18 @@ export default function App() {
 
   function clearMainDossierStack() {
     dossierOriginSectionRef.current = null;
+    pendingPersonForNextBackRef.current = null;
     setDossierHistoryStack([]);
     setDossierInitialScrollY(null);
+    setDossierInitialPerson(null);
+  }
+
+  function openComicDossier(comicId: string) {
+    clearMainDossierStack();
+    setDossierTarget(null);
+    setGlobalTagFilter(null);
+    setPendingComicId(comicId);
+    setSection('quadrinhos');
   }
 
   function openMangaDossier(id: number, discoverMedia?: AniListMedia) {
@@ -3348,6 +3374,7 @@ export default function App() {
                 compact
                 mangaEntries={spMangas}
                 animeEntries={spAnimes}
+                comicsEntries={spComics}
                 animeGroups={sharedClassification.animeOnlyGroups}
                 seriesGroups={sharedClassification.seriesGroups}
                 movieGroups={sharedClassification.movieGroups}
@@ -3358,6 +3385,11 @@ export default function App() {
                 onOpenManga={(id) => openSharedManga(id)}
                 onOpenAnimeAniList={(id) => openSharedAnimeAniList(id)}
                 onOpenAnimeSeries={(id) => openSharedWatchGroup(id)}
+                onOpenComic={(cid) => {
+                  setSharedDossierTarget(null);
+                  setPendingComicId(cid);
+                  setSection('quadrinhos');
+                }}
               />
             }
           />
@@ -3374,6 +3406,7 @@ export default function App() {
                 <GlobalSearchBar
                   mangaEntries={spMangas}
                   animeEntries={spAnimes}
+                  comicsEntries={spComics}
                   animeGroups={sharedClassification.animeOnlyGroups}
                   seriesGroups={sharedClassification.seriesGroups}
                   movieGroups={sharedClassification.movieGroups}
@@ -3384,6 +3417,11 @@ export default function App() {
                   onOpenManga={(id) => openSharedManga(id)}
                   onOpenAnimeAniList={(id) => openSharedAnimeAniList(id)}
                   onOpenAnimeSeries={(id) => openSharedWatchGroup(id)}
+                  onOpenComic={(cid) => {
+                    setSharedDossierTarget(null);
+                    setPendingComicId(cid);
+                    setSection('quadrinhos');
+                  }}
                 />
               }
             />
@@ -3406,6 +3444,8 @@ export default function App() {
                     ...sharedClassification.seriesGroups,
                     ...sharedClassification.movieGroups,
                   ]}
+                  seriesGroups={sharedClassification.seriesGroups}
+                  movieGroups={sharedClassification.movieGroups}
                   aliases={spAliases}
                   chapterRefs={sharedProfile.chapterRefs || {}}
                   chapterSources={sharedProfile.chapterSources || {}}
@@ -3422,6 +3462,11 @@ export default function App() {
                   onOpenManga={(id, dm) => openSharedManga(id, dm)}
                   onOpenAnimeAniList={(id, dm) => openSharedAnimeAniList(id, dm)}
                   onOpenTmdb={openSharedTmdb}
+                  onOpenComic={(cid) => {
+                    setSharedDossierTarget(null);
+                    setPendingComicId(cid);
+                    setSection('quadrinhos');
+                  }}
                   onSelectTag={(tag) => {
                     sharedDossierOriginSectionRef.current = null;
                     setSharedDossierHistoryStack([]);
@@ -3575,6 +3620,17 @@ export default function App() {
                 <ComicsWorkspace
                   viewStateScope={sharedViewStateScope}
                   comics={spComics}
+                  allAnimeEntries={spAnimes}
+                  allMangaEntries={spMangas}
+                  seriesGroups={sharedClassification.seriesGroups}
+                  movieGroups={sharedClassification.movieGroups}
+                  tmdbCoverCache={spTmdbCache}
+                  aliases={spAliases}
+                  onOpenAnimeAniList={(id) => openSharedAnimeAniList(id)}
+                  onOpenManga={(id) => openSharedManga(id)}
+                  onOpenTmdb={openSharedTmdb}
+                  initialSelectedComicId={pendingComicId}
+                  onConsumeInitialComic={() => setPendingComicId(null)}
                   readOnly
                   preloadedReviews={spReviews}
                 />
@@ -3750,6 +3806,7 @@ export default function App() {
             compact
             mangaEntries={mangaEntries}
             animeEntries={animeEntries}
+            comicsEntries={comics}
             animeGroups={watchGroupClassification.animeOnlyGroups}
             seriesGroups={watchGroupClassification.seriesGroups}
             movieGroups={watchGroupClassification.movieGroups}
@@ -3760,6 +3817,7 @@ export default function App() {
             onOpenManga={(id) => openMangaDossier(id)}
             onOpenAnimeAniList={(id) => openAnimeAniListDossier(id)}
             onOpenAnimeSeries={(id) => openAnimeSeriesDossier(id)}
+            onOpenComic={openComicDossier}
           />
         }
       />
@@ -3780,6 +3838,7 @@ export default function App() {
             <GlobalSearchBar
               mangaEntries={mangaEntries}
               animeEntries={animeEntries}
+              comicsEntries={comics}
               animeGroups={watchGroupClassification.animeOnlyGroups}
               seriesGroups={watchGroupClassification.seriesGroups}
               movieGroups={watchGroupClassification.movieGroups}
@@ -3790,6 +3849,7 @@ export default function App() {
               onOpenManga={(id) => openMangaDossier(id)}
               onOpenAnimeAniList={(id) => openAnimeAniListDossier(id)}
               onOpenAnimeSeries={(id) => openAnimeSeriesDossier(id)}
+              onOpenComic={openComicDossier}
             />
           }
         />
@@ -3812,6 +3872,8 @@ export default function App() {
                 ...watchGroupClassification.seriesGroups,
                 ...watchGroupClassification.movieGroups,
               ]}
+              seriesGroups={watchGroupClassification.seriesGroups}
+              movieGroups={watchGroupClassification.movieGroups}
               aliases={aliases}
               chapterRefs={chapterRefs}
               chapterSources={chapterSources}
@@ -3848,6 +3910,11 @@ export default function App() {
               onOpenManga={(id, discoverMedia) => openMangaDossier(id, discoverMedia)}
               onOpenAnimeAniList={(id, discoverMedia) => openAnimeAniListDossier(id, discoverMedia)}
               onOpenTmdb={openTmdbDossier}
+              onOpenComic={openComicDossier}
+              initialPerson={dossierInitialPerson}
+              onRememberPerson={(person) => {
+                pendingPersonForNextBackRef.current = person;
+              }}
               onSelectTag={(tag) => {
                 clearMainDossierStack();
                 setDossierTarget(null);
@@ -4049,6 +4116,17 @@ export default function App() {
             <ComicsWorkspace
               viewStateScope={mainViewStateScope}
               comics={comics}
+              allAnimeEntries={animeEntries}
+              allMangaEntries={mangaEntries}
+              seriesGroups={watchGroupClassification.seriesGroups}
+              movieGroups={watchGroupClassification.movieGroups}
+              tmdbCoverCache={tmdbCoverCache}
+              aliases={aliases}
+              onOpenAnimeAniList={(id) => openAnimeAniListDossier(id)}
+              onOpenManga={(id) => openMangaDossier(id)}
+              onOpenTmdb={openTmdbDossier}
+              initialSelectedComicId={pendingComicId}
+              onConsumeInitialComic={() => setPendingComicId(null)}
               currentUserId={user.id}
               currentUserRole={userRole}
               onSaveComics={async (next) => {
@@ -4167,18 +4245,23 @@ export default function App() {
             <DiscoverView
               mangaEntries={mangaEntries}
               animeEntries={animeEntries}
+              comicsEntries={comics}
+              seriesGroups={watchGroupClassification.seriesGroups}
+              movieGroups={watchGroupClassification.movieGroups}
+              tmdbCoverCache={tmdbCoverCache}
               aliases={aliases}
               onOpenDiscoverMedia={(media, mediaType) => {
                 if (mediaType === 'ANIME') openAnimeAniListDossier(media.id, media);
                 else openMangaDossier(media.id, media);
               }}
+              onOpenTmdb={openTmdbDossier}
+              onOpenComic={openComicDossier}
             />
           ) : section === 'usuarios' && userRole === 'admin' ? (
             <AdminUsersView onNotify={pushToast} />
           ) : section === 'auditoria' && userRole === 'admin' ? (
             <DataAuditView
               issues={auditIssues}
-              adminInvitesEnabled={userRole === 'admin'}
               onRefreshMissingStaff={handleRefreshMissingStaff}
               onRefreshChapterSources={handleRefreshChapters}
               onReprocessMissingTmdb={() => handleReprocessMissingTmdb({ scope: 'missing' })}

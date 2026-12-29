@@ -3,6 +3,8 @@ import {
   ArrowLeft,
   BookMarked,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   ExternalLink,
   MapPin,
   Minus,
@@ -12,16 +14,23 @@ import {
   Users,
 } from 'lucide-react';
 import type {
+  AnimeSeriesGroup,
   AtlasReview,
   AtlasUserRole,
   ComicEntry,
   ComicPublicationStatus,
   ComicStatus,
+  LibraryEntry,
   ProgressModel,
+  TmdbCoverCacheItem,
+  TmdbMediaType,
+  TmdbSummaryItem,
 } from '@/src/types/atlas';
 import { inferComicPublicationStatus, stripComicHtml } from '@/src/lib/comicsApi';
 import { fetchComicDetailCloud } from '@/src/lib/cloud';
-import { isSafeHttpUrl, resolveTrailerEmbedUrl } from '@/src/lib/mediaHelpers';
+import { isSafeHttpUrl, resolveCoverUrl, resolveTrailerEmbedUrl } from '@/src/lib/mediaHelpers';
+import { findCrossMediaAnimeMangaMatches, findCrossMediaTmdbMatches } from '@/src/lib/tmdb';
+import { MediaImage } from '@/src/components/MediaImage';
 import { ProgressBar } from '@/src/components/ProgressBar';
 import { CommunityReviewsPanel } from '@/src/components/CommunityReviewsPanel';
 
@@ -72,6 +81,17 @@ interface ComicDossierProps {
   currentUserId?: string;
   currentUserRole?: AtlasUserRole;
   preloadedReviews?: AtlasReview[];
+  allAnimeEntries?: LibraryEntry[];
+  allMangaEntries?: LibraryEntry[];
+  comicsEntries?: ComicEntry[];
+  seriesGroups?: AnimeSeriesGroup[];
+  movieGroups?: AnimeSeriesGroup[];
+  tmdbCoverCache?: Record<string, TmdbCoverCacheItem>;
+  aliases?: Record<string, string>;
+  onOpenAnimeAniList?: (id: number) => void;
+  onOpenManga?: (id: number) => void;
+  onOpenTmdb?: (tmdbId: number, mediaType: TmdbMediaType, preview?: TmdbSummaryItem) => void;
+  onOpenComic?: (comicId: string) => void;
   onBack: () => void;
   onUpdate: (id: string, patch: Partial<ComicEntry>) => Promise<void>;
   onAdjustIssues: (entry: ComicEntry, delta: number) => Promise<void>;
@@ -85,12 +105,49 @@ export const ComicDossier: React.FC<ComicDossierProps> = ({
   currentUserId,
   currentUserRole,
   preloadedReviews,
+  allAnimeEntries = [],
+  allMangaEntries = [],
+  comicsEntries = [],
+  seriesGroups = [],
+  movieGroups = [],
+  tmdbCoverCache = {},
+  aliases = {},
+  onOpenAnimeAniList,
+  onOpenManga,
+  onOpenTmdb,
+  onOpenComic,
   onBack,
   onUpdate,
   onAdjustIssues,
   onDelete,
   onNotify,
 }) => {
+  const [recsPage, setRecsPage] = useState(0);
+  const crossMediaRecs = useMemo(() => {
+    const terms = [...(comic.genres || []), ...(comic.concepts || [])];
+    const animeMangaComics = findCrossMediaAnimeMangaMatches({
+      genres: terms,
+      title: comic.title,
+      overview: comic.description || comic.deck || null,
+      keywords: terms,
+      animeEntries: allAnimeEntries,
+      mangaEntries: allMangaEntries,
+      comicsEntries: comicsEntries.filter((c) => c.id !== comic.id),
+      aliases,
+      limit: 18,
+    });
+    const tmdbHits = findCrossMediaTmdbMatches({
+      genres: terms,
+      title: comic.title,
+      overview: comic.description || comic.deck || null,
+      keywords: terms,
+      seriesGroups,
+      movieGroups,
+      tmdbCoverCache,
+      limit: 12,
+    });
+    return [...animeMangaComics, ...tmdbHits].sort((a, b) => b.score - a.score).slice(0, 24);
+  }, [comic, allAnimeEntries, allMangaEntries, comicsEntries, seriesGroups, movieGroups, tmdbCoverCache, aliases]);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [openReviewSignal, setOpenReviewSignal] = useState(0);
@@ -812,6 +869,134 @@ export const ComicDossier: React.FC<ComicDossierProps> = ({
           </div>
         </section>
       )}
+
+      {/* Recomendações e semelhantes (paridade cruzada) */}
+      {crossMediaRecs.length > 0 && (() => {
+        const PER_PAGE = 12;
+        const totalPages = Math.max(1, Math.ceil(crossMediaRecs.length / PER_PAGE));
+        const safePage = Math.min(recsPage, totalPages - 1);
+        const visible = crossMediaRecs.slice(safePage * PER_PAGE, (safePage + 1) * PER_PAGE);
+        return (
+          <section className="rounded-2xl border border-white/[0.07] bg-[#111824] p-6" data-section="comic-recomendacoes">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="font-display text-lg font-semibold text-white">
+                Recomendações e semelhantes ({crossMediaRecs.length})
+              </h2>
+              {totalPages > 1 && (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={safePage === 0}
+                    onClick={() => setRecsPage((p) => Math.max(0, p - 1))}
+                    aria-label="Página anterior de recomendações"
+                    className="flex h-7 w-7 items-center justify-center rounded-md border border-white/15 text-white transition hover:border-[#eab56b]/50 disabled:cursor-not-allowed disabled:opacity-35"
+                  >
+                    <ChevronLeft className="h-4 w-4" aria-hidden="true" />
+                  </button>
+                  <span className="tabular-nums text-[11px] text-[#9eb0c7]">
+                    {safePage + 1}/{totalPages}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={safePage >= totalPages - 1}
+                    onClick={() => setRecsPage((p) => Math.min(totalPages - 1, p + 1))}
+                    aria-label="Próxima página de recomendações"
+                    className="flex h-7 w-7 items-center justify-center rounded-md border border-white/15 text-white transition hover:border-[#eab56b]/50 disabled:cursor-not-allowed disabled:opacity-35"
+                  >
+                    <ChevronRight className="h-4 w-4" aria-hidden="true" />
+                  </button>
+                </div>
+              )}
+            </div>
+            <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4 md:grid-cols-6">
+              {visible.map((match) => {
+                const isComic = match.mediaType === 'COMIC' && match.comic;
+                const isTmdb = (match.mediaType === 'SERIES' || match.mediaType === 'MOVIE') && match.tmdbCache?.id;
+                const coverUrl = isComic
+                  ? match.comic!.coverUrl || ''
+                  : isTmdb
+                    ? match.tmdbCache!.url || ''
+                    : match.entry
+                      ? resolveCoverUrl(match.entry.media)
+                      : '';
+                const badge =
+                  match.mediaType === 'COMIC'
+                    ? 'Quadrinho'
+                    : match.mediaType === 'MOVIE'
+                      ? 'Filme'
+                      : match.mediaType === 'SERIES'
+                        ? 'Série'
+                        : match.mediaType === 'ANIME'
+                          ? 'Anime'
+                          : 'Mangá';
+                const badgeClass =
+                  match.mediaType === 'COMIC'
+                    ? 'text-amber-300'
+                    : match.mediaType === 'MOVIE'
+                      ? 'text-sky-300'
+                      : match.mediaType === 'SERIES'
+                        ? 'text-violet-300'
+                        : match.mediaType === 'ANIME'
+                          ? 'text-[#43c9bf]'
+                          : 'text-[#eab56b]';
+                const handleOpen = isComic && onOpenComic
+                  ? () => onOpenComic(match.comic!.id)
+                  : isTmdb && onOpenTmdb
+                    ? () => {
+                        const mt: TmdbMediaType = match.mediaType === 'MOVIE' ? 'movie' : 'tv';
+                        const tc = match.tmdbCache!;
+                        onOpenTmdb(tc.id!, mt, {
+                          id: tc.id!,
+                          mediaType: mt,
+                          title: match.title,
+                          originalTitle: tc.originalTitle ?? null,
+                          year: tc.year ?? null,
+                          posterUrl: tc.url ?? null,
+                          backdropUrl: tc.backdropUrl ?? null,
+                          overview: null,
+                          voteAverage: tc.voteAverage ?? null,
+                        });
+                      }
+                    : match.entry
+                      ? () =>
+                          match.mediaType === 'ANIME'
+                            ? onOpenAnimeAniList?.(match.entry!.media.id)
+                            : onOpenManga?.(match.entry!.media.id)
+                      : undefined;
+                const key = isComic
+                  ? `comic:${match.comic!.id}`
+                  : isTmdb
+                    ? `tmdb:${match.mediaType}:${match.tmdbCache!.id}`
+                    : `${match.mediaType}:${match.entry?.media.id}`;
+                return (
+                  <button
+                    key={key}
+                    type="button"
+                    disabled={!handleOpen}
+                    onClick={handleOpen}
+                    className="flex flex-col overflow-hidden rounded-xl border border-white/[0.08] bg-[#0b1019] text-left transition hover:border-[#eab56b]/50 disabled:cursor-default"
+                  >
+                    <div className="relative aspect-[2/3] w-full overflow-hidden">
+                      <MediaImage
+                        src={coverUrl}
+                        alt={match.title}
+                        kind={match.mediaType === 'MANGA' || match.mediaType === 'COMIC' ? 'manga' : 'anime'}
+                      />
+                      <span className={`absolute left-2 top-2 rounded bg-[#0b1019]/90 px-1.5 py-0.5 text-[10px] font-semibold ring-1 ring-white/10 ${badgeClass}`}>
+                        {badge}
+                      </span>
+                    </div>
+                    <div className="flex flex-1 flex-col justify-between gap-1.5 p-2.5">
+                      <p className="line-clamp-2 text-xs font-semibold text-white">{match.title}</p>
+                      <p className="line-clamp-2 text-[11px] text-[#8d9fb6]">{match.reason}</p>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+        );
+      })()}
 
       {/* Single Unified Community Reviews Panel (9 dimensões + Nota simples + @menções) */}
       <CommunityReviewsPanel

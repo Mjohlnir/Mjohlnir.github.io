@@ -2860,7 +2860,7 @@ test('TMDB helpers: gera queries limpas, desambigua candidatos por ano/tipo e en
   });
   assert.equal(cross.length, 2);
   assert.equal(cross[0].mediaType, 'MANGA');
-  assert.match(cross[0].reason, /3 temas em comum/);
+  assert.match(cross[0].reason, /Tema específico:|temas? em comum/);
 
   const merged = tmdb.mergeTmdbCoverCaches(
     { 'jf-tv:1': { mediaType: 'tv', matcherVersion: 1, unmatched: true } },
@@ -3726,7 +3726,8 @@ test('Admin badge, restrição de Auditoria de Dados, painel de convites e windo
   );
   assert.match(adminProfileHtml, /PERFIL DO LEITOR · ADMIN/);
 
-  // 4) DataAuditView includes Admin invites UI
+  // 4) Invites UI moved to AdminUsersView (DataAuditView stays strictly diagnostic)
+  const { AdminUsersView } = loadTsModule('src/components/AdminUsersView.tsx');
   const auditHtml = renderToStaticMarkup(
     React.createElement(DataAuditView, {
       issues: [],
@@ -3737,8 +3738,16 @@ test('Admin badge, restrição de Auditoria de Dados, painel de convites e windo
       onOpenAnimeSeries: () => {},
     }),
   );
-  assert.match(auditHtml, /Convites de usuários \(Admin\)/);
-  assert.match(auditHtml, /Gerar convite/);
+  assert.doesNotMatch(auditHtml, /data-section="admin-invites"/);
+  assert.doesNotMatch(auditHtml, /Gerar convite/);
+  const adminUsersHtml = renderToStaticMarkup(
+    React.createElement(AdminUsersView, {
+      initialUsers: [],
+      initialInvites: [],
+    }),
+  );
+  assert.match(adminUsersHtml, /data-section="admin-invites"/);
+  assert.match(adminUsersHtml, /Gerar convite/);
 
   // 5) shouldAutoFetchAniListActivities with checkWindowRepairV2 triggers 1x repair for un-repaired recent cache
   const now = Date.UTC(2026, 11, 18, 12, 0, 0);
@@ -3866,7 +3875,10 @@ test('Descobrir Obras: colapsa Episode of/Film por âncora externa, oculta franq
   assert.match(discoverHtml, /Frieren: Beyond Journey/);
   assert.match(discoverHtml, /TV · 2024 · 91\/100/);
   assert.match(discoverHtml, /Todas as épocas/);
-  assert.match(discoverHtml, /Recentes \(2023\+\)/);
+  assert.match(discoverHtml, /2020\+/);
+  assert.match(discoverHtml, /2010–2019/);
+  assert.match(discoverHtml, /2000–2009/);
+  assert.match(discoverHtml, /Clássicos \(até 1999\)/);
 
   // 3) Multi-season Jellyfin Yu-Gi-Oh! Duel Monsters (224 eps) resolves total immediately from single 224-ep AniList entry
   const ygoRows = [
@@ -4182,11 +4194,10 @@ test('MobLand não rotula título PT-BR como original, convite aceito exibe nome
   assert.match(moblandHtml, /MobLand/);
   assert.doesNotMatch(moblandHtml, /Título original:\s*Terra da Máfia/i);
 
-  // 2) Accepted invite renders accepter name, email and acceptance timestamp
-  const auditHtml = renderToStaticMarkup(
-    React.createElement(DataAuditView, {
-      issues: [],
-      adminInvitesEnabled: true,
+  // 2) Accepted invite renders accepter name, email and acceptance timestamp inside AdminUsersView
+  const adminInvitesHtml = renderToStaticMarkup(
+    React.createElement(AdminUsersView, {
+      initialUsers: [],
       initialInvites: [
         {
           id: 'inv-1',
@@ -4203,16 +4214,11 @@ test('MobLand não rotula título PT-BR como original, convite aceito exibe nome
           accepted_by_email: 'maria@exemplo.com',
         },
       ],
-      onRefreshMissingStaff: async () => {},
-      onRefreshChapterSources: async () => {},
-      onOpenManga: () => {},
-      onOpenAnimeAniList: () => {},
-      onOpenAnimeSeries: () => {},
     }),
   );
-  assert.match(auditHtml, /ATLAS-9XLWAUXAW3/);
-  assert.match(auditHtml, /Aceito por Maria Silva \(maria@exemplo\.com\) em /);
-  assert.doesNotMatch(auditHtml, /Expira em 26\/12\/2026/);
+  assert.match(adminInvitesHtml, /ATLAS-9XLWAUXAW3/);
+  assert.match(adminInvitesHtml, /Aceito por Maria Silva \(maria@exemplo\.com\) em /);
+  assert.doesNotMatch(adminInvitesHtml, /Expira em 26\/12\/2026/);
 
   // 3) SidebarNav shows Usuários only for admin
   const baseSidebarProps = {
@@ -4410,7 +4416,7 @@ test('Busca global no topo, Jellyfin sem AniList (Witch Hat Atelier), total de e
     }),
   );
   assert.match(searchHtml, /role="combobox"/);
-  assert.match(searchHtml, /Buscar animes, mangás, séries ou filmes/);
+  assert.match(searchHtml, /Buscar animes, mangás, quadrinhos, séries ou filmes/);
 
   // 2) Single-episode Jellyfin anime NOT on AniList appears immediately in Animes & Acompanhamento
   const witchHatRows = [
@@ -7232,7 +7238,8 @@ test('Críticas, Usuários e TMDB: paginação, índice O(1), cache TTL, timeout
 
   const edgeSrc = fs.readFileSync(path.join(process.cwd(), 'supabase/functions/atlas-sync/index.ts'), 'utf8');
   assert.match(edgeSrc, /ADMIN_USERS_EDGE_CACHE_TTL_MS/);
-  assert.match(edgeSrc, /select\('user_id', \{ count: 'exact', head: true \}\)/);
+  assert.match(edgeSrc, /ADMIN_USERS_SUMMARY_CACHE_KEY/);
+  assert.doesNotMatch(edgeSrc, /count:\s*'exact'/);
   assert.match(edgeSrc, /const mediaCoverUrl = sanitizeSafeUrl\(item\.mediaCoverUrl\);/);
 });
 
@@ -13271,8 +13278,7 @@ test('Prompt 13 Etapa 2: ficha de pessoa, progresso manual, busca multilíngue, 
   const dossierSrc = fs.readFileSync('src/components/MediaDossier.tsx', 'utf8');
   assert.match(dossierSrc, /Streaming \(não importado\)/);
   assert.match(dossierSrc, /linkedAnimeStreamingWatched/);
-  assert.match(dossierSrc, /data-section="recomendacoes-anilist"/);
-  assert.match(dossierSrc, /data-section="semelhantes-local"/);
+  assert.match(dossierSrc, /data-section="recomendacoes-descoberta"/);
   assert.match(dossierSrc, /syncPatch:\s*AnimeCoverCacheItem/);
 });
 
@@ -13560,4 +13566,209 @@ test('Prompt 1A Etapa 2: taxonomia, cache v4, status efetivo, contagem multi-tem
   assert.match(appSrc, /animeMovieEntries/);
   assert.match(appSrc, /\(sharedProfile\.animes \|\| \[\]\)\.filter\(\(e\) => e\.media\.format !== 'MOVIE'\)/);
 });
+
+test('Prompt 1B Etapa 2B-1: streaming import, Chernobyl, trilogia PT-BR, datas flexíveis, discover eras, cross-media, pessoa e convites', async () => {
+  const fs = await import('node:fs');
+  const React = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const streamingImport = loadTsModule('src/lib/streamingImport.ts');
+  const progress = loadTsModule('src/lib/progress.ts');
+  const discoverMod = loadTsModule('src/components/DiscoverView.tsx');
+  const PersonDossierModal = loadTsModule('src/components/PersonDossierModal.tsx').default;
+
+  // 1. Fringe - Season 5 com explicitSeries preenchido não vira filme nem S1E1
+  const fringeJson = JSON.stringify([
+    {
+      series: 'Fringe',
+      title: 'Fringe - Season 5',
+      episode: 1,
+      playback_start_datetime: '2026-10-01T21:00:00Z',
+    },
+  ]);
+  const fringePreview = streamingImport.parseStreamingHistoryFile('prime.json', fringeJson, 'primevideo');
+  assert.equal(fringePreview.records.length, 1);
+  assert.equal(fringePreview.records[0].kind, 'series');
+  assert.equal(fringePreview.records[0].season, 5);
+  assert.ok(fringePreview.records[0].date && fringePreview.records[0].date.startsWith('2026-10-01'));
+
+  // 2. Prime Video aliases de data (viewing_date / data_visualizacao) e null quando ausente
+  const pvDateCsv = [
+    'title,viewing_date',
+    'Sinners,2026-12-10',
+    'The Housemaid,',
+  ].join('\n');
+  const pvPreview = streamingImport.parseStreamingHistoryFile('prime.csv', pvDateCsv, 'primevideo');
+  assert.equal(pvPreview.records.length, 2);
+  assert.ok(pvPreview.records[0].date && pvPreview.records[0].date.startsWith('2026-12-10'));
+  assert.equal(pvPreview.records[1].date, null);
+
+  // 3. Chernobyl: episódios >= 55 min com season > 0 e episode > 0 não são classificados como filme/especial
+  assert.equal(
+    progress.isStrongMovieOrSpecialWatchRow({
+      id: 'pv:chernobyl-s1e1',
+      series_id: 'pv:chernobyl',
+      series: 'Chernobyl',
+      season: 1,
+      episode: 1,
+      title: '1:23:45',
+      duration_ms: 60 * 60 * 1000,
+      completed: true,
+      date: '2026-09-01T22:00:00Z',
+      provider: 'primevideo',
+      media_kind: 'series',
+    }),
+    false,
+  );
+
+  // 4. Trilogia "O Senhor dos Anéis" permanece como 3 filmes separados em groupWatchEventsBySeries e streamingImport
+  const lotrEvents = [
+    { id: 'pv:lotr-1', series_id: 'pv:lotr-1', series: 'O Senhor dos Anéis: A Sociedade do Anel', title: 'O Senhor dos Anéis: A Sociedade do Anel', date: '2026-05-01T20:00:00Z', completed: true, provider: 'primevideo', media_kind: 'movie' },
+    { id: 'pv:lotr-2', series_id: 'pv:lotr-2', series: 'O Senhor dos Anéis: As Duas Torres', title: 'O Senhor dos Anéis: As Duas Torres', date: '2026-05-02T20:00:00Z', completed: true, provider: 'primevideo', media_kind: 'movie' },
+    { id: 'pv:lotr-3', series_id: 'pv:lotr-3', series: 'O Senhor dos Anéis: O Retorno do Rei', title: 'O Senhor dos Anéis: O Retorno do Rei', date: '2026-05-03T20:00:00Z', completed: true, provider: 'primevideo', media_kind: 'movie' },
+  ].map((r) => cloud.normalizeWatchRecord(r));
+  const lotrGroups = mediaHelpers.groupWatchEventsBySeries(lotrEvents);
+  assert.equal(lotrGroups.length, 3);
+
+  const lotrCsv = [
+    'title,date',
+    'O Senhor dos Anéis: A Sociedade do Anel,2026-05-01',
+    'O Senhor dos Anéis: As Duas Torres,2026-05-02',
+    'O Senhor dos Anéis: O Retorno do Rei,2026-05-03',
+  ].join('\n');
+  const lotrImport = streamingImport.parseStreamingHistoryFile('prime.csv', lotrCsv, 'primevideo');
+  assert.equal(lotrImport.records.length, 3);
+  assert.ok(lotrImport.records.every((r) => r.kind === 'movie'));
+
+  // 5. normalizeActivityOverrideDate aceita DD/MM/AAAA, AAAA-MM-DD, AAAA-MM e rejeita 31/02/2026
+  assert.equal(mediaHelpers.normalizeActivityOverrideDate('20/12/2026'), '2026-12-20');
+  assert.equal(mediaHelpers.normalizeActivityOverrideDate('20-12-2026'), '2026-12-20');
+  assert.equal(mediaHelpers.normalizeActivityOverrideDate('2026-12-20'), '2026-12-20');
+  assert.equal(mediaHelpers.normalizeActivityOverrideDate('2026-12'), '2026-12-01');
+  assert.equal(mediaHelpers.normalizeActivityOverrideDate('31/02/2026'), null);
+
+  // 6. DiscoverView matchesDiscoverEra: 2017 em 2010s (não em classic), <=1999 em classic
+  assert.equal(discoverMod.matchesDiscoverEra(2017, '2010s'), true);
+  assert.equal(discoverMod.matchesDiscoverEra(2017, 'classic'), false);
+  assert.equal(discoverMod.matchesDiscoverEra(1999, 'classic'), true);
+  assert.equal(discoverMod.matchesDiscoverEra(2005, '2000s'), true);
+  assert.equal(discoverMod.matchesDiscoverEra(2024, '2020plus'), true);
+
+  // 7. Cross-media: tema específico (Culinária) supera gênero genérico (Drama) e helper reverso existe
+  const culinaryMatches = tmdb.findCrossMediaAnimeMangaMatches({
+    title: 'The Bear',
+    genres: ['Drama'],
+    overview: 'A young chef returns to Chicago to run his family restaurant kitchen.',
+    animeEntries: [
+      {
+        id: 10,
+        anilist_id: 20923,
+        media_type: 'ANIME',
+        status: 'COMPLETED',
+        progress: 24,
+        score: 9,
+        media: {
+          id: 20923,
+          title: { english: 'Food Wars!', romaji: 'Shokugeki no Souma' },
+          genres: ['Comedy', 'Ecchi'],
+          tags: [{ name: 'Cooking', rank: 95 }, { name: 'Culinary', rank: 90 }],
+          averageScore: 80,
+        },
+      },
+      {
+        id: 11,
+        anilist_id: 99999,
+        media_type: 'ANIME',
+        status: 'COMPLETED',
+        progress: 12,
+        score: 7,
+        media: {
+          id: 99999,
+          title: { english: 'Generic Drama', romaji: 'Generic Drama' },
+          genres: ['Drama'],
+          averageScore: 70,
+        },
+      },
+    ],
+    mangaEntries: [],
+  });
+  assert.ok(culinaryMatches.length >= 1);
+  assert.equal(culinaryMatches[0].title, 'Food Wars!');
+  assert.match(culinaryMatches[0].reason, /Culinária/i);
+  assert.equal(typeof tmdb.findCrossMediaTmdbMatches, 'function');
+
+  // 8. PersonDossierModal exibe papel/departamento traduzido (sem hardcode 'TMDB · Pessoa')
+  const personHtml = renderToStaticMarkup(
+    React.createElement(PersonDossierModal, {
+      person: { kind: 'tmdb', id: 123, name: 'Christopher Nolan', role: 'Diretor' },
+      onClose: () => {},
+      animeEntries: [],
+      mangaEntries: [],
+      aliases: {},
+    }),
+  );
+  assert.doesNotMatch(personHtml, /TMDB · Pessoa/);
+  assert.match(personHtml, /Diretor/i);
+
+  // 9. Fiação estática 2B-1 (Kagurabachi Anime, cinema-only date suggestion, rewatches, bilingual search cap 12, person restore, invites separation)
+  const dossierSrc = fs.readFileSync('src/components/MediaDossier.tsx', 'utf8');
+  assert.match(dossierSrc, /TV:\s*'Anime'/);
+  assert.match(dossierSrc, /manualWatchOrigin === 'cinema'/);
+  assert.match(dossierSrc, /rewatches/);
+  assert.match(dossierSrc, /unmatched-title:/);
+  assert.match(dossierSrc, /data-section="recomendacoes-descoberta"/);
+
+  const searchSrc = fs.readFileSync('src/components/GlobalSearchBar.tsx', 'utf8');
+  assert.match(searchSrc, /BILINGUAL_FRANCHISE_ALIASES/);
+  assert.match(searchSrc, /byCat\[item\.category\]\.length\s*<\s*12/);
+
+  const appSrc = fs.readFileSync('src/App.tsx', 'utf8');
+  assert.match(appSrc, /dossierInitialPerson/);
+  assert.match(appSrc, /onRememberPerson/);
+  assert.doesNotMatch(appSrc, /adminInvitesEnabled=/);
+
+  const auditSrc = fs.readFileSync('src/components/DataAuditView.tsx', 'utf8');
+  assert.doesNotMatch(auditSrc, /data-section="admin-invites"/);
+  const adminUsersSrc = fs.readFileSync('src/components/AdminUsersView.tsx', 'utf8');
+  assert.match(adminUsersSrc, /data-section="admin-invites"/);
+
+  // 10. Travas preservadas
+  assert.equal(tmdb.TMDB_MATCHER_VERSION, 10);
+  assert.equal(mediaHelpers.ANIME_MATCHER_VERSION, 4);
+});
+
+test('Prompt 1B Etapa 2B-2: atlas-sync fallback de temporada TMDb, bloqueio de reuso em redeem_invite e admin_list_users sem count exact', async () => {
+  const fs = await import('node:fs');
+  const edgeSrc = fs.readFileSync('supabase/functions/atlas-sync/index.ts', 'utf8');
+
+  // 1. Sinopse de temporada (/tv/{id}/season/{n} PT-BR -> EN + fallback seguro minissérie 1 temporada)
+  assert.match(edgeSrc, /\/tv\/\$\{tmdbId\}\/season\/\$\{seasonItem\.seasonNumber\}/);
+  assert.match(edgeSrc, /seasons\.length === 1 && !seasons\[0\]\.overview && overview/);
+  assert.match(edgeSrc, /cachedPayload\.seasons\.length === 1/);
+
+  // 2. redeem_invite bloqueia reuso por perfil ativo/suspenso, owner e convite já aceito + trava condicional .eq('status', 'pending')
+  const redeemIdx = edgeSrc.indexOf("if (action === 'redeem_invite')");
+  const nextActionIdx = edgeSrc.indexOf("if (action === 'admin_list_invites')");
+  assert.ok(redeemIdx > 0 && nextActionIdx > redeemIdx);
+  const redeemBlock = edgeSrc.slice(redeemIdx, nextActionIdx);
+  assert.match(redeemBlock, /isVerifiedOwner\(user\)/);
+  assert.match(redeemBlock, /existingProfile\.status === 'suspended'/);
+  assert.match(redeemBlock, /já possui um perfil ativo/);
+  assert.match(redeemBlock, /\.eq\('accepted_by', user\.id\)/);
+  assert.match(redeemBlock, /\.eq\('id', invite\.id\)\s*\.eq\('status', 'pending'\)\s*\.select\('id'\)\s*\.maybeSingle\(\)/);
+  assert.match(redeemBlock, /deleteAtlasCacheSafe\(admin, ADMIN_USERS_SUMMARY_CACHE_KEY\)/);
+
+  // 3. admin_list_users sem count:'exact', sem fetchSummaryPages serial, com cache TTL persistente e varredura concorrente limitada
+  const listUsersIdx = edgeSrc.indexOf("if (action === 'admin_list_users')");
+  const nextListIdx = edgeSrc.indexOf("if (action === 'admin_get_user_library')");
+  assert.ok(listUsersIdx > 0 && nextListIdx > listUsersIdx);
+  const listUsersBlock = edgeSrc.slice(listUsersIdx, nextListIdx);
+  assert.doesNotMatch(edgeSrc, /count:\s*'exact'/);
+  assert.doesNotMatch(listUsersBlock, /fetchSummaryPages/);
+  assert.match(listUsersBlock, /ADMIN_USERS_SUMMARY_CACHE_KEY/);
+  assert.match(listUsersBlock, /fetchTableWindowed/);
+  assert.match(listUsersBlock, /\.in\('user_id', userIds\.slice\(0, 300\)\)/);
+  assert.match(edgeSrc, /deleteAtlasCacheSafe\(admin, ADMIN_USERS_SUMMARY_CACHE_KEY\)/);
+});
+
+
 

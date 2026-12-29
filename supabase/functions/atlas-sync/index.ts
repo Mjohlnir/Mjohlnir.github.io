@@ -3,6 +3,8 @@ import { createClient, type SupabaseClient } from 'https://esm.sh/@supabase/supa
 const ANILIST_ENDPOINT = 'https://graphql.anilist.co';
 const DAILY_TTL_MS = 24 * 60 * 60 * 1000;
 const ADMIN_USERS_EDGE_CACHE_TTL_MS = 60_000;
+const ADMIN_USERS_SUMMARY_CACHE_KEY = 'admin:users-summary:v1';
+const ADMIN_USERS_SUMMARY_CACHE_TTL_MS = 5 * 60_000;
 let adminUsersEdgeCache: {
   fetchedAt: number;
   payload: Record<string, unknown>;
@@ -2183,7 +2185,24 @@ async function fetchAndCacheTmdbDossier(
   const cacheKey = `tmdb:v6:${mediaType}:${tmdbId}`;
   const { data: cached } = await readAtlasCacheSafe(admin, cacheKey, 'payload,expires_at');
   if (cached?.payload && cached.expires_at && Date.parse(String(cached.expires_at)) > Date.now()) {
-    return cached.payload as Record<string, unknown>;
+    const cachedPayload = cached.payload as Record<string, unknown>;
+    if (
+      mediaType === 'tv' &&
+      typeof cachedPayload.overview === 'string' &&
+      cachedPayload.overview.trim() &&
+      Array.isArray(cachedPayload.seasons) &&
+      cachedPayload.seasons.length === 1
+    ) {
+      const onlySeason = cachedPayload.seasons[0] as Record<string, unknown>;
+      const sOverview = typeof onlySeason?.overview === 'string' ? onlySeason.overview.trim() : '';
+      if (!sOverview) {
+        return {
+          ...cachedPayload,
+          seasons: [{ ...onlySeason, overview: cachedPayload.overview.trim() }],
+        };
+      }
+    }
+    return cachedPayload;
   }
 
   const append =
@@ -2416,7 +2435,7 @@ async function fetchAndCacheTmdbDossier(
     }
   }
 
-  // Seasons for TV series
+  // Seasons for TV series (with /tv/{id}/season/{n} fallback when overview is empty)
   const seasons =
     mediaType === 'tv' && Array.isArray(raw.seasons)
       ? (raw.seasons as Array<Record<string, unknown>>)
@@ -2436,6 +2455,48 @@ async function fetchAndCacheTmdbDossier(
           .filter((s) => s.episodeCount > 0 || s.seasonNumber > 0)
           .sort((a, b) => a.seasonNumber - b.seasonNumber)
       : [];
+
+  if (mediaType === 'tv' && seasons.length > 0) {
+    const missingOverviewTargets = seasons
+      .filter((s) => !s.overview && s.seasonNumber > 0)
+      .slice(0, 6);
+    if (missingOverviewTargets.length > 0) {
+      await Promise.all(
+        missingOverviewTargets.map(async (seasonItem) => {
+          try {
+            const ptSeason = await tmdbFetch<Record<string, unknown>>(
+              `/tv/${tmdbId}/season/${seasonItem.seasonNumber}`,
+              { language: 'pt-BR' },
+            );
+            const ptOv = typeof ptSeason?.overview === 'string' ? ptSeason.overview.trim() : '';
+            if (ptOv) {
+              seasonItem.overview = ptOv;
+              return;
+            }
+          } catch {
+            // non-fatal PT-BR season fallback
+          }
+          if (!isBrazilian) {
+            try {
+              const enSeason = await tmdbFetch<Record<string, unknown>>(
+                `/tv/${tmdbId}/season/${seasonItem.seasonNumber}`,
+                { language: 'en-US' },
+              );
+              const enOv = typeof enSeason?.overview === 'string' ? enSeason.overview.trim() : '';
+              if (enOv) {
+                seasonItem.overview = enOv;
+              }
+            } catch {
+              // non-fatal EN season fallback
+            }
+          }
+        }),
+      );
+    }
+    if (seasons.length === 1 && !seasons[0].overview && overview) {
+      seasons[0].overview = overview;
+    }
+  }
 
   // Trailer (YouTube only, strictly validated ID)
   const videos = ((raw.videos as { results?: Array<Record<string, unknown>> })?.results || []);
@@ -3145,6 +3206,73 @@ Deno.serve(async (req: Request) => {
       if (!/^[A-Z0-9-]{6,32}$/.test(rawCode)) {
         return Response.json({ error: 'Código de convite inválido.' }, { status: 400, headers });
       }
+      if (isVerifiedOwner(user)) {
+        return Response.json(
+          { error: 'Sua conta já possui acesso administrativo ativo.' },
+          { status: 409, headers },
+        );
+      }
+
+      // Prevent users who already have a profile or already accepted an invite from reusing links
+      let existingProfile: Record<string, unknown> | null = null;
+      const existingProfRes = await admin
+        .from('atlas_profiles')
+        .select('user_id, role, status, invited_by')
+        .eq('user_id', user.id)
+        .maybeSingle();
+      if (
+        existingProfRes.error &&
+        (/column .* (status|invited_by)/i.test(String(existingProfRes.error.message || '')) ||
+          existingProfRes.error.code === '42703')
+      ) {
+        const legacyProfRes = await admin
+          .from('atlas_profiles')
+          .select('user_id, role')
+          .eq('user_id', user.id)
+          .maybeSingle();
+        existingProfile = legacyProfRes.data as Record<string, unknown> | null;
+      } else if (isMissingTableError(existingProfRes.error)) {
+        return Response.json(
+          { error: 'Tabela de perfis ainda não aplicada no banco de dados.' },
+          { status: 400, headers },
+        );
+      } else {
+        existingProfile = existingProfRes.data as Record<string, unknown> | null;
+      }
+
+      if (existingProfile) {
+        if (existingProfile.status === 'suspended') {
+          return Response.json(
+            { error: 'Sua conta está suspensa e não pode utilizar convites.' },
+            { status: 403, headers },
+          );
+        }
+        return Response.json(
+          { error: 'Sua conta já possui um perfil ativo e não pode reutilizar outro convite.' },
+          { status: 409, headers },
+        );
+      }
+
+      const { data: priorAcceptedInvite, error: priorInvErr } = await admin
+        .from('atlas_invites')
+        .select('id')
+        .eq('accepted_by', user.id)
+        .eq('status', 'accepted')
+        .limit(1)
+        .maybeSingle();
+      if (isMissingTableError(priorInvErr)) {
+        return Response.json(
+          { error: 'Tabela de convites ainda não aplicada no banco de dados.' },
+          { status: 400, headers },
+        );
+      }
+      if (priorAcceptedInvite?.id) {
+        return Response.json(
+          { error: 'Sua conta já utilizou um convite anteriormente.' },
+          { status: 409, headers },
+        );
+      }
+
       const { data: invite, error: invErr } = await admin
         .from('atlas_invites')
         .select('id, code, email, role, status, expires_at, created_by')
@@ -3175,14 +3303,31 @@ Deno.serve(async (req: Request) => {
       }
 
       const assignedRole = invite.role === 'admin' ? 'admin' : 'member';
-      await admin
+      const nowIso = new Date().toISOString();
+      const { data: claimedInvite, error: claimErr } = await admin
         .from('atlas_invites')
         .update({
           status: 'accepted',
           accepted_by: user.id,
-          accepted_at: new Date().toISOString(),
+          accepted_at: nowIso,
         })
-        .eq('id', invite.id);
+        .eq('id', invite.id)
+        .eq('status', 'pending')
+        .select('id')
+        .maybeSingle();
+
+      if (claimErr) {
+        return Response.json(
+          { error: extractErrorMessage(claimErr, 'Não foi possível validar o convite.') },
+          { status: 500, headers },
+        );
+      }
+      if (!claimedInvite?.id) {
+        return Response.json(
+          { error: 'Este convite já foi utilizado ou revogado.' },
+          { status: 409, headers },
+        );
+      }
 
       await upsertProfileSafe(admin, {
         user_id: user.id,
@@ -3192,8 +3337,11 @@ Deno.serve(async (req: Request) => {
         status: 'active',
         permissions: normalizeUserPermissions(assignedRole, null),
         invited_by: invite.created_by ?? null,
-        updated_at: new Date().toISOString(),
+        updated_at: nowIso,
       });
+
+      adminUsersEdgeCache = null;
+      await deleteAtlasCacheSafe(admin, ADMIN_USERS_SUMMARY_CACHE_KEY);
 
       return Response.json({ ok: true, role: assignedRole }, { headers });
     }
@@ -3301,14 +3449,33 @@ Deno.serve(async (req: Request) => {
       ) {
         return Response.json(adminUsersEdgeCache.payload, { headers });
       }
+      if (!body.force) {
+        const { data: persistedCache } = await readAtlasCacheSafe(
+          admin,
+          ADMIN_USERS_SUMMARY_CACHE_KEY,
+          'payload,expires_at',
+        );
+        if (
+          persistedCache?.payload &&
+          persistedCache.expires_at &&
+          Date.parse(String(persistedCache.expires_at)) > Date.now()
+        ) {
+          const payload = persistedCache.payload as Record<string, unknown>;
+          adminUsersEdgeCache = { fetchedAt: Date.now(), payload };
+          return Response.json(payload, { headers });
+        }
+      }
 
       let migrationReady = true;
       let rows: Array<Record<string, unknown>> = [];
-      const fullRes = await admin
-        .from('atlas_profiles')
-        .select('user_id, email, display_name, role, status, permissions, created_at, updated_at')
-        .order('created_at', { ascending: true })
-        .limit(300);
+      const [fullRes, authResult] = await Promise.all([
+        admin
+          .from('atlas_profiles')
+          .select('user_id, email, display_name, role, status, permissions, created_at, updated_at')
+          .order('created_at', { ascending: true })
+          .limit(300),
+        admin.auth.admin.listUsers({ perPage: 200 }).catch(() => ({ data: null })),
+      ]);
 
       if (
         fullRes.error &&
@@ -3338,17 +3505,12 @@ Deno.serve(async (req: Request) => {
       }
 
       const authMap = new Map<string, { display_name: string | null; email: string | null; last_sign_in_at: string | null }>();
-      try {
-        const { data: authList } = await admin.auth.admin.listUsers({ perPage: 200 });
-        for (const u of authList?.users || []) {
-          authMap.set(u.id, {
-            display_name: extractUserDisplayName(u),
-            email: u.email ?? null,
-            last_sign_in_at: u.last_sign_in_at ?? null,
-          });
-        }
-      } catch {
-        // non-fatal enrichment fallback
+      for (const u of authResult?.data?.users || []) {
+        authMap.set(u.id, {
+          display_name: extractUserDisplayName(u),
+          email: u.email ?? null,
+          last_sign_in_at: u.last_sign_in_at ?? null,
+        });
       }
 
       const sanitizeAniListUsername = (raw: unknown): string | null => {
@@ -3375,27 +3537,45 @@ Deno.serve(async (req: Request) => {
         return src || 'crunchyroll';
       };
 
-      const fetchSummaryPages = async (
+      // Bounded parallel windowed scanner (avoids exact row counts and serial 50-page loops)
+      const fetchTableWindowed = async (
         table: string,
         columns: string,
         maxRows: number,
-        filter?: (q: any) => any,
-      ): Promise<Array<Record<string, unknown>>> => {
-        const out: Array<Record<string, unknown>> = [];
+        onRow: (row: Record<string, unknown>) => void,
+        concurrency = 4,
+      ): Promise<boolean> => {
         const pageSize = 1000;
-        for (let from = 0; from < maxRows; from += pageSize) {
-          let query = admin.from(table).select(columns).range(from, from + pageSize - 1);
-          if (filter) query = filter(query);
-          const { data, error } = await query;
-          if (error) {
-            if (isMissingTableError(error)) return out;
-            throw error;
+        let offset = 0;
+        while (offset < maxRows) {
+          const offsets: number[] = [];
+          for (let i = 0; i < concurrency && offset + i * pageSize < maxRows; i += 1) {
+            offsets.push(offset + i * pageSize);
           }
-          const batch = (data || []) as Array<Record<string, unknown>>;
-          out.push(...batch);
-          if (batch.length < pageSize) break;
+          const results = await Promise.all(
+            offsets.map((from) =>
+              admin
+                .from(table)
+                .select(columns)
+                .range(from, from + pageSize - 1),
+            ),
+          );
+          let reachedEnd = false;
+          for (const res of results) {
+            if (res.error) {
+              if (isMissingTableError(res.error)) return false;
+              throw res.error;
+            }
+            const batch = (res.data || []) as Array<Record<string, unknown>>;
+            for (const row of batch) onRow(row);
+            if (batch.length < pageSize) {
+              reachedEnd = true;
+            }
+          }
+          if (reachedEnd) return false;
+          offset += offsets.length * pageSize;
         }
-        return out;
+        return true;
       };
 
       const summaryMap = new Map<
@@ -3426,57 +3606,49 @@ Deno.serve(async (req: Request) => {
       let importSummaryReady = true;
       try {
         const userIds = rows.map((r) => String(r.user_id || '')).filter(Boolean);
-        const [watchRows, prefRows] = await Promise.all([
-          fetchSummaryPages('watch_events', 'user_id, source, source_event_id', 50000),
-          fetchSummaryPages('user_preferences', 'user_id, value', 5000, (q) =>
-            q.eq('preference_key', 'anilist_username'),
+        const prefPromise = userIds.length
+          ? admin
+              .from('user_preferences')
+              .select('user_id, value')
+              .eq('preference_key', 'anilist_username')
+              .in('user_id', userIds.slice(0, 300))
+          : Promise.resolve({ data: [], error: null });
+
+        const [prefRes] = await Promise.all([
+          prefPromise,
+          fetchTableWindowed(
+            'watch_events',
+            'user_id, source, source_event_id',
+            24000,
+            (row) => {
+              const uid = String(row.user_id || '');
+              if (!uid) return;
+              const s = ensureSummary(uid);
+              s.watchEventCount += 1;
+              const provider = inferSummaryProvider(row.source, row.source_event_id);
+              s.streamingCounts[provider] = (s.streamingCounts[provider] || 0) + 1;
+            },
+            4,
+          ),
+          fetchTableWindowed(
+            'library_entries',
+            'user_id, media_type',
+            24000,
+            (row) => {
+              const uid = String(row.user_id || '');
+              if (!uid) return;
+              const s = ensureSummary(uid);
+              if (String(row.media_type || '').toUpperCase() === 'ANIME') s.animeCount += 1;
+              else s.mangaCount += 1;
+            },
+            4,
           ),
         ]);
-        if (userIds.length <= 25) {
-          await Promise.all(
-            userIds.map(async (uid) => {
-              const [mangaRes, animeRes] = await Promise.all([
-                admin
-                  .from('library_entries')
-                  .select('user_id', { count: 'exact', head: true })
-                  .eq('user_id', uid)
-                  .eq('media_type', 'MANGA'),
-                admin
-                  .from('library_entries')
-                  .select('user_id', { count: 'exact', head: true })
-                  .eq('user_id', uid)
-                  .eq('media_type', 'ANIME'),
-              ]);
-              if (mangaRes.error || animeRes.error) {
-                if (!isMissingTableError(mangaRes.error) && !isMissingTableError(animeRes.error)) {
-                  throw mangaRes.error || animeRes.error;
-                }
-                return;
-              }
-              const s = ensureSummary(uid);
-              s.mangaCount = mangaRes.count || 0;
-              s.animeCount = animeRes.count || 0;
-            }),
-          );
-        } else {
-          const libRows = await fetchSummaryPages('library_entries', 'user_id, media_type', 50000);
-          for (const row of libRows) {
-            const uid = String(row.user_id || '');
-            if (!uid) continue;
-            const s = ensureSummary(uid);
-            if (String(row.media_type || '').toUpperCase() === 'ANIME') s.animeCount += 1;
-            else s.mangaCount += 1;
-          }
+
+        if (prefRes.error && !isMissingTableError(prefRes.error)) {
+          throw prefRes.error;
         }
-        for (const row of watchRows) {
-          const uid = String(row.user_id || '');
-          if (!uid) continue;
-          const s = ensureSummary(uid);
-          s.watchEventCount += 1;
-          const provider = inferSummaryProvider(row.source, row.source_event_id);
-          s.streamingCounts[provider] = (s.streamingCounts[provider] || 0) + 1;
-        }
-        for (const row of prefRows) {
+        for (const row of (prefRes.data || []) as Array<Record<string, unknown>>) {
           const uid = String(row.user_id || '');
           if (!uid) continue;
           const name = sanitizeAniListUsername(row.value);
@@ -3533,6 +3705,15 @@ Deno.serve(async (req: Request) => {
 
       const responsePayload = { ok: true, tablesReady: true, migrationReady, users };
       adminUsersEdgeCache = { fetchedAt: Date.now(), payload: responsePayload };
+      if (importSummaryReady) {
+        await upsertAtlasCacheSafe(admin, {
+          cache_key: ADMIN_USERS_SUMMARY_CACHE_KEY,
+          provider: 'atlas',
+          payload: responsePayload,
+          expires_at: new Date(Date.now() + ADMIN_USERS_SUMMARY_CACHE_TTL_MS).toISOString(),
+          updated_at: new Date().toISOString(),
+        });
+      }
       return Response.json(responsePayload, { headers });
     }
 
@@ -3800,6 +3981,7 @@ Deno.serve(async (req: Request) => {
         return Response.json({ error: 'Acesso restrito ao administrador.' }, { status: 403, headers });
       }
       adminUsersEdgeCache = null;
+      await deleteAtlasCacheSafe(admin, ADMIN_USERS_SUMMARY_CACHE_KEY);
       const targetUserId = String(body.userId || '').trim();
       if (!/^[0-9a-f-]{36}$/i.test(targetUserId)) {
         return Response.json({ error: 'Identificador de usuário inválido.' }, { status: 400, headers });

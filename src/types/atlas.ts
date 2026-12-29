@@ -689,6 +689,12 @@ export interface ComicEntry {
 
 export type ManualWatchOrigin = 'streaming' | 'bluray' | 'tv' | 'cinema' | 'outro';
 
+export interface ManualWatchRewatchEntry {
+  watchedDate: string;
+  origin: ManualWatchOrigin;
+  note?: string;
+}
+
 export interface ManualWatchEntry {
   key: string;
   mediaType: TmdbMediaType;
@@ -702,6 +708,7 @@ export interface ManualWatchEntry {
   season?: number | null;
   episodesWatched?: number | null;
   totalEpisodes?: number | null;
+  rewatches?: ManualWatchRewatchEntry[];
   updatedAt?: number;
 }
 

@@ -18,11 +18,12 @@ import type {
   AnimeCoverCacheItem,
   AnimeSeriesGroup,
   AnimeSeriesMetadata,
+  ComicEntry,
   LibraryEntry,
   TmdbCoverCacheItem,
 } from '@/src/types/atlas';
 
-export type GlobalSearchCategory = 'anime' | 'manga' | 'series' | 'movie';
+export type GlobalSearchCategory = 'anime' | 'manga' | 'comic' | 'series' | 'movie';
 
 export interface GlobalSearchItem {
   id: string;
@@ -37,6 +38,7 @@ export interface GlobalSearchItem {
 interface GlobalSearchBarProps {
   mangaEntries: LibraryEntry[];
   animeEntries: LibraryEntry[];
+  comicsEntries?: ComicEntry[];
   animeGroups: AnimeSeriesGroup[];
   seriesGroups: AnimeSeriesGroup[];
   movieGroups: AnimeSeriesGroup[];
@@ -47,6 +49,7 @@ interface GlobalSearchBarProps {
   onOpenManga: (anilistId: number) => void;
   onOpenAnimeAniList: (anilistId: number) => void;
   onOpenAnimeSeries: (seriesId: string) => void;
+  onOpenComic?: (comicId: string) => void;
   compact?: boolean;
 }
 
@@ -56,15 +59,61 @@ const CATEGORY_META: Record<
 > = {
   anime: { label: 'Anime', plural: 'Animes', accent: 'text-[#43c9bf]', Icon: Tv },
   manga: { label: 'Mangá', plural: 'Mangás', accent: 'text-[#eab56b]', Icon: BookOpen },
+  comic: { label: 'Quadrinho', plural: 'Quadrinhos', accent: 'text-amber-300', Icon: BookOpen },
   series: { label: 'Série', plural: 'Séries', accent: 'text-violet-300', Icon: Clapperboard },
   movie: { label: 'Filme', plural: 'Filmes', accent: 'text-sky-300', Icon: Film },
 };
 
-const CATEGORY_ORDER: GlobalSearchCategory[] = ['anime', 'manga', 'series', 'movie'];
+const CATEGORY_ORDER: GlobalSearchCategory[] = ['anime', 'manga', 'comic', 'series', 'movie'];
+
+const BILINGUAL_FRANCHISE_ALIASES: Array<[string, string[]]> = [
+  ['lord of the rings', ['senhor dos aneis', 'sociedade do anel', 'duas torres', 'retorno do rei', 'fellowship of the ring', 'two towers', 'return of the king']],
+  ['senhor dos aneis', ['lord of the rings', 'fellowship of the ring', 'two towers', 'return of the king']],
+  ['star wars', ['guerra nas estrelas']],
+  ['guerra nas estrelas', ['star wars']],
+  ['dark knight', ['cavaleiro das trevas', 'batman']],
+  ['cavaleiro das trevas', ['dark knight', 'batman']],
+  ['avengers', ['vingadores']],
+  ['vingadores', ['avengers']],
+  ['godfather', ['poderoso chefao']],
+  ['poderoso chefao', ['godfather']],
+  ['back to the future', ['de volta para o futuro']],
+  ['de volta para o futuro', ['back to the future']],
+  ['terminator', ['exterminador do futuro']],
+  ['exterminador do futuro', ['terminator']],
+  ['spider man', ['homem aranha']],
+  ['homem aranha', ['spider man']],
+  ['housemaid', ['empregada']],
+  ['empregada', ['housemaid']],
+  ['big short', ['grande aposta']],
+  ['grande aposta', ['big short']],
+  ['pirates of the caribbean', ['piratas do caribe']],
+  ['piratas do caribe', ['pirates of the caribbean']],
+  ['hunger games', ['jogos vorazes']],
+  ['jogos vorazes', ['hunger games']],
+  ['planet of the apes', ['planeta dos macacos']],
+  ['planeta dos macacos', ['planet of the apes']],
+];
+
+function expandSearchQueryVariants(rawQuery: string): string[][] {
+  const baseTokens = tokenizeSearchWords(rawQuery);
+  if (!baseTokens.length) return [];
+  const variants: string[][] = [baseTokens];
+  const joined = baseTokens.join(' ');
+  for (const [needle, alts] of BILINGUAL_FRANCHISE_ALIASES) {
+    if (joined.includes(needle)) {
+      for (const alt of alts) {
+        variants.push(tokenizeSearchWords(joined.replace(needle, alt)));
+      }
+    }
+  }
+  return variants;
+}
 
 export function GlobalSearchBar({
   mangaEntries,
   animeEntries,
+  comicsEntries = [],
   animeGroups,
   seriesGroups,
   movieGroups,
@@ -75,6 +124,7 @@ export function GlobalSearchBar({
   onOpenManga,
   onOpenAnimeAniList,
   onOpenAnimeSeries,
+  onOpenComic,
   compact = false,
 }: GlobalSearchBarProps) {
   const [query, setQuery] = useState('');
@@ -90,6 +140,8 @@ export function GlobalSearchBar({
   onOpenAnimeAniListRef.current = onOpenAnimeAniList;
   const onOpenAnimeSeriesRef = useRef(onOpenAnimeSeries);
   onOpenAnimeSeriesRef.current = onOpenAnimeSeries;
+  const onOpenComicRef = useRef(onOpenComic);
+  onOpenComicRef.current = onOpenComic;
 
   // Build normalized search index lazily when the user focuses or types in the bar
   const searchItems = useMemo<GlobalSearchItem[]>(() => {
@@ -320,11 +372,43 @@ export function GlobalSearchBar({
       });
     }
 
+    // 6) Quadrinhos (Comics)
+    for (const c of comicsEntries) {
+      if (!c?.id || !c.title) continue;
+      const year = c.year ? String(c.year) : '';
+      const edText = c.totalIssues ? `${c.issuesRead || 0}/${c.totalIssues} ed.` : `${c.issuesRead || 0} ed.`;
+      const parts = [year, c.publisher, edText].filter(Boolean);
+      const searchText = normalizeSearchText(
+        [
+          c.title,
+          c.publisher,
+          ...(c.writers || []),
+          ...(c.artists || []),
+          ...(c.genres || []),
+          ...(c.concepts || []),
+          year,
+          'quadrinho quadrinhos comic hq',
+        ]
+          .filter(Boolean)
+          .join(' '),
+      );
+      items.push({
+        id: `comic:${c.id}`,
+        category: 'comic',
+        title: c.title,
+        subtitle: parts.join(' · '),
+        coverUrl: c.coverUrl || '',
+        searchText,
+        onSelect: () => onOpenComicRef.current?.(c.id),
+      });
+    }
+
     return items;
   }, [
     hasActivated,
     mangaEntries,
     animeEntries,
+    comicsEntries,
     animeGroups,
     seriesGroups,
     movieGroups,
@@ -335,29 +419,30 @@ export function GlobalSearchBar({
   ]);
 
   const { grouped, flatResults, totalMatches } = useMemo(() => {
-    const tokens = tokenizeSearchWords(query);
+    const queryVariants = expandSearchQueryVariants(query);
     const byCat: Record<GlobalSearchCategory, GlobalSearchItem[]> = {
       anime: [],
       manga: [],
+      comic: [],
       series: [],
       movie: [],
     };
-    if (!tokens.length) {
+    if (!queryVariants.length) {
       return { grouped: byCat, flatResults: [] as GlobalSearchItem[], totalMatches: 0 };
     }
 
-    const qNorm = tokens.join(' ');
+    const qNorm = queryVariants[0].join(' ');
     const scored: Array<{ item: GlobalSearchItem; score: number }> = [];
     for (const item of searchItems) {
       const cleanHaystack = tokenizeSearchWords(item.searchText).join(' ');
-      let ok = true;
-      for (const tok of tokens) {
-        if (!cleanHaystack.includes(tok)) {
-          ok = false;
+      let matched = false;
+      for (const tokens of queryVariants) {
+        if (tokens.length && tokens.every((tok) => cleanHaystack.includes(tok))) {
+          matched = true;
           break;
         }
       }
-      if (!ok) continue;
+      if (!matched) continue;
       const titleNorm = tokenizeSearchWords(item.title).join(' ');
       const score = titleNorm === qNorm ? 4 : titleNorm.startsWith(qNorm) ? 3 : titleNorm.includes(qNorm) ? 2 : 1;
       scored.push({ item, score });
@@ -365,8 +450,9 @@ export function GlobalSearchBar({
 
     scored.sort((a, b) => b.score - a.score || a.item.title.localeCompare(b.item.title, 'pt-BR'));
 
+    // Keep up to 12 results per category so franchises/trilogies are never truncated prematurely
     for (const { item } of scored) {
-      if (byCat[item.category].length < 5) {
+      if (byCat[item.category].length < 12) {
         byCat[item.category].push(item);
       }
     }
@@ -447,7 +533,7 @@ export function GlobalSearchBar({
           type="search"
           role="combobox"
           aria-expanded={showDropdown}
-          aria-label="Buscar animes, mangás, séries e filmes"
+          aria-label="Buscar animes, mangás, quadrinhos, séries e filmes"
           aria-autocomplete="list"
           value={query}
           onFocus={() => {
@@ -460,7 +546,7 @@ export function GlobalSearchBar({
             setOpen(true);
           }}
           onKeyDown={handleKeyDown}
-          placeholder="Buscar animes, mangás, séries ou filmes…"
+          placeholder="Buscar animes, mangás, quadrinhos, séries ou filmes…"
           className="w-full rounded-lg border border-white/10 bg-[#111824] py-2 pl-9 pr-14 text-xs text-white placeholder-[#7c8da5] outline-none transition focus:border-[#eab56b]/70 focus:bg-[#0d1420]"
         />
         {query ? (
@@ -532,7 +618,7 @@ export function GlobalSearchBar({
                               src={item.coverUrl}
                               alt={item.title}
                               title={item.title}
-                              kind={item.category === 'manga' ? 'manga' : 'anime'}
+                              kind={item.category === 'manga' || item.category === 'comic' ? 'manga' : 'anime'}
                             />
                           </div>
                           <div className="min-w-0 flex-1">

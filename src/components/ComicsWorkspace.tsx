@@ -16,12 +16,17 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  AnimeSeriesGroup,
   AtlasReview,
   AtlasUserRole,
   ComicEntry,
   ComicPublicationStatus,
   ComicStatus,
+  LibraryEntry,
   ProgressModel,
+  TmdbCoverCacheItem,
+  TmdbMediaType,
+  TmdbSummaryItem,
 } from '@/src/types/atlas';
 import {
   COMICS_API_PROVIDERS,
@@ -101,6 +106,17 @@ interface ComicsWorkspaceProps {
   currentUserId?: string;
   currentUserRole?: AtlasUserRole;
   preloadedReviews?: AtlasReview[];
+  allAnimeEntries?: LibraryEntry[];
+  allMangaEntries?: LibraryEntry[];
+  seriesGroups?: AnimeSeriesGroup[];
+  movieGroups?: AnimeSeriesGroup[];
+  tmdbCoverCache?: Record<string, TmdbCoverCacheItem>;
+  aliases?: Record<string, string>;
+  onOpenAnimeAniList?: (id: number) => void;
+  onOpenManga?: (id: number) => void;
+  onOpenTmdb?: (tmdbId: number, mediaType: TmdbMediaType, preview?: TmdbSummaryItem) => void;
+  initialSelectedComicId?: string | null;
+  onConsumeInitialComic?: () => void;
   onSaveComics?: (next: ComicEntry[]) => Promise<void> | void;
   onNotify?: (text: string, tone?: 'info' | 'error' | 'success') => void;
   viewStateScope?: string;
@@ -140,6 +156,17 @@ export const ComicsWorkspace: React.FC<ComicsWorkspaceProps> = ({
   currentUserId,
   currentUserRole,
   preloadedReviews,
+  allAnimeEntries = [],
+  allMangaEntries = [],
+  seriesGroups = [],
+  movieGroups = [],
+  tmdbCoverCache = {},
+  aliases = {},
+  onOpenAnimeAniList,
+  onOpenManga,
+  onOpenTmdb,
+  initialSelectedComicId = null,
+  onConsumeInitialComic,
   onSaveComics,
   onNotify,
   viewStateScope,
@@ -202,7 +229,14 @@ export const ComicsWorkspace: React.FC<ComicsWorkspaceProps> = ({
       ? initialViewState.visibleLimit
       : 48,
   );
-  const [selectedComicId, setSelectedComicId] = useState<string | null>(null);
+  const [selectedComicId, setSelectedComicId] = useState<string | null>(
+    initialSelectedComicId ?? null,
+  );
+  useEffect(() => {
+    if (!initialSelectedComicId) return;
+    setSelectedComicId(initialSelectedComicId);
+    onConsumeInitialComic?.();
+  }, [initialSelectedComicId, onConsumeInitialComic]);
   const [addOpen, setAddOpen] = useState(false);
 
   const viewStateRef = useRef({
@@ -646,6 +680,17 @@ export const ComicsWorkspace: React.FC<ComicsWorkspaceProps> = ({
         currentUserId={currentUserId}
         currentUserRole={currentUserRole}
         preloadedReviews={preloadedReviews}
+        allAnimeEntries={allAnimeEntries}
+        allMangaEntries={allMangaEntries}
+        comicsEntries={comics}
+        seriesGroups={seriesGroups}
+        movieGroups={movieGroups}
+        tmdbCoverCache={tmdbCoverCache}
+        aliases={aliases}
+        onOpenAnimeAniList={onOpenAnimeAniList}
+        onOpenManga={onOpenManga}
+        onOpenTmdb={onOpenTmdb}
+        onOpenComic={(cid) => setSelectedComicId(cid)}
         onBack={() => setSelectedComicId(null)}
         onUpdate={updateComic}
         onAdjustIssues={handleAdjustIssues}

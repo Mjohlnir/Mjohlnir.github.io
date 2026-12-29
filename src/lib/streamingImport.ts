@@ -452,7 +452,8 @@ function isKnownFranchisePrefix(prefix: string): boolean {
     .replace(/['’‘`]/g, '')
     .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
     .replace(/\s+/g, ' ')
-    .trim();
+    .trim()
+    .replace(/^(?:the|a|an|o|os|as|le|la|les|el|los|las)\s+/i, '');
   return clean.length >= 3 && FRANCHISE_MOVIE_PREFIX_RE.test(clean);
 }
 
@@ -977,6 +978,15 @@ function mapRawStreamingRow(
   const rawSeasonField = getField(row, ['season', 'temporada', 'season_number', 'season_no', 'temp']);
   const rawDate = getField(row, [
     'start_time',
+    'playback_start_datetime',
+    'playback_start_time',
+    'viewing_date',
+    'data_visualizacao',
+    'watch_datetime',
+    'start_date',
+    'play_date',
+    'stream_date',
+    'first_played_at',
     'date',
     'data',
     'watched_at',
@@ -1049,15 +1059,32 @@ function mapRawStreamingRow(
       lowerType,
     );
 
-  // Try parsing compound title when no explicit series column is provided
+  // Parse compound title even when explicitSeries is present so rows like
+  // explicitSeries="Fringe", rawTitle="Fringe - Season 5" extract season=5 instead of falling back to movie/S1E1.
+  const parsedCompound = rawTitle ? splitNetflixCompoundTitle(rawTitle) : null;
   const compound = !explicitSeries
-    ? splitNetflixCompoundTitle(rawTitle)
+    ? parsedCompound || {
+        seriesTitle: '',
+        season: null,
+        episode: null,
+        episodeTitle: '',
+        hasSeasonMarker: false,
+        twoPartPrefix: null,
+      }
     : {
         seriesTitle: explicitSeries,
-        season: seasonFromCol,
-        episode: episodeFromCol,
-        episodeTitle: epTitle || (rawTitle && rawTitle !== explicitSeries ? rawTitle : ''),
-        hasSeasonMarker: Boolean(seasonFromCol != null || episodeFromCol != null || epTitle),
+        season: seasonFromCol ?? (parsedCompound?.hasSeasonMarker ? parsedCompound.season : null),
+        episode: episodeFromCol ?? (parsedCompound?.hasSeasonMarker ? parsedCompound.episode : null),
+        episodeTitle:
+          epTitle ||
+          (parsedCompound?.hasSeasonMarker ? parsedCompound.episodeTitle : '') ||
+          (rawTitle && rawTitle !== explicitSeries ? rawTitle : ''),
+        hasSeasonMarker: Boolean(
+          seasonFromCol != null ||
+            episodeFromCol != null ||
+            epTitle ||
+            parsedCompound?.hasSeasonMarker,
+        ),
         twoPartPrefix: null,
       };
 

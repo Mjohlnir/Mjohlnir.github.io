@@ -1930,6 +1930,28 @@ export function normalizeActivityOverrideDate(raw?: string | null): string | nul
     }
     return null;
   }
+  const br = /^(\d{1,2})[/-](\d{1,2})[/-](\d{4})$/.exec(trimmed);
+  if (br) {
+    const day = Number(br[1]);
+    const month = Number(br[2]);
+    const year = Number(br[3]);
+    if (year < 1900 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31) {
+      return null;
+    }
+    const mm = String(month).padStart(2, '0');
+    const dd = String(day).padStart(2, '0');
+    const candidate = `${br[3]}-${mm}-${dd}`;
+    const parsed = new Date(`${candidate}T12:00:00Z`);
+    if (
+      !Number.isFinite(parsed.getTime()) ||
+      parsed.getUTCFullYear() !== year ||
+      parsed.getUTCMonth() + 1 !== month ||
+      parsed.getUTCDate() !== day
+    ) {
+      return null;
+    }
+    return candidate;
+  }
   const ymd = /^(\d{4})-(\d{2})-(\d{2})/.exec(trimmed);
   if (!ymd) return null;
   const year = Number(ymd[1]);
@@ -1939,7 +1961,16 @@ export function normalizeActivityOverrideDate(raw?: string | null): string | nul
     return null;
   }
   const candidate = `${ymd[1]}-${ymd[2]}-${ymd[3]}`;
-  return Number.isFinite(Date.parse(`${candidate}T12:00:00Z`)) ? candidate : null;
+  const parsed = new Date(`${candidate}T12:00:00Z`);
+  if (
+    !Number.isFinite(parsed.getTime()) ||
+    parsed.getUTCFullYear() !== year ||
+    parsed.getUTCMonth() + 1 !== month ||
+    parsed.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  return candidate;
 }
 
 export function applyActivityDateOverride(params: {
@@ -2611,7 +2642,8 @@ function isKnownFranchiseMoviePrefix(prefix: string): boolean {
   const clean = normalizeSearchText(String(prefix || '').replace(/['’‘`]/g, ''))
     .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
     .replace(/\s+/g, ' ')
-    .trim();
+    .trim()
+    .replace(/^(?:the|a|an|o|os|as|le|la|les|el|los|las)\s+/i, '');
   if (!clean) return false;
   return FRANCHISE_MOVIE_PREFIX_RE.test(clean);
 }

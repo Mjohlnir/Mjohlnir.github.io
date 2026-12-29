@@ -56,11 +56,51 @@ interface PersonDossierModalProps {
     }
   >;
   aliases?: Record<string, string>;
-  onOpenTmdb?: (tmdbId: number, mediaType: TmdbMediaType) => void;
-  onOpenMediaById?: (mediaId: number, type: 'ANIME' | 'MANGA') => void;
+  onOpenTmdb?: (tmdbId: number, mediaType: TmdbMediaType, fromPerson?: PersonDossierTarget) => void;
+  onOpenMediaById?: (
+    mediaId: number,
+    type: 'ANIME' | 'MANGA',
+    fromPerson?: PersonDossierTarget,
+  ) => void;
 }
 
 const CREDITS_PER_PAGE = 12;
+
+const TMDB_DEPT_LABELS: Record<string, string> = {
+  acting: 'Atuação',
+  directing: 'Direção',
+  writing: 'Roteiro',
+  production: 'Produção',
+  creator: 'Criação',
+  sound: 'Música & Som',
+  camera: 'Fotografia',
+  editing: 'Montagem',
+  art: 'Direção de arte',
+  'visual effects': 'Efeitos visuais',
+  'costume & make-up': 'Figurino & Maquiagem',
+};
+
+function resolvePersonEyebrowLabel(
+  person: PersonDossierTarget,
+  tmdbData: TmdbPersonDossier | null,
+  anilistData: AniListStaffDossier | null,
+): string {
+  const roleHint = (person.role || '').trim();
+  const dept = (tmdbData?.knownForDepartment || '').trim().toLowerCase();
+  const primaryOcc = anilistData?.primaryOccupations?.[0]?.trim() || '';
+  if (person.kind === 'tmdb') {
+    const mappedDept = dept ? TMDB_DEPT_LABELS[dept] || tmdbData?.knownForDepartment : '';
+    if (roleHint && !/^personagem|^elenco$/i.test(roleHint)) {
+      if (/^(atriz|ator|diretor|diretora|criador|criadora|roteirista|produtor|produtora|compositor|compositora)$/i.test(roleHint)) {
+        return roleHint;
+      }
+    }
+    if (mappedDept) return mappedDept;
+    return roleHint ? 'Elenco / Equipe' : 'Ficha de pessoa';
+  }
+  if (primaryOcc) return primaryOcc;
+  return roleHint || 'Equipe criativa';
+}
 
 export default function PersonDossierModal({
   person,
@@ -194,14 +234,15 @@ export default function PersonDossierModal({
   );
 
   const handleOpenWork = (work: PersonPortfolioWork) => {
+    if (!person) return;
     if (work.tmdbId && work.tmdbMediaType && onOpenTmdb) {
       onClose();
-      onOpenTmdb(work.tmdbId, work.tmdbMediaType);
+      onOpenTmdb(work.tmdbId, work.tmdbMediaType, person);
       return;
     }
     if (work.anilistId && (work.kind === 'ANIME' || work.kind === 'MANGA') && onOpenMediaById) {
       onClose();
-      onOpenMediaById(work.anilistId, work.kind);
+      onOpenMediaById(work.anilistId, work.kind, person);
     }
   };
 
@@ -245,7 +286,7 @@ export default function PersonDossierModal({
 
             <div className="min-w-0 flex-1 pr-8">
               <div className="font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-muted">
-                {person.kind === 'tmdb' ? 'TMDB · Pessoa' : 'AniList · Equipe'}
+                {resolvePersonEyebrowLabel(person, tmdbData, anilistData)}
               </div>
               <h2 className="mt-1 font-display text-2xl font-bold leading-tight text-ink">
                 {displayName}

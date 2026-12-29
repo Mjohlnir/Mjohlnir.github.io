@@ -263,9 +263,21 @@ export function isStrongMovieOrSpecialWatchRow(
     if (EXPLICIT_STANDALONE_SPECIAL_RE.test(rawTitle)) return true;
   }
 
-  // Feature-length playback (>= 55 min) without a generic episode label indicates a movie/special
+  // Feature-length playback (>= 55 min) without a generic episode label indicates a movie/special,
+  // EXCEPT for structured series/miniseries episodes (e.g. Chernobyl 58–72 min) with season > 0 and episode > 0.
+  const episodeNum = toFiniteNumber(row.episode);
+  const isStructuredSeriesEpisode =
+    season !== null &&
+    season > 0 &&
+    episodeNum !== null &&
+    episodeNum > 0;
   const durationMs = toFiniteNumber(row.duration_ms);
-  if (durationMs !== null && durationMs >= 55 * 60 * 1000 && !isGenericEpTitle) {
+  if (
+    !isStructuredSeriesEpisode &&
+    durationMs !== null &&
+    durationMs >= 55 * 60 * 1000 &&
+    !isGenericEpTitle
+  ) {
     return true;
   }
 

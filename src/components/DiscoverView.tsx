@@ -12,13 +12,42 @@ import {
   translateGenre,
 } from '@/src/lib/mediaHelpers';
 import { normalizeSearchText } from '@/src/lib/progress';
-import type { AniListMedia, LibraryEntry, MediaType } from '@/src/types/atlas';
+import type {
+  AniListMedia,
+  AnimeSeriesGroup,
+  ComicEntry,
+  LibraryEntry,
+  MediaType,
+  TmdbCoverCacheItem,
+  TmdbMediaType,
+  TmdbSummaryItem,
+} from '@/src/types/atlas';
+
+export type DiscoverCategory = 'MANGA' | 'ANIME' | 'SERIES' | 'MOVIE' | 'COMIC';
+export type DiscoverEraFilter = 'all' | '2020plus' | '2010s' | '2000s' | 'classic';
+type DiscoverFormatFilter = 'all' | 'series' | 'movie';
+
+export function matchesDiscoverEra(year: number | null | undefined, era: DiscoverEraFilter): boolean {
+  if (era === 'all') return true;
+  if (!year || !Number.isFinite(year) || year <= 0) return false;
+  if (era === '2020plus') return year >= 2020;
+  if (era === '2010s') return year >= 2010 && year <= 2019;
+  if (era === '2000s') return year >= 2000 && year <= 2009;
+  if (era === 'classic') return year <= 1999;
+  return true;
+}
 
 interface DiscoverViewProps {
   mangaEntries: LibraryEntry[];
   animeEntries: LibraryEntry[];
+  comicsEntries?: ComicEntry[];
+  seriesGroups?: AnimeSeriesGroup[];
+  movieGroups?: AnimeSeriesGroup[];
+  tmdbCoverCache?: Record<string, TmdbCoverCacheItem>;
   aliases: Record<string, string>;
   onOpenDiscoverMedia: (media: AniListMedia, mediaType: MediaType) => void;
+  onOpenTmdb?: (tmdbId: number, mediaType: TmdbMediaType, preview?: TmdbSummaryItem) => void;
+  onOpenComic?: (comicId: string) => void;
   initialMediaType?: MediaType;
   initialCandidates?: AniListMedia[];
 }
@@ -26,9 +55,6 @@ interface DiscoverViewProps {
 const DISCOVER_CACHE_KEY = 'atlas-discover-cache-v3';
 const DISCOVER_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const DISCOVER_TIMEOUT_MS = 18000;
-
-type DiscoverEraFilter = 'all' | 'recent' | 'modern' | 'classic';
-type DiscoverFormatFilter = 'all' | 'series' | 'movie';
 
 interface DiscoverCacheBucket {
   signature: string;
@@ -111,12 +137,19 @@ function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promi
 export function DiscoverView({
   mangaEntries,
   animeEntries,
+  comicsEntries = [],
+  seriesGroups = [],
+  movieGroups = [],
+  tmdbCoverCache = {},
   aliases,
   onOpenDiscoverMedia,
+  onOpenTmdb,
+  onOpenComic,
   initialMediaType = 'MANGA',
   initialCandidates,
 }: DiscoverViewProps) {
-  const [mediaType, setMediaType] = useState<MediaType>(initialMediaType);
+  const [discoverCategory, setDiscoverCategory] = useState<DiscoverCategory>(initialMediaType);
+  const mediaType: MediaType = discoverCategory === 'ANIME' ? 'ANIME' : 'MANGA';
   const [candidatesByType, setCandidatesByType] = useState<Partial<Record<MediaType, AniListMedia[]>>>(
     () => (initialCandidates ? { [initialMediaType]: initialCandidates } : {}),
   );
@@ -248,11 +281,9 @@ export function DiscoverView({
       if (formatFilter === 'series' && fmt === 'MOVIE') return false;
       if (formatFilter === 'movie' && fmt !== 'MOVIE') return false;
 
-      // Apply era filter
+      // Apply era filter (2020+, 2010–2019, 2000–2009, Clássicos <= 1999)
       const year = m.seasonYear || m.startDate?.year || 0;
-      if (eraFilter === 'recent' && (!year || year < currentYear - 3)) return false;
-      if (eraFilter === 'modern' && (!year || year < 2018 || year >= currentYear - 3)) return false;
-      if (eraFilter === 'classic' && (!year || year >= 2018)) return false;
+      if (!matchesDiscoverEra(year, eraFilter)) return false;
 
       // Skip movies/specials/sequels belonging to a franchise already in the user's library
       // while explicitly preserving genuine spin-offs (e.g. Sword Oratoria).
@@ -295,17 +326,19 @@ export function DiscoverView({
     }
 
     const recentBucket: typeof groups = [];
-    const modernBucket: typeof groups = [];
+    const tensBucket: typeof groups = [];
+    const zerosBucket: typeof groups = [];
     const classicBucket: typeof groups = [];
     for (const item of groups) {
       const year = item.media.seasonYear || item.media.startDate?.year || 0;
-      if (year >= currentYear - 3) recentBucket.push(item);
-      else if (year >= 2018) modernBucket.push(item);
+      if (year >= 2020) recentBucket.push(item);
+      else if (year >= 2010) tensBucket.push(item);
+      else if (year >= 2000) zerosBucket.push(item);
       else classicBucket.push(item);
     }
 
     const mixed: typeof groups = [];
-    const queues = [recentBucket, modernBucket, recentBucket, classicBucket];
+    const queues = [recentBucket, tensBucket, zerosBucket, classicBucket];
     const safetyMax = groups.length * 2;
     let added = 0;
     let step = 0;
@@ -324,6 +357,70 @@ export function DiscoverView({
     }
     return mixed;
   }, [activeCandidates, referenceEntries, aliases, eraFilter, formatFilter]);
+
+  const localCatalogItems = useMemo(() => {
+    if (discoverCategory === 'MANGA' || discoverCategory === 'ANIME') return [];
+    if (discoverCategory === 'COMIC') {
+      return comicsEntries
+        .filter((c) => matchesDiscoverEra(c.year, eraFilter))
+        .map((c) => ({
+          id: `comic:${c.id}`,
+          title: c.title,
+          coverUrl: c.coverUrl || '',
+          year: c.year ?? null,
+          score: c.rating != null ? `${c.rating}/10` : null,
+          subtitle: [c.publisher, c.year, ...(c.genres || []).slice(0, 2)].filter(Boolean).join(' · '),
+          kind: 'manga' as const,
+          onOpen: () => onOpenComic?.(c.id),
+        }))
+        .sort((a, b) => (b.year || 0) - (a.year || 0));
+    }
+    const groups = discoverCategory === 'MOVIE' ? movieGroups : seriesGroups;
+    const mt: TmdbMediaType = discoverCategory === 'MOVIE' ? 'movie' : 'tv';
+    const seen = new Set<string>();
+    const out: Array<{
+      id: string;
+      title: string;
+      coverUrl: string;
+      year: number | null;
+      score: string | null;
+      subtitle: string;
+      kind: 'anime';
+      onOpen: () => void;
+    }> = [];
+    for (const g of groups) {
+      const cached = tmdbCoverCache[g.id];
+      if (!cached || cached.unmatched || !cached.id) continue;
+      const key = `${mt}:${cached.id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const year = cached.year ?? g.rows.find((r) => r.production_year)?.production_year ?? null;
+      if (!matchesDiscoverEra(year, eraFilter)) continue;
+      const title = cached.ptTitle || cached.title || g.title;
+      out.push({
+        id: key,
+        title,
+        coverUrl: cached.url || '',
+        year,
+        score: cached.voteAverage != null ? `${cached.voteAverage.toFixed(1)}/10` : null,
+        subtitle: [year, ...(cached.genres || []).slice(0, 2)].filter(Boolean).join(' · '),
+        kind: 'anime',
+        onOpen: () =>
+          onOpenTmdb?.(cached.id!, mt, {
+            id: cached.id!,
+            mediaType: mt,
+            title,
+            originalTitle: cached.originalTitle ?? null,
+            year,
+            posterUrl: cached.url ?? null,
+            backdropUrl: cached.backdropUrl ?? null,
+            overview: null,
+            voteAverage: cached.voteAverage ?? null,
+          }),
+      });
+    }
+    return out.sort((a, b) => (b.year || 0) - (a.year || 0));
+  }, [discoverCategory, comicsEntries, movieGroups, seriesGroups, tmdbCoverCache, eraFilter, onOpenComic, onOpenTmdb]);
 
   return (
     <div className="space-y-6">
@@ -351,12 +448,13 @@ export function DiscoverView({
             className="rounded-xl border border-white/10 bg-[#0b1019] px-3 py-2 text-xs font-medium text-[#cbd5e1]"
           >
             <option value="all">Todas as épocas</option>
-            <option value="recent">Recentes (2023+)</option>
-            <option value="modern">Modernos (2018–2022)</option>
-            <option value="classic">Clássicos</option>
+            <option value="2020plus">Recentes (2020+)</option>
+            <option value="2010s">2010–2019</option>
+            <option value="2000s">2000–2009</option>
+            <option value="classic">Clássicos (até 1999)</option>
           </select>
 
-          {mediaType === 'ANIME' && (
+          {discoverCategory === 'ANIME' && (
             <select
               aria-label="Filtrar formato"
               value={formatFilter}
@@ -369,41 +467,87 @@ export function DiscoverView({
             </select>
           )}
 
-          <button
-            type="button"
-            disabled={loading}
-            onClick={() => void loadRecommendations(true)}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-[#0b1019] px-3 py-2 text-xs font-semibold text-[#cbd5e1] transition hover:border-[#eab56b]/50 hover:text-white disabled:opacity-50"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} aria-hidden="true" />
-            {loading ? 'Consultando…' : 'Atualizar sugestões'}
-          </button>
+          {(discoverCategory === 'MANGA' || discoverCategory === 'ANIME') && (
+            <button
+              type="button"
+              disabled={loading}
+              onClick={() => void loadRecommendations(true)}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-[#0b1019] px-3 py-2 text-xs font-semibold text-[#cbd5e1] transition hover:border-[#eab56b]/50 hover:text-white disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} aria-hidden="true" />
+              {loading ? 'Consultando…' : 'Atualizar sugestões'}
+            </button>
+          )}
 
-          <div className="inline-flex rounded-xl border border-white/10 bg-[#0b1019] p-1">
-            <button
-              type="button"
-              onClick={() => {
-                setMediaType('MANGA');
-                setFormatFilter('all');
-              }}
-              className={`rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
-                mediaType === 'MANGA' ? 'bg-[#eab56b] text-[#140e06]' : 'text-[#9eb0c7] hover:text-white'
-              }`}
-            >
-              Descobrir Mangás
-            </button>
-            <button
-              type="button"
-              onClick={() => setMediaType('ANIME')}
-              className={`rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
-                mediaType === 'ANIME' ? 'bg-[#43c9bf] text-[#081314]' : 'text-[#9eb0c7] hover:text-white'
-              }`}
-            >
-              Descobrir Animes
-            </button>
+          <div className="inline-flex flex-wrap rounded-xl border border-white/10 bg-[#0b1019] p-1">
+            {(
+              [
+                { id: 'MANGA', label: 'Mangás', active: 'bg-[#eab56b] text-[#140e06]' },
+                { id: 'ANIME', label: 'Animes', active: 'bg-[#43c9bf] text-[#081314]' },
+                { id: 'SERIES', label: 'Séries', active: 'bg-violet-400 text-[#120b24]' },
+                { id: 'MOVIE', label: 'Filmes', active: 'bg-sky-400 text-[#081421]' },
+                { id: 'COMIC', label: 'Quadrinhos', active: 'bg-amber-300 text-[#1c1304]' },
+              ] as const
+            ).map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => {
+                  setDiscoverCategory(tab.id);
+                  if (tab.id !== 'ANIME') setFormatFilter('all');
+                }}
+                className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                  discoverCategory === tab.id ? tab.active : 'text-[#9eb0c7] hover:text-white'
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
           </div>
         </div>
       </section>
+
+      {discoverCategory !== 'MANGA' && discoverCategory !== 'ANIME' ? (
+        localCatalogItems.length === 0 ? (
+          <div className="rounded-2xl border border-white/[0.07] bg-[#111824] p-10 text-center text-sm text-[#9eb0c7]">
+            Nenhum título em cache para esta categoria e época. Ajuste o filtro de época ou sincronize seus metadados.
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+            {localCatalogItems.slice(0, 48).map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                onClick={item.onOpen}
+                className="group flex flex-col overflow-hidden rounded-xl border border-white/[0.07] bg-[#111824] text-left transition hover:border-[#eab56b]/50"
+              >
+                <div className="aspect-[2/3] w-full overflow-hidden bg-[#0c121c]">
+                  <MediaImage
+                    src={item.coverUrl}
+                    alt={item.title}
+                    kind={item.kind}
+                    className="transition-transform duration-300 group-hover:scale-[1.03]"
+                  />
+                </div>
+                <div className="flex flex-1 flex-col justify-between gap-2 p-4">
+                  <div className="space-y-1">
+                    {item.score && (
+                      <p className="text-[11px] font-semibold text-[#eab56b]">Nota {item.score}</p>
+                    )}
+                    <h3 className="line-clamp-2 font-display text-sm font-semibold text-white">
+                      {item.title}
+                    </h3>
+                    {item.subtitle && (
+                      <p className="line-clamp-2 text-[11px] text-[#8d9fb6]">{item.subtitle}</p>
+                    )}
+                  </div>
+                </div>
+              </button>
+            ))}
+          </div>
+        )
+      ) : (
+      <>
 
       {error && (
         <div
@@ -532,6 +676,8 @@ export function DiscoverView({
             );
           })}
         </div>
+      )}
+      </>
       )}
     </div>
   );
