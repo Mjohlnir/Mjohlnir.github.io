@@ -116,6 +116,28 @@ function writeViewUserParam(userId: string | null) {
   window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`);
 }
 
+const ADMIN_SESSION_CACHE_TTL_MS = 15 * 60_000;
+let sessionUsersSnapshot: {
+  fetchedAt: number;
+  users: AtlasUserRecord[];
+  tablesReady: boolean;
+  migrationReady: boolean;
+} | null = null;
+let sessionInvitesSnapshot: {
+  fetchedAt: number;
+  invites: AtlasInviteRecord[];
+  tablesReady: boolean;
+} | null = null;
+
+function buildDraftsMap(usersList: AtlasUserRecord[]) {
+  return Object.fromEntries(
+    usersList.map((u) => [
+      getDraftKey(u),
+      { role: u.role, status: u.status, permissions: { ...u.permissions } },
+    ]),
+  );
+}
+
 export function AdminUsersView({
   initialUsers,
   initialInvites,
@@ -123,8 +145,23 @@ export function AdminUsersView({
   initialViewingUserId = null,
   onNotify,
 }: AdminUsersViewProps) {
-  const [invites, setInvites] = useState<AtlasInviteRecord[]>(initialInvites || []);
-  const [invitesReady, setInvitesReady] = useState(true);
+  const cachedUsers =
+    !initialUsers &&
+    sessionUsersSnapshot &&
+    Date.now() - sessionUsersSnapshot.fetchedAt < ADMIN_SESSION_CACHE_TTL_MS
+      ? sessionUsersSnapshot
+      : null;
+  const cachedInvites =
+    !initialInvites &&
+    sessionInvitesSnapshot &&
+    Date.now() - sessionInvitesSnapshot.fetchedAt < ADMIN_SESSION_CACHE_TTL_MS
+      ? sessionInvitesSnapshot
+      : null;
+
+  const [invites, setInvites] = useState<AtlasInviteRecord[]>(
+    initialInvites || cachedInvites?.invites || [],
+  );
+  const [invitesReady, setInvitesReady] = useState(cachedInvites ? cachedInvites.tablesReady : true);
   const [loadingInvites, setLoadingInvites] = useState(false);
   const [inviteEmail, setInviteEmail] = useState('');
   const [inviteNote, setInviteNote] = useState('');
@@ -133,20 +170,13 @@ export function AdminUsersView({
   const [inviteStatus, setInviteStatus] = useState('');
   const [inviteError, setInviteError] = useState('');
   const [copiedCode, setCopiedCode] = useState('');
-  const [users, setUsers] = useState<AtlasUserRecord[]>(initialUsers || []);
+  const [users, setUsers] = useState<AtlasUserRecord[]>(initialUsers || cachedUsers?.users || []);
   const [drafts, setDrafts] = useState<
     Record<string, { role: AtlasUserRole; status: AtlasUserStatus; permissions: AtlasUserPermissions }>
-  >(() =>
-    Object.fromEntries(
-      (initialUsers || []).map((u) => [
-        getDraftKey(u),
-        { role: u.role, status: u.status, permissions: { ...u.permissions } },
-      ]),
-    ),
-  );
-  const [loading, setLoading] = useState(!initialUsers);
-  const [tablesReady, setTablesReady] = useState(true);
-  const [migrationReady, setMigrationReady] = useState(true);
+  >(() => buildDraftsMap(initialUsers || cachedUsers?.users || []));
+  const [loading, setLoading] = useState(!initialUsers && !cachedUsers);
+  const [tablesReady, setTablesReady] = useState(cachedUsers ? cachedUsers.tablesReady : true);
+  const [migrationReady, setMigrationReady] = useState(cachedUsers ? cachedUsers.migrationReady : true);
   const [errorMsg, setErrorMsg] = useState('');
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<UserFilter>('all');
@@ -193,21 +223,32 @@ export function AdminUsersView({
   }, []);
 
   const loadUsers = useCallback(async (force = false) => {
+    if (
+      !force &&
+      sessionUsersSnapshot &&
+      Date.now() - sessionUsersSnapshot.fetchedAt < ADMIN_SESSION_CACHE_TTL_MS
+    ) {
+      setTablesReady(sessionUsersSnapshot.tablesReady);
+      setMigrationReady(sessionUsersSnapshot.migrationReady);
+      setUsers(sessionUsersSnapshot.users);
+      setDrafts(buildDraftsMap(sessionUsersSnapshot.users));
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     setErrorMsg('');
     try {
       const res = await listAdminUsers({ force });
+      sessionUsersSnapshot = {
+        fetchedAt: Date.now(),
+        users: res.users,
+        tablesReady: res.tablesReady,
+        migrationReady: res.migrationReady,
+      };
       setTablesReady(res.tablesReady);
       setMigrationReady(res.migrationReady);
       setUsers(res.users);
-      setDrafts(
-        Object.fromEntries(
-          res.users.map((u) => [
-            getDraftKey(u),
-            { role: u.role, status: u.status, permissions: { ...u.permissions } },
-          ]),
-        ),
-      );
+      setDrafts(buildDraftsMap(res.users));
     } catch (err) {
       setErrorMsg(
         err instanceof Error ? err.message : 'Não foi possível carregar a lista de usuários.',
@@ -217,10 +258,24 @@ export function AdminUsersView({
     }
   }, []);
 
-  const loadInvites = useCallback(async () => {
+  const loadInvites = useCallback(async (force = false) => {
+    if (
+      !force &&
+      sessionInvitesSnapshot &&
+      Date.now() - sessionInvitesSnapshot.fetchedAt < ADMIN_SESSION_CACHE_TTL_MS
+    ) {
+      setInvitesReady(sessionInvitesSnapshot.tablesReady);
+      setInvites(sessionInvitesSnapshot.invites);
+      return;
+    }
     setLoadingInvites(true);
     try {
       const res = await listAdminInvites();
+      sessionInvitesSnapshot = {
+        fetchedAt: Date.now(),
+        invites: res.invites,
+        tablesReady: res.tablesReady,
+      };
       setInvitesReady(res.tablesReady);
       setInvites(res.invites);
       setInviteError('');
@@ -235,7 +290,7 @@ export function AdminUsersView({
 
   useEffect(() => {
     if (initialInvites) return;
-    void loadInvites();
+    void loadInvites(false);
   }, [initialInvites, loadInvites]);
 
   async function handleCreateInvite(e: React.FormEvent) {
@@ -249,7 +304,11 @@ export function AdminUsersView({
         note: inviteNote,
         expiresDays: inviteDays,
       });
-      setInvites((prev) => [created, ...prev]);
+      setInvites((prev) => {
+        const next = [created, ...prev];
+        sessionInvitesSnapshot = { fetchedAt: Date.now(), invites: next, tablesReady: true };
+        return next;
+      });
       setInvitesReady(true);
       setInviteEmail('');
       setInviteNote('');
@@ -278,7 +337,7 @@ export function AdminUsersView({
 
   useEffect(() => {
     if (initialUsers) return;
-    void loadUsers();
+    void loadUsers(false);
   }, [initialUsers, loadUsers]);
 
   useEffect(() => {
@@ -385,13 +444,17 @@ export function AdminUsersView({
         status: d.status,
         permissions: d.permissions,
       });
-      setUsers((prev) =>
-        prev.map((row) =>
+      setUsers((prev) => {
+        const next = prev.map((row) =>
           row.user_id === user.user_id
             ? { ...row, ...updated, last_sign_in_at: row.last_sign_in_at }
             : row,
-        ),
-      );
+        );
+        if (sessionUsersSnapshot) {
+          sessionUsersSnapshot = { ...sessionUsersSnapshot, users: next, fetchedAt: Date.now() };
+        }
+        return next;
+      });
       setDrafts((prev) => ({
         ...prev,
         [getDraftKey(user)]: {
@@ -500,7 +563,7 @@ export function AdminUsersView({
           <button
             type="button"
             disabled={loadingInvites}
-            onClick={() => void loadInvites()}
+            onClick={() => void loadInvites(true)}
             className="rounded-lg border border-white/10 bg-[#0b1019] px-2.5 py-1 text-[11px] font-medium text-[#cbd5e1] hover:text-white disabled:opacity-50"
           >
             {loadingInvites ? 'Atualizando…' : 'Atualizar lista'}
@@ -645,11 +708,19 @@ export function AdminUsersView({
                         onClick={async () => {
                           try {
                             await revokeAdminInvite(inv.id);
-                            setInvites((prev) =>
-                              prev.map((row) =>
-                                row.id === inv.id ? { ...row, status: 'revoked' } : row,
-                              ),
-                            );
+                            setInvites((prev) => {
+                              const next = prev.map((row) =>
+                                row.id === inv.id ? { ...row, status: 'revoked' as const } : row,
+                              );
+                              if (sessionInvitesSnapshot) {
+                                sessionInvitesSnapshot = {
+                                  ...sessionInvitesSnapshot,
+                                  invites: next,
+                                  fetchedAt: Date.now(),
+                                };
+                              }
+                              return next;
+                            });
                           } catch (err) {
                             setInviteStatus(
                               err instanceof Error ? err.message : 'Erro ao revogar.',

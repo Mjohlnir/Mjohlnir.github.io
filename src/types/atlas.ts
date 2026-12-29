@@ -369,6 +369,8 @@ export interface TmdbCoverCacheItem {
   originCountries?: string[];
   overview?: string | null;
   genres?: string[];
+  networks?: string[];
+  studios?: string[];
   voteAverage?: number | null;
   year?: number | null;
   imdbId?: string | null;
@@ -493,6 +495,7 @@ export interface AnimeCoverCacheItem {
   id?: number;
   averageScore?: number | null;
   genres?: string[];
+  studios?: string[];
   format?: string;
   seasonYear?: number;
   status?: string;

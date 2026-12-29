@@ -32,6 +32,8 @@ export interface GlobalSearchItem {
   subtitle: string;
   coverUrl: string;
   searchText: string;
+  altTitlesText?: string;
+  collectionText?: string;
   onSelect: () => void;
 }
 
@@ -68,7 +70,14 @@ const CATEGORY_ORDER: GlobalSearchCategory[] = ['anime', 'manga', 'comic', 'seri
 
 const BILINGUAL_FRANCHISE_ALIASES: Array<[string, string[]]> = [
   ['lord of the rings', ['senhor dos aneis', 'sociedade do anel', 'duas torres', 'retorno do rei', 'fellowship of the ring', 'two towers', 'return of the king']],
-  ['senhor dos aneis', ['lord of the rings', 'fellowship of the ring', 'two towers', 'return of the king']],
+  ['senhor dos aneis', ['lord of the rings', 'fellowship of the ring', 'two towers', 'return of the king', 'sociedade do anel', 'duas torres', 'retorno do rei']],
+  ['senhor dos', ['senhor dos aneis', 'lord of the rings']],
+  ['senhor', ['senhor dos aneis', 'lord of the rings']],
+  ['aneis', ['senhor dos aneis', 'lord of the rings']],
+  ['fellowship', ['sociedade do anel', 'lord of the rings']],
+  ['sociedade do anel', ['fellowship of the ring', 'lord of the rings']],
+  ['duas torres', ['two towers', 'lord of the rings']],
+  ['retorno do rei', ['return of the king', 'lord of the rings']],
   ['star wars', ['guerra nas estrelas']],
   ['guerra nas estrelas', ['star wars']],
   ['dark knight', ['cavaleiro das trevas', 'batman']],
@@ -95,19 +104,54 @@ const BILINGUAL_FRANCHISE_ALIASES: Array<[string, string[]]> = [
   ['planeta dos macacos', ['planet of the apes']],
 ];
 
-function expandSearchQueryVariants(rawQuery: string): string[][] {
+function expandSearchQueryVariants(rawQuery: string): Array<{ tokens: string[]; phrase: string; isAlias: boolean; isFranchiseRoot: boolean }> {
   const baseTokens = tokenizeSearchWords(rawQuery);
   if (!baseTokens.length) return [];
-  const variants: string[][] = [baseTokens];
   const joined = baseTokens.join(' ');
+  const variants: Array<{ tokens: string[]; phrase: string; isAlias: boolean; isFranchiseRoot: boolean }> = [
+    { tokens: baseTokens, phrase: joined, isAlias: false, isFranchiseRoot: false },
+  ];
+  const seen = new Set<string>([joined]);
   for (const [needle, alts] of BILINGUAL_FRANCHISE_ALIASES) {
-    if (joined.includes(needle)) {
-      for (const alt of alts) {
-        variants.push(tokenizeSearchWords(joined.replace(needle, alt)));
-      }
+    const exactOrWordHit =
+      joined === needle ||
+      joined.startsWith(`${needle} `) ||
+      joined.endsWith(` ${needle}`) ||
+      joined.includes(` ${needle} `);
+    if (!exactOrWordHit) continue;
+    for (const alt of alts) {
+      const nextPhrase = joined === needle ? alt : joined.replace(needle, alt);
+      const nextTokens = tokenizeSearchWords(nextPhrase);
+      const norm = nextTokens.join(' ');
+      if (!norm || seen.has(norm)) continue;
+      seen.add(norm);
+      variants.push({
+        tokens: nextTokens,
+        phrase: norm,
+        isAlias: true,
+        isFranchiseRoot:
+          needle === 'senhor dos aneis' ||
+          needle === 'senhor dos' ||
+          needle === 'senhor' ||
+          needle === 'lord of the rings',
+      });
     }
   }
   return variants;
+}
+
+function haystackMatchesTokens(words: string[], phraseHaystack: string, tokens: string[], phrase: string): { matched: boolean; exactPhrase: boolean; allWordStarts: boolean } {
+  if (!tokens.length) return { matched: false, exactPhrase: false, allWordStarts: false };
+  const exactPhrase = phrase.length >= 2 && (` ${phraseHaystack} `.includes(` ${phrase} `));
+  const allWordStarts = tokens.every((tok) =>
+    words.some((w) => w === tok || (tok.length >= 3 && w.startsWith(tok))),
+  );
+  if (exactPhrase || allWordStarts) {
+    return { matched: true, exactPhrase, allWordStarts };
+  }
+  // Allow substring fallback only for long single tokens (>= 5 chars) to prevent "lord" matching unrelated words
+  const fallback = tokens.length === 1 && tokens[0].length >= 5 && phraseHaystack.includes(tokens[0]);
+  return { matched: fallback, exactPhrase: false, allWordStarts: false };
 }
 
 export function GlobalSearchBar({
@@ -314,6 +358,12 @@ export function GlobalSearchBar({
           .filter(Boolean)
           .join(' '),
       );
+      const altTitlesText = normalizeSearchText(
+        [g.title, cached?.title, cached?.ptTitle, cached?.originalTitle, cached?.englishTitle]
+          .filter(Boolean)
+          .join(' '),
+      );
+      const collectionText = normalizeSearchText(cached?.collectionName || '');
       items.push({
         id: `series:${g.id}`,
         category: 'series',
@@ -321,6 +371,8 @@ export function GlobalSearchBar({
         subtitle: parts.join(' · '),
         coverUrl,
         searchText,
+        altTitlesText,
+        collectionText,
         onSelect: () => onOpenAnimeSeriesRef.current(g.id),
       });
     }
@@ -361,6 +413,12 @@ export function GlobalSearchBar({
           .filter(Boolean)
           .join(' '),
       );
+      const altTitlesText = normalizeSearchText(
+        [g.title, cached?.title, cached?.ptTitle, cached?.originalTitle, cached?.englishTitle]
+          .filter(Boolean)
+          .join(' '),
+      );
+      const collectionText = normalizeSearchText(cached?.collectionName || '');
       items.push({
         id: `movie:${g.id}`,
         category: 'movie',
@@ -368,6 +426,8 @@ export function GlobalSearchBar({
         subtitle: parts.join(' · '),
         coverUrl,
         searchText,
+        altTitlesText,
+        collectionText,
         onSelect: () => onOpenAnimeSeriesRef.current(g.id),
       });
     }
@@ -431,21 +491,76 @@ export function GlobalSearchBar({
       return { grouped: byCat, flatResults: [] as GlobalSearchItem[], totalMatches: 0 };
     }
 
-    const qNorm = queryVariants[0].join(' ');
+    const qNorm = queryVariants[0].phrase;
+    const isLotrQuery =
+      qNorm === 'senhor' ||
+      qNorm.includes('senhor dos aneis') ||
+      qNorm.includes('lord of the rings') ||
+      qNorm.includes('sociedade do anel') ||
+      qNorm.includes('duas torres') ||
+      qNorm.includes('retorno do rei');
+
     const scored: Array<{ item: GlobalSearchItem; score: number }> = [];
     for (const item of searchItems) {
-      const cleanHaystack = tokenizeSearchWords(item.searchText).join(' ');
+      const hayWords = tokenizeSearchWords(item.searchText);
+      const hayPhrase = hayWords.join(' ');
+      const titleWords = tokenizeSearchWords(item.title);
+      const titlePhrase = titleWords.join(' ');
+      const altWords = item.altTitlesText ? tokenizeSearchWords(item.altTitlesText) : [];
+      const altPhrase = altWords.join(' ');
+      const colWords = item.collectionText ? tokenizeSearchWords(item.collectionText) : [];
+      const colPhrase = colWords.join(' ');
+
+      let bestScore = 0;
       let matched = false;
-      for (const tokens of queryVariants) {
-        if (tokens.length && tokens.every((tok) => cleanHaystack.includes(tok))) {
-          matched = true;
-          break;
+      for (const variant of queryVariants) {
+        const res = haystackMatchesTokens(hayWords, hayPhrase, variant.tokens, variant.phrase);
+        if (!res.matched) continue;
+        matched = true;
+        let s = variant.isAlias ? 20 : 25;
+        if (titlePhrase === variant.phrase) {
+          s = 120;
+        } else if (titlePhrase.startsWith(variant.phrase)) {
+          s = 100;
+        } else if (` ${titlePhrase} `.includes(` ${variant.phrase} `)) {
+          s = 90;
+        } else if (colPhrase && (` ${colPhrase} `.includes(` ${variant.phrase} `))) {
+          s = 85;
+        } else if (altPhrase && (` ${altPhrase} `.includes(` ${variant.phrase} `))) {
+          s = 80;
+        } else if (
+          haystackMatchesTokens(titleWords, titlePhrase, variant.tokens, variant.phrase).allWordStarts
+        ) {
+          s = 70;
+        } else if (res.exactPhrase) {
+          s = 45;
+        } else if (res.allWordStarts) {
+          s = 35;
+        }
+        if (variant.isFranchiseRoot && (s >= 80 || (colPhrase && /lord of the rings|senhor dos aneis/.test(colPhrase)))) {
+          s += 30;
+        }
+        if (s > bestScore) bestScore = s;
+      }
+
+      if (!matched) continue;
+
+      // Boost core LOTR trilogy entries and keep unrelated "Lord of War" / "Lazy Lord" / "Isekai Maou" below
+      if (isLotrQuery) {
+        const isActualLotr =
+          /senhor dos aneis|lord of the rings|sociedade do anel|fellowship of the ring|duas torres|two towers|retorno do rei|return of the king/.test(
+            `${titlePhrase} ${altPhrase} ${colPhrase}`,
+          );
+        if (isActualLotr) {
+          bestScore += 60;
+        } else if (qNorm.includes('senhor dos aneis') || qNorm.includes('lord of the rings')) {
+          continue;
+        } else {
+          bestScore -= 25;
         }
       }
-      if (!matched) continue;
-      const titleNorm = tokenizeSearchWords(item.title).join(' ');
-      const score = titleNorm === qNorm ? 4 : titleNorm.startsWith(qNorm) ? 3 : titleNorm.includes(qNorm) ? 2 : 1;
-      scored.push({ item, score });
+
+      scored.push({ item, score: bestScore });
     }
 
     scored.sort((a, b) => b.score - a.score || a.item.title.localeCompare(b.item.title, 'pt-BR'));

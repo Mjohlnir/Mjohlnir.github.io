@@ -14,6 +14,7 @@ import { MangaWorkspace } from '@/src/components/MangaWorkspace';
 import { MediaDossier } from '@/src/components/MediaDossier';
 import { MediaModal, type ModalTarget } from '@/src/components/MediaModal';
 import type { PersonDossierTarget } from '@/src/components/PersonDossierModal';
+import StudioDossierModal, { type StudioDossierTarget } from '@/src/components/StudioDossierModal';
 import { ProfileView } from '@/src/components/ProfileView';
 import { RatingsRankingView } from '@/src/components/RatingsRankingView';
 import { ReviewsHubView } from '@/src/components/ReviewsHubView';
@@ -202,6 +203,7 @@ interface DossierHistoryEntry {
   scrollY: number;
   label: string;
   person?: PersonDossierTarget | null;
+  studio?: StudioDossierTarget | null;
 }
 
 function isViewStateSection(
@@ -588,12 +590,15 @@ export default function App() {
   const [dossierHistoryStack, setDossierHistoryStack] = useState<DossierHistoryEntry[]>([]);
   const [dossierInitialScrollY, setDossierInitialScrollY] = useState<number | null>(null);
   const [dossierInitialPerson, setDossierInitialPerson] = useState<PersonDossierTarget | null>(null);
+  const [dossierInitialStudio, setDossierInitialStudio] = useState<StudioDossierTarget | null>(null);
+  const [workspaceStudio, setWorkspaceStudio] = useState<StudioDossierTarget | null>(null);
   const [pendingComicId, setPendingComicId] = useState<string | null>(null);
   const [globalTagFilter, setGlobalTagFilter] = useState<string | null>(null);
 
   const toastCounter = useRef(0);
   const loadedUserId = useRef('');
   const pendingPersonForNextBackRef = useRef<PersonDossierTarget | null>(null);
+  const pendingStudioForNextBackRef = useRef<StudioDossierTarget | null>(null);
   const dossierOriginSectionRef = useRef<ViewStateSection | null>(null);
   const sharedDossierOriginSectionRef = useRef<ViewStateSection | null>(null);
   const prevSharedSlugRef = useRef<string | null>(null);
@@ -2886,7 +2891,9 @@ export default function App() {
 
   function navigateToDossier(nextTarget: ModalTarget) {
     const rememberedPerson = pendingPersonForNextBackRef.current;
+    const rememberedStudio = pendingStudioForNextBackRef.current;
     pendingPersonForNextBackRef.current = null;
+    pendingStudioForNextBackRef.current = null;
     if (!dossierTarget) {
       if (isViewStateSection(section) && mainViewStateScope) {
         const currentScrollY = getCurrentWindowScrollY();
@@ -2900,6 +2907,7 @@ export default function App() {
       }
       setDossierInitialScrollY(null);
       setDossierInitialPerson(null);
+      setDossierInitialStudio(null);
     } else {
       const currentLabel = getDossierDisplayLabel(
         dossierTarget,
@@ -2915,10 +2923,12 @@ export default function App() {
           scrollY: currentScrollY,
           label: currentLabel,
           ...(rememberedPerson ? { person: rememberedPerson } : {}),
+          ...(rememberedStudio ? { studio: rememberedStudio } : {}),
         },
       ]);
       setDossierInitialScrollY(null);
       setDossierInitialPerson(null);
+      setDossierInitialStudio(null);
     }
     setDossierTarget(nextTarget);
   }
@@ -2929,11 +2939,13 @@ export default function App() {
       setDossierHistoryStack((prev) => prev.slice(0, -1));
       setDossierInitialScrollY(previous.scrollY);
       setDossierInitialPerson(previous.person ?? null);
+      setDossierInitialStudio(previous.studio ?? null);
       setDossierTarget(previous.target);
       return;
     }
     setDossierInitialScrollY(null);
     setDossierInitialPerson(null);
+    setDossierInitialStudio(null);
     setDossierTarget(null);
     const origin = dossierOriginSectionRef.current;
     dossierOriginSectionRef.current = null;
@@ -2946,9 +2958,11 @@ export default function App() {
   function clearMainDossierStack() {
     dossierOriginSectionRef.current = null;
     pendingPersonForNextBackRef.current = null;
+    pendingStudioForNextBackRef.current = null;
     setDossierHistoryStack([]);
     setDossierInitialScrollY(null);
     setDossierInitialPerson(null);
+    setDossierInitialStudio(null);
   }
 
   function openComicDossier(comicId: string) {
@@ -3461,6 +3475,7 @@ export default function App() {
                   onSaveCrunchyMetadata={noopAsync}
                   onOpenManga={(id, dm) => openSharedManga(id, dm)}
                   onOpenAnimeAniList={(id, dm) => openSharedAnimeAniList(id, dm)}
+                  onOpenAnimeSeries={openSharedWatchGroup}
                   onOpenTmdb={openSharedTmdb}
                   onOpenComic={(cid) => {
                     setSharedDossierTarget(null);
@@ -3909,11 +3924,16 @@ export default function App() {
               }}
               onOpenManga={(id, discoverMedia) => openMangaDossier(id, discoverMedia)}
               onOpenAnimeAniList={(id, discoverMedia) => openAnimeAniListDossier(id, discoverMedia)}
+              onOpenAnimeSeries={openAnimeSeriesDossier}
               onOpenTmdb={openTmdbDossier}
               onOpenComic={openComicDossier}
               initialPerson={dossierInitialPerson}
               onRememberPerson={(person) => {
                 pendingPersonForNextBackRef.current = person;
+              }}
+              initialStudio={dossierInitialStudio}
+              onRememberStudio={(studio) => {
+                pendingStudioForNextBackRef.current = studio;
               }}
               onSelectTag={(tag) => {
                 clearMainDossierStack();
@@ -4063,6 +4083,7 @@ export default function App() {
               }}
               onOpenAnimeSeries={openAnimeSeriesDossier}
               onOpenAnimeAniList={(id) => openAnimeAniListDossier(id)}
+              onOpenStudio={(studio) => setWorkspaceStudio(studio)}
               activities={activities}
               activityDateOverrides={activityDateOverrides}
               animeRatings={animeRatings}
@@ -4087,6 +4108,7 @@ export default function App() {
                 setBanners((prev) => ({ ...prev, series: updated }));
               }}
               onOpenGroup={openAnimeSeriesDossier}
+              onOpenStudio={(studio) => setWorkspaceStudio(studio)}
             />
           ) : section === 'filmes' ? (
             <SeriesMoviesWorkspace
@@ -4111,6 +4133,7 @@ export default function App() {
                 setBanners((prev) => ({ ...prev, filmes: updated }));
               }}
               onOpenGroup={openAnimeSeriesDossier}
+              onOpenStudio={(studio) => setWorkspaceStudio(studio)}
             />
           ) : section === 'quadrinhos' ? (
             <ComicsWorkspace
@@ -4125,6 +4148,7 @@ export default function App() {
               onOpenAnimeAniList={(id) => openAnimeAniListDossier(id)}
               onOpenManga={(id) => openMangaDossier(id)}
               onOpenTmdb={openTmdbDossier}
+              onOpenStudio={(studio) => setWorkspaceStudio(studio)}
               initialSelectedComicId={pendingComicId}
               onConsumeInitialComic={() => setPendingComicId(null)}
               currentUserId={user.id}
@@ -4272,6 +4296,11 @@ export default function App() {
               rejectedTmdbSuggestions={rejectedTmdbSuggestions}
               movieGroups={watchGroupClassification.movieGroups}
               seriesGroups={watchGroupClassification.seriesGroups}
+              animeGroups={watchGroupClassification.animeOnlyGroups}
+              mangaEntries={mangaEntries}
+              animeEntries={animeEntries}
+              animeCoverCache={animeCoverCache}
+              aliases={aliases}
               animeMetadata={animeMetadata}
               tmdbCoverCache={tmdbCoverCache}
               activityDateOverrides={activityDateOverrides}
@@ -4662,6 +4691,37 @@ export default function App() {
         onOpenDossier={(t) => {
           setModalTarget(null);
           navigateToDossier(t);
+        }}
+      />
+
+      <StudioDossierModal
+        studio={workspaceStudio}
+        onClose={() => setWorkspaceStudio(null)}
+        animeEntries={animeEntries}
+        comicsEntries={comics}
+        animeGroups={watchGroupClassification.animeOnlyGroups}
+        seriesGroups={watchGroupClassification.seriesGroups}
+        movieGroups={watchGroupClassification.movieGroups}
+        animeMetadata={animeMetadata}
+        animeCoverCache={animeCoverCache}
+        tmdbCoverCache={tmdbCoverCache}
+        aliases={aliases}
+        animeRatings={animeRatings}
+        onOpenAnimeAniList={(id) => {
+          setWorkspaceStudio(null);
+          openAnimeAniListDossier(id);
+        }}
+        onOpenAnimeSeries={(seriesId) => {
+          setWorkspaceStudio(null);
+          openAnimeSeriesDossier(seriesId);
+        }}
+        onOpenTmdb={(id, mt) => {
+          setWorkspaceStudio(null);
+          openTmdbDossier(id, mt);
+        }}
+        onOpenComic={(comicId) => {
+          setWorkspaceStudio(null);
+          openComicDossier(comicId);
         }}
       />
 

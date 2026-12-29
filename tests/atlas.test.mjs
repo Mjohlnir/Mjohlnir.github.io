@@ -13770,5 +13770,361 @@ test('Prompt 1B Etapa 2B-2: atlas-sync fallback de temporada TMDb, bloqueio de r
   assert.match(edgeSrc, /deleteAtlasCacheSafe\(admin, ADMIN_USERS_SUMMARY_CACHE_KEY\)/);
 });
 
+test('Prompt 1C-1: ranking LOTR/Senhor, rótulo Jellyfin sem (Movies), sinopse expansível, cache AdminUsersView, ruído temático e autodiagnóstico cruzado', async () => {
+  const fs = await import('node:fs');
+  const React = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { DataAuditView } = loadTsModule('src/components/DataAuditView.tsx');
+
+  // 1. formatDisplayJellyfinLibraryName remove (Movies) e traduz nomes genéricos
+  assert.equal(mediaHelpers.formatDisplayJellyfinLibraryName('Filmes (Movies)'), 'Filmes');
+  assert.equal(mediaHelpers.formatDisplayJellyfinLibraryName('Movies', { omitGeneric: true }), '');
+  assert.equal(mediaHelpers.formatDisplayJellyfinLibraryName('Filmes (Movies)', { omitGeneric: true }), '');
+  assert.equal(mediaHelpers.formatDisplayJellyfinLibraryName('Cinema Clássico (Movies)', { omitGeneric: true }), 'Cinema Clássico');
+
+  // 2. resolveTrailerEmbedUrl aceita youtube.com/shorts
+  assert.equal(
+    mediaHelpers.resolveTrailerEmbedUrl(null, 'https://www.youtube.com/shorts/abc123DEF45'),
+    'https://www.youtube-nocookie.com/embed/abc123DEF45?rel=0',
+  );
+
+  // 3. buildCrossMediaAuditDiagnostics consolida sem capa, sem total, divergência PT-BR vs canônico, curtas e lotes 10+ vs 3-9
+  const gotRows = Array.from({ length: 73 }, (_, idx) =>
+    cloud.normalizeWatchRecord({
+      id: `jf:got:${idx + 1}`,
+      series_id: 'jf:got',
+      series: 'Game of Thrones',
+      season: 1,
+      episode: idx + 1,
+      date: '2026-12-20T12:00:00Z',
+      completed: true,
+      provider: 'jellyfin',
+    }),
+  );
+  const bingeRows = Array.from({ length: 4 }, (_, idx) =>
+    cloud.normalizeWatchRecord({
+      id: `cr:binge:${idx + 1}`,
+      series_id: 'cr:binge',
+      series: 'Canções da Noite',
+      season: 1,
+      episode: idx + 1,
+      date: '2026-12-21T12:00:00Z',
+      completed: true,
+      provider: 'crunchyroll',
+    }),
+  );
+  const [gotGroup] = mediaHelpers.groupWatchEventsBySeries(gotRows);
+  const [bingeGroup] = mediaHelpers.groupWatchEventsBySeries(bingeRows);
+  const auditSummary = mediaHelpers.buildCrossMediaAuditDiagnostics({
+    animeEntries: [
+      {
+        id: 1,
+        anilist_id: 999001,
+        media_type: 'ANIME',
+        status: 'CURRENT',
+        progress: 2,
+        score: 0,
+        media: {
+          id: 999001,
+          format: 'TV_SHORT',
+          title: { english: 'Re:ZERO SHORTS', romaji: 'Re:Zero Shorts' },
+          episodes: null,
+          coverImage: {},
+        },
+      },
+    ],
+    animeGroups: [bingeGroup],
+    seriesGroups: [gotGroup],
+    animeCoverCache: {
+      [bingeGroup.id]: { id: 141391, title: 'Call of the Night', url: '' },
+    },
+    aliases: {},
+  });
+  assert.ok(auditSummary.counts.missing_cover >= 2);
+  assert.ok(auditSummary.counts.missing_total >= 2);
+  assert.ok(auditSummary.counts.title_divergence >= 1);
+  assert.ok(auditSummary.counts.short_or_special >= 1);
+  assert.equal(auditSummary.highBatchCount, 1);
+  assert.equal(auditSummary.normalBingeCount, 1);
+  assert.match(auditSummary.reportText, /Autodiagnóstico cruzado/);
+  assert.match(auditSummary.reportText, /Canções da Noite/);
+  assert.match(auditSummary.reportText, /Game of Thrones/);
+  assert.match(auditSummary.reportText, /Re:ZERO SHORTS/);
+
+  // 4. DataAuditView renderiza painel data-section="cross-media-audit" com botão Copiar resumo
+  const auditHtml = renderToStaticMarkup(
+    React.createElement(DataAuditView, {
+      issues: [],
+      animeGroups: [bingeGroup],
+      seriesGroups: [gotGroup],
+      animeCoverCache: { [bingeGroup.id]: { id: 141391, title: 'Call of the Night', url: '' } },
+      onRefreshMissingStaff: async () => {},
+      onRefreshChapterSources: async () => {},
+      onOpenManga: () => {},
+      onOpenAnimeAniList: () => {},
+      onOpenAnimeSeries: () => {},
+    }),
+  );
+  assert.match(auditHtml, /data-section="cross-media-audit"/);
+  assert.match(auditHtml, /Copiar resumo/);
+  assert.match(auditHtml, /Divergências PT-BR/);
+  assert.match(auditHtml, /Curtas \/ especiais/);
+
+  // 5. Fiação estática 1C-1 (ranking LOTR, expansão de sinopse, fallback trailer, cache sessão AdminUsersView, filtro ruído temático)
+  const searchSrc = fs.readFileSync('src/components/GlobalSearchBar.tsx', 'utf8');
+  assert.match(searchSrc, /isLotrQuery/);
+  assert.match(searchSrc, /haystackMatchesTokens/);
+  assert.match(searchSrc, /collectionText/);
+
+  const dossierSrc = fs.readFileSync('src/components/MediaDossier.tsx', 'utf8');
+  assert.match(dossierSrc, /formatDisplayJellyfinLibraryName/);
+  assert.match(dossierSrc, /expandedSeasonKeys/);
+  assert.match(dossierSrc, /Ler sinopse completa/);
+  assert.match(dossierSrc, /fallbackAniListTrailerUrl/);
+  assert.match(dossierSrc, /similarLocal\.length > 0 \|\| crossMediaForAniList\.length > 0/);
+
+  const adminSrc = fs.readFileSync('src/components/AdminUsersView.tsx', 'utf8');
+  assert.match(adminSrc, /sessionUsersSnapshot/);
+  assert.match(adminSrc, /sessionInvitesSnapshot/);
+
+  const cloudSrc = fs.readFileSync('src/lib/cloud.ts', 'utf8');
+  assert.match(cloudSrc, /ADMIN_USERS_CACHE_TTL_MS = 15 \* 60_000/);
+
+  // 6. Ruído temático: "Food Wars" não deve virar "Política" por causa da palavra "War"
+  const noiseCheck = tmdb.findCrossMediaAnimeMangaMatches({
+    title: 'Food Wars!',
+    genres: ['Comedy'],
+    overview: 'Cooking academy culinary competition.',
+    animeEntries: [
+      {
+        id: 2,
+        anilist_id: 888001,
+        media_type: 'ANIME',
+        status: 'COMPLETED',
+        progress: 12,
+        score: 8,
+        media: {
+          id: 888001,
+          title: { english: 'Political Empire', romaji: 'Political Empire' },
+          genres: ['Drama'],
+          description: 'An empire conspiracy in the government senate.',
+        },
+      },
+    ],
+    mangaEntries: [],
+  });
+  assert.equal(noiseCheck.length, 0);
+
+  // 7. Travas preservadas
+  assert.equal(tmdb.TMDB_MATCHER_VERSION, 10);
+  assert.equal(mediaHelpers.ANIME_MATCHER_VERSION, 4);
+});
+
+test('Prompt 1C-2: cache de estúdios/emissoras, normalização, cruzamento de catálogo, StudioDossierModal e retorno na pilha', async () => {
+  const fs = await import('node:fs');
+  const React = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { default: StudioDossierModal } = loadTsModule('src/components/StudioDossierModal.tsx');
+
+  // 1. TMDb cache persiste networks e studios em build, compact e merge
+  const builtTmdb = tmdb.buildTmdbCoverCacheItem({
+    id: 87108,
+    mediaType: 'tv',
+    title: 'Chernobyl',
+    genres: ['Drama'],
+    networks: ['HBO', 'HBO'],
+    studios: ['Sister Pictures', 'Warner Bros. Television'],
+    tmdbUrl: 'https://www.themoviedb.org/tv/87108',
+    cast: [],
+    crew: [],
+    recommendations: [],
+    similar: [],
+  });
+  assert.deepEqual(builtTmdb.networks, ['HBO']);
+  assert.deepEqual(builtTmdb.studios, ['Sister Pictures', 'Warner Bros. Television']);
+
+  const compactedTmdb = tmdb.compactTmdbCoverCacheItem(builtTmdb, { dropOverview: true, dropBackdrop: true });
+  assert.deepEqual(compactedTmdb.networks, ['HBO']);
+  assert.deepEqual(compactedTmdb.studios, ['Sister Pictures', 'Warner Bros. Television']);
+
+  const mergedTmdb = tmdb.mergeTmdbCoverCaches(
+    { 'tv:87108': builtTmdb },
+    { 'tv:87108': { id: 87108, mediaType: 'tv', url: 'https://image.tmdb.org/t/p/w500/x.jpg', matcherVersion: 10 } },
+    { preferPatch: true },
+  );
+  assert.deepEqual(mergedTmdb['tv:87108'].networks, ['HBO']);
+  assert.deepEqual(mergedTmdb['tv:87108'].studios, ['Sister Pictures', 'Warner Bros. Television']);
+
+  // 2. Anime cover cache preserva studios em merge
+  const mergedAnimeCache = mediaHelpers.mergeAnimeCoverCaches(
+    { 'cr:bocchi': { id: 130003, url: 'https://s4.anilist.co/b.jpg', studios: ['CloverWorks'], matcherVersion: 4 } },
+    { 'cr:bocchi': { id: 130003, url: 'https://s4.anilist.co/b.jpg', episodes: 12, matcherVersion: 4 } },
+  );
+  assert.deepEqual(mergedAnimeCache['cr:bocchi'].studios, ['CloverWorks']);
+
+  // 3. Normalização, opções de filtro e ordenação (estúdios de animação primeiro)
+  assert.equal(mediaHelpers.normalizeStudioName('Universal Pictures, Inc.'), 'universal pictures');
+  assert.equal(mediaHelpers.normalizeStudioName('CloverWorks Ltd.'), 'cloverworks');
+  const extracted = mediaHelpers.extractAniListStudioNames({
+    studios: {
+      nodes: [
+        { name: 'Aniplex', isAnimationStudio: false },
+        { name: 'CloverWorks', isAnimationStudio: true },
+        { name: 'CloverWorks Inc.', isAnimationStudio: true },
+      ],
+    },
+  });
+  assert.deepEqual(extracted, ['CloverWorks', 'Aniplex']);
+
+  const options = mediaHelpers.collectStudioFilterOptions([
+    ['CloverWorks', 'Aniplex'],
+    ['CloverWorks Inc.'],
+    ['MAPPA'],
+  ]);
+  assert.equal(options[0].name, 'CloverWorks');
+  assert.equal(options[0].count, 2);
+  assert.equal(mediaHelpers.matchesStudioFilter('CloverWorks', ['CloverWorks Inc.']), true);
+  assert.equal(mediaHelpers.matchesStudioFilter('CloverWorks', ['MAPPA']), false);
+
+  // 4. buildStudioPortfolioSummary cruza anime, série, filme e HQ com deduplicação
+  const bocchiEntry = {
+    id: 1,
+    anilist_id: 130003,
+    media_type: 'ANIME',
+    status: 'COMPLETED',
+    progress: 12,
+    score: 9,
+    updatedAt: 1700000000,
+    media: {
+      id: 130003,
+      format: 'TV',
+      title: { english: 'Bocchi the Rock!' },
+      episodes: 12,
+      seasonYear: 2022,
+      averageScore: 88,
+      studios: { nodes: [{ name: 'CloverWorks', isAnimationStudio: true }] },
+    },
+  };
+  const [bocchiWatchGroup] = mediaHelpers.groupWatchEventsBySeries([
+    cloud.normalizeWatchRecord({
+      id: 'cr:bocchi:1',
+      series_id: 'cr:bocchi',
+      series: 'Bocchi the Rock!',
+      season: 1,
+      episode: 1,
+      date: '2025-01-10T10:00:00Z',
+      completed: true,
+      provider: 'crunchyroll',
+    }),
+  ]);
+  const [chernobylGroup] = mediaHelpers.groupWatchEventsBySeries([
+    cloud.normalizeWatchRecord({
+      id: 'jf:chernobyl:1',
+      series_id: 'jf:chernobyl',
+      series: 'Chernobyl',
+      season: 1,
+      episode: 1,
+      date: '2025-02-01T10:00:00Z',
+      completed: true,
+      provider: 'jellyfin',
+    }),
+  ]);
+  const [oppGroup] = mediaHelpers.groupWatchEventsBySeries([
+    cloud.normalizeWatchRecord({
+      id: 'jf:opp:1',
+      series_id: 'jf:opp',
+      series: 'Oppenheimer',
+      date: '2025-03-01T10:00:00Z',
+      completed: true,
+      provider: 'jellyfin',
+    }),
+  ]);
+
+  const cloverSummary = mediaHelpers.buildStudioPortfolioSummary({
+    studioName: 'CloverWorks',
+    animeEntries: [bocchiEntry],
+    animeGroups: [bocchiWatchGroup],
+    animeCoverCache: {
+      [bocchiWatchGroup.id]: { id: 130003, url: null, studios: ['CloverWorks'], matcherVersion: 4 },
+    },
+  });
+  assert.equal(cloverSummary.totalCount, 1);
+  assert.equal(cloverSummary.completedCount, 1);
+  assert.equal(cloverSummary.avgPersonalScore, 9);
+  assert.equal(cloverSummary.byKind.ANIME, 1);
+
+  const universalSummary = mediaHelpers.buildStudioPortfolioSummary({
+    studioName: 'Universal',
+    movieGroups: [oppGroup],
+    seriesGroups: [chernobylGroup],
+    tmdbCoverCache: {
+      [oppGroup.id]: { id: 872585, mediaType: 'movie', url: null, title: 'Oppenheimer', year: 2023, studios: ['Universal Pictures'] },
+      [chernobylGroup.id]: { id: 87108, mediaType: 'tv', url: null, title: 'Chernobyl', year: 2019, networks: ['HBO'] },
+    },
+  });
+  assert.equal(universalSummary.totalCount, 1);
+  assert.equal(universalSummary.works[0].title, 'Oppenheimer');
+  assert.ok(universalSummary.relatedNames.includes('Universal Pictures'));
+
+  const hboSummary = mediaHelpers.buildStudioPortfolioSummary({
+    studioName: 'HBO',
+    seriesGroups: [chernobylGroup],
+    tmdbCoverCache: {
+      [chernobylGroup.id]: { id: 87108, mediaType: 'tv', url: null, title: 'Chernobyl', year: 2019, networks: ['HBO'] },
+    },
+  });
+  assert.equal(hboSummary.totalCount, 1);
+  assert.equal(hboSummary.works[0].roleLabel, 'Emissora');
+
+  // 5. Renderização da janela dedicada StudioDossierModal
+  const modalHtml = renderToStaticMarkup(
+    React.createElement(StudioDossierModal, {
+      studio: { name: 'CloverWorks', kind: 'studio', source: 'anilist' },
+      onClose: () => {},
+      animeEntries: [bocchiEntry],
+      animeGroups: [bocchiWatchGroup],
+      animeCoverCache: {
+        [bocchiWatchGroup.id]: { id: 130003, url: null, studios: ['CloverWorks'], matcherVersion: 4 },
+      },
+    }),
+  );
+  assert.match(modalHtml, /data-modal="studio-dossier"/);
+  assert.match(modalHtml, /Estúdio de animação/);
+  assert.match(modalHtml, /CloverWorks/);
+  assert.match(modalHtml, /Bocchi the Rock!/);
+  assert.match(modalHtml, /1 concluídos/);
+
+  // 6. Fiação de retorno previsível na pilha de navegação (separada de PersonDossierModal)
+  const appSrc = fs.readFileSync('src/App.tsx', 'utf8');
+  assert.match(appSrc, /studio\?:\s*StudioDossierTarget\s*\|\s*null/);
+  assert.match(appSrc, /pendingStudioForNextBackRef/);
+  assert.match(appSrc, /onRememberStudio=/);
+  assert.match(appSrc, /initialStudio=\{dossierInitialStudio\}/);
+  assert.match(appSrc, /<StudioDossierModal/);
+
+  const dossierSrc = fs.readFileSync('src/components/MediaDossier.tsx', 'utf8');
+  assert.match(dossierSrc, /<StudioDossierModal/);
+  assert.match(dossierSrc, /extractAniListStudioNames/);
+
+  const animeWsSrc = fs.readFileSync('src/components/AnimeWorkspace.tsx', 'utf8');
+  assert.match(animeWsSrc, /studioFilter/);
+  assert.match(animeWsSrc, /Filtrar por estúdio/);
+
+  const seriesWsSrc = fs.readFileSync('src/components/SeriesMoviesWorkspace.tsx', 'utf8');
+  assert.match(seriesWsSrc, /studioFilter/);
+  assert.match(seriesWsSrc, /Filtrar por emissora ou estúdio/);
+
+  const comicsWsSrc = fs.readFileSync('src/components/ComicsWorkspace.tsx', 'utf8');
+  assert.match(comicsWsSrc, /onOpenStudio/);
+
+  // 7. Travas intactas e zero count:'exact' no atlas-sync
+  const edgeSrc = fs.readFileSync('supabase/functions/atlas-sync/index.ts', 'utf8');
+  assert.doesNotMatch(edgeSrc, /count:\s*'exact'/);
+  assert.equal(tmdb.TMDB_MATCHER_VERSION, 10);
+  assert.equal(mediaHelpers.ANIME_MATCHER_VERSION, 4);
+});
+
+
+
 
 

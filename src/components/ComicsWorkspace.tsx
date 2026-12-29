@@ -1,6 +1,7 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   BookMarked,
+  Building2,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
@@ -37,6 +38,7 @@ import {
   type ComicSearchResult,
 } from '@/src/lib/comicsApi';
 import { collator } from '@/src/lib/progress';
+import type { StudioDossierTarget } from '@/src/lib/mediaHelpers';
 import {
   compareOptionalNumberDesc,
   normalizeSortKey,
@@ -115,6 +117,7 @@ interface ComicsWorkspaceProps {
   onOpenAnimeAniList?: (id: number) => void;
   onOpenManga?: (id: number) => void;
   onOpenTmdb?: (tmdbId: number, mediaType: TmdbMediaType, preview?: TmdbSummaryItem) => void;
+  onOpenStudio?: (studio: StudioDossierTarget) => void;
   initialSelectedComicId?: string | null;
   onConsumeInitialComic?: () => void;
   onSaveComics?: (next: ComicEntry[]) => Promise<void> | void;
@@ -165,6 +168,7 @@ export const ComicsWorkspace: React.FC<ComicsWorkspaceProps> = ({
   onOpenAnimeAniList,
   onOpenManga,
   onOpenTmdb,
+  onOpenStudio,
   initialSelectedComicId = null,
   onConsumeInitialComic,
   onSaveComics,
@@ -839,19 +843,34 @@ export const ComicsWorkspace: React.FC<ComicsWorkspaceProps> = ({
               ))}
             </select>
             {publishers.length > 0 && (
-              <select
-                aria-label="Filtrar por editora"
-                value={publisherFilter}
-                onChange={(e) => setPublisherFilter(e.target.value)}
-                className="rounded-lg border border-white/10 bg-[#090d14] px-2.5 py-2 text-xs text-white"
-              >
-                <option value="ALL">Todas as editoras</option>
-                {publishers.map((p) => (
-                  <option key={p} value={p}>
-                    {p}
-                  </option>
-                ))}
-              </select>
+              <div className="flex items-center gap-1.5">
+                <select
+                  aria-label="Filtrar por editora"
+                  value={publisherFilter}
+                  onChange={(e) => setPublisherFilter(e.target.value)}
+                  className="rounded-lg border border-white/10 bg-[#090d14] px-2.5 py-2 text-xs text-white"
+                >
+                  <option value="ALL">Todas as editoras</option>
+                  {publishers.map((p) => (
+                    <option key={p} value={p}>
+                      {p}
+                    </option>
+                  ))}
+                </select>
+                {publisherFilter !== 'ALL' && onOpenStudio && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onOpenStudio({ name: publisherFilter, kind: 'publisher', source: 'comics' })
+                    }
+                    aria-label={`Abrir catálogo da editora ${publisherFilter}`}
+                    title={`Abrir janela de ${publisherFilter}`}
+                    className="flex h-[34px] w-[34px] shrink-0 items-center justify-center rounded-lg border border-amber-400/40 bg-amber-400/10 text-amber-200 transition hover:bg-amber-400/20"
+                  >
+                    <Building2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                )}
+              </div>
             )}
             <select
               aria-label="Ordenar quadrinhos"

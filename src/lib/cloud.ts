@@ -1704,7 +1704,7 @@ export async function listAdminInvites(): Promise<{
 const USERS_MIGRATION_HINT =
   'Aplique a migração SQL de permissões de usuários (20261219120000_admin_user_permissions.sql) no Supabase e execute o deploy de atlas-sync.';
 
-const ADMIN_USERS_CACHE_TTL_MS = 60_000;
+const ADMIN_USERS_CACHE_TTL_MS = 15 * 60_000;
 let adminUsersCache: {
   fetchedAt: number;
   data: { tablesReady: boolean; migrationReady: boolean; users: AtlasUserRecord[] };

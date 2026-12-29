@@ -19,6 +19,7 @@ import type {
   ComicEntry,
   FuzzyDate,
   LibraryEntry,
+  TmdbCoverCacheItem,
   TmdbMediaType,
   TmdbPersonCreditItem,
   WatchEvent,
@@ -4080,6 +4081,10 @@ function mergeAnimeCoverItems(
       Array.isArray(primary.genres) && primary.genres.length > 0
         ? primary.genres
         : keep?.genres,
+    studios:
+      Array.isArray(primary.studios) && primary.studios.length > 0
+        ? primary.studios
+        : keep?.studios,
     format: primary.format ?? keep?.format,
     seasonYear: primary.seasonYear ?? keep?.seasonYear,
     status: primary.status ?? keep?.status,
@@ -5005,6 +5010,30 @@ const WATCH_PROVIDER_LABELS: Record<string, string> = {
 export function formatWatchProviderLabel(provider?: string | null): string {
   const key = (provider || 'crunchyroll').trim().toLowerCase();
   return WATCH_PROVIDER_LABELS[key] || provider || 'Crunchyroll';
+}
+
+export function formatDisplayJellyfinLibraryName(
+  raw?: string | null,
+  options?: { omitGeneric?: boolean },
+): string {
+  const original = String(raw || '').trim();
+  if (!original) return '';
+  let cleaned = original
+    .replace(/\s*\(\s*(?:movies|films?|tv\s*shows?|shows?|series|animes?)\s*\)\s*$/i, '')
+    .trim();
+  const low = cleaned.toLowerCase();
+  if (low === 'movies' || low === 'movie' || low === 'films' || low === 'film') {
+    cleaned = 'Filmes';
+  } else if (low === 'tv shows' || low === 'tv show' || low === 'shows' || low === 'series') {
+    cleaned = 'Séries';
+  }
+  if (options?.omitGeneric) {
+    const cleanedLow = cleaned.toLowerCase();
+    if (!cleanedLow || cleanedLow === 'filmes' || cleanedLow === 'séries' || cleanedLow === 'series' || cleanedLow === 'movies') {
+      return '';
+    }
+  }
+  return cleaned;
 }
 
 /**
@@ -7049,7 +7078,7 @@ export function resolveTrailerEmbedUrl(
       const host = parsed.hostname.toLowerCase();
       if (host.includes('youtube.com') || host.includes('youtube-nocookie.com')) {
         const vParam = parsed.searchParams.get('v')?.trim() || '';
-        const embedMatch = parsed.pathname.match(/\/embed\/([a-zA-Z0-9_-]{6,32})/);
+        const embedMatch = parsed.pathname.match(/\/(?:embed|shorts)\/([a-zA-Z0-9_-]{6,32})/);
         const videoId = SAFE_VIDEO_ID_RE.test(vParam)
           ? vParam
           : embedMatch && SAFE_VIDEO_ID_RE.test(embedMatch[1])
@@ -7888,5 +7917,744 @@ export function buildPersonPortfolioSummary(params: {
     badges,
   };
 }
+
+export type CrossMediaAuditCategory =
+  | 'missing_cover'
+  | 'missing_total'
+  | 'title_divergence'
+  | 'short_or_special'
+  | 'batch_anomaly';
+
+export interface CrossMediaAuditItem {
+  id: string;
+  category: CrossMediaAuditCategory;
+  severity: 'high' | 'warning' | 'info';
+  title: string;
+  subtitle: string;
+  mediaKind: 'anime' | 'manga' | 'series' | 'movie';
+  openKind: 'manga' | 'anime_anilist' | 'watch_group';
+  openId: string | number;
+  count?: number;
+}
+
+export interface CrossMediaAuditSummary {
+  items: CrossMediaAuditItem[];
+  counts: Record<CrossMediaAuditCategory, number>;
+  highBatchCount: number;
+  normalBingeCount: number;
+  reportText: string;
+}
+
+const SHORT_OR_SPECIAL_TITLE_RE = /\b(?:shorts?|mini\s*anime|chibi|specials?|ova|ona|recap|bonus)\b/i;
+
+export function buildCrossMediaAuditDiagnostics(params: {
+  mangaEntries?: LibraryEntry[];
+  animeEntries?: LibraryEntry[];
+  animeGroups?: AnimeSeriesGroup[];
+  seriesGroups?: AnimeSeriesGroup[];
+  movieGroups?: AnimeSeriesGroup[];
+  animeMetadata?: Record<string, AnimeSeriesMetadata>;
+  animeCoverCache?: Record<string, AnimeCoverCacheItem>;
+  tmdbCoverCache?: Record<string, TmdbCoverCacheItem>;
+  aliases?: Record<string, string>;
+}): CrossMediaAuditSummary {
+  const {
+    mangaEntries = [],
+    animeEntries = [],
+    animeGroups = [],
+    seriesGroups = [],
+    movieGroups = [],
+    animeMetadata = {},
+    animeCoverCache = {},
+    tmdbCoverCache = {},
+    aliases = {},
+  } = params;
+
+  const items: CrossMediaAuditItem[] = [];
+  const seen = new Set<string>();
+  const push = (item: CrossMediaAuditItem) => {
+    const key = `${item.category}:${item.openKind}:${item.openId}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    items.push(item);
+  };
+
+  let highBatchCount = 0;
+  let normalBingeCount = 0;
+
+  // 1) Mangás
+  for (const e of mangaEntries) {
+    const m = e.media;
+    const title = resolveMediaTitle(m, aliases);
+    const cover = resolveCoverUrl(m);
+    if (!cover) {
+      push({
+        id: `mc:manga:${e.anilist_id}`,
+        category: 'missing_cover',
+        severity: 'warning',
+        title,
+        subtitle: 'Mangá sem capa no AniList',
+        mediaKind: 'manga',
+        openKind: 'manga',
+        openId: e.anilist_id,
+      });
+    }
+    const romaji = (m.title?.romaji || '').trim();
+    const eng = (m.title?.english || '').trim();
+    const alias = (aliases[String(e.anilist_id)] || '').trim();
+    if (alias && eng && normalizeSearchText(alias) !== normalizeSearchText(eng) && normalizeSearchText(alias) !== normalizeSearchText(romaji)) {
+      push({
+        id: `td:manga:${e.anilist_id}`,
+        category: 'title_divergence',
+        severity: 'info',
+        title: alias,
+        subtitle: `Alias local diverge do canônico: ${eng || romaji}`,
+        mediaKind: 'manga',
+        openKind: 'manga',
+        openId: e.anilist_id,
+      });
+    }
+  }
+
+  // 2) Animes (AniList)
+  for (const e of animeEntries) {
+    const m = e.media;
+    const title = resolveMediaTitle(m, aliases);
+    const cover = resolveCoverUrl(m);
+    if (!cover) {
+      push({
+        id: `mc:anime:${e.anilist_id}`,
+        category: 'missing_cover',
+        severity: 'warning',
+        title,
+        subtitle: 'Anime sem capa no AniList',
+        mediaKind: 'anime',
+        openKind: 'anime_anilist',
+        openId: e.anilist_id,
+      });
+    }
+    const isShort =
+      m.format === 'SPECIAL' ||
+      m.format === 'TV_SHORT' ||
+      SHORT_OR_SPECIAL_TITLE_RE.test(title) ||
+      SHORT_OR_SPECIAL_TITLE_RE.test(m.title?.english || '') ||
+      SHORT_OR_SPECIAL_TITLE_RE.test(m.title?.romaji || '');
+    if (isShort) {
+      push({
+        id: `ss:anime:${e.anilist_id}`,
+        category: 'short_or_special',
+        severity: 'info',
+        title,
+        subtitle: `Curta/especial (${m.format || 'SPECIAL'})`,
+        mediaKind: 'anime',
+        openKind: 'anime_anilist',
+        openId: e.anilist_id,
+      });
+    }
+    if (!m.episodes && m.format !== 'MOVIE') {
+      push({
+        id: `mt:anime:${e.anilist_id}`,
+        category: 'missing_total',
+        severity: 'info',
+        title,
+        subtitle: `Sem total de episódios informado (${e.progress || 0} assistidos)`,
+        mediaKind: 'anime',
+        openKind: 'anime_anilist',
+        openId: e.anilist_id,
+      });
+    }
+    const canonical = (m.title?.english || m.title?.romaji || '').trim();
+    const alias = (aliases[String(e.anilist_id)] || '').trim();
+    if (
+      alias &&
+      canonical &&
+      normalizeSearchText(alias) !== normalizeSearchText(canonical) &&
+      normalizeSearchText(alias) !== normalizeSearchText(m.title?.romaji || '')
+    ) {
+      push({
+        id: `td:anime:${e.anilist_id}`,
+        category: 'title_divergence',
+        severity: 'info',
+        title: alias,
+        subtitle: `PT-BR/local diverge do canônico: ${canonical}`,
+        mediaKind: 'anime',
+        openKind: 'anime_anilist',
+        openId: e.anilist_id,
+      });
+    }
+  }
+
+  // 3) Watch groups (Animes, Séries, Filmes)
+  const checkWatchGroups = (groups: AnimeSeriesGroup[], mediaKind: 'anime' | 'series' | 'movie') => {
+    for (const g of groups) {
+      const meta = animeMetadata[g.id];
+      const aCache = animeCoverCache[g.id];
+      const tCache = tmdbCoverCache[g.id];
+      const displayTitle =
+        mediaKind === 'anime'
+          ? resolveWatchGroupTitle(g, meta, undefined, aCache, aliases)
+          : meta?.customTitle?.trim() || (tCache && !tCache.unmatched ? tCache.title : '') || g.title;
+      const hasCover =
+        mediaKind === 'anime'
+          ? Boolean((aCache?.url && isSafeHttpUrl(aCache.url)) || getGroupLatestThumbnail(g.rows))
+          : Boolean((tCache && !tCache.unmatched && tCache.url && isSafeHttpUrl(tCache.url)) || getGroupLatestThumbnail(g.rows));
+      if (!hasCover) {
+        push({
+          id: `mc:g:${g.id}`,
+          category: 'missing_cover',
+          severity: 'warning',
+          title: displayTitle,
+          subtitle: `${mediaKind === 'movie' ? 'Filme' : mediaKind === 'series' ? 'Série' : 'Anime'} sem capa`,
+          mediaKind,
+          openKind: 'watch_group',
+          openId: g.id,
+        });
+      }
+
+      if (mediaKind !== 'movie') {
+        const knownTotal =
+          meta?.seriesEpisodes ??
+          meta?.episodes ??
+          (mediaKind === 'anime' ? aCache?.seriesEpisodes ?? aCache?.episodes : tCache?.numberOfEpisodes) ??
+          null;
+        if (!knownTotal || knownTotal <= 0) {
+          push({
+            id: `mt:g:${g.id}`,
+            category: 'missing_total',
+            severity: 'info',
+            title: displayTitle,
+            subtitle: `${g.uniqueEpisodeCount} ep. registrados · sem total definido`,
+            mediaKind,
+            openKind: 'watch_group',
+            openId: g.id,
+          });
+        }
+      }
+
+      // PT-BR vs canonical divergence (e.g. Canções da Noite vs Call of the Night)
+      const ptCandidate = (
+        meta?.customTitle ||
+        tCache?.ptTitle ||
+        g.title ||
+        ''
+      ).trim();
+      const canonicalCandidate = (
+        (mediaKind === 'anime' ? aCache?.title : tCache?.englishTitle || tCache?.originalTitle) ||
+        ''
+      ).trim();
+      if (
+        ptCandidate &&
+        canonicalCandidate &&
+        normalizeSearchText(ptCandidate) !== normalizeSearchText(canonicalCandidate) &&
+        !(
+          normalizeSearchText(ptCandidate).includes(normalizeSearchText(canonicalCandidate)) ||
+          normalizeSearchText(canonicalCandidate).includes(normalizeSearchText(ptCandidate))
+        )
+      ) {
+        push({
+          id: `td:g:${g.id}`,
+          category: 'title_divergence',
+          severity: 'info',
+          title: ptCandidate,
+          subtitle: `Exibido como "${ptCandidate}" · canônico "${canonicalCandidate}"`,
+          mediaKind,
+          openKind: 'watch_group',
+          openId: g.id,
+        });
+      }
+
+      if (SHORT_OR_SPECIAL_TITLE_RE.test(displayTitle) || SHORT_OR_SPECIAL_TITLE_RE.test(g.title)) {
+        push({
+          id: `ss:g:${g.id}`,
+          category: 'short_or_special',
+          severity: 'info',
+          title: displayTitle,
+          subtitle: 'Possível curta / especial / OVA detectado pelo título',
+          mediaKind,
+          openKind: 'watch_group',
+          openId: g.id,
+        });
+      }
+
+      // Same-day batch / binge detection
+      const dayCounts = new Map<string, number>();
+      for (const r of g.rows) {
+        if (!r.date) continue;
+        const day = String(r.date).slice(0, 10);
+        if (/^\d{4}-\d{2}-\d{2}$/.test(day)) {
+          dayCounts.set(day, (dayCounts.get(day) || 0) + 1);
+        }
+      }
+      let peakDay = '';
+      let peakCount = 0;
+      for (const [day, cnt] of dayCounts.entries()) {
+        if (cnt > peakCount) {
+          peakCount = cnt;
+          peakDay = day;
+        }
+      }
+      if (peakCount >= 10) {
+        highBatchCount += 1;
+        push({
+          id: `ba:g:${g.id}`,
+          category: 'batch_anomaly',
+          severity: 'high',
+          title: displayTitle,
+          subtitle: `Anomalia de lote: ${peakCount} itens em ${formatIsoDate(peakDay)}`,
+          mediaKind,
+          openKind: 'watch_group',
+          openId: g.id,
+          count: peakCount,
+        });
+      } else if (peakCount >= 3) {
+        normalBingeCount += 1;
+        push({
+          id: `ba:g:${g.id}`,
+          category: 'batch_anomaly',
+          severity: 'info',
+          title: displayTitle,
+          subtitle: `Maratona normal: ${peakCount} ep. em ${formatIsoDate(peakDay)}`,
+          mediaKind,
+          openKind: 'watch_group',
+          openId: g.id,
+          count: peakCount,
+        });
+      }
+    }
+  };
+
+  checkWatchGroups(animeGroups, 'anime');
+  checkWatchGroups(seriesGroups, 'series');
+  checkWatchGroups(movieGroups, 'movie');
+
+  const counts: Record<CrossMediaAuditCategory, number> = {
+    missing_cover: 0,
+    missing_total: 0,
+    title_divergence: 0,
+    short_or_special: 0,
+    batch_anomaly: 0,
+  };
+  for (const it of items) {
+    counts[it.category] += 1;
+  }
+
+  const lines: string[] = [
+    `Atlas — Autodiagnóstico cruzado (${items.length} registro(s))`,
+    `• Sem capa: ${counts.missing_cover}`,
+    `• Sem total de episódios: ${counts.missing_total}`,
+    `• Divergências PT-BR vs. canônico: ${counts.title_divergence}`,
+    `• Curtas / especiais: ${counts.short_or_special}`,
+    `• Lotes no mesmo dia: ${highBatchCount} anomalia(s) 10+ · ${normalBingeCount} maratona(s) 3–9`,
+  ];
+  for (const it of items.slice(0, 80)) {
+    lines.push(`[${it.category}] ${it.title} — ${it.subtitle}`);
+  }
+
+  return {
+    items: items.sort((a, b) => {
+      const rank = { high: 0, warning: 1, info: 2 };
+      return rank[a.severity] - rank[b.severity] || (b.count || 0) - (a.count || 0) || a.title.localeCompare(b.title, 'pt-BR');
+    }),
+    counts,
+    highBatchCount,
+    normalBingeCount,
+    reportText: lines.join('\n'),
+  };
+}
+
+export type StudioDossierKind = 'studio' | 'network' | 'production' | 'publisher' | 'mixed';
+
+export interface StudioDossierTarget {
+  name: string;
+  kind?: StudioDossierKind;
+  source?: 'anilist' | 'tmdb' | 'comics' | 'all';
+}
+
+export type StudioPortfolioMediaKind = 'ANIME' | 'TV' | 'MOVIE' | 'COMIC';
+
+export interface StudioPortfolioWork {
+  key: string;
+  kind: StudioPortfolioMediaKind;
+  title: string;
+  year: number | null;
+  coverUrl: string | null;
+  completed: boolean;
+  inProgress: boolean;
+  personalScore: number | null;
+  publicScore: number | null;
+  latestActivityTs: number;
+  studios: string[];
+  roleLabel: string;
+  anilistId?: number;
+  seriesId?: string;
+  tmdbId?: number;
+  tmdbMediaType?: TmdbMediaType;
+  comicId?: string;
+}
+
+export interface StudioPortfolioSummary {
+  name: string;
+  normalizedKey: string;
+  works: StudioPortfolioWork[];
+  totalCount: number;
+  completedCount: number;
+  inProgressCount: number;
+  avgPersonalScore: number | null;
+  byKind: Record<StudioPortfolioMediaKind, number>;
+  relatedNames: string[];
+}
+
+export interface StudioFilterOption {
+  name: string;
+  key: string;
+  count: number;
+}
+
+export function normalizeStudioName(raw: string | null | undefined): string {
+  const cleaned = normalizeSearchText(String(raw || ''))
+    .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
+    .replace(/\b(?:inc|llc|ltd|limited|corp|corporation|co\s+ltd|gmbh|s\s*a|k\s*k|pty)\b/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned;
+}
+
+export function normalizeStudioList(
+  names: ReadonlyArray<string | null | undefined>,
+  maxItems = 10,
+): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of names) {
+    const label = String(raw || '').trim();
+    if (!label) continue;
+    const key = normalizeStudioName(label) || label.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(label);
+    if (out.length >= maxItems) break;
+  }
+  return out;
+}
+
+export function extractAniListStudioNames(
+  media?: AniListMedia | null,
+  maxItems = 6,
+): string[] {
+  const nodes = media?.studios?.nodes;
+  if (!Array.isArray(nodes) || nodes.length === 0) return [];
+  const animationFirst = [
+    ...nodes.filter((n) => n?.isAnimationStudio && n?.name),
+    ...nodes.filter((n) => !n?.isAnimationStudio && n?.name),
+  ];
+  return normalizeStudioList(
+    animationFirst.map((n) => n.name),
+    maxItems,
+  );
+}
+
+export function collectStudioFilterOptions(
+  lists: ReadonlyArray<ReadonlyArray<string | null | undefined>>,
+): StudioFilterOption[] {
+  const map = new Map<string, { name: string; count: number }>();
+  for (const list of lists) {
+    const seenInItem = new Set<string>();
+    for (const raw of list) {
+      const label = String(raw || '').trim();
+      if (!label) continue;
+      const key = normalizeStudioName(label);
+      if (!key || seenInItem.has(key)) continue;
+      seenInItem.add(key);
+      const prev = map.get(key);
+      if (prev) {
+        prev.count += 1;
+        // Keep the cleaner/shorter display name when frequency ties
+        if (label.length < prev.name.length && label.length >= 2) {
+          prev.name = label;
+        }
+      } else {
+        map.set(key, { name: label, count: 1 });
+      }
+    }
+  }
+  return [...map.entries()]
+    .map(([key, value]) => ({ key, name: value.name, count: value.count }))
+    .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, 'pt-BR'));
+}
+
+export function matchesStudioFilter(
+  filterValue: string | null | undefined,
+  itemStudios: ReadonlyArray<string | null | undefined>,
+): boolean {
+  const filterKey = normalizeStudioName(filterValue);
+  if (!filterKey) return true;
+  return itemStudios.some((raw) => normalizeStudioName(raw) === filterKey);
+}
+
+function matchesStudioPortfolioQuery(targetKey: string, candidate: string): boolean {
+  const candKey = normalizeStudioName(candidate);
+  if (!targetKey || !candKey) return false;
+  if (candKey === targetKey) return true;
+  if (targetKey.length >= 4 && candKey.length >= 4) {
+    const escapedTarget = targetKey.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const escapedCand = candKey.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    // Word-boundary match allows "Universal" <-> "Universal Pictures" or "Fox" <-> "20th Century Fox" without matching "Ox"
+    if (new RegExp(`(^|\\s)${escapedTarget}(\\s|$)`).test(candKey)) return true;
+    if (new RegExp(`(^|\\s)${escapedCand}(\\s|$)`).test(targetKey)) {
+      // Only treat shorter candidate as parent match when it is not a single generic word like "tv" or "studio"
+      const generic = new Set(['tv', 'studio', 'studios', 'pictures', 'films', 'media', 'network', 'animation', 'productions']);
+      if (!generic.has(candKey)) return true;
+    }
+  }
+  return false;
+}
+
+export function buildStudioPortfolioSummary({
+  studioName,
+  animeEntries = [],
+  comicsEntries = [],
+  animeGroups = [],
+  seriesGroups = [],
+  movieGroups = [],
+  animeMetadata = {},
+  animeCoverCache = {},
+  tmdbCoverCache = {},
+  aliases = {},
+  animeRatings = {},
+}: {
+  studioName: string;
+  animeEntries?: LibraryEntry[];
+  comicsEntries?: ComicEntry[];
+  animeGroups?: AnimeSeriesGroup[];
+  seriesGroups?: AnimeSeriesGroup[];
+  movieGroups?: AnimeSeriesGroup[];
+  animeMetadata?: Record<string, AnimeSeriesMetadata>;
+  animeCoverCache?: Record<string, AnimeCoverCacheItem>;
+  tmdbCoverCache?: Record<string, TmdbCoverCacheItem>;
+  aliases?: Record<string, string>;
+  animeRatings?: Record<string, Record<string, number>>;
+}): StudioPortfolioSummary {
+  const normalizedKey = normalizeStudioName(studioName);
+  const works: StudioPortfolioWork[] = [];
+  const seenKeys = new Set<string>();
+  const matchedAniListIds = new Set<number>();
+  const relatedNameCounts = new Map<string, number>();
+
+  const trackRelated = (names: string[]) => {
+    for (const n of names) {
+      const k = normalizeStudioName(n);
+      if (k && k !== normalizedKey && matchesStudioPortfolioQuery(normalizedKey, n)) {
+        relatedNameCounts.set(n, (relatedNameCounts.get(n) || 0) + 1);
+      }
+    }
+  };
+
+  // 1. AniList anime entries (includes both TV/OVA/ONA animes and anime movies)
+  const entryById = new Map<number, LibraryEntry>();
+  for (const entry of animeEntries) {
+    if (!entry?.media?.id) continue;
+    entryById.set(entry.media.id, entry);
+    const studios = extractAniListStudioNames(entry.media, 10);
+    if (!studios.some((s) => matchesStudioPortfolioQuery(normalizedKey, s))) continue;
+    trackRelated(studios);
+    matchedAniListIds.add(entry.media.id);
+    const isMovie = String(entry.media.format || '').toUpperCase() === 'MOVIE';
+    const key = `anilist:${entry.media.id}`;
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    const pubTotal = publishedAnimeCount(entry.media);
+    const effStatus = resolveEffectiveAniListStatus({
+      entryStatus: entry.status,
+      entryProgress: entry.progress,
+      effectiveProgress: entry.progress || 0,
+      pubTotal,
+      mediaStatus: entry.media.status,
+    });
+    const crit = getCriticalMean(animeRatings[String(entry.media.id)]);
+    const personalScore = crit !== null && crit > 0 ? crit : entry.score > 0 ? entry.score : null;
+    const latestTs = Number(entry.updatedAt) > 0 ? Number(entry.updatedAt) * 1000 : 0;
+    works.push({
+      key,
+      kind: isMovie ? 'MOVIE' : 'ANIME',
+      title: resolveMediaTitle(entry.media, aliases),
+      year: entry.media.seasonYear || entry.media.startDate?.year || null,
+      coverUrl: resolveCoverUrl(entry.media),
+      completed: effStatus === 'COMPLETED',
+      inProgress: effStatus === 'CURRENT' || effStatus === 'REPEATING',
+      personalScore,
+      publicScore: entry.media.averageScore != null ? entry.media.averageScore / 10 : null,
+      latestActivityTs: latestTs,
+      studios,
+      roleLabel: isMovie ? 'Estúdio (filme)' : 'Estúdio',
+      anilistId: entry.media.id,
+    });
+  }
+
+  // 2. Streaming anime groups (dedupe against matched AniList IDs)
+  for (const group of animeGroups) {
+    const saved = animeMetadata[group.id];
+    const cached = animeCoverCache[group.id];
+    const linkedId = saved?.anilistId ?? (!cached?.unmatched ? cached?.id : undefined);
+    if (linkedId && matchedAniListIds.has(linkedId)) continue;
+    const linkedEntry = linkedId ? entryById.get(linkedId) : undefined;
+    const studios = normalizeStudioList(
+      [...(linkedEntry ? extractAniListStudioNames(linkedEntry.media, 8) : []), ...(cached?.studios || [])],
+      10,
+    );
+    if (!studios.some((s) => matchesStudioPortfolioQuery(normalizedKey, s))) continue;
+    trackRelated(studios);
+    const key = `watch-anime:${group.id}`;
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    const title = resolveWatchGroupTitle(group, saved, linkedEntry?.media, cached, aliases);
+    const latestTs = group.latestDate ? Date.parse(group.latestDate) || 0 : 0;
+    const yearsArr = [...group.years].map(Number).filter((y) => Number.isFinite(y) && y > 0);
+    const year = cached?.seasonYear || linkedEntry?.media?.seasonYear || (yearsArr.length ? Math.max(...yearsArr) : null);
+    const rawCover = cached?.url || resolveCoverUrl(linkedEntry?.media) || null;
+    const coverUrl = (isSafeHttpUrl(rawCover) ? rawCover : null) || getGroupLatestThumbnail(group.rows);
+    const completed = saved?.userStatus === 'COMPLETED' || group.rows.every((r) => r.completed === true);
+    const inProgress = !completed && group.rows.length > 0;
+    works.push({
+      key,
+      kind: 'ANIME',
+      title,
+      year,
+      coverUrl,
+      completed,
+      inProgress,
+      personalScore: linkedId ? getCriticalMean(animeRatings[String(linkedId)]) : null,
+      publicScore: cached?.averageScore != null ? cached.averageScore / 10 : null,
+      latestActivityTs: latestTs,
+      studios,
+      roleLabel: 'Estúdio',
+      seriesId: group.id,
+      ...(linkedId ? { anilistId: linkedId } : {}),
+    });
+  }
+
+  // 3. Series & Movies streaming groups using TMDb cached networks & studios
+  const processTmdbGroups = (groups: AnimeSeriesGroup[], kind: 'TV' | 'MOVIE') => {
+    for (const group of groups) {
+      const saved = animeMetadata[group.id];
+      const tc = tmdbCoverCache[group.id];
+      const networks = Array.isArray(tc?.networks) ? tc.networks : [];
+      const studios = Array.isArray(tc?.studios) ? tc.studios : [];
+      const allNames = normalizeStudioList([...networks, ...studios], 12);
+      if (!allNames.some((s) => matchesStudioPortfolioQuery(normalizedKey, s))) continue;
+      trackRelated(allNames);
+      const isNetworkMatch = networks.some((n) => matchesStudioPortfolioQuery(normalizedKey, n));
+      const key = `${kind === 'TV' ? 'watch-tv' : 'watch-movie'}:${group.id}`;
+      if (seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      const title =
+        saved?.customTitle?.trim() ||
+        tc?.ptTitle ||
+        tc?.title ||
+        resolveWatchGroupTitle(group, saved, null, undefined, aliases);
+      const latestTs = group.latestDate ? Date.parse(group.latestDate) || 0 : 0;
+      const yearsArr = [...group.years].map(Number).filter((y) => Number.isFinite(y) && y > 0);
+      const year = tc?.year || (yearsArr.length ? Math.max(...yearsArr) : null);
+      const completed =
+        saved?.userStatus === 'COMPLETED' ||
+        (kind === 'MOVIE'
+          ? group.completeCount > 0 || group.rows.some((r) => r.completed === true)
+          : group.rows.length > 0 && group.rows.every((r) => r.completed === true));
+      const inProgress = !completed && group.rows.length > 0;
+      works.push({
+        key,
+        kind,
+        title,
+        year,
+        coverUrl:
+          (isSafeHttpUrl(tc?.url) ? tc!.url : null) ||
+          getGroupLatestThumbnail(group.rows),
+        completed,
+        inProgress,
+        personalScore: null,
+        publicScore: typeof tc?.voteAverage === 'number' && tc.voteAverage > 0 ? tc.voteAverage : null,
+        latestActivityTs: latestTs,
+        studios: allNames,
+        roleLabel: isNetworkMatch ? 'Emissora' : 'Produtora',
+        seriesId: group.id,
+        ...(tc?.id ? { tmdbId: tc.id, tmdbMediaType: tc.mediaType || (kind === 'TV' ? 'tv' : 'movie') } : {}),
+      });
+    }
+  };
+  processTmdbGroups(seriesGroups, 'TV');
+  processTmdbGroups(movieGroups, 'MOVIE');
+
+  // 4. Comics matching publisher
+  for (const comic of comicsEntries) {
+    const pub = String(comic.publisher || '').trim();
+    if (!pub || !matchesStudioPortfolioQuery(normalizedKey, pub)) continue;
+    trackRelated([pub]);
+    const key = `comic:${comic.id}`;
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    const total = comic.totalIssues && comic.totalIssues > 0 ? comic.totalIssues : null;
+    const completed = comic.status === 'COMPLETED' || (total !== null && comic.issuesRead >= total);
+    const inProgress = !completed && (comic.status === 'CURRENT' || comic.issuesRead > 0);
+    works.push({
+      key,
+      kind: 'COMIC',
+      title: comic.title,
+      year: comic.year || null,
+      coverUrl: isSafeHttpUrl(comic.coverUrl) ? comic.coverUrl : null,
+      completed,
+      inProgress,
+      personalScore: typeof comic.rating === 'number' && comic.rating > 0 ? comic.rating : null,
+      publicScore: null,
+      latestActivityTs: comic.updatedAt ? Date.parse(comic.updatedAt) || 0 : 0,
+      studios: [pub],
+      roleLabel: 'Editora',
+      comicId: comic.id,
+    });
+  }
+
+  works.sort(
+    (a, b) =>
+      Number(b.completed) - Number(a.completed) ||
+      (b.year || 0) - (a.year || 0) ||
+      b.latestActivityTs - a.latestActivityTs ||
+      a.title.localeCompare(b.title, 'pt-BR'),
+  );
+
+  const byKind: Record<StudioPortfolioMediaKind, number> = {
+    ANIME: 0,
+    TV: 0,
+    MOVIE: 0,
+    COMIC: 0,
+  };
+  let completedCount = 0;
+  let inProgressCount = 0;
+  let scoreSum = 0;
+  let scoreCount = 0;
+  for (const w of works) {
+    byKind[w.kind] += 1;
+    if (w.completed) completedCount += 1;
+    else if (w.inProgress) inProgressCount += 1;
+    if (typeof w.personalScore === 'number' && Number.isFinite(w.personalScore) && w.personalScore > 0) {
+      scoreSum += w.personalScore;
+      scoreCount += 1;
+    }
+  }
+
+  return {
+    name: studioName.trim(),
+    normalizedKey,
+    works,
+    totalCount: works.length,
+    completedCount,
+    inProgressCount,
+    avgPersonalScore: scoreCount > 0 ? Math.round((scoreSum / scoreCount) * 10) / 10 : null,
+    byKind,
+    relatedNames: [...relatedNameCounts.entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'pt-BR'))
+      .map(([n]) => n)
+      .slice(0, 6),
+  };
+}
+
+
 
 

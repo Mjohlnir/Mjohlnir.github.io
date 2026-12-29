@@ -1,5 +1,6 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
+  Building2,
   ChevronDown,
   ChevronUp,
   Clock,
@@ -69,6 +70,9 @@ import {
   publicationLabel,
   readAnimeCoverCache,
   buildAmbiguousMediaTitleKeys,
+  collectStudioFilterOptions,
+  extractAniListStudioNames,
+  matchesStudioFilter,
   resolveCoverUrl,
   resolveEffectiveAniListStatus,
   resolveEffectiveAnimeMetadata,
@@ -79,6 +83,7 @@ import {
   translateGenre,
   translateTag,
   writeAnimeCoverCache,
+  type StudioDossierTarget,
 } from '@/src/lib/mediaHelpers';
 import {
   collator,
@@ -121,6 +126,7 @@ interface AnimeWorkspaceProps {
   onUploadBanner: (file: File) => Promise<void>;
   onOpenAnimeSeries: (seriesId: string) => void;
   onOpenAnimeAniList: (id: number) => void;
+  onOpenStudio?: (studio: StudioDossierTarget) => void;
   activities?: ActivityItem[];
   activityDateOverrides?: ActivityDateOverridesMap;
   animeRatings?: Record<string, Record<string, number>>;
@@ -142,6 +148,7 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
   onUploadBanner,
   onOpenAnimeSeries,
   onOpenAnimeAniList,
+  onOpenStudio,
   activities = [],
   activityDateOverrides = {},
   animeRatings = {},
@@ -187,6 +194,9 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
   const [genreFilter, setGenreFilter] = useState(() =>
     typeof initialFilters.genreFilter === 'string' ? initialFilters.genreFilter : '',
   );
+  const [studioFilter, setStudioFilter] = useState(() =>
+    typeof initialFilters.studioFilter === 'string' ? initialFilters.studioFilter : '',
+  );
   const [formatFilter, setFormatFilter] = useState(() =>
     typeof initialFilters.formatFilter === 'string' ? initialFilters.formatFilter : '',
   );
@@ -230,6 +240,7 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
       yearFilter,
       statusFilter,
       genreFilter,
+      studioFilter,
       formatFilter,
       publicationFilter,
       tagFilter,
@@ -257,6 +268,7 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
     yearFilter,
     statusFilter,
     genreFilter,
+    studioFilter,
     formatFilter,
     publicationFilter,
     tagFilter,
@@ -593,6 +605,10 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
               title: resolveMediaTitle(match, aliases),
               averageScore: match.averageScore ?? null,
               genres: match.genres || undefined,
+              studios: (() => {
+                const st = extractAniListStudioNames(match, 6);
+                return st.length > 0 ? st : undefined;
+              })(),
               format: match.format || undefined,
               seasonYear: match.seasonYear || undefined,
               status: match.status || undefined,
@@ -715,6 +731,10 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
     ];
     return {
       genres: sortAlpha(animeEntries.flatMap((e) => e.media.genres || [])),
+      studios: collectStudioFilterOptions([
+        ...animeEntries.map((e) => extractAniListStudioNames(e.media, 8)),
+        ...animeGroups.map((g) => coverCache[g.id]?.studios || []),
+      ]),
       formats: sortAlpha(animeEntries.map((e) => e.media.format || 'Não informado')),
       publications,
       tags: sortAlpha(animeEntries.flatMap((e) => (e.media.tags || []).map((t) => t.name))),
@@ -726,7 +746,7 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
         ),
       ].sort((a, b) => b.localeCompare(a)),
     };
-  }, [animeEntries]);
+  }, [animeEntries, animeGroups, coverCache]);
 
   const crunchyYears = useMemo(
     () =>
@@ -844,6 +864,10 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
         const localMedia = matchedEntryByGroupId.get(g.id)?.media;
         const cached = coverCache[g.id];
         const genres = localMedia?.genres || cached?.genres || [];
+        const studios = [
+          ...(localMedia ? extractAniListStudioNames(localMedia, 8) : []),
+          ...(cached?.studios || []),
+        ];
         const displayTitle = titleOf(g);
         const stateOk =
           statusFilter === 'all' ||
@@ -851,14 +875,15 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
           (statusFilter === 'partial' && g.rows.some((r) => r.completed !== true));
         const yearOk = yearFilter === 'all' || g.years.has(yearFilter);
         const genreOk = !genreFilter || genres.includes(genreFilter);
+        const studioOk = !studioFilter || matchesStudioFilter(studioFilter, studios);
         const platformOk =
           platformFilter === 'all' ||
           g.rows.some((r) => (r.provider || 'crunchyroll').trim().toLowerCase() === platformFilter);
-        const queryOk = matchesSearch(query, [displayTitle, g.title, ...genres]);
-        return stateOk && yearOk && genreOk && platformOk && queryOk;
+        const queryOk = matchesSearch(query, [displayTitle, g.title, ...genres, ...studios]);
+        return stateOk && yearOk && genreOk && studioOk && platformOk && queryOk;
       })
       .sort((a, b) => compareGroupsBySort(a, b, titleOf(a), titleOf(b)));
-  }, [animeGroups, matchedEntryByGroupId, coverCache, animeMetadata, animeRatings, aliases, statusFilter, yearFilter, genreFilter, platformFilter, query, sort, activityDateOverrides]);
+  }, [animeGroups, matchedEntryByGroupId, coverCache, animeMetadata, animeRatings, aliases, statusFilter, yearFilter, genreFilter, studioFilter, platformFilter, query, sort, activityDateOverrides]);
 
   const unmatchedStreamingAll = useMemo(
     () => animeGroups.filter((g) => !matchedEntryByGroupId.get(g.id)),
@@ -880,16 +905,18 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
       .filter((g) => {
         const cached = coverCache[g.id];
         const genres = cached?.genres || [];
+        const studios = cached?.studios || [];
         const displayTitle = titleOf(g);
         const yearOk = yearFilter === 'all' || g.years.has(yearFilter);
         const genreOk = !genreFilter || genres.includes(genreFilter);
+        const studioOk = !studioFilter || matchesStudioFilter(studioFilter, studios);
         const platformOk =
           platformFilter === 'all' ||
           g.rows.some((r) => (r.provider || 'crunchyroll').trim().toLowerCase() === platformFilter);
-        const queryOk = matchesSearch(query, [displayTitle, g.title, ...genres]);
+        const queryOk = matchesSearch(query, [displayTitle, g.title, ...genres, ...studios]);
         const effStatus = resolveStreamingGroupStatus(g);
         const statusOk = statusFilter === 'all' || statusFilter === effStatus;
-        return yearOk && genreOk && platformOk && queryOk && statusOk;
+        return yearOk && genreOk && studioOk && platformOk && queryOk && statusOk;
       })
       .sort((a, b) => compareGroupsBySort(a, b, titleOf(a), titleOf(b)));
   }, [
@@ -900,6 +927,7 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
     aliases,
     yearFilter,
     genreFilter,
+    studioFilter,
     formatFilter,
     publicationFilter,
     tagFilter,
@@ -927,6 +955,7 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
         });
         if (statusFilter !== 'all' && effectiveStatus !== statusFilter) return false;
         if (genreFilter && !(m.genres || []).includes(genreFilter)) return false;
+        if (studioFilter && !matchesStudioFilter(studioFilter, extractAniListStudioNames(m, 8))) return false;
         if (formatFilter && (m.format || 'Não informado') !== formatFilter) return false;
         if (publicationFilter && publicationLabel(m.status) !== publicationFilter) return false;
         if (tagFilter && !(m.tags || []).some((t) => t.name === tagFilter)) return false;
@@ -1017,6 +1046,7 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
     query,
     statusFilter,
     genreFilter,
+    studioFilter,
     formatFilter,
     publicationFilter,
     tagFilter,
@@ -1208,6 +1238,7 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
     setYearFilter('all');
     setStatusFilter('all');
     setGenreFilter('');
+    setStudioFilter('');
     setFormatFilter('');
     setPublicationFilter('');
     setTagFilter('');
@@ -1410,13 +1441,14 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
                 sourceTab !== 'crunchyroll'
                   ? [
                       genreFilter,
+                      studioFilter,
                       formatFilter,
                       publicationFilter,
                       yearFilter !== 'all' ? yearFilter : '',
                       tagFilter,
                       ratingFilter,
                     ].filter(Boolean).length
-                  : [yearFilter !== 'all' ? yearFilter : '', genreFilter].filter(Boolean).length;
+                  : [yearFilter !== 'all' ? yearFilter : '', genreFilter, studioFilter].filter(Boolean).length;
               return (
                 <button
                   type="button"
@@ -1456,6 +1488,35 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
                 </option>
               ))}
             </select>
+
+            {aniListFilterOptions.studios.length > 0 && (
+              <div className="flex items-center gap-1.5">
+                <select
+                  aria-label="Filtrar por estúdio"
+                  value={studioFilter}
+                  onChange={(e) => setStudioFilter(e.target.value)}
+                  className="min-w-0 flex-1 rounded-lg border border-white/10 bg-[#090d14] px-2.5 py-2 text-xs text-white"
+                >
+                  <option value="">Todos os estúdios</option>
+                  {aniListFilterOptions.studios.map((st) => (
+                    <option key={st.key} value={st.name}>
+                      {st.name} ({st.count})
+                    </option>
+                  ))}
+                </select>
+                {studioFilter && onOpenStudio && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenStudio({ name: studioFilter, kind: 'studio', source: 'anilist' })}
+                    aria-label={`Abrir catálogo do estúdio ${studioFilter}`}
+                    title={`Abrir janela de ${studioFilter}`}
+                    className="flex h-[34px] w-[34px] shrink-0 items-center justify-center rounded-lg border border-[#43c9bf]/40 bg-[#43c9bf]/10 text-[#43c9bf] transition hover:bg-[#43c9bf]/20"
+                  >
+                    <Building2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                )}
+              </div>
+            )}
 
             <select
               aria-label="Filtrar por ano"
@@ -1546,6 +1607,7 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
               yearFilter !== 'all' ||
               statusFilter !== 'all' ||
               genreFilter ||
+              studioFilter ||
               formatFilter ||
               publicationFilter ||
               tagFilter ||

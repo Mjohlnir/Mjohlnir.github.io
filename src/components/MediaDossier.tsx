@@ -4,6 +4,7 @@ import { CommunityReviewsPanel } from '@/src/components/CommunityReviewsPanel';
 import { MediaImage } from '@/src/components/MediaImage';
 import type { ModalTarget } from '@/src/components/MediaModal';
 import PersonDossierModal, { type PersonDossierTarget } from '@/src/components/PersonDossierModal';
+import StudioDossierModal, { type StudioDossierTarget } from '@/src/components/StudioDossierModal';
 import { ProgressBar } from '@/src/components/ProgressBar';
 import {
   buildFranchiseTimeline,
@@ -38,11 +39,13 @@ import {
   consolidateWatchEpisodeRows,
   CRITICAL_DIMENSIONS,
   countStreamingEpisodesForAniListEntry,
+  extractAniListStudioNames,
   extractAnimeSearchQueries,
   findBestAniListCandidate,
   findBestAnimeEntryForSeries,
   findJellyfinCatalogMatch,
   formatCompactWatchProviderLabel,
+  formatDisplayJellyfinLibraryName,
   formatFuzzyDate,
   formatIsoDate,
   formatMediaFormatLabel,
@@ -190,10 +193,13 @@ interface MediaDossierProps {
   onRemoveFromLibrary?: (mediaType: 'MANGA' | 'ANIME', anilistId: number) => Promise<void>;
   onOpenManga: (id: number, discoverMedia?: AniListMedia) => void;
   onOpenAnimeAniList: (id: number, discoverMedia?: AniListMedia) => void;
+  onOpenAnimeSeries?: (seriesId: string) => void;
   onOpenTmdb?: (tmdbId: number, mediaType: TmdbMediaType, preview?: TmdbSummaryItem) => void;
   onOpenComic?: (comicId: string) => void;
   initialPerson?: PersonDossierTarget | null;
   onRememberPerson?: (person: PersonDossierTarget) => void;
+  initialStudio?: StudioDossierTarget | null;
+  onRememberStudio?: (studio: StudioDossierTarget) => void;
   onSelectTag?: (tagName: string) => void;
   onHydrateStaff?: (
     mediaType: 'MANGA' | 'ANIME',
@@ -251,10 +257,13 @@ export function MediaDossier({
   onRemoveFromLibrary,
   onOpenManga,
   onOpenAnimeAniList,
+  onOpenAnimeSeries,
   onOpenTmdb,
   onOpenComic,
   initialPerson = null,
   onRememberPerson,
+  initialStudio = null,
+  onRememberStudio,
   onSelectTag,
   onHydrateStaff,
   onSaveRating,
@@ -273,7 +282,9 @@ export function MediaDossier({
   const [relatedPage, setRelatedPage] = useState(0);
   const [crossMediaPage, setCrossMediaPage] = useState(0);
   const [aniRecsPage, setAniRecsPage] = useState(0);
+  const [expandedSeasonKeys, setExpandedSeasonKeys] = useState<Record<string, boolean>>({});
   const [activePerson, setActivePerson] = useState<PersonDossierTarget | null>(initialPerson);
+  const [activeStudio, setActiveStudio] = useState<StudioDossierTarget | null>(initialStudio);
   const [manualWatchOpen, setManualWatchOpen] = useState(false);
   const [manualWatchOrigin, setManualWatchOrigin] = useState<ManualWatchOrigin>('streaming');
   const [manualWatchDate, setManualWatchDate] = useState('');
@@ -294,6 +305,9 @@ export function MediaDossier({
   useEffect(() => {
     setActivePerson(initialPerson ?? null);
   }, [initialPerson]);
+  useEffect(() => {
+    setActiveStudio(initialStudio ?? null);
+  }, [initialStudio]);
   const [details, setDetails] = useState<AniListMedia | null>(null);
   const [hop2Media, setHop2Media] = useState<AniListMedia[]>([]);
   const [tmdbDossier, setTmdbDossier] = useState<TmdbDossier | null>(initialTmdbDossier);
@@ -584,6 +598,7 @@ export function MediaDossier({
     setRelatedPage(0);
     setCrossMediaPage(0);
     setActivePerson(null);
+    setActiveStudio(null);
     setManualWatchOpen(false);
     // Only reset scroll & view state when switching to a different media dossier
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -819,12 +834,17 @@ export function MediaDossier({
               const resolvedTitle = resolveMediaTitle(res, aliases);
               const nextUrl =
                 res.coverImage?.extraLarge || res.coverImage?.large || existingCache?.url || null;
+              const nextStudios = extractAniListStudioNames(res, 6);
+              const hasNewStudios =
+                nextStudios.length > 0 &&
+                (!existingCache?.studios || existingCache.studios.length === 0);
               const needsPatch =
                 !existingCache ||
                 existingCache.unmatched ||
                 existingCache.id !== res.id ||
                 (!existingCache.url && Boolean(nextUrl)) ||
                 (existingCache.episodes == null && res.episodes != null) ||
+                hasNewStudios ||
                 !existingCache.title ||
                 (resolvedTitle && existingCache.title !== resolvedTitle) ||
                 (existingCache.matcherVersion ?? 1) < ANIME_MATCHER_VERSION;
@@ -837,6 +857,11 @@ export function MediaDossier({
                   title: resolvedTitle || existingCache?.title,
                   averageScore: res.averageScore ?? existingCache?.averageScore ?? null,
                   genres: res.genres || existingCache?.genres,
+                  ...(nextStudios.length > 0
+                    ? { studios: nextStudios }
+                    : existingCache?.studios?.length
+                      ? { studios: existingCache.studios }
+                      : {}),
                   format: res.format || existingCache?.format,
                   seasonYear: res.seasonYear || existingCache?.seasonYear,
                   status: res.status || existingCache?.status,
@@ -897,6 +922,10 @@ export function MediaDossier({
                   title: resolveMediaTitle(match, aliases),
                   averageScore: match.averageScore ?? null,
                   genres: match.genres || undefined,
+                  studios: (() => {
+                    const st = extractAniListStudioNames(match, 6);
+                    return st.length > 0 ? st : undefined;
+                  })(),
                   format: match.format || undefined,
                   seasonYear: match.seasonYear || undefined,
                   status: match.status || undefined,
@@ -1271,16 +1300,20 @@ export function MediaDossier({
       : stripHtml(primaryMedia?.description).slice(0, 2400) || (watchMeta?.overview || '');
 
   const trailer = details?.trailer || primaryMedia?.trailer;
-  const trailerUrl = isTmdbMode
-    ? isSafeHttpUrl(tmdbDossier?.trailerUrl)
-      ? tmdbDossier!.trailerUrl!
-      : null
-    : trailer?.site === 'youtube' && /^[a-zA-Z0-9_-]+$/.test(trailer.id || '')
+  const fallbackAniListTrailerUrl =
+    trailer?.site === 'youtube' && /^[a-zA-Z0-9_-]+$/.test(trailer.id || '')
       ? `https://www.youtube.com/watch?v=${trailer.id}`
       : trailer?.site === 'dailymotion' && /^[a-zA-Z0-9_-]+$/.test(trailer.id || '')
         ? `https://www.dailymotion.com/video/${trailer.id}`
         : null;
-  const trailerEmbedUrl = resolveTrailerEmbedUrl(isTmdbMode ? null : trailer, trailerUrl);
+  const trailerUrl = isTmdbMode
+    ? (isSafeHttpUrl(tmdbDossier?.trailerUrl) ? tmdbDossier!.trailerUrl! : null) ||
+      fallbackAniListTrailerUrl
+    : fallbackAniListTrailerUrl;
+  const trailerEmbedUrl = resolveTrailerEmbedUrl(
+    isTmdbMode && isSafeHttpUrl(tmdbDossier?.trailerUrl) ? null : trailer,
+    trailerUrl,
+  );
 
   const scoreDist =
     details?.stats?.scoreDistribution || primaryMedia?.stats?.scoreDistribution || [];
@@ -1538,14 +1571,15 @@ export function MediaDossier({
   ]);
 
   const crossMediaForAniList = useMemo(() => {
-    if (isTmdbMode || target.kind !== 'anilist') return [];
-    const m = target.entry.media;
-    const baseGenres = m.genres || [];
-    const baseTags = (m.tags || []).map((t) => t.name);
+    if (isTmdbMode) return [];
+    const sourceMedia = target.kind === 'anilist' ? target.entry.media : primaryMedia;
+    if (!sourceMedia) return [];
+    const baseGenres = sourceMedia.genres || [];
+    const baseTags = (sourceMedia.tags || []).map((t) => t.name);
     const tmdbHits = findCrossMediaTmdbMatches({
       genres: baseGenres,
       title: pageTitle,
-      overview: m.description || null,
+      overview: sourceMedia.description || null,
       keywords: baseTags,
       seriesGroups,
       movieGroups,
@@ -1555,7 +1589,7 @@ export function MediaDossier({
     const comicHits = findCrossMediaAnimeMangaMatches({
       genres: baseGenres,
       title: pageTitle,
-      overview: m.description || null,
+      overview: sourceMedia.description || null,
       keywords: baseTags,
       animeEntries: [],
       mangaEntries: [],
@@ -1564,7 +1598,7 @@ export function MediaDossier({
       limit: 12,
     });
     return [...tmdbHits, ...comicHits].sort((a, b) => b.score - a.score).slice(0, 24);
-  }, [isTmdbMode, target, pageTitle, seriesGroups, movieGroups, tmdbCoverCache, comicsEntries, aliases]);
+  }, [isTmdbMode, target, primaryMedia, pageTitle, seriesGroups, movieGroups, tmdbCoverCache, comicsEntries, aliases]);
 
   const tmdbWatchGroupsByKey = useMemo(() => {
     const map = new Map<
@@ -1872,11 +1906,34 @@ export function MediaDossier({
                 </div>
                 <div>
                   <span className="block text-[10px] text-[#7c8da5]">Estúdios / Emissora</span>
-                  <strong className="line-clamp-1 text-white">
-                    {[...(tmdbDossier.networks || []), ...(tmdbDossier.studios || [])]
-                      .slice(0, 2)
-                      .join(', ') || '—'}
-                  </strong>
+                  {(() => {
+                    const items: Array<{ name: string; kind: 'network' | 'production' }> = [
+                      ...(tmdbDossier.networks || []).map((name) => ({ name, kind: 'network' as const })),
+                      ...(tmdbDossier.studios || [])
+                        .filter((s) => !(tmdbDossier.networks || []).includes(s))
+                        .map((name) => ({ name, kind: 'production' as const })),
+                    ].slice(0, 3);
+                    if (!items.length) return <strong className="text-white">—</strong>;
+                    return (
+                      <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 font-semibold text-white">
+                        {items.map((st, idx) => (
+                          <span key={`${st.kind}:${st.name}`} className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setActivePerson(null);
+                                setActiveStudio({ name: st.name, kind: st.kind, source: 'tmdb' });
+                              }}
+                              className="text-left underline decoration-white/25 underline-offset-2 transition hover:text-violet-300 hover:decoration-violet-300"
+                            >
+                              {st.name}
+                            </button>
+                            {idx < items.length - 1 && <span className="text-[#7c8da5]">·</span>}
+                          </span>
+                        ))}
+                      </div>
+                    );
+                  })()}
                 </div>
                 <div>
                   <span className="block text-[10px] text-[#7c8da5]">Referências externas</span>
@@ -1907,7 +1964,7 @@ export function MediaDossier({
                   <span className="block text-[10px] text-[#7c8da5]">Origem no Atlas</span>
                   <strong className="text-white">
                     {watchMeta?.libraryName
-                      ? `Jellyfin · ${watchMeta.libraryName}`
+                      ? `Jellyfin · ${formatDisplayJellyfinLibraryName(watchMeta.libraryName) || 'Catálogo'}`
                       : 'Descoberta TMDB'}
                   </strong>
                 </div>
@@ -1981,13 +2038,65 @@ export function MediaDossier({
                       <strong className="tabular-nums text-white">
                         {target.mediaType === 'MANGA'
                           ? `${target.entry.progressVolumes || 0} / ${primaryMedia.volumes ?? '?'}`
-                          : `${primaryMedia.duration ? `${primaryMedia.duration} min` : '—'} · ${
-                              (primaryMedia.studios?.nodes || []).map((s) => s.name).slice(0, 2).join(', ') || '—'
-                            }`}
+                          : (() => {
+                              const stNames = extractAniListStudioNames(primaryMedia, 2);
+                              return (
+                                <span className="inline-flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                                  <span>{primaryMedia.duration ? `${primaryMedia.duration} min` : '—'}</span>
+                                  {stNames.length > 0 && <span className="text-[#7c8da5]">·</span>}
+                                  {stNames.length > 0 ? (
+                                    stNames.map((name, idx) => (
+                                      <span key={name} className="inline-flex items-center gap-1">
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setActivePerson(null);
+                                            setActiveStudio({ name, kind: 'studio', source: 'anilist' });
+                                          }}
+                                          className="underline decoration-white/25 underline-offset-2 transition hover:text-[#43c9bf] hover:decoration-[#43c9bf]"
+                                        >
+                                          {name}
+                                        </button>
+                                        {idx < stNames.length - 1 && <span className="text-[#7c8da5]">,</span>}
+                                      </span>
+                                    ))
+                                  ) : (
+                                    <span>· —</span>
+                                  )}
+                                </span>
+                              );
+                            })()}
                       </strong>
                     </div>
                   </>
                 )}
+                {target.kind === 'crunchyroll' && !isTmdbMode && (() => {
+                  const stNames = extractAniListStudioNames(primaryMedia, 2);
+                  const fallbackNames = stNames.length > 0 ? stNames : (cachedCrunchyCover?.studios || []).slice(0, 2);
+                  if (!fallbackNames.length) return null;
+                  return (
+                    <div className="col-span-2 sm:col-span-4">
+                      <span className="block text-[10px] text-[#7c8da5]">Estúdio</span>
+                      <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 font-semibold text-white">
+                        {fallbackNames.map((name, idx) => (
+                          <span key={name} className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setActivePerson(null);
+                                setActiveStudio({ name, kind: 'studio', source: 'anilist' });
+                              }}
+                              className="underline decoration-white/25 underline-offset-2 transition hover:text-[#43c9bf] hover:decoration-[#43c9bf]"
+                            >
+                              {name}
+                            </button>
+                            {idx < fallbackNames.length - 1 && <span className="text-[#7c8da5]">·</span>}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                })()}
               </div>
             ) : target.kind === 'crunchyroll' && watchMeta ? (
               <div className="grid grid-cols-2 gap-3 rounded-xl border border-white/[0.07] bg-[#0b1019]/80 p-3.5 text-xs sm:grid-cols-4">
@@ -3491,9 +3600,15 @@ export function MediaDossier({
                       >
                         <span className="tabular-nums text-[#8d9fb6]">{formatIsoDate(r.date)}</span>
                         <span className="min-w-0 text-white">
-                          {watchMeta?.libraryName
-                            ? `Exibição completa (${watchMeta.libraryName})`
-                            : 'Exibição completa'}
+                          {(() => {
+                            const cleanedLib = formatDisplayJellyfinLibraryName(
+                              watchMeta?.libraryName,
+                              { omitGeneric: true },
+                            );
+                            return cleanedLib
+                              ? `Exibição completa (${cleanedLib})`
+                              : 'Exibição completa';
+                          })()}
                         </span>
                         <div className="flex flex-wrap items-center justify-end gap-2">
                           {epLinks.map((lnk) => (
@@ -3828,19 +3943,48 @@ export function MediaDossier({
                         {season.episodeCount} episódios
                         {season.airDate ? ` · ${season.airDate.slice(0, 4)}` : ''}
                       </p>
-                      {season.overview ? (
-                        <p className="line-clamp-3 text-[11px] leading-relaxed text-[#8d9fb6]">
-                          {season.overview}
-                        </p>
-                      ) : tmdbDossier.seasons!.length === 1 && tmdbDossier.overview ? (
-                        <p className="line-clamp-3 text-[11px] leading-relaxed text-[#8d9fb6]">
-                          {tmdbDossier.overview}
-                        </p>
-                      ) : (
-                        <p className="text-[11px] italic text-[#6d7f98]">
-                          Sinopse desta temporada não informada pelo TMDB.
-                        </p>
-                      )}
+                      {(() => {
+                        const sKey = String(season.id || season.seasonNumber);
+                        const fullOverview =
+                          season.overview ||
+                          (tmdbDossier.seasons!.length === 1 ? tmdbDossier.overview || '' : '');
+                        if (!fullOverview) {
+                          return (
+                            <p className="text-[11px] italic text-[#6d7f98]">
+                              Sinopse desta temporada não informada pelo TMDB.
+                            </p>
+                          );
+                        }
+                        const isExpanded = Boolean(expandedSeasonKeys[sKey]);
+                        const canExpand = fullOverview.length > 140;
+                        return (
+                          <div className="space-y-1">
+                            <p
+                              className={`text-[11px] leading-relaxed text-[#8d9fb6] ${
+                                isExpanded
+                                  ? 'max-h-48 overflow-y-auto pr-1'
+                                  : 'line-clamp-3'
+                              }`}
+                            >
+                              {fullOverview}
+                            </p>
+                            {canExpand && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setExpandedSeasonKeys((prev) => ({
+                                    ...prev,
+                                    [sKey]: !prev[sKey],
+                                  }))
+                                }
+                                className="text-[11px] font-medium text-violet-300 hover:underline"
+                              >
+                                {isExpanded ? 'Mostrar menos' : 'Ler sinopse completa'}
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })()}
                     </div>
                   </div>
                 ))}
@@ -4773,7 +4917,7 @@ export function MediaDossier({
       })()}
 
       {/* Unified Discovery Trail (AniList community recs + similar library works + cross-media parity) */}
-      {!isTmdbMode && details && (() => {
+      {!isTmdbMode && (details || similarLocal.length > 0 || crossMediaForAniList.length > 0) && (() => {
         type UnifiedRecCard = {
           key: string;
           title: string;
@@ -4789,7 +4933,7 @@ export function MediaDossier({
         const cards: UnifiedRecCard[] = [];
         const seenKeys = new Set<string>();
 
-        const allRecs = (details.recommendations?.nodes || []).filter((n) => n.mediaRecommendation);
+        const allRecs = (details?.recommendations?.nodes || []).filter((n) => n.mediaRecommendation);
         for (const rec of allRecs) {
           const node = rec.mediaRecommendation!;
           const k = `anilist:${node.type}:${node.id}`;
@@ -5050,6 +5194,49 @@ export function MediaDossier({
           if (type === 'ANIME') onOpenAnimeAniList(id);
           else onOpenManga(id);
         }}
+      />
+
+      <StudioDossierModal
+        studio={activeStudio}
+        onClose={() => setActiveStudio(null)}
+        animeEntries={allAnimeEntries}
+        comicsEntries={comicsEntries}
+        animeGroups={animeGroups}
+        seriesGroups={seriesGroups}
+        movieGroups={movieGroups}
+        animeMetadata={animeMetadata}
+        animeCoverCache={animeCoverCache}
+        tmdbCoverCache={tmdbCoverCache}
+        aliases={aliases}
+        animeRatings={animeRatings}
+        onOpenAnimeAniList={(id, fromStudio) => {
+          if (fromStudio) onRememberStudio?.(fromStudio);
+          onOpenAnimeAniList(id);
+        }}
+        onOpenAnimeSeries={
+          onOpenAnimeSeries
+            ? (seriesId, fromStudio) => {
+                if (fromStudio) onRememberStudio?.(fromStudio);
+                onOpenAnimeSeries(seriesId);
+              }
+            : undefined
+        }
+        onOpenTmdb={
+          onOpenTmdb
+            ? (id, mt, fromStudio) => {
+                if (fromStudio) onRememberStudio?.(fromStudio);
+                onOpenTmdb(id, mt);
+              }
+            : undefined
+        }
+        onOpenComic={
+          onOpenComic
+            ? (comicId, fromStudio) => {
+                if (fromStudio) onRememberStudio?.(fromStudio);
+                onOpenComic(comicId);
+              }
+            : undefined
+        }
       />
     </div>
   );

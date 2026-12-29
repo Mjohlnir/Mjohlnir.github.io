@@ -21,7 +21,9 @@ import {
   aggregateWatchGroupMeta,
   analyzeWatchHistoryIntegrity,
   buildActivityDateOverrideKeyForGroup,
+  buildCrossMediaAuditDiagnostics,
   detectBulkWatchedStreamingBatches,
+  type CrossMediaAuditCategory,
   formatIsoDate,
   formatOverrideDateShort,
   formatWatchProviderLabel,
@@ -46,9 +48,11 @@ import {
 } from '@/src/lib/tmdbLog';
 import type {
   ActivityDateOverridesMap,
+  AnimeCoverCacheItem,
   AnimeSeriesGroup,
   AnimeSeriesMetadata,
   AuditIssue,
+  LibraryEntry,
   TmdbCoverCacheItem,
   TmdbDossier,
   TmdbMediaType,
@@ -750,6 +754,11 @@ interface DataAuditViewProps {
   rejectedTmdbSuggestions?: Record<string, string[]>;
   movieGroups?: AnimeSeriesGroup[];
   seriesGroups?: AnimeSeriesGroup[];
+  animeGroups?: AnimeSeriesGroup[];
+  mangaEntries?: LibraryEntry[];
+  animeEntries?: LibraryEntry[];
+  animeCoverCache?: Record<string, AnimeCoverCacheItem>;
+  aliases?: Record<string, string>;
   animeMetadata?: Record<string, AnimeSeriesMetadata>;
   tmdbCoverCache?: Record<string, TmdbCoverCacheItem>;
   activityDateOverrides?: ActivityDateOverridesMap;
@@ -770,6 +779,11 @@ export function DataAuditView({
   rejectedTmdbSuggestions = {},
   movieGroups = [],
   seriesGroups = [],
+  animeGroups = [],
+  mangaEntries = [],
+  animeEntries = [],
+  animeCoverCache = {},
+  aliases = {},
   animeMetadata = {},
   tmdbCoverCache = {},
   activityDateOverrides = {},
@@ -798,6 +812,33 @@ export function DataAuditView({
   const quickLinkReqSeqRef = useRef(0);
   const quickLinkDossierSeqRef = useRef(0);
   const [showAllBulkBatches, setShowAllBulkBatches] = useState(false);
+  const [crossAuditCategory, setCrossAuditCategory] = useState<'all' | CrossMediaAuditCategory>('all');
+  const [showAllCrossAudit, setShowAllCrossAudit] = useState(false);
+  const [copiedCrossAudit, setCopiedCrossAudit] = useState(false);
+
+  const crossMediaAudit = useMemo(
+    () =>
+      buildCrossMediaAuditDiagnostics({
+        mangaEntries,
+        animeEntries,
+        animeGroups,
+        seriesGroups,
+        movieGroups,
+        animeMetadata,
+        animeCoverCache,
+        tmdbCoverCache,
+        aliases,
+      }),
+    [mangaEntries, animeEntries, animeGroups, seriesGroups, movieGroups, animeMetadata, animeCoverCache, tmdbCoverCache, aliases],
+  );
+
+  const filteredCrossAuditItems = useMemo(
+    () =>
+      crossAuditCategory === 'all'
+        ? crossMediaAudit.items
+        : crossMediaAudit.items.filter((it) => it.category === crossAuditCategory),
+    [crossMediaAudit.items, crossAuditCategory],
+  );
 
   useEffect(() => {
     setTmdbSnap(getTmdbLogSnapshot());
@@ -2157,6 +2198,152 @@ export function DataAuditView({
                   {showAllBulkBatches
                     ? 'Mostrar menos'
                     : `Ver todas (${bulkWatchedBatches.items.length})`}
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+      </section>
+
+      {/* Consolidated Cross-Media Autodiagnostic Panel */}
+      <section
+        data-section="cross-media-audit"
+        className="space-y-4 rounded-2xl border border-[#43c9bf]/25 bg-[#111824] p-5"
+      >
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="space-y-1">
+            <h2 className="font-display text-base font-semibold text-white">
+              Autodiagnóstico cruzado do catálogo ({crossMediaAudit.items.length})
+            </h2>
+            <p className="text-xs text-[#9eb0c7]">
+              Consolida itens sem capa, sem total de episódios, divergências PT-BR vs. canônico, curtas/especiais e lotes no mesmo dia.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={async () => {
+              try {
+                await navigator.clipboard.writeText(crossMediaAudit.reportText);
+                setCopiedCrossAudit(true);
+                window.setTimeout(() => setCopiedCrossAudit(false), 2500);
+              } catch {
+                setCopiedCrossAudit(false);
+              }
+            }}
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-[#43c9bf]/40 bg-[#43c9bf]/10 px-3 py-1.5 text-xs font-semibold text-[#43c9bf] transition hover:bg-[#43c9bf]/20"
+          >
+            {copiedCrossAudit ? (
+              <>
+                <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                Resumo copiado!
+              </>
+            ) : (
+              <>
+                <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                Copiar resumo
+              </>
+            )}
+          </button>
+        </div>
+
+        <div className="flex flex-wrap gap-2">
+          {(
+            [
+              { key: 'all', label: `Todos (${crossMediaAudit.items.length})` },
+              { key: 'missing_cover', label: `Sem capa (${crossMediaAudit.counts.missing_cover})` },
+              { key: 'missing_total', label: `Sem total de ep. (${crossMediaAudit.counts.missing_total})` },
+              { key: 'title_divergence', label: `Divergências PT-BR (${crossMediaAudit.counts.title_divergence})` },
+              { key: 'short_or_special', label: `Curtas / especiais (${crossMediaAudit.counts.short_or_special})` },
+              {
+                key: 'batch_anomaly',
+                label: `Lotes (${crossMediaAudit.highBatchCount} 10+ · ${crossMediaAudit.normalBingeCount} 3–9)`,
+              },
+            ] as Array<{ key: 'all' | CrossMediaAuditCategory; label: string }>
+          ).map((tab) => (
+            <button
+              key={tab.key}
+              type="button"
+              onClick={() => {
+                setCrossAuditCategory(tab.key);
+                setShowAllCrossAudit(false);
+              }}
+              className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
+                crossAuditCategory === tab.key
+                  ? 'border-[#43c9bf]/60 bg-[#43c9bf]/15 text-white'
+                  : 'border-white/10 bg-[#0b1019] text-[#9eb0c7] hover:text-white'
+              }`}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
+
+        {filteredCrossAuditItems.length === 0 ? (
+          <p className="rounded-xl border border-white/[0.06] bg-[#0b1019] px-4 py-3 text-[11px] text-emerald-300/90">
+            Nenhum item encontrado nesta categoria de autodiagnóstico.
+          </p>
+        ) : (
+          <div className="overflow-hidden rounded-xl border border-white/[0.06] bg-[#0b1019]">
+            <div className="divide-y divide-white/[0.06]">
+              {(showAllCrossAudit
+                ? filteredCrossAuditItems
+                : filteredCrossAuditItems.slice(0, 15)
+              ).map((item) => (
+                <div
+                  key={item.id}
+                  className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-xs"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <p className="truncate font-medium text-white">{item.title}</p>
+                      <span
+                        className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${
+                          item.severity === 'high'
+                            ? 'border-rose-400/35 bg-rose-500/15 text-rose-200'
+                            : item.severity === 'warning'
+                              ? 'border-amber-400/35 bg-amber-500/15 text-amber-200'
+                              : 'border-white/10 bg-white/[0.04] text-[#9eb0c7]'
+                        }`}
+                      >
+                        {item.category === 'missing_cover'
+                          ? 'Sem capa'
+                          : item.category === 'missing_total'
+                            ? 'Sem total'
+                            : item.category === 'title_divergence'
+                              ? 'Título PT-BR'
+                              : item.category === 'short_or_special'
+                                ? 'Curta/Especial'
+                                : item.severity === 'high'
+                                  ? 'Lote 10+'
+                                  : 'Maratona 3–9'}
+                      </span>
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-[#8d9fb6]">{item.subtitle}</p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (item.openKind === 'manga') onOpenManga(Number(item.openId));
+                      else if (item.openKind === 'anime_anilist') onOpenAnimeAniList(Number(item.openId));
+                      else onOpenAnimeSeries(String(item.openId));
+                    }}
+                    className="shrink-0 rounded-lg border border-white/10 bg-[#111824] px-2.5 py-1 text-[11px] font-medium text-[#e2e8f0] hover:border-[#43c9bf]/50"
+                  >
+                    Revisar
+                  </button>
+                </div>
+              ))}
+            </div>
+            {filteredCrossAuditItems.length > 15 && (
+              <div className="border-t border-white/[0.06] px-4 py-2 text-right">
+                <button
+                  type="button"
+                  onClick={() => setShowAllCrossAudit((prev) => !prev)}
+                  className="text-[11px] font-medium text-[#43c9bf] hover:underline"
+                >
+                  {showAllCrossAudit
+                    ? 'Mostrar menos'
+                    : `Ver todos (${filteredCrossAuditItems.length})`}
                 </button>
               </div>
             )}

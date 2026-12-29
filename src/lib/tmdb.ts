@@ -572,18 +572,19 @@ export interface CrossMediaLibraryMatch {
 
 const THEMATIC_KEYWORD_RULES: Array<{ label: string; re: RegExp }> = [
   { label: 'Culinária', re: /\b(?:culin[aá]ri|gastron|cooking|chef|kitchen|cozinha|restaurante|restaurant|food|comida|ramen|bakery)\b/i },
-  { label: 'Medicina', re: /\b(?:medic|cirurg|surgery|surgeon|hospital|doctor|m[eé]dic|clinic|paciente|patient|sa[uú]de|health|sutura|enferm|nurse)\b/i },
+  { label: 'Medicina', re: /\b(?:medic|cirurg|surgery|surgeon|hospital|doctor|m[eé]dic|clinic|paciente|patient|enferm|nurse)\b/i },
   { label: 'Música', re: /\b(?:m[uú]sic|music|banda|band|orchestra|orquestra|jazz|rock|idol|piano|guitar|cantor|singer)\b/i },
   { label: 'Esportes', re: /\b(?:esport|sport|futebol|soccer|football|basket|basquet|baseball|beisebol|boxe|boxing|tennis|t[eê]nis|volleyball|v[oô]lei|racing|corrida)\b/i },
+  { label: 'Espionagem', re: /\b(?:espion|spy|spies|secret agent|agente secreto|espia[og]?|miss[aã]o secreta|cold war|guerra fria)\b/i },
   { label: 'Investigação', re: /\b(?:detetiv|detective|investig|forens|polic|crime|murder|assassinat|serial killer|mist[eé]rio|mystery)\b/i },
-  { label: 'Política', re: /\b(?:pol[ií]tic|politic|empire|imp[eé]rio|throne|trono|war|guerra|militar|military|governo|government|conspira)\b/i },
-  { label: 'Espaço', re: /\b(?:espa[cç]o|space|astronaut|galaxy|gal[aá]xia|alien|planet|planeta|starship|nave|sci[\s-]?fi)\b/i },
-  { label: 'Tecnologia / IA', re: /\b(?:cyber|hacker|intelig[eê]ncia artificial|artificial intelligence|robot|rob[oô]|android|virtual reality|simulac|matrix)\b/i },
+  { label: 'Política', re: /\b(?:pol[ií]tic|politic|empire|imp[eé]rio|throne|trono|governo|government|conspira[cç]|senado|senate|diplom)\b/i },
+  { label: 'Espaço', re: /\b(?:espa[cç]o|space|astronaut|galaxy|gal[aá]xia|alien|planet|planeta|starship|nave espacial)\b/i },
+  { label: 'Tecnologia / IA', re: /\b(?:cyber|hacker|intelig[eê]ncia artificial|artificial intelligence|robot|rob[oô]|android|virtual reality|simulac)\b/i },
   { label: 'Viagem no tempo', re: /\b(?:time travel|viagem no tempo|time loop|loop temporal|timeloop)\b/i },
   { label: 'Jornalismo', re: /\b(?:jornal|journalis|reporter|rep[oó]rter|newsroom|imprensa|press)\b/i },
-  { label: 'Direito', re: /\b(?:advogad|lawyer|attorney|court|tribunal|legal|justice|justi[cç]a|promotor|prosecutor)\b/i },
-  { label: 'Economia', re: /\b(?:finan[cç]|finance|wall street|mercado|market|invest|broker|bank|banco|crisis|crise)\b/i },
-  { label: 'Psicológico', re: /\b(?:psicol[oó]g|psycholog|mind|mente|trauma|paranoid|thriller|suspense)\b/i },
+  { label: 'Direito', re: /\b(?:advogad|lawyer|attorney|courtroom|tribunal|legal drama|promotor|prosecutor)\b/i },
+  { label: 'Economia', re: /\b(?:finan[cç]|finance|wall street|stock market|broker|crise econ|bankrupt|banco central)\b/i },
+  { label: 'Psicológico', re: /\b(?:psicol[oó]g|psycholog|trauma|paranoid|thriller psicol|suspense psicol)\b/i },
   { label: 'Sobrenatural', re: /\b(?:sobrenatural|supernatural|ghost|fantasm|demon|dem[oô]ni|vampir|zombie|zumbi|occult|oculto|magic|magia)\b/i },
 ];
 
@@ -621,7 +622,6 @@ export function isRichThematicMatch(
     }
     return true;
   }
-  // Single-genre match: only allow if the genre itself is specific (not generic Drama/Comedy/Action/Adventure/Slice of Life)
   return specificMatches.length > 0;
 }
 
@@ -944,6 +944,16 @@ export function compactTmdbCoverCacheItem(
       : {}),
     ...(overview ? { overview } : {}),
     ...(Array.isArray(item.genres) && item.genres.length > 0 ? { genres: item.genres } : {}),
+    ...(Array.isArray(item.networks) && item.networks.length > 0
+      ? {
+          networks: [...new Set(item.networks.map((n) => String(n || '').trim()).filter(Boolean))].slice(0, 6),
+        }
+      : {}),
+    ...(Array.isArray(item.studios) && item.studios.length > 0
+      ? {
+          studios: [...new Set(item.studios.map((s) => String(s || '').trim()).filter(Boolean))].slice(0, 6),
+        }
+      : {}),
     ...(typeof item.voteAverage === 'number' ? { voteAverage: item.voteAverage } : {}),
     ...(typeof item.year === 'number' ? { year: item.year } : {}),
     ...(item.imdbId ? { imdbId: item.imdbId } : {}),
@@ -1019,6 +1029,13 @@ export function buildTmdbCoverCacheItem(dossier: TmdbDossier): TmdbCoverCacheIte
         }))
       : undefined;
 
+  const networks = Array.isArray(dossier.networks)
+    ? [...new Set(dossier.networks.map((n) => String(n || '').trim()).filter(Boolean))].slice(0, 6)
+    : [];
+  const studios = Array.isArray(dossier.studios)
+    ? [...new Set(dossier.studios.map((s) => String(s || '').trim()).filter(Boolean))].slice(0, 6)
+    : [];
+
   return {
     id: dossier.id,
     mediaType: dossier.mediaType,
@@ -1032,6 +1049,8 @@ export function buildTmdbCoverCacheItem(dossier: TmdbDossier): TmdbCoverCacheIte
     originCountries: dossier.originCountries ?? [],
     overview: dossier.overview ? dossier.overview.trim().slice(0, 240) : null,
     genres: dossier.genres,
+    ...(networks.length > 0 ? { networks } : {}),
+    ...(studios.length > 0 ? { studios } : {}),
     voteAverage: dossier.voteAverage ?? null,
     year: dossier.year ?? null,
     imdbId: dossier.imdbId ?? null,
@@ -1289,6 +1308,10 @@ export function mergeTmdbCoverCaches(
           Array.isArray(b.originCountries) && b.originCountries.length > 0
             ? b.originCountries
             : a.originCountries,
+        networks:
+          Array.isArray(b.networks) && b.networks.length > 0 ? b.networks : a.networks,
+        studios:
+          Array.isArray(b.studios) && b.studios.length > 0 ? b.studios : a.studios,
         seasons:
           Array.isArray(b.seasons) && b.seasons.length > 0 ? b.seasons : a.seasons,
       };
@@ -1330,6 +1353,14 @@ export function mergeTmdbCoverCaches(
           Array.isArray(primary.originCountries) && primary.originCountries.length > 0
             ? primary.originCountries
             : secondary.originCountries,
+        networks:
+          Array.isArray(primary.networks) && primary.networks.length > 0
+            ? primary.networks
+            : secondary.networks,
+        studios:
+          Array.isArray(primary.studios) && primary.studios.length > 0
+            ? primary.studios
+            : secondary.studios,
         seasons:
           Array.isArray(primary.seasons) && primary.seasons.length > 0
             ? primary.seasons

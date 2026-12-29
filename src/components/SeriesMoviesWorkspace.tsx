@@ -1,5 +1,6 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
+  Building2,
   ChevronDown,
   ChevronUp,
   Clapperboard,
@@ -29,10 +30,12 @@ import {
   buildActivityDateOverrideKeyForGroup,
   buildAmbiguousWatchGroupTitleKeys,
   buildWatchGroupExternalLinks,
+  collectStudioFilterOptions,
   compareByActivityTimestampDesc,
   compareWatchEventsByDayAndEpisode,
   computeWatchStatus,
   detectBulkWatchedStreamingBatches,
+  extractAniListStudioNames,
   formatIsoDate,
   formatWatchEpisodeLabel,
   formatWatchProviderLabel,
@@ -43,12 +46,15 @@ import {
   isNonWorkNoiseTitle,
   isSafeHttpUrl,
   isUnidentifiedWatchTitle,
+  matchesStudioFilter,
+  normalizeStudioList,
   resolveCoverUrl,
   resolveEffectiveAniListStatus,
   resolveMediaTitle,
   resolvePrimaryStreamingProvider,
   resolveWatchGroupTitle,
   translateGenre,
+  type StudioDossierTarget,
 } from '@/src/lib/mediaHelpers';
 import {
   collator,
@@ -108,6 +114,7 @@ interface SeriesMoviesWorkspaceProps {
   onSaveBanner: (pref: BannerPreference) => Promise<void>;
   onUploadBanner: (file: File) => Promise<void>;
   onOpenGroup: (seriesId: string) => void;
+  onOpenStudio?: (studio: StudioDossierTarget) => void;
   readOnly?: boolean;
   viewStateScope?: string;
 }
@@ -136,6 +143,7 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
   onSaveBanner,
   onUploadBanner,
   onOpenGroup,
+  onOpenStudio,
   readOnly = false,
   viewStateScope,
 }: SeriesMoviesWorkspaceProps) {
@@ -177,6 +185,9 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
   );
   const [genreFilter, setGenreFilter] = useState(() =>
     typeof initialFilters.genreFilter === 'string' ? initialFilters.genreFilter : '',
+  );
+  const [studioFilter, setStudioFilter] = useState(() =>
+    typeof initialFilters.studioFilter === 'string' ? initialFilters.studioFilter : '',
   );
   const [yearFilter, setYearFilter] = useState(() =>
     typeof initialFilters.yearFilter === 'string' ? initialFilters.yearFilter : 'all',
@@ -229,6 +240,7 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
     setStatusFilter(typeof savedFilters.statusFilter === 'string' ? savedFilters.statusFilter : 'all');
     setQuery(typeof savedFilters.query === 'string' ? savedFilters.query : '');
     setGenreFilter(typeof savedFilters.genreFilter === 'string' ? savedFilters.genreFilter : '');
+    setStudioFilter(typeof savedFilters.studioFilter === 'string' ? savedFilters.studioFilter : '');
     setYearFilter(typeof savedFilters.yearFilter === 'string' ? savedFilters.yearFilter : 'all');
     setLibraryFilter(typeof savedFilters.libraryFilter === 'string' ? savedFilters.libraryFilter : '');
     setPlatformFilter(typeof savedFilters.platformFilter === 'string' ? savedFilters.platformFilter : 'all');
@@ -249,6 +261,7 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
       statusFilter,
       query,
       genreFilter,
+      studioFilter,
       yearFilter,
       libraryFilter,
       platformFilter,
@@ -273,6 +286,7 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
     statusFilter,
     query,
     genreFilter,
+    studioFilter,
     yearFilter,
     libraryFilter,
     platformFilter,
@@ -444,6 +458,11 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
           g.rows.length
         : g.rows.length;
 
+      const studioNames = normalizeStudioList(
+        [...(tmdbCached?.networks || []), ...(tmdbCached?.studios || [])],
+        10,
+      );
+
       return {
         group: g,
         displayTitle,
@@ -462,6 +481,7 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
         personalScore,
         popularity: cachedPopularity,
         uniqueEpisodeCount,
+        studioNames,
       };
     });
   }, [groups, animeMetadata, tmdbCoverCache, isSeries, ambiguousTitleKeys, activityDateOverrides, bulkBatchByGroupId, readOnly, userReviews]);
@@ -509,8 +529,12 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
     ]
       .filter((y) => /^\d{4}$/.test(y))
       .sort((a, b) => b.localeCompare(a));
-    return { genres, libraries, years };
-  }, [enriched]);
+    const studios = collectStudioFilterOptions([
+      ...enriched.map((x) => x.studioNames),
+      ...(!isSeries ? animeMovieEntries.map((e) => extractAniListStudioNames(e.media, 6)) : []),
+    ]);
+    return { genres, libraries, years, studios };
+  }, [enriched, isSeries, animeMovieEntries]);
 
   const statusTabs = useMemo(() => {
     if (isSeries) {
@@ -550,6 +574,7 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
               (statusFilter === 'partial' && g.completeCount === 0));
 
         const genreOk = !genreFilter || meta.genres.includes(genreFilter);
+        const studioOk = !studioFilter || matchesStudioFilter(studioFilter, item.studioNames);
         const libraryOk = !libraryFilter || meta.libraryName === libraryFilter;
         const platformOk =
           platformFilter === 'all' ||
@@ -569,13 +594,14 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
           tc?.collectionName,
           meta.overview,
           meta.libraryName,
+          ...item.studioNames,
           ...meta.genres,
           ...meta.genres.map(translateGenre),
           meta.year ? String(meta.year) : '',
           ...g.rows.slice(0, 12).map((r) => r.title),
         ];
 
-        return statusOk && genreOk && libraryOk && platformOk && yearOk && matchesSearch(query, haystack);
+        return statusOk && genreOk && studioOk && libraryOk && platformOk && yearOk && matchesSearch(query, haystack);
       })
       .sort((a, b) => {
         const tierOf = (x: { effectiveActivityTs: number; isDemotedBulk: boolean }) =>
@@ -643,7 +669,7 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
         }
         return compareRecent(a, b);
       });
-  }, [enriched, statusFilter, isSeries, genreFilter, libraryFilter, platformFilter, yearFilter, query, sort]);
+  }, [enriched, statusFilter, isSeries, genreFilter, studioFilter, libraryFilter, platformFilter, yearFilter, query, sort]);
 
   const enrichmentStateRef = useRef({
     isSeries,
@@ -1071,6 +1097,7 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
 
   const activeAdvancedCount = [
     genreFilter,
+    studioFilter,
     yearFilter !== 'all' ? yearFilter : '',
     libraryFilter,
   ].filter(Boolean).length;
@@ -1079,6 +1106,7 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
     setStatusFilter('all');
     setQuery('');
     setGenreFilter('');
+    setStudioFilter('');
     setYearFilter('all');
     setLibraryFilter('');
     setPlatformFilter('all');
@@ -1260,7 +1288,7 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
         </div>
 
         {showMoreFilters && (
-          <div className="grid grid-cols-1 gap-2.5 border-t border-white/[0.06] pt-3 sm:grid-cols-3">
+          <div className="grid grid-cols-1 gap-2.5 border-t border-white/[0.06] pt-3 sm:grid-cols-2 lg:grid-cols-4">
             <select
               aria-label="Filtrar por gênero"
               value={genreFilter}
@@ -1274,6 +1302,43 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
                 </option>
               ))}
             </select>
+
+            {filterOptions.studios.length > 0 && (
+              <div className="flex items-center gap-1.5">
+                <select
+                  aria-label={isSeries ? 'Filtrar por emissora ou estúdio' : 'Filtrar por estúdio ou produtora'}
+                  value={studioFilter}
+                  onChange={(e) => setStudioFilter(e.target.value)}
+                  className="min-w-0 flex-1 rounded-lg border border-white/10 bg-[#090d14] px-2.5 py-2 text-xs text-white"
+                >
+                  <option value="">
+                    {isSeries ? 'Todas as emissoras / estúdios' : 'Todos os estúdios / produtoras'}
+                  </option>
+                  {filterOptions.studios.map((st) => (
+                    <option key={st.key} value={st.name}>
+                      {st.name} ({st.count})
+                    </option>
+                  ))}
+                </select>
+                {studioFilter && onOpenStudio && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onOpenStudio({
+                        name: studioFilter,
+                        kind: isSeries ? 'mixed' : 'production',
+                        source: 'tmdb',
+                      })
+                    }
+                    aria-label={`Abrir catálogo de ${studioFilter}`}
+                    title={`Abrir janela de ${studioFilter}`}
+                    className="flex h-[34px] w-[34px] shrink-0 items-center justify-center rounded-lg border border-violet-400/40 bg-violet-400/10 text-violet-200 transition hover:bg-violet-400/20"
+                  >
+                    <Building2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                )}
+              </div>
+            )}
 
             <select
               aria-label="Filtrar por ano"
@@ -1314,6 +1379,7 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
             {(query ||
               statusFilter !== 'all' ||
               genreFilter ||
+              studioFilter ||
               yearFilter !== 'all' ||
               libraryFilter ||
               platformFilter !== 'all') && (
@@ -1743,8 +1809,11 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
       {!isSeries && animeMovieEntries.length > 0 && (() => {
         const matchedAnimeMovies = animeMovieEntries
           .filter((e) => {
-            if (!query.trim()) return true;
             const m = e.media;
+            if (studioFilter && !matchesStudioFilter(studioFilter, extractAniListStudioNames(m, 8))) {
+              return false;
+            }
+            if (!query.trim()) return true;
             return matchesSearch(query, [
               resolveMediaTitle(m, aliases),
               m.title?.english,
