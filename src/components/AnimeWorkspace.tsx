@@ -48,6 +48,7 @@ import {
   computeWatchStatus,
   buildLatestActivityByMediaId,
   compareByActivityTimestampDesc,
+  countStreamingEpisodesForAniListEntry,
   extractGroupMaxEpisodeHint,
   extractGroupYearHint,
   findBestAniListCandidate,
@@ -69,6 +70,7 @@ import {
   readAnimeCoverCache,
   buildAmbiguousMediaTitleKeys,
   resolveCoverUrl,
+  resolveEffectiveAniListStatus,
   resolveEffectiveAnimeMetadata,
   resolveMatchedAnimeEntryForGroup,
   resolveMediaDisplayTitle,
@@ -366,6 +368,8 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
       list.push(g);
       grouped.set(matched.anilist_id, list);
     }
+    const entryById = new Map<number, LibraryEntry>();
+    for (const e of animeEntries) entryById.set(e.anilist_id, e);
     for (const [id, groupsList] of grouped.entries()) {
       const rows = groupsList.flatMap((g) => g.rows);
       const providers = [...new Set(rows.map((r) => formatWatchProviderLabel(r.provider)))];
@@ -375,11 +379,19 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
       }
       const latestDateTs = getEffectiveActivityTimestamp({ rows });
       const primaryGroupTitle = groupsList[0]?.title || null;
+      const entry = entryById.get(id);
+      const watchedCount = entry
+        ? countStreamingEpisodesForAniListEntry({
+            entry,
+            groups: groupsList,
+            groupTitle: primaryGroupTitle,
+          }).count
+        : countUniqueCompletedEpisodes(rows, {
+            excludeMoviesAndSpecials: true,
+            groupTitle: primaryGroupTitle,
+          }).count;
       map.set(id, {
-        watchedCount: countUniqueCompletedEpisodes(rows, {
-          excludeMoviesAndSpecials: true,
-          groupTitle: primaryGroupTitle,
-        }).count,
+        watchedCount,
         providers,
         groups: groupsList,
         latestDate,
@@ -387,7 +399,7 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
       });
     }
     return map;
-  }, [animeGroups, matchedEntryByGroupId]);
+  }, [animeGroups, matchedEntryByGroupId, animeEntries]);
 
   const jellyfinMatchByAniListId = useMemo(() => {
     const map = new Map<number, JellyfinCatalogItem>();
@@ -542,7 +554,6 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
       if (!cached) return true;
       if (
         !cached.unmatched &&
-        (cached.matcherVersion ?? 1) < ANIME_MATCHER_VERSION &&
         !isCompatibleCachedAnimeMatch(candidateTitle, cached.title, aliases)
       ) {
         return true;
@@ -725,14 +736,16 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
     [watchEvents],
   );
 
-  const resolveStreamingGroupStatus = (g: AnimeSeriesGroup): 'COMPLETED' | 'CURRENT' => {
+  const resolveStreamingGroupStatus = (g: AnimeSeriesGroup): 'COMPLETED' | 'CURRENT' | 'PLANNING' => {
     const matchedMedia = matchedEntryByGroupId.get(g.id)?.media;
     const rawCached = coverCache[g.id];
     const effectiveMeta = resolveEffectiveAnimeMetadata(g.rows, animeMetadata[g.id], matchedMedia, rawCached);
     const model = computeAnimeWatchProgress(g.rows, effectiveMeta, {
       groupTitle: animeMetadata[g.id]?.customTitle?.trim() || rawCached?.title || g.title,
     });
-    return model.complete ? 'COMPLETED' : 'CURRENT';
+    if (model.complete) return 'COMPLETED';
+    if ((model.amount ?? 0) === 0) return 'PLANNING';
+    return 'CURRENT';
   };
 
   const resolveAnimeRecentTs = (entry: LibraryEntry): number => {
@@ -905,16 +918,13 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
         const m = e.media;
         const watchedOverride = streamingByAniListId.get(e.anilist_id)?.watchedCount || 0;
         const pubTotal = publishedAnimeCount(m);
-        const isUnstartedPlanned = e.status === 'PLANNING' && (e.progress || 0) === 0;
-        const effectiveStatus =
-          e.status === 'COMPLETED' ||
-          (!isUnstartedPlanned &&
-            m.status === 'FINISHED' &&
-            pubTotal !== null &&
-            pubTotal > 0 &&
-            Math.max(e.progress || 0, watchedOverride) >= pubTotal)
-            ? 'COMPLETED'
-            : e.status || '';
+        const effectiveStatus = resolveEffectiveAniListStatus({
+          entryStatus: e.status,
+          entryProgress: e.progress,
+          effectiveProgress: Math.max(e.progress || 0, watchedOverride),
+          pubTotal,
+          mediaStatus: m.status,
+        });
         if (statusFilter !== 'all' && effectiveStatus !== statusFilter) return false;
         if (genreFilter && !(m.genres || []).includes(genreFilter)) return false;
         if (formatFilter && (m.format || 'Não informado') !== formatFilter) return false;
@@ -1151,16 +1161,13 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
     for (const e of animeEntries) {
       const watchedOverride = streamingByAniListId.get(e.anilist_id)?.watchedCount || 0;
       const pubTotal = publishedAnimeCount(e.media);
-      const isUnstartedPlanned = e.status === 'PLANNING' && (e.progress || 0) === 0;
-      const eff =
-        e.status === 'COMPLETED' ||
-        (!isUnstartedPlanned &&
-          e.media.status === 'FINISHED' &&
-          pubTotal !== null &&
-          pubTotal > 0 &&
-          Math.max(e.progress || 0, watchedOverride) >= pubTotal)
-          ? 'COMPLETED'
-          : e.status || '';
+      const eff = resolveEffectiveAniListStatus({
+        entryStatus: e.status,
+        entryProgress: e.progress,
+        effectiveProgress: Math.max(e.progress || 0, watchedOverride),
+        pubTotal,
+        mediaStatus: e.media.status,
+      });
       byStatus[eff] = (byStatus[eff] || 0) + 1;
     }
     if (sourceTab === 'all') {
@@ -1638,16 +1645,13 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
             streamingInfo?.watchedCount || 0,
           );
           const pubTotal = publishedAnimeCount(m);
-          const isUnstartedPlanned = e.status === 'PLANNING' && (e.progress || 0) === 0;
-          const effectiveStatus =
-            e.status === 'COMPLETED' ||
-            (!isUnstartedPlanned &&
-              m.status === 'FINISHED' &&
-              pubTotal !== null &&
-              pubTotal > 0 &&
-              effectiveProgress >= pubTotal)
-              ? 'COMPLETED'
-              : e.status || '';
+          const effectiveStatus = resolveEffectiveAniListStatus({
+            entryStatus: e.status,
+            entryProgress: e.progress,
+            effectiveProgress,
+            pubTotal,
+            mediaStatus: m.status,
+          });
           const model = computeProgress(
             effectiveProgress,
             pubTotal,
@@ -1711,7 +1715,7 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
                       </span>
                       <span className={`inline-flex items-center gap-1 font-medium ${pubToneClass}`}>
                         {isHiatus && <Clock className="h-3 w-3 shrink-0" aria-hidden="true" />}
-                        {pubText}
+                        {`Lançamento: ${pubText}`}
                       </span>
                       {m.genres?.length ? <span>· {m.genres.slice(0, 3).map(translateGenre).join(' · ')}</span> : null}
                     </p>
@@ -1774,16 +1778,22 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
                   <div>
                     <div className="flex items-center justify-between gap-2 text-[11px]">
                       <span
+                        title="Status na sua lista"
                         className={`truncate font-medium ${
                           effectiveStatus === 'COMPLETED' ? 'text-emerald-300' : 'text-[#43c9bf]'
                         }`}
                       >
                         {ANIME_STATUS_LABELS[effectiveStatus] || effectiveStatus}
                       </span>
-                      <span className={`inline-flex shrink-0 items-center gap-1 font-medium ${pubToneClass}`}>
-                        {isHiatus && <Clock className="h-3 w-3 shrink-0" aria-hidden="true" />}
-                        {effectiveStatus === 'COMPLETED' && m.status === 'FINISHED' ? '' : pubText}
-                      </span>
+                      {!(effectiveStatus === 'COMPLETED' && m.status === 'FINISHED') && (
+                        <span
+                          title="Situação de lançamento da obra"
+                          className={`inline-flex shrink-0 items-center gap-1 text-[10px] font-medium opacity-85 ${pubToneClass}`}
+                        >
+                          {isHiatus && <Clock className="h-3 w-3 shrink-0" aria-hidden="true" />}
+                          {`Lançamento: ${pubText}`}
+                        </span>
+                      )}
                     </div>
                     <h3
                       className={`mt-0.5 line-clamp-2 font-display font-semibold text-white ${
@@ -1856,7 +1866,6 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
             rawCached &&
               !rawCached.unmatched &&
               !sameMatchedId &&
-              (rawCached.matcherVersion ?? 1) < ANIME_MATCHER_VERSION &&
               !isCompatibleCachedAnimeMatch(
                 animeMetadata[g.id]?.customTitle?.trim() || g.title,
                 rawCached.title,
@@ -1906,7 +1915,11 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
           const model = computeAnimeWatchProgress(g.rows, effectiveMeta, {
             groupTitle: displayTitle,
           });
-          const groupStatus = model.complete ? 'COMPLETED' : 'CURRENT';
+          const groupStatus = model.complete
+            ? 'COMPLETED'
+            : (model.amount ?? 0) === 0
+              ? 'PLANNING'
+              : 'CURRENT';
           const isExpanded = expandedSeries === g.id;
           const provLabels = [
             ...new Set(g.rows.map((r) => formatWatchProviderLabel(r.provider))),

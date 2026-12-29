@@ -2614,8 +2614,8 @@ test('Jellyfin separa Filmes, Séries e Animes preservando metadados e mantendo 
 
   assert.equal(mediaHelpers.classifyWatchGroupKind(movieGroup, animeEntries), 'movie');
   assert.equal(mediaHelpers.classifyWatchGroupKind(seriesGroup, animeEntries), 'series');
-  // Filme de anime vindo de biblioteca genérica do Jellyfin deve permanecer em Animes
-  assert.equal(mediaHelpers.classifyWatchGroupKind(animeMovieGroup, animeEntries), 'anime');
+  // Filme de animação japonesa (format MOVIE) deve ir para Filmes, não Animes (taxonomia Prompt 1A)
+  assert.equal(mediaHelpers.classifyWatchGroupKind(animeMovieGroup, animeEntries), 'movie');
   // Reclassificação manual prevalece
   assert.equal(
     mediaHelpers.classifyWatchGroupKind(movieGroup, animeEntries, {}, {}, {
@@ -13275,3 +13275,289 @@ test('Prompt 13 Etapa 2: ficha de pessoa, progresso manual, busca multilíngue, 
   assert.match(dossierSrc, /data-section="semelhantes-local"/);
   assert.match(dossierSrc, /syncPatch:\s*AnimeCoverCacheItem/);
 });
+
+test('Prompt 1A Etapa 2: taxonomia, cache v4, status efetivo, contagem multi-temporada e coerência de dossiê', async () => {
+  const fs = await import('node:fs');
+  // 1. ANIME_MATCHER_VERSION bumped para 4
+  assert.equal(mediaHelpers.ANIME_MATCHER_VERSION, 4);
+
+  // 2. mergeAnimeCoverCaches com preferPatch sobrescreve título/capa/total stale com mesmo matcherVersion
+  const staleCache = {
+    'cr:call-of-the-night': {
+      id: 141391,
+      title: 'Canções da Noite',
+      url: 'https://old.example/stale.jpg',
+      episodes: null,
+      format: 'TV',
+      matcherVersion: 4,
+    },
+  };
+  const freshPatch = {
+    'cr:call-of-the-night': {
+      id: 141391,
+      title: 'Call of the Night',
+      url: 'https://new.example/fresh.jpg',
+      episodes: 13,
+      format: 'TV',
+      matcherVersion: 4,
+    },
+  };
+  const merged = mediaHelpers.mergeAnimeCoverCaches(staleCache, freshPatch, { preferPatch: true });
+  assert.equal(merged['cr:call-of-the-night'].title, 'Call of the Night');
+  assert.equal(merged['cr:call-of-the-night'].url, 'https://new.example/fresh.jpg');
+  assert.equal(merged['cr:call-of-the-night'].episodes, 13);
+
+  // 3. resolveWatchGroupTitle prioriza cached.title compatível sobre group.title PT-BR
+  const callOfTheNightGroup = {
+    id: 'cr:call-of-the-night',
+    title: 'Canções da Noite',
+    latestDate: '2025-10-01T00:00:00Z',
+    rows: [{ source: 'crunchyroll', season: 1, episode: 1, completed: true, date: '2025-10-01T00:00:00Z' }],
+  };
+  assert.equal(
+    mediaHelpers.resolveWatchGroupTitle(callOfTheNightGroup, null, null, freshPatch['cr:call-of-the-night'], {
+      'cancoes da noite': 'call of the night',
+    }),
+    'Call of the Night',
+  );
+
+  // 4. resolveMatchedAnimeEntryForGroup bloqueia falso positivo mesmo com matcherVersion === 4
+  const chocoGroup = {
+    id: 'cr:choco-gekijou',
+    title: 'Choco Gekijou',
+    latestDate: '2025-10-01T00:00:00Z',
+    rows: [{ source: 'crunchyroll', season: 1, episode: 1, completed: true, date: '2025-10-01T00:00:00Z' }],
+  };
+  const chocoEntries = [
+    {
+      media_type: 'ANIME',
+      anilist_id: 999991,
+      status: 'CURRENT',
+      progress: 1,
+      media: {
+        id: 999991,
+        type: 'ANIME',
+        format: 'TV',
+        episodes: 12,
+        title: { romaji: 'Choco Gekijouuma', english: 'Choco Gekijouuma' },
+      },
+    },
+  ];
+  const chocoCache = {
+    'cr:choco-gekijou': {
+      id: 999991,
+      title: 'Choco Gekijouuma',
+      format: 'TV',
+      matcherVersion: 4,
+    },
+  };
+  assert.equal(
+    mediaHelpers.resolveMatchedAnimeEntryForGroup(chocoGroup, chocoEntries, {}, undefined, chocoCache['cr:choco-gekijou']),
+    null,
+  );
+
+  // 5. classifyWatchGroupKind separa filmes animados japoneses (MOVIE) em 'movie'
+  const howlGroup = {
+    id: 'jf-movie:howl',
+    title: 'Howl no Ugoku Shiro',
+    latestDate: '2025-05-01T00:00:00Z',
+    rows: [{ source: 'jellyfin', provider: 'jellyfin', season: 1, episode: 1, completed: true, date: '2025-05-01T00:00:00Z' }],
+  };
+  const howlEntries = [
+    {
+      media_type: 'ANIME',
+      anilist_id: 431,
+      status: 'COMPLETED',
+      progress: 1,
+      media: {
+        id: 431,
+        type: 'ANIME',
+        format: 'MOVIE',
+        episodes: 1,
+        title: { romaji: 'Howl no Ugoku Shiro', english: "Howl's Moving Castle" },
+      },
+    },
+  ];
+  assert.equal(mediaHelpers.classifyWatchGroupKind(howlGroup, howlEntries), 'movie');
+
+  // Filme detectado via tmdbMeta também vai para 'movie' mesmo sem entry AniList (fora do Crunchyroll)
+  const tmdbMovieGroup = {
+    id: 'jf-movie:anime-movie-tmdb',
+    title: 'A Silent Voice',
+    latestDate: '2025-05-01T00:00:00Z',
+    rows: [{ source: 'jellyfin', provider: 'jellyfin', season: 1, episode: 1, completed: true, date: '2025-05-01T00:00:00Z' }],
+  };
+  assert.equal(
+    mediaHelpers.classifyWatchGroupKind(
+      tmdbMovieGroup,
+      [],
+      {},
+      {},
+      {},
+      { 'jf-movie:anime-movie-tmdb': { id: 378064, mediaType: 'movie', originalLanguage: 'ja', genreIds: [16] } },
+    ),
+    'movie',
+  );
+
+  // 6. resolveEffectiveAnimeMetadata: RWBY fecha em 12 (mesmo com season nula/mista e 32 linhas) e donghua >= 50
+  const rwbyMixedRows = Array.from({ length: 32 }, (_, i) => ({
+    source: 'crunchyroll',
+    season: i < 12 ? 1 : null,
+    episode: i + 1,
+    completed: true,
+    date: '2025-02-01T00:00:00Z',
+  }));
+  const rwbyMeta = mediaHelpers.resolveEffectiveAnimeMetadata(
+    rwbyMixedRows,
+    { confirmed: false },
+    { id: 146668, episodes: 12, format: 'TV' },
+    { id: 146668, episodes: 12, status: 'FINISHED' },
+  );
+  assert.equal(rwbyMeta?.episodes, 12);
+
+  const renegadeRows = Array.from({ length: 80 }, (_, i) => ({
+    source: 'crunchyroll',
+    season: i < 40 ? 1 : 2,
+    episode: i + 1,
+    completed: true,
+    date: '2025-02-01T00:00:00Z',
+  }));
+  const renegadeMeta = mediaHelpers.resolveEffectiveAnimeMetadata(
+    renegadeRows,
+    { confirmed: false },
+    { id: 162165, episodes: 132, format: 'ONA', status: 'RELEASING', nextAiringEpisode: { episode: 133 } },
+    { id: 162165, episodes: 132, status: 'RELEASING', nextAiringEpisode: { episode: 133 } },
+  );
+  assert.equal(renegadeMeta?.episodes, 132);
+
+  // 7. resolveEffectiveAniListStatus
+  assert.equal(
+    mediaHelpers.resolveEffectiveAniListStatus({
+      entryStatus: 'PLANNING',
+      entryProgress: 6,
+      effectiveProgress: 6,
+      pubTotal: 24,
+      mediaStatus: 'FINISHED',
+    }),
+    'CURRENT',
+  ); // Vinland Saga
+  assert.equal(
+    mediaHelpers.resolveEffectiveAniListStatus({
+      entryStatus: 'PLANNING',
+      entryProgress: 2,
+      effectiveProgress: 2,
+      pubTotal: 25,
+      mediaStatus: 'FINISHED',
+    }),
+    'CURRENT',
+  ); // Berserk
+  assert.equal(
+    mediaHelpers.resolveEffectiveAniListStatus({
+      entryStatus: 'CURRENT',
+      entryProgress: 0,
+      effectiveProgress: 0,
+      pubTotal: 12,
+      mediaStatus: 'FINISHED',
+    }),
+    'PLANNING',
+  ); // Rozen Maiden: Ouverture
+  assert.equal(
+    mediaHelpers.resolveEffectiveAniListStatus({
+      entryStatus: 'CURRENT',
+      entryProgress: 12,
+      effectiveProgress: 12,
+      pubTotal: 12,
+      mediaStatus: 'FINISHED',
+    }),
+    'COMPLETED',
+  );
+  assert.equal(
+    mediaHelpers.resolveEffectiveAniListStatus({
+      entryStatus: 'PLANNING',
+      entryProgress: 0,
+      effectiveProgress: 0,
+      pubTotal: 0,
+      mediaStatus: 'FINISHED',
+    }),
+    'PLANNING',
+  );
+  // Protege PLANNING com entryProgress === 0 contra promoção automática via watchedOverride
+  assert.equal(
+    mediaHelpers.resolveEffectiveAniListStatus({
+      entryStatus: 'PLANNING',
+      entryProgress: 0,
+      effectiveProgress: 12,
+      pubTotal: 12,
+      mediaStatus: 'FINISHED',
+    }),
+    'PLANNING',
+  );
+
+  // 8. countStreamingEpisodesForAniListEntry não soma múltiplas temporadas contra pubTotal da T1
+  const slimeEntry = {
+    media_type: 'ANIME',
+    anilist_id: 101280,
+    status: 'COMPLETED',
+    progress: 24,
+    media: {
+      id: 101280,
+      type: 'ANIME',
+      format: 'TV',
+      status: 'FINISHED',
+      episodes: 24,
+      title: { romaji: 'Tensei Shitara Slime Datta Ken', english: 'That Time I Got Reincarnated as a Slime' },
+    },
+  };
+  const slimeRows = [
+    ...Array.from({ length: 24 }, (_, i) => ({
+      source: 'crunchyroll',
+      season: 1,
+      episode: i + 1,
+      completed: true,
+      date: '2025-01-01T00:00:00Z',
+    })),
+    ...Array.from({ length: 22 }, (_, i) => ({
+      source: 'crunchyroll',
+      season: 2,
+      episode: i + 1,
+      completed: true,
+      date: '2025-02-01T00:00:00Z',
+    })),
+  ];
+  const slimeGroup = {
+    id: 'cr:slime',
+    title: 'That Time I Got Reincarnated as a Slime',
+    latestDate: '2025-02-01T00:00:00Z',
+    rows: slimeRows,
+  };
+  const slimeCount = mediaHelpers.countStreamingEpisodesForAniListEntry({
+    entry: slimeEntry,
+    groups: [slimeGroup],
+    groupTitle: slimeGroup.title,
+  });
+  assert.equal(slimeCount.count, 24);
+  assert.equal(slimeCount.rows.length, 24);
+
+  // 9. Fiação estática em MediaDossier, AnimeWorkspace, SeriesMoviesWorkspace e App
+  const dossierSrc = fs.readFileSync('src/components/MediaDossier.tsx', 'utf8');
+  assert.match(dossierSrc, /isTmdbAnimeSeries/);
+  assert.match(dossierSrc, /resolveEffectiveAniListStatus/);
+  assert.match(dossierSrc, /countStreamingEpisodesForAniListEntry/);
+  assert.match(dossierSrc, /resolveMatchedAnimeEntryForGroup/);
+
+  const animeSrc = fs.readFileSync('src/components/AnimeWorkspace.tsx', 'utf8');
+  assert.match(animeSrc, /Lançamento:/);
+  assert.match(animeSrc, /resolveEffectiveAniListStatus/);
+  assert.match(animeSrc, /countStreamingEpisodesForAniListEntry/);
+
+  const seriesMoviesSrc = fs.readFileSync('src/components/SeriesMoviesWorkspace.tsx', 'utf8');
+  assert.match(seriesMoviesSrc, /animeMovieEntries/);
+  assert.match(seriesMoviesSrc, /Filmes de animação japonesa/);
+
+  const appSrc = fs.readFileSync('src/App.tsx', 'utf8');
+  assert.match(appSrc, /preferPatch:\s*true/);
+  assert.match(appSrc, /animeSeriesEntries/);
+  assert.match(appSrc, /animeMovieEntries/);
+  assert.match(appSrc, /\(sharedProfile\.animes \|\| \[\]\)\.filter\(\(e\) => e\.media\.format !== 'MOVIE'\)/);
+});
+

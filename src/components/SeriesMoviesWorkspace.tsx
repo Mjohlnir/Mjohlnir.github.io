@@ -23,6 +23,7 @@ import { ProgressBar } from '@/src/components/ProgressBar';
 import { loadSavedJellyfinSession } from '@/src/lib/jellyfin';
 import { loadSavedPlexSession } from '@/src/lib/plex';
 import {
+  ANIME_STATUS_LABELS,
   aggregateWatchGroupMeta,
   applyActivityDateOverride,
   buildActivityDateOverrideKeyForGroup,
@@ -42,6 +43,9 @@ import {
   isNonWorkNoiseTitle,
   isSafeHttpUrl,
   isUnidentifiedWatchTitle,
+  resolveCoverUrl,
+  resolveEffectiveAniListStatus,
+  resolveMediaTitle,
   resolvePrimaryStreamingProvider,
   resolveWatchGroupTitle,
   translateGenre,
@@ -84,6 +88,7 @@ import type {
   AtlasReview,
   BannerPreference,
   LayoutMode,
+  LibraryEntry,
   TmdbCoverCacheItem,
   WatchEvent,
 } from '@/src/types/atlas';
@@ -91,6 +96,9 @@ import type {
 interface SeriesMoviesWorkspaceProps {
   mode: 'series' | 'movie';
   groups: AnimeSeriesGroup[];
+  animeMovieEntries?: LibraryEntry[];
+  aliases?: Record<string, string>;
+  onOpenAnimeAniList?: (anilistId: number) => void;
   animeMetadata: Record<string, AnimeSeriesMetadata>;
   tmdbCoverCache?: Record<string, TmdbCoverCacheItem>;
   activityDateOverrides?: ActivityDateOverridesMap;
@@ -116,6 +124,9 @@ function formatDurationMinutes(totalMs: number): string {
 export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
   mode,
   groups,
+  animeMovieEntries = [],
+  aliases = {},
+  onOpenAnimeAniList,
   animeMetadata,
   tmdbCoverCache,
   activityDateOverrides = {},
@@ -1728,6 +1739,118 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
           </button>
         </div>
       )}
+
+      {!isSeries && animeMovieEntries.length > 0 && (() => {
+        const matchedAnimeMovies = animeMovieEntries
+          .filter((e) => {
+            if (!query.trim()) return true;
+            const m = e.media;
+            return matchesSearch(query, [
+              resolveMediaTitle(m, aliases),
+              m.title?.english,
+              m.title?.romaji,
+              m.title?.native,
+              ...(m.synonyms || []),
+              ...(m.genres || []),
+              ...(m.genres || []).map(translateGenre),
+              ...(m.studios?.nodes || []).map((s) => s.name),
+            ]);
+          })
+          .sort((a, b) =>
+            collator.compare(resolveMediaTitle(a.media, aliases), resolveMediaTitle(b.media, aliases)),
+          );
+        if (!matchedAnimeMovies.length) return null;
+        return (
+          <section className="space-y-3 pt-4" aria-label="Filmes de animação japonesa">
+            <div className="flex flex-wrap items-baseline justify-between gap-2 border-t border-white/[0.07] pt-5">
+              <h2 className="font-display text-base font-semibold text-white">
+                Filmes de animação japonesa ({matchedAnimeMovies.length})
+              </h2>
+              <span className="text-xs text-[#8d9fb6]">
+                Longas animados vindos da sua lista AniList
+              </span>
+            </div>
+            <div
+              className={
+                layout === 'list'
+                  ? 'grid grid-cols-1 gap-3'
+                  : layout === 'compact'
+                    ? 'grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6'
+                    : layout === 'medium'
+                      ? 'grid grid-cols-2 gap-3.5 sm:grid-cols-3 lg:grid-cols-5'
+                      : 'grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4'
+              }
+            >
+              {matchedAnimeMovies.map((e) => {
+                const m = e.media;
+                const title = resolveMediaTitle(m, aliases);
+                const effStatus = resolveEffectiveAniListStatus({
+                  entryStatus: e.status,
+                  entryProgress: e.progress,
+                  effectiveProgress: e.progress || 0,
+                  pubTotal: m.episodes ?? 1,
+                  mediaStatus: m.status,
+                });
+                const studio =
+                  m.studios?.nodes?.find((s) => s.isAnimationStudio)?.name ||
+                  m.studios?.nodes?.[0]?.name ||
+                  '';
+                const year = m.seasonYear || m.startDate?.year || null;
+                return (
+                  <article
+                    key={`anime-movie-${e.anilist_id}`}
+                    className="group flex flex-col overflow-hidden rounded-xl border border-white/[0.07] bg-[#111824] transition hover:border-violet-400/50"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => onOpenAnimeAniList?.(e.anilist_id)}
+                      className="flex flex-1 flex-col text-left"
+                    >
+                      <div className="aspect-[2/3] w-full overflow-hidden bg-[#0c121c]">
+                        <MediaImage
+                          src={resolveCoverUrl(m)}
+                          alt={title}
+                          title={title}
+                          kind="anime"
+                          className="transition-transform duration-300 group-hover:scale-[1.03]"
+                        />
+                      </div>
+                      <div className="flex flex-1 flex-col justify-between gap-2 p-3">
+                        <div>
+                          <div className="flex items-center justify-between gap-2 text-[10px]">
+                            <span className="truncate font-semibold tracking-wider text-violet-300">
+                              FILME · ANILIST
+                            </span>
+                            <span className="truncate font-medium text-[#8d9fb6]">
+                              {ANIME_STATUS_LABELS[effStatus] || effStatus}
+                            </span>
+                          </div>
+                          <h3 className="mt-0.5 line-clamp-2 font-display text-sm font-semibold text-white">
+                            {title}
+                          </h3>
+                          {studio && (
+                            <p className="mt-1 truncate text-[11px] text-[#8d9fb6]">{studio}</p>
+                          )}
+                        </div>
+                        <div className="tabular-nums flex items-center justify-between border-t border-white/[0.06] pt-2 text-xs">
+                          <span className="font-semibold text-[#eab56b]">
+                            {e.score > 0
+                              ? `★ ${e.score.toFixed(1)}`
+                              : m.averageScore
+                                ? `★ ${(m.averageScore / 10).toFixed(1)}`
+                                : 'Filme'}
+                          </span>
+                          <span className="text-[#9eb0c7]">{year || '—'}</span>
+                        </div>
+                      </div>
+                    </button>
+                  </article>
+                );
+              })}
+            </div>
+          </section>
+        );
+      })()}
 
       {/* Customizable Footer Banner */}
       <BannerHeader

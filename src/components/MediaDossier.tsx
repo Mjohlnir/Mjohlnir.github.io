@@ -37,6 +37,7 @@ import {
   compareWatchEventsByDayAndEpisode,
   consolidateWatchEpisodeRows,
   CRITICAL_DIMENSIONS,
+  countStreamingEpisodesForAniListEntry,
   extractAnimeSearchQueries,
   findBestAniListCandidate,
   findBestAnimeEntryForSeries,
@@ -51,6 +52,7 @@ import {
   getCriticalMean,
   getGroupLatestThumbnail,
   inferGroupSingleSeason,
+  isAnimeByTmdbMetadata,
   isCompatibleCachedAnimeMatch,
   isSafeHttpUrl,
   isUnidentifiedWatchTitle,
@@ -62,8 +64,10 @@ import {
   RELATION_LABELS,
   resolveCoverUrl,
   resolveCreators,
+  resolveEffectiveAniListStatus,
   resolveEffectiveAnimeMetadata,
   resolveEffectivePublicationStatus,
+  resolveMatchedAnimeEntryForGroup,
   resolveMediaDisplayTitle,
   resolveMediaTitle,
   resolveTrailerEmbedUrl,
@@ -420,8 +424,7 @@ export function MediaDossier({
       ? animeMetadata[target.group.id]?.anilistId ??
         matchedLocalEntry?.anilist_id ??
         (!cachedCrunchyCover?.unmatched &&
-        ((cachedCrunchyCover?.matcherVersion ?? 1) >= ANIME_MATCHER_VERSION ||
-          isCompatibleCachedAnimeMatch(initialWatchTitle, cachedCrunchyCover?.title))
+        isCompatibleCachedAnimeMatch(initialWatchTitle, cachedCrunchyCover?.title, aliases)
           ? cachedCrunchyCover?.id
           : undefined) ??
         autoMatchedMedia?.id
@@ -473,20 +476,37 @@ export function MediaDossier({
           autoMatchedTmdb?.id
         : undefined;
 
+  // Single source of truth for media type across eyebrow, editorial metadata grid, and seasons block
+  const loadedTmdbType: TmdbMediaType | null =
+    tmdbDossier && resolvedTmdbId && tmdbDossier.id === resolvedTmdbId
+      ? tmdbDossier.mediaType
+      : tmdbDossier?.mediaType ?? null;
+
   const resolvedTmdbType: TmdbMediaType =
-    target.kind === 'tmdb'
+    loadedTmdbType ||
+    (target.kind === 'tmdb'
       ? target.mediaType
       : (target.kind === 'crunchyroll' && animeMetadata[target.group.id]?.tmdbMediaType) ||
         (!cachedTmdbCover?.unmatched ? cachedTmdbCover?.mediaType : undefined) ||
         autoMatchedTmdb?.mediaType ||
         expectedTmdbType ||
-        'movie';
+        'movie');
 
   const isWatchMovie =
     target.kind === 'crunchyroll' &&
-    (effectiveWatchKind === 'movie' ||
-      target.group.rows.some((r) => r.media_kind === 'movie') ||
-      (isTmdbMode && resolvedTmdbType === 'movie'));
+    (isTmdbMode
+      ? resolvedTmdbType === 'movie'
+      : cachedCrunchyCover?.format === 'MOVIE' ||
+        matchedLocalEntry?.media?.format === 'MOVIE' ||
+        (!watchedSeasons.length && target.group.rows.some((r) => r.media_kind === 'movie')));
+
+  const isTmdbAnimeSeries = Boolean(
+    isTmdbMode &&
+      resolvedTmdbType === 'tv' &&
+      (useTmdbFallbackForAnime ||
+        effectiveWatchKind === 'anime' ||
+        isAnimeByTmdbMetadata(tmdbDossier ?? cachedTmdbCover)),
+  );
 
   useEffect(() => {
     if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
@@ -783,7 +803,9 @@ export function MediaDossier({
                 existingCache.id !== res.id ||
                 (!existingCache.url && Boolean(nextUrl)) ||
                 (existingCache.episodes == null && res.episodes != null) ||
-                !existingCache.title;
+                !existingCache.title ||
+                (resolvedTitle && existingCache.title !== resolvedTitle) ||
+                (existingCache.matcherVersion ?? 1) < ANIME_MATCHER_VERSION;
               if (needsPatch) {
                 const syncPatch: AnimeCoverCacheItem = {
                   ...existingCache,
@@ -1305,29 +1327,26 @@ export function MediaDossier({
 
   const matchedAnimeWatchGroups = useMemo(() => {
     if (target.kind !== 'anilist' || target.mediaType !== 'ANIME') return [];
-    const targetId = target.entry.anilist_id;
-    return animeGroups.filter((g) => {
-      const meta = animeMetadata[g.id];
-      const cached = coverCache[g.id];
-      if (meta?.anilistId === targetId) return true;
-      if (cached && !cached.unmatched && cached.id === targetId) return true;
-      const gTitle = resolveWatchGroupTitle(g, meta, null, cached, aliases);
-      if (isUnidentifiedWatchTitle(gTitle)) return false;
-      return (
-        findBestAnimeEntryForSeries(
-          gTitle,
+    return animeGroups.filter(
+      (g) =>
+        resolveMatchedAnimeEntryForGroup(
+          g,
           [target.entry],
           aliases,
-          inferGroupSingleSeason(g.rows),
-        ) !== null
-      );
-    });
+          animeMetadata[g.id],
+          coverCache[g.id],
+        )?.anilist_id === target.entry.anilist_id,
+    );
   }, [target, animeGroups, animeMetadata, coverCache, aliases]);
 
-  const matchedAnimeWatchRows = useMemo(
-    () => matchedAnimeWatchGroups.flatMap((g) => g.rows),
-    [matchedAnimeWatchGroups],
-  );
+  const matchedAnimeWatchRows = useMemo(() => {
+    if (target.kind !== 'anilist' || target.mediaType !== 'ANIME') return [];
+    return countStreamingEpisodesForAniListEntry({
+      entry: target.entry,
+      groups: matchedAnimeWatchGroups,
+      groupTitle: matchedAnimeWatchGroups[0]?.title || null,
+    }).rows;
+  }, [target, matchedAnimeWatchGroups]);
 
   const cachedAnimeExternalMeta = useMemo(() => {
     void targetIdentity;
@@ -1562,20 +1581,12 @@ export function MediaDossier({
 
   const linkedAnimeStreamingWatched = useMemo(() => {
     if (target.kind !== 'anilist' || target.mediaType !== 'ANIME') return 0;
-    const matchedGroups = animeGroups.filter((g) => {
-      const m = animeMetadata[g.id];
-      if (m?.anilistId && m.anilistId === target.entry.anilist_id) return true;
-      const c = animeCoverCache?.[g.id];
-      if (c && !c.unmatched && c.id === target.entry.anilist_id) return true;
-      return false;
-    });
-    if (!matchedGroups.length) return 0;
-    const rows = matchedGroups.flatMap((g) => g.rows);
-    return countUniqueCompletedEpisodes(rows, {
-      excludeMoviesAndSpecials: true,
-      groupTitle: matchedGroups[0]?.title || null,
+    return countStreamingEpisodesForAniListEntry({
+      entry: target.entry,
+      groups: matchedAnimeWatchGroups,
+      groupTitle: matchedAnimeWatchGroups[0]?.title || null,
     }).count;
-  }, [target, animeGroups, animeMetadata, animeCoverCache]);
+  }, [target, matchedAnimeWatchGroups]);
 
   const currentManualWatchKey =
     target.kind === 'tmdb'
@@ -1684,9 +1695,11 @@ export function MediaDossier({
                         const kindLabel =
                           isWatchMovie
                             ? 'FILME'
-                            : effectiveWatchKind === 'series'
-                              ? 'SÉRIE'
-                              : 'ANIME';
+                            : isTmdbAnimeSeries
+                              ? 'ANIME'
+                              : isTmdbMode
+                                ? 'SÉRIE'
+                                : 'ANIME';
                         const primaryProvider = resolvePrimaryStreamingProvider(target.group.rows);
                         return primaryProvider
                           ? `${kindLabel} · ${formatWatchProviderLabel(primaryProvider).toUpperCase()}`
@@ -1763,7 +1776,7 @@ export function MediaDossier({
                   <strong className="tabular-nums text-white">
                     {tmdbDossier.mediaType === 'movie'
                       ? `Filme${formatTmdbRuntime(tmdbDossier.runtimeMinutes) ? ` · ${formatTmdbRuntime(tmdbDossier.runtimeMinutes)}` : ''}`
-                      : `Série${tmdbDossier.numberOfSeasons ? ` · ${tmdbDossier.numberOfSeasons} temp.` : ''}${
+                      : `${isTmdbAnimeSeries ? 'Anime' : 'Série'}${tmdbDossier.numberOfSeasons ? ` · ${tmdbDossier.numberOfSeasons} temp.` : ''}${
                           tmdbDossier.numberOfEpisodes ? ` · ${tmdbDossier.numberOfEpisodes} ep.` : ''
                         }`}
                   </strong>
@@ -2368,17 +2381,13 @@ export function MediaDossier({
                   linkedAnimeStreamingWatched,
                 );
                 const pubTotal = publishedAnimeCount(primaryMedia);
-                const isUnstartedPlanned =
-                  target.entry.status === 'PLANNING' && (target.entry.progress || 0) === 0;
-                const effectiveStatus =
-                  target.entry.status === 'COMPLETED' ||
-                  (!isUnstartedPlanned &&
-                    primaryMedia?.status === 'FINISHED' &&
-                    pubTotal !== null &&
-                    pubTotal > 0 &&
-                    effectiveProgress >= pubTotal)
-                    ? 'COMPLETED'
-                    : target.entry.status || '';
+                const effectiveStatus = resolveEffectiveAniListStatus({
+                  entryStatus: target.entry.status,
+                  entryProgress: target.entry.progress,
+                  effectiveProgress,
+                  pubTotal,
+                  mediaStatus: primaryMedia?.status,
+                });
                 return (
                   <ProgressBar
                     model={computeProgress(

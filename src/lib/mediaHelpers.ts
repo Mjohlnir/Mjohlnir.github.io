@@ -2525,10 +2525,20 @@ export function resolveWatchGroupTitle(
     const fromMedia = resolveMediaDisplayTitle(matchedMedia, aliases, ambiguousTitleKeys);
     if (!isUnidentifiedWatchTitle(fromMedia)) return fromMedia;
   }
-  if (!isUnidentifiedWatchTitle(group.title)) return withAmbiguousYear(group.title);
-  if (cached?.title && !isUnidentifiedWatchTitle(cached.title)) {
+  if (
+    cached?.title &&
+    !isUnidentifiedWatchTitle(cached.title) &&
+    (isUnidentifiedWatchTitle(group.title) ||
+      isCompatibleCachedAnimeMatch(
+        group.title,
+        cached.title,
+        aliases,
+        cached.id != null ? { id: cached.id } : null,
+      ))
+  ) {
     return withAmbiguousYear(cached.title);
   }
+  if (!isUnidentifiedWatchTitle(group.title)) return withAmbiguousYear(group.title);
   return group.title || 'Título não identificado';
 }
 
@@ -3890,7 +3900,7 @@ export function currentAnimeSeason(): { year: number; season: 'WINTER' | 'SPRING
 }
 
 export const ANIME_COVER_CACHE_KEY = 'atlasAnimeCoversV21';
-export const ANIME_MATCHER_VERSION = 3;
+export const ANIME_MATCHER_VERSION = 4;
 
 const DISTINCT_EDITION_QUALIFIER_RE =
   /\b(?:0|zero|movie|film|filme|memorial edition|golden age|next passage|live[\s-]?action|a serie|legends|stories|origins|chronicles|gaiden|side story|another story|brotherhood|shippuden|thousand[\s-]?year blood war|sennen kessen[\s-]?hen|the conflict|the separation|the calamity|guerra sangrenta|ova|special|especial|recap|season\s*[2-9]|[2-9](?:nd|rd|th)\s+season|part\s*[2-9]|ii|iii|iv|v)\b/i;
@@ -3937,6 +3947,8 @@ export function isCompatibleCachedAnimeMatch(
   if (NON_ANIME_LIVE_ACTION_RE.test(groupTitle)) return false;
   const gNorm = normalizeZeroTokens(collapseTitleKey(groupTitle));
   if (!gNorm) return true;
+  const gAlias = aliases[gNorm] || aliases[groupTitle];
+  const gAliasNorm = gAlias ? normalizeZeroTokens(collapseTitleKey(gAlias)) : '';
   const gFolded = foldRomajiSpellingKey(gNorm);
   const gIsShort = isShortOrMiniTitle(gNorm);
 
@@ -3960,6 +3972,7 @@ export function isCompatibleCachedAnimeMatch(
   for (const rawTarget of targets) {
     const cNorm = normalizeZeroTokens(collapseTitleKey(rawTarget));
     if (!cNorm) continue;
+    if (gAliasNorm && gAliasNorm === cNorm) return true;
     const cFolded = foldRomajiSpellingKey(cNorm);
     const cIsShort = isShortOrMiniTitle(cNorm);
     if (gIsShort !== cIsShort) continue;
@@ -4056,7 +4069,9 @@ function mergeAnimeCoverItems(
 export function mergeAnimeCoverCaches(
   local: Record<string, AnimeCoverCacheItem>,
   remote: Record<string, AnimeCoverCacheItem>,
+  options?: { preferPatch?: boolean },
 ): Record<string, AnimeCoverCacheItem> {
+  const preferPatch = Boolean(options?.preferPatch);
   const merged: Record<string, AnimeCoverCacheItem> = {};
   const allKeys = new Set([...Object.keys(local || {}), ...Object.keys(remote || {})]);
   for (const key of allKeys) {
@@ -4081,6 +4096,8 @@ export function mergeAnimeCoverCaches(
       merged[key] = a;
     } else if (bMatched && !aMatched) {
       merged[key] = b;
+    } else if (preferPatch && bMatched) {
+      merged[key] = mergeAnimeCoverItems(b, a);
     } else if ((b.matcherVersion ?? 1) > (a.matcherVersion ?? 1)) {
       merged[key] = mergeAnimeCoverItems(b, a);
     } else {
@@ -4727,15 +4744,23 @@ export function resolveMatchedAnimeEntryForGroup(
   const candidateIsSequel = isSequelNormalizedTitle(normalizeSearchText(candidateTitle));
   if (cachedCover && !cachedCover.unmatched && cachedCover.id) {
     const byCache = index.entryByIdMap.get(cachedCover.id);
-    const cacheCompatible =
-      (cachedCover.matcherVersion ?? 1) >= ANIME_MATCHER_VERSION ||
-      isCompatibleCachedAnimeMatch(candidateTitle, cachedCover.title, aliases, byCache?.media);
+    const cacheCompatible = isCompatibleCachedAnimeMatch(
+      candidateTitle,
+      cachedCover.title,
+      aliases,
+      byCache?.media,
+    );
     if (byCache && cacheCompatible) {
       const cachedYear = getMediaReleaseYear(byCache.media);
       const yearMismatch = Boolean(expectedYear && cachedYear && Math.abs(expectedYear - cachedYear) >= 2);
+      const isStrongTvTitleMatch =
+        byCache.media.format === 'TV' &&
+        !yearMismatch &&
+        scoreAnimeTitleMatch(candidateTitle, byCache.media, aliases, singleSeason, expectedYear, null) >= 88;
       const epOverflow = Boolean(
         !isMultiSeasonGroup &&
           !expectedYear &&
+          !isStrongTvTitleMatch &&
           observedEpCount &&
           byCache.media.episodes &&
           byCache.media.episodes > 0 &&
@@ -4871,7 +4896,7 @@ export function resolveEffectiveAnimeMetadata(
       const ep = Number(r.episode);
       return Number.isFinite(ep) && ep > max ? ep : max;
     }, 0);
-    if (publishedSingle && publishedSingle >= 100 && publishedSingle >= maxObservedEp) {
+    if (publishedSingle && publishedSingle >= 50 && (publishedSingle >= maxObservedEp || publishedSingle >= 100)) {
       return {
         userStatus: savedMeta?.userStatus ?? null,
         confirmed: true,
@@ -4893,19 +4918,8 @@ export function resolveEffectiveAnimeMetadata(
     if (
       publishedSingle &&
       publishedSingle > 0 &&
-      (nonNullSeasons.size <= 1 || maxNonNullSeason <= 1) &&
-      (maxObservedEp === 0 || publishedSingle >= maxObservedEp)
+      (nonNullSeasons.size <= 1 || maxNonNullSeason <= 1)
     ) {
-      return {
-        userStatus: savedMeta?.userStatus ?? null,
-        confirmed: true,
-        episodes: publishedSingle,
-        seriesEpisodes: publishedSingle,
-        anilistId: matchedMedia?.id ?? cached?.id ?? savedMeta?.anilistId,
-        customTitle: savedMeta?.customTitle ?? null,
-      };
-    }
-    if (publishedSingle && publishedSingle > 0 && nonNullSeasons.size === 0 && maxObservedEp > 0) {
       return {
         userStatus: savedMeta?.userStatus ?? null,
         confirmed: true,
@@ -5613,39 +5627,54 @@ export function classifyWatchGroupKind(
     ? 'series'
     : group.rows.find((r) => r.media_kind)?.media_kind;
   const isMovie = !strongSeries && (explicitKind === 'movie' || isMovieWatchGroup(group));
+  const hasMultiSeasonEvidence = group.rows.some((r) => (r.season ?? 0) > 1);
 
-  // Keep anime series and anime movies inside Animes even if synced from Jellyfin/Netflix/Prime/Disney+/Max
+  // Taxonomy mandate: Japanese animated feature films (format === 'MOVIE' or confirmed TMDB movie)
+  // belong in Filmes, never Animes — unless multi-season series evidence overrides.
   const singleSeason = inferGroupSingleSeason(group.rows);
   const matchedEntry = findBestAnimeEntryForSeries(group.title, animeEntries, aliases, singleSeason);
+  const cached = animeCoverCache?.[group.id];
+  const cachedCompatible = Boolean(
+    cached &&
+      !cached.unmatched &&
+      cached.id &&
+      isCompatibleCachedAnimeMatch(group.title, cached.title, aliases),
+  );
+  const tmdbMeta = tmdbCoverCache?.[group.id];
+  const isConfirmedTmdbMovie = Boolean(
+    tmdbMeta && !tmdbMeta.unmatched && tmdbMeta.mediaType === 'movie' && !hasMultiSeasonEvidence,
+  );
+
+  if (
+    (!strongSeries &&
+      !hasMultiSeasonEvidence &&
+      (matchedEntry?.media?.format === 'MOVIE' || (cachedCompatible && cached?.format === 'MOVIE'))) ||
+    isConfirmedTmdbMovie
+  ) {
+    return 'movie';
+  }
+
+  // Keep anime series/OVA/ONA inside Animes even if synced from Jellyfin/Netflix/Prime/Disney+/Max
   if (matchedEntry) {
     return 'anime';
   }
-  const cached = animeCoverCache?.[group.id];
-  if (
-    cached &&
-    !cached.unmatched &&
-    cached.id &&
-    isCompatibleCachedAnimeMatch(group.title, cached.title)
-  ) {
+  if (cachedCompatible) {
     return 'anime';
   }
 
-  // Respect explicit 'anime' media_kind only when it isn't flagged as a Western/non-anime movie
+  // Respect explicit 'anime' media_kind only when it isn't flagged as a movie
   if (explicitKind === 'anime' && !isMovie) {
     return 'anime';
   }
 
-  // Classify Japanese/Chinese animation confirmed by TMDB (e.g. Shokugeki no Soma, BASTARD!!,
-  // Record of Ragnarok, Kotaro Lives Alone, Legend of Exorcism) inside Animes, never Séries.
-  const tmdbMeta = tmdbCoverCache?.[group.id];
-  if (isAnimeByTmdbMetadata(tmdbMeta)) {
+  // Classify Japanese/Chinese animation SERIES confirmed by TMDB inside Animes, never Séries.
+  if (isAnimeByTmdbMetadata(tmdbMeta) && !isConfirmedTmdbMovie) {
     return 'anime';
   }
-  const hasMultiSeasonEvidence = group.rows.some((r) => (r.season ?? 0) > 1);
   if (tmdbMeta && !tmdbMeta.unmatched && tmdbMeta.mediaType === 'tv') {
     return 'series';
   }
-  if (tmdbMeta && !tmdbMeta.unmatched && tmdbMeta.mediaType === 'movie' && !hasMultiSeasonEvidence) {
+  if (isConfirmedTmdbMovie) {
     return 'movie';
   }
 
@@ -5654,6 +5683,107 @@ export function classifyWatchGroupKind(
   }
 
   return 'series';
+}
+
+/**
+ * Shared effective status resolution for AniList anime entries across cards and dossiers:
+ * - Promotes PLANNING with 0 < progress < pubTotal to CURRENT (e.g. Vinland Saga 6/24, Berserk 2/25).
+ * - Demotes CURRENT with 0 progress to PLANNING (e.g. Rozen Maiden: Ouverture 0/12).
+ * - Promotes non-unstarted entries to COMPLETED when FINISHED and progress >= pubTotal.
+ */
+export function resolveEffectiveAniListStatus(params: {
+  entryStatus?: string | null;
+  entryProgress?: number | null;
+  effectiveProgress: number;
+  pubTotal: number | null;
+  mediaStatus?: string | null;
+}): string {
+  const rawStatus = params.entryStatus || '';
+  const ep = Number.isFinite(params.effectiveProgress) ? params.effectiveProgress : 0;
+  const entryProg = Number(params.entryProgress || 0);
+  const pubTotal = params.pubTotal;
+  if (rawStatus === 'PLANNING' && entryProg === 0) {
+    return 'PLANNING';
+  }
+  if (
+    rawStatus === 'COMPLETED' ||
+    (params.mediaStatus === 'FINISHED' &&
+      pubTotal !== null &&
+      pubTotal > 0 &&
+      ep >= pubTotal)
+  ) {
+    return 'COMPLETED';
+  }
+  if (rawStatus === 'PLANNING' && ep > 0 && (pubTotal === null || ep < pubTotal)) {
+    return 'CURRENT';
+  }
+  if (rawStatus === 'CURRENT' && ep === 0) {
+    return 'PLANNING';
+  }
+  return rawStatus;
+}
+
+/**
+ * Infers which single season number an AniList entry represents (returns null if ambiguous/multi-season).
+ * Used to avoid summing multi-season streaming rows (e.g. Slime S1+S2+S3 = 46) against S1 total (24).
+ */
+export function inferAniListEntryTargetSeason(media?: Partial<AniListMedia> | null): number | null {
+  if (!media) return null;
+  const combined = [
+    media.title?.english,
+    media.title?.romaji,
+    ...(media.synonyms || []),
+  ]
+    .filter(Boolean)
+    .join(' | ');
+  const m = combined.match(/\b(?:season\s*(\d+)|(\d+)(?:nd|rd|th)\s+season|s(\d+))\b/i);
+  if (m) {
+    const n = Number(m[1] || m[2] || m[3]);
+    if (Number.isInteger(n) && n >= 1 && n <= 30) return n;
+  }
+  if (/\b(?:ii|2nd)\b/i.test(combined)) return 2;
+  if (/\b(?:iii|3rd)\b/i.test(combined)) return 3;
+  if (/\b(?:iv|4th)\b/i.test(combined)) return 4;
+  return 1;
+}
+
+/**
+ * Counts unique completed streaming episodes linked to a single AniList entry without inflating
+ * season 1 totals (e.g. Tensei Shitara Slime Datta Ken 46/24, Tsurune 6/18 vs 0/12).
+ */
+export function countStreamingEpisodesForAniListEntry(params: {
+  entry: LibraryEntry;
+  groups: AnimeSeriesGroup[];
+  groupTitle?: string | null;
+}): { count: number; rows: WatchEvent[]; seasonScoped: boolean } {
+  const { entry, groups, groupTitle } = params;
+  if (!groups.length) return { count: 0, rows: [], seasonScoped: false };
+  const allRows = groups.flatMap((g) => g.rows);
+  const pubTotal = publishedAnimeCount(entry.media);
+  const distinctSeasons = new Set<number>();
+  for (const r of allRows) {
+    if (r.season != null && Number.isFinite(Number(r.season)) && Number(r.season) >= 1) {
+      distinctSeasons.add(Math.trunc(Number(r.season)));
+    }
+  }
+  const hasMultipleSeasons = distinctSeasons.size > 1;
+  let scopedRows = allRows;
+  let seasonScoped = false;
+  if (hasMultipleSeasons && pubTotal !== null && pubTotal > 0 && entry.media.format !== 'MOVIE') {
+    const targetSeason = inferAniListEntryTargetSeason(entry.media);
+    if (targetSeason !== null && distinctSeasons.has(targetSeason)) {
+      const filtered = allRows.filter((r) => Number(r.season) === targetSeason);
+      if (filtered.length > 0) {
+        scopedRows = filtered;
+        seasonScoped = true;
+      }
+    }
+  }
+  const counted = countUniqueCompletedEpisodes(scopedRows, {
+    excludeMoviesAndSpecials: true,
+    groupTitle: groupTitle ?? groups[0]?.title ?? null,
+  }).count;
+  return { count: counted, rows: scopedRows, seasonScoped };
 }
 
 export function aggregateWatchGroupMeta(group: AnimeSeriesGroup): {

@@ -317,6 +317,7 @@ function buildStableAnimeCacheForClassify(
         url: null,
         id: item.id,
         ...(item.title ? { title: item.title } : {}),
+        ...(item.format ? { format: item.format } : {}),
         ...(typeof item.matcherVersion === 'number' ? { matcherVersion: item.matcherVersion } : {}),
       };
     }
@@ -652,7 +653,7 @@ export default function App() {
     (patch: Record<string, AnimeCoverCacheItem>) => {
       if (!patch || !Object.keys(patch).length) return;
       const prev = animeCoverCacheRef.current;
-      const merged = mergeAnimeCoverCaches(prev, patch);
+      const merged = mergeAnimeCoverCaches(prev, patch, { preferPatch: true });
       animeCoverCacheRef.current = merged;
       scheduleWriteAnimeCoverLocal();
       setAnimeCoverCache(merged);
@@ -764,7 +765,7 @@ export default function App() {
     const entries: string[] = [];
     for (const [key, item] of Object.entries(animeCoverCache)) {
       if (item && !item.unmatched && item.id) {
-        entries.push(`${key}\t${item.id}\t${item.title || ''}`);
+        entries.push(`${key}\t${item.id}\t${item.format || ''}\t${item.title || ''}`);
       }
     }
     if (!entries.length) return '';
@@ -776,11 +777,16 @@ export default function App() {
     const obj: Record<string, AnimeCoverCacheItem> = {};
     if (!animeMatchedCacheSig) return obj;
     for (const line of animeMatchedCacheSig.split('\n')) {
-      const [key, idStr, ...titleParts] = line.split('\t');
+      const [key, idStr, format, ...titleParts] = line.split('\t');
       const id = Number(idStr);
       const title = titleParts.join('\t');
       if (key && id > 0) {
-        obj[key] = { url: null, id, ...(title ? { title } : {}) };
+        obj[key] = {
+          url: null,
+          id,
+          ...(format ? { format } : {}),
+          ...(title ? { title } : {}),
+        };
       }
     }
     return obj;
@@ -887,16 +893,25 @@ export default function App() {
     ],
   );
 
+  const animeSeriesEntries = useMemo(
+    () => animeEntries.filter((e) => e.media.format !== 'MOVIE'),
+    [animeEntries],
+  );
+  const animeMovieEntries = useMemo(
+    () => animeEntries.filter((e) => e.media.format === 'MOVIE'),
+    [animeEntries],
+  );
+
   const ownerUnifiedAnimeCount = useMemo(
     () =>
       countUnifiedAnimes(
-        animeEntries,
+        animeSeriesEntries,
         watchGroupClassification.animeOnlyGroups,
         animeMetadata,
         animeCoverCache,
         aliases,
       ),
-    [animeEntries, watchGroupClassification.animeOnlyGroups, animeMetadata, animeCoverCache, aliases],
+    [animeSeriesEntries, watchGroupClassification.animeOnlyGroups, animeMetadata, animeCoverCache, aliases],
   );
 
   const providerCounts = useMemo(() => {
@@ -3078,7 +3093,7 @@ export default function App() {
   const sharedUnifiedAnimeCount = useMemo(() => {
     if (!sharedProfile) return 0;
     return countUnifiedAnimes(
-      sharedProfile.animes || [],
+      (sharedProfile.animes || []).filter((e) => e.media.format !== 'MOVIE'),
       sharedClassification.animeOnlyGroups,
       sharedProfile.animeMetadata || {},
       sharedProfile.animeCoverCache || {},
@@ -3504,7 +3519,7 @@ export default function App() {
               ) : effectiveSection === 'animes' ? (
                 <AnimeWorkspace
                   viewStateScope={sharedViewStateScope}
-                  animeEntries={spAnimes}
+                  animeEntries={spAnimes.filter((e) => e.media.format !== 'MOVIE')}
                   animeLastSync={sharedProfile.lastSync?.anime || null}
                   watchEvents={sharedClassification.animeOnlyWatchEvents}
                   animeGroups={sharedClassification.animeOnlyGroups}
@@ -3543,6 +3558,9 @@ export default function App() {
                   viewStateScope={sharedViewStateScope}
                   mode="movie"
                   groups={sharedClassification.movieGroups}
+                  animeMovieEntries={spAnimes.filter((e) => e.media.format === 'MOVIE')}
+                  aliases={spAliases}
+                  onOpenAnimeAniList={(id) => openSharedAnimeAniList(id)}
                   animeMetadata={spMeta}
                   tmdbCoverCache={spTmdbCache}
                   activityDateOverrides={spDateOverrides}
@@ -3959,7 +3977,7 @@ export default function App() {
           ) : section === 'animes' ? (
             <AnimeWorkspace
               viewStateScope={mainViewStateScope}
-              animeEntries={animeEntries}
+              animeEntries={animeSeriesEntries}
               animeLastSync={animeLastSync}
               watchEvents={watchGroupClassification.animeOnlyWatchEvents}
               animeGroups={watchGroupClassification.animeOnlyGroups}
@@ -4009,6 +4027,9 @@ export default function App() {
               viewStateScope={mainViewStateScope}
               mode="movie"
               groups={watchGroupClassification.movieGroups}
+              animeMovieEntries={animeMovieEntries}
+              aliases={aliases}
+              onOpenAnimeAniList={(id) => openAnimeAniListDossier(id)}
               animeMetadata={animeMetadata}
               tmdbCoverCache={tmdbCoverCache}
               activityDateOverrides={activityDateOverrides}
