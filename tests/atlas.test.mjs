@@ -14601,7 +14601,8 @@ test('Bloco 1D-A: marca Atlas, Perfil com 5 contadores separados e Top 5 opciona
   assert.doesNotMatch(html, /PERFIL DO LEITOR/);
   assert.doesNotMatch(html, /Animes e séries/);
   assert.doesNotMatch(html, /Reproduções concluídas/);
-  assert.match(html, /data-section="profile-media-counters"/);
+  assert.doesNotMatch(html, /data-section="profile-media-counters"/);
+  assert.match(html, /data-section="profile-stats"/);
   assert.match(html, /data-section="profile-top5"/);
   assert.match(html, /Mangás/);
   assert.match(html, /Animes/);
@@ -14657,9 +14658,12 @@ test('Bloco 1D-B: motor de XP/nível e insígnias escalonadas (Bronze/Prata/Ouro
     mangaRatings: {},
     animeRatings: {},
     userReviews: [
-      { id: 'r:1', mediaKey: 'manga:1', body: 'Crítica bem fundamentada', ratingOnly: false },
-      { id: 'r:2', mediaKey: 'anime:2', body: 'Excelente direção', ratingOnly: false },
+      { id: 'r:1', mediaKey: 'manga:1', authorUserId: 'u1', authorName: 'Rodrigo', body: 'Crítica bem fundamentada', ratingOnly: false },
+      { id: 'r:2', mediaKey: 'anime:2', authorUserId: 'u1', authorName: 'Rodrigo', body: 'Excelente direção', ratingOnly: false },
+      { id: 'r:3', mediaKey: 'anime:3', authorUserId: 'other-user', authorName: 'Outro', body: 'Não deve contar', ratingOnly: false },
     ],
+    currentUserId: 'u1',
+    currentUsername: 'Rodrigo',
     animeLastSync: '2026-12-30T10:00:00Z',
     nowMs,
   });
@@ -14677,17 +14681,18 @@ test('Bloco 1D-B: motor de XP/nível e insígnias escalonadas (Bronze/Prata/Ouro
   assert.ok(stats.currentLevelXp < stats.nextLevelXp);
   assert.equal(stats.metrics.longestStreak, 4);
   assert.equal(stats.metrics.recentSyncBonus, true);
-  assert.equal(stats.metrics.writtenCritiques, 3);
+  assert.equal(stats.metrics.writtenCritiques, 3); // 2 próprias + 1 nota de HQ (ignora other-user)
   assert.equal(stats.metrics.ratingsCount, 3);
 
-  // Todas as 10 insígnias esperadas e formato de progresso até próximo tier
+  // Todas as 11 insígnias esperadas (Maratonista separado em Animes e Séries)
   const byId = Object.fromEntries(stats.badges.map((b) => [b.id, b]));
   for (const id of [
     'critico',
     'mestre-sequencia',
     'completista',
     'cinefilo',
-    'maratonista',
+    'maratonista-animes',
+    'maratonista-series',
     'midia-mangas',
     'midia-animes',
     'midia-series',
@@ -14702,22 +14707,27 @@ test('Bloco 1D-B: motor de XP/nível e insígnias escalonadas (Bronze/Prata/Ouro
   assert.equal(BADGE_TIER_LABELS.silver, 'Prata');
   assert.equal(BADGE_TIER_LABELS.gold, 'Ouro');
   assert.equal(BADGE_TIER_LABELS.platinum, 'Platina');
-  assert.equal(byId.critico.tier, 'bronze'); // 6 >= 5
+  assert.equal(byId.critico.tier, 'bronze'); // 6 >= 5 (exclui r:3 de outro usuário)
   assert.equal(byId.critico.progressLabel, '6/15');
   assert.equal(byId['mestre-sequencia'].tier, 'bronze'); // 4 >= 3
-  assert.equal(byId.maratonista.progressLabel, '52/200'); // 42 anime + 10 series
-  assert.equal(byId['midia-mangas'].tier, 'bronze'); // 120 >= 100
+  assert.equal(byId['maratonista-animes'].progressLabel, '42/50');
+  assert.equal(byId['maratonista-series'].progressLabel, '10/30');
+  assert.equal(byId['midia-mangas'].tiers[3].threshold, 400);
+  assert.equal(byId['midia-animes'].tiers[3].threshold, 600);
+  assert.equal(byId['midia-series'].tiers[3].threshold, 450);
+  assert.equal(byId['midia-filmes'].tiers[3].threshold, 1000);
   assert.equal(byId['midia-quadrinhos'].tier, 'bronze'); // 12 >= 10
 
-  // SSR no ProfileView exibe barra de XP e seção de insígnias com todos os rótulos
+  // SSR no ProfileView exibe card compacto de XP, stats, insígnias e recentes de Séries/Filmes
   const html = renderToStaticMarkup(
     React.createElement(ProfileView, {
       username: 'Rodrigo',
+      currentUserId: 'u1',
       userRole: 'admin',
       mangaEntries: [],
       animeEntries: [],
-      seriesGroups: [{ id: 's:1', title: 'Série A', rows: [], completeCount: 1 }],
-      movieGroups: [{ id: 'm:1', title: 'Filme A', rows: [], completeCount: 1 }],
+      seriesGroups: [{ id: 's:1', title: 'Série A', rows: [{ id: 'sr1', date: '2026-12-20', completed: true }], completeCount: 1 }],
+      movieGroups: [{ id: 'm:1', title: 'Filme A', rows: [{ id: 'mv1', date: '2026-12-21', completed: true }], completeCount: 1 }],
       comicsEntries: [{ id: 'c:1', title: 'HQ A', publisher: 'Vertigo', issuesRead: 5, status: 'CURRENT' }],
       watchEvents: [],
       animeGroups: [],
@@ -14728,6 +14738,7 @@ test('Bloco 1D-B: motor de XP/nível e insígnias escalonadas (Bronze/Prata/Ouro
       activityLoading: false,
       animeLastSync: null,
       onRefreshActivity: () => {},
+      onSyncAll: () => {},
       bannerPref: { mode: 'automatic' },
       onSaveBanner: async () => {},
       onUploadBanner: async () => {},
@@ -14736,14 +14747,21 @@ test('Bloco 1D-B: motor de XP/nível e insígnias escalonadas (Bronze/Prata/Ouro
       onOpenAnimeAniList: () => {},
     }),
   );
+  assert.match(html, /data-section="profile-stats"/);
   assert.match(html, /data-section="profile-xp"/);
   assert.match(html, /data-section="profile-badges"/);
+  assert.match(html, /data-section="profile-recent-series"/);
+  assert.match(html, /data-section="profile-recent-movies"/);
+  assert.doesNotMatch(html, /Reproduções recentes de animes · streamings/);
+  assert.doesNotMatch(html, /Editar capa<\/button>/);
+  assert.doesNotMatch(html, />Sincronizar</);
   for (const label of [
     'Crítico',
     'Mestre da Sequência',
     'Completista',
     'Cinéfilo',
-    'Maratonista',
+    'Maratonista de Animes',
+    'Maratonista de Séries',
     'Mangás',
     'Animes',
     'Séries',
@@ -14774,9 +14792,15 @@ test('Complemento Bloco 1D-B: emblemas por tier, títulos equipáveis e detecç�
   const mediaHelpers = loadTsModule('src/lib/mediaHelpers.ts');
 
   const stats = computeAtlasProgression({
-    mangaEntries: [
-      { id: 1, anilist_id: 1, media_type: 'MANGA', status: 'COMPLETED', progress: 150, score: 9, media: { id: 1, type: 'MANGA', title: { romaji: 'A' } } },
-    ],
+    mangaEntries: Array.from({ length: 42 }, (_, idx) => ({
+      id: idx + 1,
+      anilist_id: idx + 1,
+      media_type: 'MANGA',
+      status: 'COMPLETED',
+      progress: 10,
+      score: 8,
+      media: { id: idx + 1, type: 'MANGA', title: { romaji: `M${idx + 1}` } },
+    })),
     animeEntries: [],
     seriesGroups: [],
     movieGroups: [],
@@ -14838,6 +14862,79 @@ test('Complemento Bloco 1D-B: emblemas por tier, títulos equipáveis e detecç�
   assert.equal(tmdb.TMDB_MATCHER_VERSION, 10);
   assert.equal(mediaHelpers.ANIME_MATCHER_VERSION, 4);
 });
+
+test('Refinamento Perfil/Gamificação: StatsActivityView deduplica animes, Crítico ignora outros autores e BannerHeader fullBleed', async () => {
+  const fs = await import('node:fs');
+  const React = require('react');
+  const { renderToStaticMarkup } = require('react-dom/server');
+  const { computeAtlasProgression } = loadTsModule('src/lib/progression.ts');
+  const { BannerHeader } = loadTsModule('src/components/BannerHeader.tsx');
+  const { StatsActivityView } = loadTsModule('src/components/StatsActivityView.tsx');
+  const tmdb = loadTsModule('src/lib/tmdb.ts');
+  const mediaHelpers = loadTsModule('src/lib/mediaHelpers.ts');
+
+  // 1. Crítico sem userId/username nunca soma críticas globais do site
+  const anon = computeAtlasProgression({
+    mangaEntries: [],
+    animeEntries: [],
+    userReviews: [
+      { id: 'r:g1', mediaKey: 'manga:1', authorUserId: 'someone-else', authorName: 'Alguém', body: 'Global', ratingOnly: false },
+    ],
+  });
+  assert.equal(anon.metrics.writtenCritiques, 0);
+
+  // 2. BannerHeader fullBleed + ícone discreto + separador •
+  const bannerHtml = renderToStaticMarkup(
+    React.createElement(BannerHeader, {
+      scope: 'profile',
+      tall: true,
+      fullBleed: true,
+      compactEditButton: true,
+      eyebrow: 'PERFIL',
+      title: 'Mjohlnir',
+      titleBadge: React.createElement('span', null, 'Mestre do Atlas'),
+      preference: { mode: 'automatic' },
+      options: [],
+      onSavePreference: async () => {},
+      onUploadFile: async () => {},
+    }),
+  );
+  assert.match(bannerHtml, /-mx-4/);
+  assert.match(bannerHtml, /•/);
+  assert.match(bannerHtml, /Mestre do Atlas/);
+  assert.doesNotMatch(bannerHtml, />Editar capa</);
+
+  // 3. StatsActivityView não duplica anime existente no AniList nem conta MOVIE
+  const statsHtml = renderToStaticMarkup(
+    React.createElement(StatsActivityView, {
+      mangaEntries: [],
+      animeEntries: [
+        { id: 10, anilist_id: 10, media_type: 'ANIME', status: 'COMPLETED', progress: 12, score: 8, media: { id: 10, type: 'ANIME', format: 'TV', title: { romaji: 'Frieren', english: 'Frieren' } } },
+        { id: 11, anilist_id: 11, media_type: 'ANIME', status: 'COMPLETED', progress: 1, score: 9, media: { id: 11, type: 'ANIME', format: 'MOVIE', title: { romaji: 'Filme X' } } },
+      ],
+      watchEvents: [],
+      animeGroups: [
+        { id: 'g:frieren', title: 'Frieren', rows: [{ id: 'r1', series: 'Frieren', completed: true, date: '2026-12-01' }], completeCount: 1 },
+      ],
+      activities: [],
+      activityLoading: false,
+      activityError: '',
+      aliases: {},
+      onRefreshActivity: () => {},
+      onOpenManga: () => {},
+      onOpenAnimeAniList: () => {},
+      onOpenAnimeSeries: () => {},
+    }),
+  );
+  assert.match(statsHtml, /Animes \(1\)/);
+
+  // 4. Travas intactas
+  const edgeSrc = fs.readFileSync('supabase/functions/atlas-sync/index.ts', 'utf8');
+  assert.doesNotMatch(edgeSrc, /count:\s*'exact'/);
+  assert.equal(tmdb.TMDB_MATCHER_VERSION, 10);
+  assert.equal(mediaHelpers.ANIME_MATCHER_VERSION, 4);
+});
+
 
 
 

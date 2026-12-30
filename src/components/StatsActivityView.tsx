@@ -11,6 +11,7 @@ import {
   getCriticalMean,
   MANGA_STATUS_LABELS,
   resolveCoverUrl,
+  resolveMatchedAnimeEntryForGroup,
   resolveMediaTitle,
   resolveWatchGroupTitle,
   translateGenre,
@@ -66,11 +67,34 @@ export function StatsActivityView({
   const [scope, setScope] = useState<'manga' | 'anime' | 'consolidado'>('consolidado');
   const [logTab, setLogTab] = useState<'anilist' | 'crunchyroll'>('anilist');
 
+  const animeOnlyEntries = useMemo(
+    () => animeEntries.filter((e) => e.media.format !== 'MOVIE'),
+    [animeEntries],
+  );
+
+  const unifiedAnimeCount = useMemo(() => {
+    let unmatched = 0;
+    for (const g of animeGroups) {
+      if (
+        !resolveMatchedAnimeEntryForGroup(
+          g,
+          animeOnlyEntries,
+          aliases,
+          animeMetadata[g.id],
+          animeCoverCache[g.id],
+        )
+      ) {
+        unmatched++;
+      }
+    }
+    return animeOnlyEntries.length + unmatched;
+  }, [animeOnlyEntries, animeGroups, aliases, animeMetadata, animeCoverCache]);
+
   const pool = useMemo(() => {
     if (scope === 'manga') return mangaEntries;
-    if (scope === 'anime') return animeEntries;
-    return [...mangaEntries, ...animeEntries];
-  }, [scope, mangaEntries, animeEntries]);
+    if (scope === 'anime') return animeOnlyEntries;
+    return [...mangaEntries, ...animeOnlyEntries];
+  }, [scope, mangaEntries, animeOnlyEntries]);
 
   const entryMediaById = useMemo(() => {
     const map = new Map<number, LibraryEntry['media']>();
@@ -156,7 +180,7 @@ export function StatsActivityView({
             [
               ['consolidado', 'Panorama Consolidado'],
               ['manga', `Mangás (${mangaEntries.length})`],
-              ['anime', `Animes (${animeEntries.length + animeGroups.length})`],
+              ['anime', `Animes (${unifiedAnimeCount})`],
             ] as const
           ).map(([id, label]) => (
             <button

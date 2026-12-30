@@ -61,6 +61,8 @@ export interface AtlasProgressionStats {
     completedComics: number;
     chaptersRead: number;
     episodesWatched: number;
+    animeEpisodesWatched: number;
+    seriesEpisodesWatched: number;
     comicIssuesRead: number;
     moviesCount: number;
     seriesCount: number;
@@ -222,6 +224,8 @@ export function computeAtlasProgression(input: {
   mangaRatings?: Record<string, Record<string, number>>;
   animeRatings?: Record<string, Record<string, number>>;
   userReviews?: AtlasReview[];
+  currentUserId?: string | null;
+  currentUsername?: string | null;
   animeLastSync?: string | null;
   nowMs?: number;
 }): AtlasProgressionStats {
@@ -233,6 +237,21 @@ export function computeAtlasProgression(input: {
   const mangaRatings = input.mangaRatings || {};
   const animeRatings = input.animeRatings || {};
   const userReviews = input.userReviews || [];
+  const targetUserId = String(input.currentUserId || '').trim();
+  const targetUsername = String(input.currentUsername || '').trim().toLowerCase();
+
+  const ownReviews = userReviews.filter((r) => {
+    const revUid = String(r.authorUserId || '').trim();
+    const revName = String(r.authorName || '').trim().toLowerCase();
+    if (targetUserId) {
+      return revUid.length > 0 && revUid === targetUserId;
+    }
+    if (targetUsername) {
+      return revName.length > 0 && revName === targetUsername;
+    }
+    // Never count site-wide reviews from unidentified authors
+    return false;
+  });
 
   const completedMangas = input.mangaEntries.filter((e) => e.status === 'COMPLETED').length;
   const completedAnimes = input.animeEntries.filter((e) => e.status === 'COMPLETED').length;
@@ -256,14 +275,16 @@ export function computeAtlasProgression(input: {
     0,
   );
   const animeStreamEps = watchEvents.filter((w) => w.completed).length;
-  const episodesWatched = Math.max(anilistAnimeEps, animeStreamEps) + seriesEpsWatched;
+  const animeEpisodesWatched = Math.max(anilistAnimeEps, animeStreamEps);
+  const seriesEpisodesWatched = seriesEpsWatched;
+  const episodesWatched = animeEpisodesWatched + seriesEpisodesWatched;
   const comicIssuesRead = comicsEntries.reduce(
     (acc, c) => acc + Math.max(0, Number(c.issuesRead) || 0),
     0,
   );
 
-  // Written critiques & ratings (pure in-memory count, zero extra reads)
-  const writtenReviewsCount = userReviews.filter(
+  // Written critiques & ratings strictly scoped to the current user (zero extra reads)
+  const writtenReviewsCount = ownReviews.filter(
     (r) => !r.ratingOnly && String(r.body || '').trim().length > 0,
   ).length;
   const comicNotesCount = comicsEntries.filter(
@@ -390,54 +411,64 @@ export function computeAtlasProgression(input: {
       thresholds: [10, 35, 80, 160],
     }),
     buildTieredBadge({
-      id: 'maratonista',
-      title: 'Maratonista',
-      equipTitle: 'Maratonista',
+      id: 'maratonista-animes',
+      title: 'Maratonista de Animes',
+      equipTitle: 'Maratonista de Animes',
       group: 'comportamento',
-      description: 'Episódios assistidos somando Animes e Séries.',
+      description: 'Episódios assistidos exclusivamente em Animes.',
       unit: 'episódios',
-      current: episodesWatched,
+      current: animeEpisodesWatched,
       thresholds: [50, 200, 600, 1500],
+    }),
+    buildTieredBadge({
+      id: 'maratonista-series',
+      title: 'Maratonista de Séries',
+      equipTitle: 'Maratonista de Séries',
+      group: 'comportamento',
+      description: 'Episódios assistidos exclusivamente em Séries.',
+      unit: 'episódios',
+      current: seriesEpisodesWatched,
+      thresholds: [30, 120, 350, 900],
     }),
     buildTieredBadge({
       id: 'midia-mangas',
       title: 'Mangás',
       equipTitle: 'Leitor de Mangás',
       group: 'midia',
-      description: 'Marco de capítulos lidos na sua estante de Mangás.',
-      unit: 'capítulos',
-      current: chaptersRead,
-      thresholds: [100, 500, 1500, 4000],
+      description: 'Marco de mangás catalogados na sua biblioteca (Platina: 400+).',
+      unit: 'mangás',
+      current: input.mangaEntries.length,
+      thresholds: [40, 120, 250, 400],
     }),
     buildTieredBadge({
       id: 'midia-animes',
       title: 'Animes',
       equipTitle: 'Colecionador de Animes',
       group: 'midia',
-      description: 'Marco de animes concluídos na sua coleção.',
-      unit: 'animes concluídos',
-      current: completedAnimes,
-      thresholds: [5, 20, 50, 120],
+      description: 'Marco de animes na sua coleção, sem somar séries (Platina: 600+).',
+      unit: 'animes',
+      current: input.animeEntries.length,
+      thresholds: [60, 180, 360, 600],
     }),
     buildTieredBadge({
       id: 'midia-series',
       title: 'Séries',
       equipTitle: 'Especialista em Séries',
       group: 'midia',
-      description: 'Marco de séries acompanhadas no Atlas.',
+      description: 'Marco de séries acompanhadas no Atlas (Platina: 450+).',
       unit: 'séries',
       current: seriesGroups.length,
-      thresholds: [3, 12, 30, 75],
+      thresholds: [45, 130, 270, 450],
     }),
     buildTieredBadge({
       id: 'midia-filmes',
       title: 'Filmes',
       equipTitle: 'Amante de Cinema',
       group: 'midia',
-      description: 'Marco de filmes catalogados na sua biblioteca.',
+      description: 'Marco de filmes catalogados na sua biblioteca (Platina: 1000+).',
       unit: 'filmes',
       current: movieGroups.length,
-      thresholds: [5, 25, 60, 150],
+      thresholds: [100, 300, 650, 1000],
     }),
     buildTieredBadge({
       id: 'midia-quadrinhos',
@@ -473,6 +504,8 @@ export function computeAtlasProgression(input: {
       completedComics,
       chaptersRead,
       episodesWatched,
+      animeEpisodesWatched,
+      seriesEpisodesWatched,
       comicIssuesRead,
       moviesCount: movieGroups.length,
       seriesCount: seriesGroups.length,

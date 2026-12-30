@@ -3686,6 +3686,7 @@ export default function App() {
               ) : effectiveSection === 'perfil' ? (
                 <ProfileView
                   username={sharedProfile.owner.anilistUsername || spOwnerName}
+                  currentUserId={sharedProfile.owner.userId}
                   userRole={sharedProfile.owner.role}
                   readOnly
                   mangaEntries={spMangas}
@@ -4169,6 +4170,7 @@ export default function App() {
           ) : section === 'perfil' ? (
             <ProfileView
               username={username}
+              currentUserId={user.id}
               userRole={userRole}
               mangaEntries={mangaEntries}
               animeEntries={animeEntries}

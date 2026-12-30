@@ -19,6 +19,8 @@ interface BannerHeaderProps {
   options: BannerOption[];
   fallbackImage?: string;
   tall?: boolean;
+  fullBleed?: boolean;
+  compactEditButton?: boolean;
   avatar?: ReactNode;
   titleBadge?: ReactNode;
   headerActions?: ReactNode;
@@ -36,6 +38,8 @@ export function BannerHeader({
   options,
   fallbackImage,
   tall = false,
+  fullBleed = false,
+  compactEditButton = false,
   avatar,
   titleBadge,
   headerActions,
@@ -73,9 +77,11 @@ export function BannerHeader({
 
   return (
     <section
-      className={`relative overflow-hidden rounded-2xl border border-white/[0.08] bg-[#111824] ${
-        tall ? 'min-h-[260px] sm:min-h-[320px]' : ''
-      }`}
+      className={`relative overflow-hidden bg-[#111824] ${
+        fullBleed
+          ? '-mx-4 -mt-7 rounded-none rounded-b-2xl border-b border-white/[0.08] sm:-mx-6 lg:-mx-8'
+          : 'rounded-2xl border border-white/[0.08]'
+      } ${tall ? 'min-h-[240px] sm:min-h-[300px]' : ''}`}
     >
       {safeBg && (
         <div
@@ -91,26 +97,49 @@ export function BannerHeader({
         aria-hidden="true"
         className={`absolute inset-0 ${
           tall
-            ? 'bg-gradient-to-t from-[#090d14] via-[#090d14]/70 to-[#090d14]/25'
+            ? 'bg-gradient-to-t from-[#090d14] via-[#090d14]/55 to-[#090d14]/20'
             : 'bg-gradient-to-t from-[#090d14] via-[#090d14]/80 to-[#090d14]/45'
         }`}
       />
 
       <div
-        className={`relative z-10 flex flex-col justify-between ${
-          tall ? 'min-h-[260px] gap-8 p-6 sm:min-h-[320px] sm:p-8' : 'gap-6 p-6 sm:p-8'
+        className={`relative z-10 flex flex-col justify-end ${
+          tall ? 'min-h-[240px] gap-6 px-5 pb-6 pt-12 sm:min-h-[300px] sm:px-8 sm:pb-8' : 'gap-6 p-6 sm:p-8'
         }`}
       >
-        <div className="flex flex-wrap items-start justify-between gap-4">
+        {!readOnly && compactEditButton && (
+          <button
+            type="button"
+            onClick={() => setEditing((v) => !v)}
+            aria-label={editing ? 'Fechar edição de capa' : 'Personalizar imagem de capa'}
+            title={editing ? 'Fechar' : 'Editar capa'}
+            className="absolute right-4 top-4 flex h-8 w-8 items-center justify-center rounded-full border border-white/15 bg-[#090d14]/75 text-[#cbd5e1] backdrop-blur transition hover:border-[#eab56b]/60 hover:text-white sm:right-6 sm:top-5"
+          >
+            {editing ? (
+              <X className="h-3.5 w-3.5" aria-hidden="true" />
+            ) : (
+              <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+            )}
+          </button>
+        )}
+
+        <div className="flex flex-wrap items-end justify-between gap-4">
           <div className="flex min-w-0 items-center gap-4 sm:gap-5">
             {avatar ? <div className="shrink-0">{avatar}</div> : null}
             <div className="min-w-0">
               <p className="text-xs font-semibold tracking-[0.18em] text-[#eab56b]">{eyebrow}</p>
               <div className="mt-1 flex flex-wrap items-center gap-2.5">
-                <h1 className="font-display text-2xl font-bold tracking-tight text-white sm:text-4xl">
+                <h1 className="font-display text-2xl font-bold tracking-tight text-white drop-shadow sm:text-4xl">
                   {title}
                 </h1>
-                {titleBadge}
+                {titleBadge ? (
+                  <>
+                    <span aria-hidden="true" className="text-lg font-bold text-white/45 sm:text-2xl">
+                      •
+                    </span>
+                    {titleBadge}
+                  </>
+                ) : null}
               </div>
               {subtitle && (
                 <p className="mt-1.5 max-w-2xl text-sm text-[#b2c1d6]">{subtitle}</p>
@@ -118,29 +147,31 @@ export function BannerHeader({
             </div>
           </div>
 
-          <div className="flex shrink-0 flex-wrap items-center gap-2">
-            {headerActions}
-            {!readOnly && (
-              <button
-                type="button"
-                onClick={() => setEditing((v) => !v)}
-                aria-label="Personalizar imagem de capa"
-                className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-white/15 bg-[#0d131d]/85 px-3 py-1.5 text-xs font-medium text-[#e2e8f0] backdrop-blur transition hover:border-[#eab56b]/60 hover:text-white"
-              >
-                {editing ? (
-                  <>
-                    <X className="h-3.5 w-3.5" aria-hidden="true" />
-                    Fechar
-                  </>
-                ) : (
-                  <>
-                    <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
-                    Editar capa
-                  </>
-                )}
-              </button>
-            )}
-          </div>
+          {(headerActions || (!readOnly && !compactEditButton)) && (
+            <div className="flex shrink-0 flex-wrap items-center gap-2">
+              {headerActions}
+              {!readOnly && !compactEditButton && (
+                <button
+                  type="button"
+                  onClick={() => setEditing((v) => !v)}
+                  aria-label="Personalizar imagem de capa"
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-white/15 bg-[#0d131d]/85 px-3 py-1.5 text-xs font-medium text-[#e2e8f0] backdrop-blur transition hover:border-[#eab56b]/60 hover:text-white"
+                >
+                  {editing ? (
+                    <>
+                      <X className="h-3.5 w-3.5" aria-hidden="true" />
+                      Fechar
+                    </>
+                  ) : (
+                    <>
+                      <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                      Editar capa
+                    </>
+                  )}
+                </button>
+              )}
+            </div>
+          )}
         </div>
 
         {editing && (

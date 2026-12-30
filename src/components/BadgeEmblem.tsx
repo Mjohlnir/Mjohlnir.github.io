@@ -98,7 +98,10 @@ export function renderBadgeIcon(badgeId: string, className: string) {
     case 'cinefilo':
       return <Film className={className} aria-hidden="true" />;
     case 'maratonista':
+    case 'maratonista-animes':
       return <Tv className={className} aria-hidden="true" />;
+    case 'maratonista-series':
+      return <Clapperboard className={className} aria-hidden="true" />;
     case 'midia-mangas':
       return <BookOpen className={className} aria-hidden="true" />;
     case 'midia-animes':

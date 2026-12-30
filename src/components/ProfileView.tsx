@@ -13,6 +13,7 @@ import {
   Pencil,
   Plus,
   RefreshCw,
+  Search,
   Trash2,
   Trophy,
   Tv,
@@ -123,6 +124,7 @@ function isSafeAvatarSrc(url?: string | null): boolean {
 
 interface ProfileViewProps {
   username: string;
+  currentUserId?: string | null;
   userRole?: AtlasUserRole;
   mangaEntries: LibraryEntry[];
   animeEntries: LibraryEntry[];
@@ -165,6 +167,7 @@ interface ProfileViewProps {
 
 export function ProfileView({
   username,
+  currentUserId = null,
   userRole = 'member',
   mangaEntries,
   animeEntries,
@@ -225,6 +228,7 @@ export function ProfileView({
   });
   const [editingAvatar, setEditingAvatar] = useState(false);
   const [avatarDraftUrl, setAvatarDraftUrl] = useState('');
+  const [avatarQuery, setAvatarQuery] = useState('');
   const [avatarNotice, setAvatarNotice] = useState('');
 
   const [top5Tab, setTop5Tab] = useState<Top5MediaTab>('mangas');
@@ -317,6 +321,8 @@ export function ProfileView({
         mangaRatings,
         animeRatings,
         userReviews,
+        currentUserId,
+        currentUsername: username,
         animeLastSync,
       }),
     [
@@ -330,6 +336,8 @@ export function ProfileView({
       mangaRatings,
       animeRatings,
       userReviews,
+      currentUserId,
+      username,
       animeLastSync,
     ],
   );
@@ -850,43 +858,121 @@ export function ProfileView({
   const initials = (username || 'U').trim().slice(0, 2).toUpperCase();
   const safeAvatar = isSafeAvatarSrc(avatarUrl) ? avatarUrl : '';
 
-  const mediaCounts = [
-    {
-      key: 'mangas' as const,
-      label: 'Mangás',
-      count: mangaEntries.length,
-      accent: 'text-[#eab56b]',
-      icon: BookOpen,
-    },
-    {
-      key: 'animes' as const,
-      label: 'Animes',
-      count: animeEntries.length + animeGroups.length,
-      accent: 'text-[#43c9bf]',
-      icon: Film,
-    },
-    {
-      key: 'series' as const,
-      label: 'Séries',
-      count: seriesGroups.length,
-      accent: 'text-violet-300',
-      icon: Tv,
-    },
-    {
-      key: 'filmes' as const,
-      label: 'Filmes',
-      count: movieGroups.length,
-      accent: 'text-sky-300',
-      icon: Clapperboard,
-    },
-    {
-      key: 'quadrinhos' as const,
-      label: 'Quadrinhos',
-      count: comicsEntries.length,
-      accent: 'text-emerald-300',
-      icon: Layers,
-    },
-  ];
+  const avatarCandidates = useMemo(() => {
+    const out: Array<{ id: string; title: string; subtitle: string; url: string; kind: 'manga' | 'anime' | 'series' | 'movie' | 'comic' }> = [];
+    const seenUrls = new Set<string>();
+    const push = (
+      id: string,
+      title: string,
+      subtitle: string,
+      rawUrl: string | null | undefined,
+      kind: 'manga' | 'anime' | 'series' | 'movie' | 'comic',
+    ) => {
+      const clean = String(rawUrl || '').trim();
+      if (!isSafeHttpUrl(clean) || seenUrls.has(clean)) return;
+      seenUrls.add(clean);
+      out.push({ id, title: title.trim() || 'Obra', subtitle, url: clean, kind });
+    };
+
+    // Prioritize cached characters when present on AniList media objects
+    for (const e of [...animeEntries, ...mangaEntries]) {
+      const mediaTitle = resolveMediaTitle(e.media, aliases);
+      const chars = (e.media as unknown as { characters?: { nodes?: Array<{ id?: number; name?: { full?: string }; image?: { large?: string; medium?: string } }> } })?.characters?.nodes || [];
+      for (const ch of chars) {
+        const img = ch?.image?.large || ch?.image?.medium;
+        const chName = ch?.name?.full;
+        if (img && chName) {
+          push(`char-${e.media.id}-${ch.id || chName}`, chName, mediaTitle, img, e.media_type === 'ANIME' ? 'anime' : 'manga');
+        }
+      }
+    }
+
+    for (const e of mangaEntries) {
+      push(`m-${e.media.id}`, resolveMediaTitle(e.media, aliases), 'Mangá', resolveCoverUrl(e.media), 'manga');
+    }
+    for (const e of animeEntries) {
+      push(`a-${e.media.id}`, resolveMediaTitle(e.media, aliases), 'Anime', resolveCoverUrl(e.media), 'anime');
+    }
+    for (const g of seriesGroups) {
+      const cached = tmdbCoverCache[g.id] || coverCache[g.id];
+      const t = resolveWatchGroupTitle(g, animeMetadata[g.id], null, coverCache[g.id], aliases);
+      push(
+        `s-${g.id}`,
+        t,
+        'Série',
+        (cached?.url && isSafeHttpUrl(cached.url) ? cached.url : '') || getGroupLatestThumbnail(g.rows),
+        'series',
+      );
+    }
+    for (const g of movieGroups) {
+      const cached = tmdbCoverCache[g.id] || coverCache[g.id];
+      const t = resolveWatchGroupTitle(g, animeMetadata[g.id], null, coverCache[g.id], aliases);
+      push(
+        `mv-${g.id}`,
+        t,
+        'Filme',
+        (cached?.url && isSafeHttpUrl(cached.url) ? cached.url : '') || getGroupLatestThumbnail(g.rows),
+        'movie',
+      );
+    }
+    for (const c of comicsEntries) {
+      push(`c-${c.id}`, c.title, 'Quadrinho', c.coverUrl, 'comic');
+    }
+    return out;
+  }, [mangaEntries, animeEntries, seriesGroups, movieGroups, comicsEntries, tmdbCoverCache, coverCache, animeMetadata, aliases]);
+
+  const filteredAvatarCandidates = useMemo(() => {
+    const q = avatarQuery.trim().toLowerCase();
+    return avatarCandidates
+      .filter((item) => (!q ? true : item.title.toLowerCase().includes(q) || item.subtitle.toLowerCase().includes(q)))
+      .slice(0, 18);
+  }, [avatarCandidates, avatarQuery]);
+
+  const recentSeries = useMemo(() => {
+    return seriesGroups
+      .map((group) => {
+        const latestRow = group.rows
+          .slice()
+          .sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')))[0];
+        return {
+          group,
+          latestRow,
+          latestDate: String(latestRow?.date || group.latestDate || ''),
+        };
+      })
+      .filter((item) => Boolean(item.group.title || item.latestRow?.series))
+      .sort((a, b) => b.latestDate.localeCompare(a.latestDate))
+      .slice(0, 6);
+  }, [seriesGroups]);
+
+  const recentMovies = useMemo(() => {
+    return movieGroups
+      .map((group) => {
+        const latestRow = group.rows
+          .slice()
+          .sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')))[0];
+        return {
+          group,
+          latestRow,
+          latestDate: String(latestRow?.date || group.latestDate || ''),
+        };
+      })
+      .filter((item) => Boolean(item.group.title || item.latestRow?.series))
+      .sort((a, b) => b.latestDate.localeCompare(a.latestDate))
+      .slice(0, 6);
+  }, [movieGroups]);
+
+  function openWatchGroupOrTmdb(group: AnimeSeriesGroup, fallbackType: TmdbMediaType) {
+    const saved = animeMetadata[group.id];
+    const cachedTmdb = tmdbCoverCache[group.id];
+    const tmdbId =
+      Number(saved?.tmdbId || (cachedTmdb && 'tmdbId' in cachedTmdb ? (cachedTmdb as { tmdbId?: number }).tmdbId : 0)) || 0;
+    if (onOpenTmdb && tmdbId > 0) {
+      onOpenTmdb(tmdbId, fallbackType);
+      return;
+    }
+    onOpenAnimeSeries(group.id);
+  }
 
   function activityActionText(a: ActivityItem): string {
     return formatActivityActionText(a);
@@ -897,6 +983,8 @@ export function ProfileView({
       <BannerHeader
         scope="profile"
         tall
+        fullBleed
+        compactEditButton
         readOnly={readOnly}
         eyebrow={userRole === 'admin' ? 'PERFIL · ADMIN' : 'PERFIL'}
         title={username || 'Minha Biblioteca'}
@@ -910,14 +998,13 @@ export function ProfileView({
             />
           ) : undefined
         }
-        subtitle={`Cap. lidos: ${totalChaptersRead.toLocaleString('pt-BR')}${totalVolumesRead > 0 ? ` (${totalVolumesRead} vol.)` : ''} · Média pessoal: ${averagePersonalScore === null ? '—' : averagePersonalScore.toFixed(2)}${watchStats.hoursConfirmed !== null ? ` · ${watchStats.hoursConfirmed.toFixed(0)}h confirmadas` : ''}`}
         preference={bannerPref}
         options={bannerOptions}
         onSavePreference={onSaveBanner}
         onUploadFile={onUploadBanner}
         avatar={
           <div className="relative">
-            <div className="flex h-20 w-20 items-center justify-center overflow-hidden rounded-full border-2 border-[#eab56b]/60 bg-[#0d1420] shadow-xl sm:h-24 sm:w-24">
+            <div className="flex h-20 w-20 items-center justify-center overflow-hidden rounded-full border-2 border-[#eab56b]/70 bg-[#0d1420] shadow-xl sm:h-24 sm:w-24">
               {safeAvatar ? (
                 <img
                   src={safeAvatar}
@@ -934,9 +1021,10 @@ export function ProfileView({
               <button
                 type="button"
                 aria-label="Editar foto de perfil"
-                title="Foto de perfil (opcional)"
+                title="Foto de perfil"
                 onClick={() => {
                   setAvatarDraftUrl(safeAvatar && !safeAvatar.startsWith('data:') ? safeAvatar : '');
+                  setAvatarQuery('');
                   setAvatarNotice('');
                   setEditingAvatar((v) => !v);
                 }}
@@ -947,27 +1035,11 @@ export function ProfileView({
             )}
           </div>
         }
-        headerActions={
-          !readOnly && onSyncAll ? (
-            <button
-              type="button"
-              disabled={syncing}
-              onClick={onSyncAll}
-              className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-[#eab56b] px-3.5 py-1.5 text-xs font-bold text-[#140e06] transition hover:brightness-105 disabled:cursor-not-allowed disabled:opacity-60"
-            >
-              <RefreshCw
-                className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`}
-                aria-hidden="true"
-              />
-              {syncing ? syncStatusLabel || 'Sincronizando…' : 'Sincronizar'}
-            </button>
-          ) : undefined
-        }
       >
         {!readOnly && editingAvatar && (
-          <div className="max-w-md space-y-3 rounded-xl border border-white/10 bg-[#0d1420]/95 p-4 backdrop-blur">
+          <div className="max-w-lg space-y-3 rounded-xl border border-white/10 bg-[#0d1420]/95 p-4 backdrop-blur">
             <div className="flex items-center justify-between gap-2">
-              <p className="text-xs font-semibold text-white">Foto de perfil (opcional)</p>
+              <p className="text-xs font-semibold text-white">Foto de perfil</p>
               <button
                 type="button"
                 onClick={() => setEditingAvatar(false)}
@@ -976,143 +1048,210 @@ export function ProfileView({
                 <X className="h-4 w-4" aria-hidden="true" />
               </button>
             </div>
-            <input
-              type="file"
-              accept="image/jpeg,image/png,image/webp,image/gif"
-              onChange={(e) => {
-                const file = e.target.files?.[0];
-                if (!file) return;
-                if (file.size > 1_500_000) {
-                  setAvatarNotice('Use uma imagem de até 1,5 MB.');
-                  return;
-                }
-                const reader = new FileReader();
-                reader.onload = () => {
-                  const res = typeof reader.result === 'string' ? reader.result : '';
-                  if (isSafeAvatarSrc(res)) {
-                    setAvatarUrl(res);
-                    setAvatarNotice('Foto atualizada.');
-                  }
-                };
-                reader.readAsDataURL(file);
-              }}
-              className="block w-full text-xs text-[#cbd5e1] file:mr-3 file:rounded-md file:border-0 file:bg-[#eab56b] file:px-3 file:py-1.5 file:text-xs font-bold file:text-[#140e06]"
-            />
-            <div className="flex gap-2">
+
+            {avatarCandidates.length > 0 && (
+              <div className="space-y-2">
+                <div className="relative">
+                  <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#6d7f98]" aria-hidden="true" />
+                  <input
+                    type="search"
+                    value={avatarQuery}
+                    onChange={(e) => setAvatarQuery(e.target.value)}
+                    placeholder="Buscar personagem ou obra vista…"
+                    className="w-full rounded-lg border border-white/15 bg-[#090d14] py-1.5 pl-8 pr-3 text-xs text-white placeholder:text-[#6d7f98]"
+                  />
+                </div>
+                <div className="grid max-h-44 grid-cols-3 gap-2 overflow-y-auto pr-1 sm:grid-cols-6">
+                  {filteredAvatarCandidates.map((cand) => {
+                    const selected = safeAvatar === cand.url;
+                    return (
+                      <button
+                        key={cand.id}
+                        type="button"
+                        title={`${cand.title} · ${cand.subtitle}`}
+                        onClick={() => {
+                          setAvatarUrl(cand.url);
+                          setAvatarNotice(`Foto definida: ${cand.title}.`);
+                        }}
+                        className={`group flex flex-col items-center rounded-lg border p-1 text-center transition ${
+                          selected
+                            ? 'border-[#eab56b] bg-[#eab56b]/15'
+                            : 'border-white/10 bg-[#090d14] hover:border-white/30'
+                        }`}
+                      >
+                        <div className="h-11 w-11 overflow-hidden rounded-full border border-white/10 bg-[#111824]">
+                          <img
+                            src={cand.url}
+                            alt={cand.title}
+                            className="h-full w-full object-cover"
+                            loading="lazy"
+                          />
+                        </div>
+                        <span className="mt-1 line-clamp-1 w-full text-[9px] font-medium text-[#cbd5e1] group-hover:text-white">
+                          {cand.title}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+                {filteredAvatarCandidates.length === 0 && (
+                  <p className="text-[11px] text-[#6d7f98]">Nenhuma obra encontrada para esse filtro.</p>
+                )}
+              </div>
+            )}
+
+            <div className="space-y-2 border-t border-white/[0.08] pt-3">
+              <p className="text-[10px] font-semibold uppercase tracking-wider text-[#7f92ab]">
+                Ou envie uma imagem / link
+              </p>
               <input
-                type="url"
-                value={avatarDraftUrl}
-                onChange={(e) => setAvatarDraftUrl(e.target.value)}
-                placeholder="Ou cole uma URL https://…"
-                className="min-w-0 flex-1 rounded-lg border border-white/15 bg-[#090d14] px-3 py-1.5 text-xs text-white placeholder:text-[#6d7f98]"
-              />
-              <button
-                type="button"
-                onClick={() => {
-                  const trimmed = avatarDraftUrl.trim();
-                  if (!trimmed || !isSafeAvatarSrc(trimmed)) {
-                    setAvatarNotice('Informe uma URL http(s) válida.');
+                type="file"
+                accept="image/jpeg,image/png,image/webp,image/gif"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (!file) return;
+                  if (file.size > 1_500_000) {
+                    setAvatarNotice('Use uma imagem de até 1,5 MB.');
                     return;
                   }
-                  setAvatarUrl(trimmed);
-                  setAvatarNotice('Foto atualizada.');
+                  const reader = new FileReader();
+                  reader.onload = () => {
+                    const res = typeof reader.result === 'string' ? reader.result : '';
+                    if (isSafeAvatarSrc(res)) {
+                      setAvatarUrl(res);
+                      setAvatarNotice('Foto atualizada.');
+                    }
+                  };
+                  reader.readAsDataURL(file);
                 }}
-                className="rounded-lg border border-[#eab56b]/40 bg-[#eab56b]/15 px-3 py-1.5 text-xs font-semibold text-[#eab56b] hover:bg-[#eab56b]/25"
-              >
-                Usar
-              </button>
-              {safeAvatar && (
+                className="block w-full text-xs text-[#cbd5e1] file:mr-3 file:rounded-md file:border-0 file:bg-[#eab56b] file:px-3 file:py-1.5 file:text-xs font-bold file:text-[#140e06]"
+              />
+              <div className="flex gap-2">
+                <input
+                  type="url"
+                  value={avatarDraftUrl}
+                  onChange={(e) => setAvatarDraftUrl(e.target.value)}
+                  placeholder="Ou cole uma URL https://…"
+                  className="min-w-0 flex-1 rounded-lg border border-white/15 bg-[#090d14] px-3 py-1.5 text-xs text-white placeholder:text-[#6d7f98]"
+                />
                 <button
                   type="button"
                   onClick={() => {
-                    setAvatarUrl('');
-                    setAvatarDraftUrl('');
-                    setAvatarNotice('Foto removida.');
+                    const trimmed = avatarDraftUrl.trim();
+                    if (!trimmed || !isSafeAvatarSrc(trimmed)) {
+                      setAvatarNotice('Informe uma URL http(s) válida.');
+                      return;
+                    }
+                    setAvatarUrl(trimmed);
+                    setAvatarNotice('Foto atualizada.');
                   }}
-                  className="rounded-lg border border-rose-500/35 px-2.5 py-1.5 text-xs text-rose-200 hover:bg-rose-500/15"
+                  className="rounded-lg border border-[#eab56b]/40 bg-[#eab56b]/15 px-3 py-1.5 text-xs font-semibold text-[#eab56b] hover:bg-[#eab56b]/25"
                 >
-                  Remover
+                  Usar
                 </button>
-              )}
+                {safeAvatar && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAvatarUrl('');
+                      setAvatarDraftUrl('');
+                      setAvatarNotice('Foto removida.');
+                    }}
+                    className="rounded-lg border border-rose-500/35 px-2.5 py-1.5 text-xs text-rose-200 hover:bg-rose-500/15"
+                  >
+                    Remover
+                  </button>
+                )}
+              </div>
             </div>
             {avatarNotice && <p className="text-[11px] text-[#eab56b]">{avatarNotice}</p>}
           </div>
         )}
+      </BannerHeader>
+
+      {/* Clean Stats Row + Compact Level/XP Card */}
+      <section
+        data-section="profile-stats"
+        className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5"
+      >
+        <div className="rounded-2xl border border-white/[0.07] bg-[#111824] px-4 py-3.5">
+          <p className="text-[11px] font-medium text-[#8d9fb6]">Capítulos lidos</p>
+          <p className="mt-1 tabular-nums text-2xl font-bold text-[#eab56b]">
+            {totalChaptersRead.toLocaleString('pt-BR')}
+          </p>
+          {totalVolumesRead > 0 && (
+            <p className="mt-0.5 tabular-nums text-[10px] text-[#7c8da5]">
+              {totalVolumesRead.toLocaleString('pt-BR')} volumes
+            </p>
+          )}
+        </div>
+
+        <div className="rounded-2xl border border-white/[0.07] bg-[#111824] px-4 py-3.5">
+          <p className="text-[11px] font-medium text-[#8d9fb6]">Média pessoal</p>
+          <p className="mt-1 tabular-nums text-2xl font-bold text-white">
+            {averagePersonalScore === null ? '—' : averagePersonalScore.toFixed(2)}
+          </p>
+          <p className="mt-0.5 tabular-nums text-[10px] text-[#7c8da5]">
+            {personalScoresList.length} avaliadas
+          </p>
+        </div>
+
+        <div className="rounded-2xl border border-white/[0.07] bg-[#111824] px-4 py-3.5">
+          <p className="text-[11px] font-medium text-[#8d9fb6]">Horas confirmadas</p>
+          <p className="mt-1 tabular-nums text-2xl font-bold text-[#43c9bf]">
+            {watchStats.hoursConfirmed !== null
+              ? `${watchStats.hoursConfirmed.toFixed(0)}h`
+              : '—'}
+          </p>
+          <p className="mt-0.5 tabular-nums text-[10px] text-[#7c8da5]">
+            {watchStats.timedCount > 0
+              ? `${watchStats.timedCount} com duração`
+              : `${watchEvents.length.toLocaleString('pt-BR')} registros`}
+          </p>
+        </div>
+
+        <div className="rounded-2xl border border-white/[0.07] bg-[#111824] px-4 py-3.5">
+          <p className="text-[11px] font-medium text-[#8d9fb6]">Obras concluídas</p>
+          <p className="mt-1 tabular-nums text-2xl font-bold text-emerald-300">
+            {progression.metrics.completedTotal.toLocaleString('pt-BR')}
+          </p>
+          <p className="mt-0.5 tabular-nums text-[10px] text-[#7c8da5]">
+            {progression.unlockedBadgesCount}/{progression.badges.length} insígnias
+          </p>
+        </div>
 
         <div
           data-section="profile-xp"
-          className="rounded-xl border border-white/10 bg-[#0d1420]/85 px-4 py-3 backdrop-blur"
+          className="col-span-2 flex flex-col justify-between rounded-2xl border border-[#eab56b]/25 bg-gradient-to-br from-[#191611] via-[#111824] to-[#0f1622] px-4 py-3.5 sm:col-span-1"
         >
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2.5">
-              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#eab56b]/15 text-[#eab56b]">
-                <Trophy className="h-4 w-4" aria-hidden="true" />
-              </div>
-              <div>
-                <p className="text-xs font-bold text-white">
-                  Nível {progression.level} ·{' '}
-                  <span className="text-[#eab56b]">{progression.rankTitle}</span>
-                </p>
-                <p className="tabular-nums text-[11px] text-[#9eb0c7]">
-                  {progression.currentLevelXp.toLocaleString('pt-BR')}/
-                  {progression.nextLevelXp.toLocaleString('pt-BR')} XP · Total:{' '}
-                  {progression.totalXp.toLocaleString('pt-BR')} XP
-                </p>
-              </div>
-            </div>
-            <div className="flex items-center gap-3 text-[11px] text-[#9eb0c7]">
-              <span className="tabular-nums inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/[0.04] px-2 py-0.5 font-medium text-[#dce5f1]">
-                <Award className="h-3 w-3 text-[#eab56b]" aria-hidden="true" />
-                {progression.unlockedBadgesCount}/{progression.badges.length} insígnias
-              </span>
-              {progression.metrics.longestStreak > 0 && (
-                <span className="tabular-nums hidden sm:inline">
-                  Maior sequência: {progression.metrics.longestStreak}d
-                </span>
-              )}
-            </div>
+          <div className="flex items-center justify-between gap-2">
+            <p className="flex items-center gap-1.5 text-[11px] font-semibold text-[#eab56b]">
+              <Trophy className="h-3.5 w-3.5" aria-hidden="true" />
+              Nível {progression.level}
+            </p>
+            <span className="truncate text-[10px] font-medium text-[#cbd5e1]">
+              {progression.rankTitle}
+            </span>
           </div>
-          <div className="mt-2.5 h-2 w-full overflow-hidden rounded-full bg-white/[0.08]">
-            <div
-              className="h-full rounded-full bg-gradient-to-r from-[#eab56b] to-[#f4cb8d] transition-all duration-500"
-              style={{ width: `${progression.progressPct}%` }}
-            />
-          </div>
-        </div>
-
-        <div
-          data-section="profile-media-counters"
-          className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5"
-        >
-          {mediaCounts.map(({ key, label, count, accent, icon: Icon }) =>
-            onNavigateSection ? (
-              <button
-                key={key}
-                type="button"
-                onClick={() => onNavigateSection(key)}
-                className="group rounded-xl border border-white/10 bg-[#0d1420]/85 px-4 py-3 text-left backdrop-blur transition hover:border-white/25"
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <p className={`tabular-nums text-2xl font-bold ${accent}`}>{count}</p>
-                  <Icon className={`h-4 w-4 opacity-70 transition group-hover:opacity-100 ${accent}`} aria-hidden="true" />
-                </div>
-                <p className="mt-0.5 text-xs text-[#a5b6cc]">{label}</p>
-              </button>
-            ) : (
+          <div className="mt-2 space-y-1.5">
+            <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/[0.08]">
               <div
-                key={key}
-                className="rounded-xl border border-white/10 bg-[#0d1420]/85 px-4 py-3 backdrop-blur"
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <p className={`tabular-nums text-2xl font-bold ${accent}`}>{count}</p>
-                  <Icon className={`h-4 w-4 opacity-70 ${accent}`} aria-hidden="true" />
-                </div>
-                <p className="mt-0.5 text-xs text-[#a5b6cc]">{label}</p>
-              </div>
-            ),
-          )}
+                className="h-full rounded-full bg-gradient-to-r from-[#eab56b] to-[#f4cb8d] transition-all duration-500"
+                style={{ width: `${progression.progressPct}%` }}
+              />
+            </div>
+            <div className="flex items-center justify-between gap-1 text-[10px] text-[#9eb0c7]">
+              <span className="tabular-nums">
+                {progression.currentLevelXp.toLocaleString('pt-BR')}/
+                {progression.nextLevelXp.toLocaleString('pt-BR')} XP
+              </span>
+              <span className="tabular-nums text-[#7c8da5]">
+                {progression.progressPct}%
+              </span>
+            </div>
+          </div>
         </div>
-      </BannerHeader>
+      </section>
 
       {/* Editable Optional Top 5 per media */}
       {(!readOnly || hasAnyTop5) && (
@@ -1375,7 +1514,11 @@ export function ProfileView({
             <h3 className="text-[11px] font-semibold uppercase tracking-[0.08em] text-[#7f92ab]">
               {groupLabel}
             </h3>
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
+            <div
+              className={`grid grid-cols-1 gap-3 sm:grid-cols-2 ${
+                items.length === 6 ? 'lg:grid-cols-3' : 'lg:grid-cols-5'
+              }`}
+            >
               {items.map((badge) => {
                 const st = BADGE_TIER_META[badge.tier];
                 const isEquipped = equippedBadge?.id === badge.id;
@@ -1711,15 +1854,9 @@ export function ProfileView({
           {(recentAnimes.length > 0 || animeEntries.length > 0) && (
             <section className="rounded-2xl border border-white/[0.07] bg-[#111824] p-5">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <h2 className="font-display text-base font-semibold text-white">
-                    Reproduções recentes de animes
-                  </h2>
-                  <p className="text-xs text-[#8d9fb6]">
-                    Streaming ({watchEvents.length.toLocaleString('pt-BR')} reproduções) e coleção
-                    AniList ({animeEntries.length} animes).
-                  </p>
-                </div>
+                <h2 className="font-display text-base font-semibold text-white">
+                  Reproduções recentes de animes
+                </h2>
                 {onNavigateSection && (
                   <button
                     type="button"
@@ -1814,6 +1951,135 @@ export function ProfileView({
                   ))}
                 </div>
               )}
+            </section>
+          )}
+
+          {recentSeries.length > 0 && (
+            <section
+              data-section="profile-recent-series"
+              className="rounded-2xl border border-white/[0.07] bg-[#111824] p-5"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="font-display text-base font-semibold text-white">
+                  Séries assistidas recentemente
+                </h2>
+                {onNavigateSection && (
+                  <button
+                    type="button"
+                    onClick={() => onNavigateSection('series')}
+                    className="text-xs font-medium text-violet-300 hover:underline"
+                  >
+                    Ver todas →
+                  </button>
+                )}
+              </div>
+              <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
+                {recentSeries.map(({ group, latestRow, latestDate }) => {
+                  const seriesTitle = resolveWatchGroupTitle(
+                    group,
+                    animeMetadata[group.id],
+                    null,
+                    coverCache[group.id],
+                    aliases,
+                  );
+                  const cachedArt = tmdbCoverCache[group.id]?.url || coverCache[group.id]?.url;
+                  const cardArt =
+                    (cachedArt && isSafeHttpUrl(cachedArt) ? cachedArt : '') ||
+                    (latestRow?.thumbnail && isSafeHttpUrl(latestRow.thumbnail) ? latestRow.thumbnail : '') ||
+                    getGroupLatestThumbnail(group.rows);
+                  return (
+                    <button
+                      key={group.id}
+                      type="button"
+                      onClick={() => openWatchGroupOrTmdb(group, 'tv')}
+                      className="flex items-center gap-3.5 rounded-xl border border-white/[0.08] bg-[#0c121c] p-3.5 text-left transition hover:border-violet-400/50"
+                    >
+                      <div className="aspect-[2/3] w-14 shrink-0 overflow-hidden rounded-lg border border-white/10 bg-[#090d14]">
+                        <MediaImage
+                          src={cardArt}
+                          alt={seriesTitle}
+                          title={seriesTitle}
+                          kind="anime"
+                        />
+                      </div>
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <p className="truncate text-sm font-semibold text-white">{seriesTitle}</p>
+                        <p className="truncate text-xs text-[#8d9fb6]">
+                          {latestDate ? formatIsoDate(latestDate) : 'Sem data'}
+                          {latestRow?.episode != null ? ` · Ep. ${latestRow.episode}` : ''}
+                        </p>
+                        <p className="tabular-nums text-[11px] text-violet-300/90">
+                          {group.completeCount || group.rows.length} reg.
+                        </p>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </section>
+          )}
+
+          {recentMovies.length > 0 && (
+            <section
+              data-section="profile-recent-movies"
+              className="rounded-2xl border border-white/[0.07] bg-[#111824] p-5"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="font-display text-base font-semibold text-white">
+                  Filmes assistidos recentemente
+                </h2>
+                {onNavigateSection && (
+                  <button
+                    type="button"
+                    onClick={() => onNavigateSection('filmes')}
+                    className="text-xs font-medium text-sky-300 hover:underline"
+                  >
+                    Ver todos →
+                  </button>
+                )}
+              </div>
+              <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
+                {recentMovies.map(({ group, latestRow, latestDate }) => {
+                  const movieTitle = resolveWatchGroupTitle(
+                    group,
+                    animeMetadata[group.id],
+                    null,
+                    coverCache[group.id],
+                    aliases,
+                  );
+                  const cachedArt = tmdbCoverCache[group.id]?.url || coverCache[group.id]?.url;
+                  const cardArt =
+                    (cachedArt && isSafeHttpUrl(cachedArt) ? cachedArt : '') ||
+                    (latestRow?.thumbnail && isSafeHttpUrl(latestRow.thumbnail) ? latestRow.thumbnail : '') ||
+                    getGroupLatestThumbnail(group.rows);
+                  return (
+                    <button
+                      key={group.id}
+                      type="button"
+                      onClick={() => openWatchGroupOrTmdb(group, 'movie')}
+                      className="flex items-center gap-3.5 rounded-xl border border-white/[0.08] bg-[#0c121c] p-3.5 text-left transition hover:border-sky-400/50"
+                    >
+                      <div className="aspect-[2/3] w-14 shrink-0 overflow-hidden rounded-lg border border-white/10 bg-[#090d14]">
+                        <MediaImage
+                          src={cardArt}
+                          alt={movieTitle}
+                          title={movieTitle}
+                          kind="anime"
+                        />
+                      </div>
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <p className="truncate text-sm font-semibold text-white">{movieTitle}</p>
+                        <p className="truncate text-xs text-[#8d9fb6]">
+                          {latestDate ? formatIsoDate(latestDate) : 'Sem data'}
+                        </p>
+                        <p className="text-[11px] text-sky-300/90">
+                          {group.completeCount > 0 || latestRow?.completed ? 'Concluído' : 'Registrado'}
+                        </p>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
             </section>
           )}
         </div>
