@@ -3986,6 +3986,9 @@ export function isAnimeShortOrExtraGroup(
   // Never hide works explicitly linked by the user
   if (metadata?.anilistId || metadata?.tmdbId) return false;
   const candidateTitle = metadata?.customTitle?.trim() || group.title || '';
+  if (isUnidentifiedWatchTitle(candidateTitle) || isNonWorkNoiseTitle(candidateTitle)) {
+    return true;
+  }
   const norm = normalizeZeroTokens(collapseTitleKey(candidateTitle));
   const hasCover = Boolean(cached && !cached.unmatched && cached.url && isSafeHttpUrl(cached.url));
   const hasTotal = Boolean(

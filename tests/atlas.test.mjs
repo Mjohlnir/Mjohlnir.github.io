@@ -14340,6 +14340,112 @@ test('Bloco 3: separação de curtas/shorts em Animes e paridade de recomendaç�
   assert.equal(mediaHelpers.ANIME_MATCHER_VERSION, 4);
 });
 
+test('Bloco 4: residuais fora da grade, Pessoas/Estúdios na busca, override manual de status/progresso e recomendações com foco em tags específicas', async () => {
+  const fs = await import('node:fs');
+  const tmdb = loadTsModule('src/lib/tmdb.ts');
+  const mediaHelpers = loadTsModule('src/lib/mediaHelpers.ts');
+
+  // 1. Residuais ("Título não identificado", "Season 1") saem da grade padrão sem vínculo, mas preservam vínculo explícito
+  assert.equal(
+    mediaHelpers.isAnimeShortOrExtraGroup(
+      { id: 'cr:unid', title: 'Título não identificado', uniqueEpisodeCount: 1 },
+      null,
+      null,
+    ),
+    true,
+  );
+  assert.equal(
+    mediaHelpers.isAnimeShortOrExtraGroup(
+      { id: 'cr:s1', title: 'Season 1', uniqueEpisodeCount: 5 },
+      null,
+      null,
+    ),
+    true,
+  );
+  assert.equal(
+    mediaHelpers.isAnimeShortOrExtraGroup(
+      { id: 'cr:s1-linked', title: 'Season 1', uniqueEpisodeCount: 5 },
+      null,
+      { userStatus: null, anilistId: 777 },
+    ),
+    false,
+  );
+
+  // 2. Recomendações cruzadas descartam ruído apenas em gêneros amplos (Drama/Fantasy/Sci-Fi) e priorizam keywords específicas
+  assert.equal(tmdb.BROAD_CROSS_MEDIA_GENRES.has('Drama'), true);
+  assert.equal(tmdb.BROAD_CROSS_MEDIA_GENRES.has('Fantasy'), true);
+  assert.equal(tmdb.BROAD_CROSS_MEDIA_GENRES.has('Sci-Fi'), true);
+  const broadMatches = tmdb.findCrossMediaAnimeMangaMatches({
+    genres: ['Drama', 'Fantasy', 'Sci-Fi', 'Mystery'],
+    title: 'Investigação Temporal',
+    overview: 'detetive investigação mistério',
+    animeEntries: [
+      {
+        id: 1,
+        anilist_id: 1,
+        media_type: 'ANIME',
+        status: 'COMPLETED',
+        progress: 12,
+        score: 8,
+        media: {
+          id: 1,
+          title: { english: 'Generic Fantasy Show', romaji: 'Generic Fantasy Show' },
+          genres: ['Drama', 'Fantasy', 'Sci-Fi'],
+          averageScore: 80,
+          status: 'FINISHED',
+        },
+      },
+      {
+        id: 2,
+        anilist_id: 2,
+        media_type: 'ANIME',
+        status: 'COMPLETED',
+        progress: 12,
+        score: 9,
+        media: {
+          id: 2,
+          title: { english: 'Detective Mystery Case', romaji: 'Detective Mystery Case' },
+          genres: ['Mystery'],
+          description: 'A detective solves a murder mystery.',
+          averageScore: 82,
+          status: 'FINISHED',
+        },
+      },
+    ],
+    mangaEntries: [],
+  });
+  assert.equal(broadMatches.some((m) => m.title === 'Detective Mystery Case'), true);
+  assert.equal(broadMatches.some((m) => m.title === 'Generic Fantasy Show'), false);
+
+  // 3. Fiação de Pessoas/Estúdios na busca, residuais ocultos, override manual de status/progresso e travas intactas
+  const searchSrc = fs.readFileSync('src/components/GlobalSearchBar.tsx', 'utf8');
+  assert.match(searchSrc, /'person'/);
+  assert.match(searchSrc, /'studio'/);
+  assert.match(searchSrc, /onOpenPerson\?:/);
+  assert.match(searchSrc, /onOpenStudio\?:/);
+  assert.match(searchSrc, /isNonWorkNoiseTitle/);
+
+  const animeWsSrc = fs.readFileSync('src/components/AnimeWorkspace.tsx', 'utf8');
+  assert.match(animeWsSrc, /manualWatchEntries\?:\s*ManualWatchEntriesMap/);
+  assert.match(animeWsSrc, /explicitLinkId/);
+  assert.match(animeWsSrc, /entradas residuais como temporada crua ou sem título/);
+
+  const dossierSrc = fs.readFileSync('src/components/MediaDossier.tsx', 'utf8');
+  assert.match(dossierSrc, /data-section="anilist-manual-override"/);
+  assert.match(dossierSrc, /BROAD_CROSS_MEDIA_GENRES/);
+  assert.match(dossierSrc, /anilist:\$\{target\.mediaType\}:\$\{target\.entry\.media\.id\}/);
+
+  const appSrc = fs.readFileSync('src/App.tsx', 'utf8');
+  assert.match(appSrc, /workspacePerson/);
+  assert.match(appSrc, /<PersonDossierModal/);
+  assert.match(appSrc, /onOpenStudio=\{\(studio\) => setWorkspaceStudio\(studio\)\}/);
+
+  const edgeSrc = fs.readFileSync('supabase/functions/atlas-sync/index.ts', 'utf8');
+  assert.doesNotMatch(edgeSrc, /count:\s*'exact'/);
+  assert.equal(tmdb.TMDB_MATCHER_VERSION, 10);
+  assert.equal(mediaHelpers.ANIME_MATCHER_VERSION, 4);
+});
+
 
 
 

@@ -606,6 +606,21 @@ const GENERIC_THEMATIC_GENRES = new Set([
   'Slice of Life',
 ]);
 
+// Broad cross-media genres (Drama/Fantasy/Sci-Fi etc.) generate heavy noise when matched alone
+// without specific sub-genres or thematic tags/keywords.
+export const BROAD_CROSS_MEDIA_GENRES = new Set([
+  'Drama',
+  'Comedy',
+  'Action',
+  'Adventure',
+  'Slice of Life',
+  'Fantasy',
+  'Sci-Fi',
+  'Science Fiction',
+  'Fantasia',
+  'Ficção científica',
+]);
+
 export function isRichThematicMatch(
   matchedGenres: string[],
   targetGenres: string[],
@@ -691,13 +706,24 @@ export function findCrossMediaAnimeMangaMatches({
       continue;
     }
 
-    const specificCount = matchedGenres.filter((g) => !GENERIC_THEMATIC_GENRES.has(g)).length;
+    const specificCount = matchedGenres.filter((g) => !BROAD_CROSS_MEDIA_GENRES.has(g)).length;
+    const targetHasSpecificOrKw =
+      targetKeywords.length > 0 ||
+      targetGenres.some((g) => !BROAD_CROSS_MEDIA_GENRES.has(g));
+    if (
+      matchedKeywords.length === 0 &&
+      titleAffinity === 0 &&
+      specificCount === 0 &&
+      targetHasSpecificOrKw
+    ) {
+      continue;
+    }
     const userScore = entry.score > 0 ? entry.score : 0;
     const commScore = (entry.media.averageScore || 0) / 10;
     const rank =
-      matchedKeywords.length * 42 +
-      specificCount * 24 +
-      (matchedGenres.length - specificCount) * 8 +
+      matchedKeywords.length * 80 +
+      specificCount * 30 +
+      (matchedGenres.length - specificCount) * 5 +
       titleAffinity +
       userScore * 1.5 +
       commScore * 0.8 +
@@ -705,7 +731,7 @@ export function findCrossMediaAnimeMangaMatches({
 
     const orderedMatched = [...matchedGenres].sort(
       (a, b) =>
-        Number(!GENERIC_THEMATIC_GENRES.has(b)) - Number(!GENERIC_THEMATIC_GENRES.has(a)),
+        Number(!BROAD_CROSS_MEDIA_GENRES.has(b)) - Number(!BROAD_CROSS_MEDIA_GENRES.has(a)),
     );
     const translated = [
       ...matchedKeywords,
@@ -758,18 +784,29 @@ export function findCrossMediaAnimeMangaMatches({
       continue;
     }
 
-    const specificCount = matchedGenres.filter((g) => !GENERIC_THEMATIC_GENRES.has(g)).length;
+    const specificCount = matchedGenres.filter((g) => !BROAD_CROSS_MEDIA_GENRES.has(g)).length;
+    const targetHasSpecificOrKw =
+      targetKeywords.length > 0 ||
+      targetGenres.some((g) => !BROAD_CROSS_MEDIA_GENRES.has(g));
+    if (
+      matchedKeywords.length === 0 &&
+      titleAffinity === 0 &&
+      specificCount === 0 &&
+      targetHasSpecificOrKw
+    ) {
+      continue;
+    }
     const userScore = comic.rating && comic.rating > 0 ? comic.rating : 0;
     const rank =
-      matchedKeywords.length * 40 +
-      specificCount * 22 +
-      (matchedGenres.length - specificCount) * 7 +
+      matchedKeywords.length * 80 +
+      specificCount * 28 +
+      (matchedGenres.length - specificCount) * 5 +
       titleAffinity +
       userScore * 1.4 +
       (comic.status === 'COMPLETED' ? 3 : 0);
     const orderedMatched = [...matchedGenres].sort(
       (a, b) =>
-        Number(!GENERIC_THEMATIC_GENRES.has(b)) - Number(!GENERIC_THEMATIC_GENRES.has(a)),
+        Number(!BROAD_CROSS_MEDIA_GENRES.has(b)) - Number(!BROAD_CROSS_MEDIA_GENRES.has(a)),
     );
     const translated = [
       ...matchedKeywords,
@@ -866,17 +903,28 @@ export function findCrossMediaTmdbMatches({
       continue;
     }
 
-    const specificCount = matchedGenres.filter((g) => !GENERIC_THEMATIC_GENRES.has(g)).length;
+    const specificCount = matchedGenres.filter((g) => !BROAD_CROSS_MEDIA_GENRES.has(g)).length;
+    const targetHasSpecificOrKw =
+      targetKeywords.length > 0 ||
+      targetGenres.some((g) => !BROAD_CROSS_MEDIA_GENRES.has(g));
+    if (
+      matchedKeywords.length === 0 &&
+      titleAffinity === 0 &&
+      specificCount === 0 &&
+      targetHasSpecificOrKw
+    ) {
+      continue;
+    }
     const rank =
-      matchedKeywords.length * 40 +
-      specificCount * 22 +
-      (matchedGenres.length - specificCount) * 7 +
+      matchedKeywords.length * 80 +
+      specificCount * 28 +
+      (matchedGenres.length - specificCount) * 5 +
       titleAffinity +
       (cached.voteAverage || 0) * 1.1;
 
     const orderedMatched = [...matchedGenres].sort(
       (a, b) =>
-        Number(!GENERIC_THEMATIC_GENRES.has(b)) - Number(!GENERIC_THEMATIC_GENRES.has(a)),
+        Number(!BROAD_CROSS_MEDIA_GENRES.has(b)) - Number(!BROAD_CROSS_MEDIA_GENRES.has(a)),
     );
     const kindLabel = mediaType === 'MOVIE' ? 'Filme' : 'Série';
     const translated = [

@@ -109,6 +109,7 @@ import type {
   BannerPreference,
   LayoutMode,
   LibraryEntry,
+  ManualWatchEntriesMap,
   WatchEvent,
 } from '@/src/types/atlas';
 import type { WatchLinkItem } from '@/src/lib/mediaHelpers';
@@ -130,6 +131,7 @@ interface AnimeWorkspaceProps {
   onOpenStudio?: (studio: StudioDossierTarget) => void;
   activities?: ActivityItem[];
   activityDateOverrides?: ActivityDateOverridesMap;
+  manualWatchEntries?: ManualWatchEntriesMap;
   animeRatings?: Record<string, Record<string, number>>;
   readOnly?: boolean;
   viewStateScope?: string;
@@ -152,6 +154,7 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
   onOpenStudio,
   activities = [],
   activityDateOverrides = {},
+  manualWatchEntries = {},
   animeRatings = {},
   readOnly = false,
   viewStateScope,
@@ -965,15 +968,23 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
     return animeEntries
       .filter((e) => {
         const m = e.media;
+        const manualOv = manualWatchEntries[`anilist:ANIME:${e.anilist_id}`];
         const watchedOverride = streamingByAniListId.get(e.anilist_id)?.watchedCount || 0;
         const pubTotal = publishedAnimeCount(m);
-        const effectiveStatus = resolveEffectiveAniListStatus({
-          entryStatus: e.status,
-          entryProgress: e.progress,
-          effectiveProgress: Math.max(e.progress || 0, watchedOverride),
-          pubTotal,
-          mediaStatus: m.status,
-        });
+        const effProgress = Math.max(
+          e.progress || 0,
+          watchedOverride,
+          manualOv?.episodesWatched ?? 0,
+        );
+        const effectiveStatus = manualOv?.status
+          ? manualOv.status
+          : resolveEffectiveAniListStatus({
+              entryStatus: e.status,
+              entryProgress: e.progress,
+              effectiveProgress: effProgress,
+              pubTotal,
+              mediaStatus: m.status,
+            });
         if (statusFilter !== 'all' && effectiveStatus !== statusFilter) return false;
         if (genreFilter && !(m.genres || []).includes(genreFilter)) return false;
         if (studioFilter && !matchesStudioFilter(studioFilter, extractAniListStudioNames(m, 8))) return false;
@@ -1076,6 +1087,7 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
     platformFilter,
     sort,
     latestActivityByMediaId,
+    manualWatchEntries,
   ]);
 
   type UnifiedAnimeItem =
@@ -1210,15 +1222,23 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
   const anilistStatusTabs = useMemo(() => {
     const byStatus: Record<string, number> = {};
     for (const e of animeEntries) {
+      const manualOv = manualWatchEntries[`anilist:ANIME:${e.anilist_id}`];
       const watchedOverride = streamingByAniListId.get(e.anilist_id)?.watchedCount || 0;
       const pubTotal = publishedAnimeCount(e.media);
-      const eff = resolveEffectiveAniListStatus({
-        entryStatus: e.status,
-        entryProgress: e.progress,
-        effectiveProgress: Math.max(e.progress || 0, watchedOverride),
-        pubTotal,
-        mediaStatus: e.media.status,
-      });
+      const effProgress = Math.max(
+        e.progress || 0,
+        watchedOverride,
+        manualOv?.episodesWatched ?? 0,
+      );
+      const eff = manualOv?.status
+        ? manualOv.status
+        : resolveEffectiveAniListStatus({
+            entryStatus: e.status,
+            entryProgress: e.progress,
+            effectiveProgress: effProgress,
+            pubTotal,
+            mediaStatus: e.media.status,
+          });
       byStatus[eff] = (byStatus[eff] || 0) + 1;
     }
     if (sourceTab === 'all') {
@@ -1238,7 +1258,7 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
         }))
         .filter((x) => x.count > 0),
     ];
-  }, [animeEntries, streamingByAniListId, sourceTab, unmatchedStreamingAll, totalUnifiedCount, animeMetadata, coverCache]);
+  }, [animeEntries, streamingByAniListId, sourceTab, unmatchedStreamingAll, totalUnifiedCount, animeMetadata, coverCache, manualWatchEntries]);
 
   const streamingStatusTabs = useMemo(() => {
     let complete = 0;
@@ -1720,21 +1740,27 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
 
         const renderAniListCard = (e: LibraryEntry, keyPrefix = 'al') => {
           const m = e.media;
+          const manualOv = manualWatchEntries[`anilist:ANIME:${e.anilist_id}`];
           const baseName = resolveMediaTitle(m, aliases);
           const name = resolveMediaDisplayTitle(m, aliases, ambiguousTitleKeys);
           const streamingInfo = streamingByAniListId.get(e.anilist_id);
           const effectiveProgress = Math.max(
             e.progress || 0,
             streamingInfo?.watchedCount || 0,
+            manualOv?.episodesWatched ?? 0,
           );
-          const pubTotal = publishedAnimeCount(m);
-          const effectiveStatus = resolveEffectiveAniListStatus({
-            entryStatus: e.status,
-            entryProgress: e.progress,
-            effectiveProgress,
-            pubTotal,
-            mediaStatus: m.status,
-          });
+          const pubTotal = manualOv?.totalEpisodes && manualOv.totalEpisodes > 0
+            ? manualOv.totalEpisodes
+            : publishedAnimeCount(m);
+          const effectiveStatus = manualOv?.status
+            ? manualOv.status
+            : resolveEffectiveAniListStatus({
+                entryStatus: e.status,
+                entryProgress: e.progress,
+                effectiveProgress,
+                pubTotal,
+                mediaStatus: m.status,
+              });
           const model = computeProgress(
             effectiveProgress,
             pubTotal,
@@ -1942,8 +1968,11 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
           );
           const matchedMedia = matchedEntryByGroupId.get(g.id)?.media;
           const rawCached = coverCache[g.id];
+          const explicitLinkId = animeMetadata[g.id]?.anilistId;
           const sameMatchedId = Boolean(
-            rawCached?.id && matchedMedia?.id && rawCached.id === matchedMedia.id,
+            rawCached?.id &&
+              ((matchedMedia?.id && rawCached.id === matchedMedia.id) ||
+                (explicitLinkId && rawCached.id === explicitLinkId)),
           );
           const isStaleTitleMismatch = Boolean(
             rawCached &&
@@ -2363,7 +2392,7 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
                       Curtas, extras e mini-animes ({unmatchedShortExtras.length})
                     </h3>
                     <p className="mt-0.5 text-[11px] text-[#8d9fb6]">
-                      Separados da grade principal por não terem vínculo ou metadados completos.
+                      Separados da grade principal sem apagar dados (inclui entradas residuais como temporada crua ou sem título).
                     </p>
                   </div>
                   <span className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-white/10 bg-[#0b1019] px-3 py-1.5 text-[11px] font-semibold text-[#cbd5e1]">

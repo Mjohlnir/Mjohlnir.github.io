@@ -13,7 +13,7 @@ import { ImportView } from '@/src/components/ImportView';
 import { MangaWorkspace } from '@/src/components/MangaWorkspace';
 import { MediaDossier } from '@/src/components/MediaDossier';
 import { MediaModal, type ModalTarget } from '@/src/components/MediaModal';
-import type { PersonDossierTarget } from '@/src/components/PersonDossierModal';
+import PersonDossierModal, { type PersonDossierTarget } from '@/src/components/PersonDossierModal';
 import StudioDossierModal, { type StudioDossierTarget } from '@/src/components/StudioDossierModal';
 import { ProfileView } from '@/src/components/ProfileView';
 import { RatingsRankingView } from '@/src/components/RatingsRankingView';
@@ -594,6 +594,7 @@ export default function App() {
   const [dossierInitialPerson, setDossierInitialPerson] = useState<PersonDossierTarget | null>(null);
   const [dossierInitialStudio, setDossierInitialStudio] = useState<StudioDossierTarget | null>(null);
   const [workspaceStudio, setWorkspaceStudio] = useState<StudioDossierTarget | null>(null);
+  const [workspacePerson, setWorkspacePerson] = useState<PersonDossierTarget | null>(null);
   const [pendingComicId, setPendingComicId] = useState<string | null>(null);
   const [globalTagFilter, setGlobalTagFilter] = useState<string | null>(null);
 
@@ -4008,6 +4009,8 @@ export default function App() {
             onOpenAnimeSeries={(id) => openAnimeSeriesDossier(id)}
             onOpenTmdb={openTmdbDossier}
             onOpenComic={openComicDossier}
+            onOpenStudio={(studio) => setWorkspaceStudio(studio)}
+            onOpenPerson={(person) => setWorkspacePerson(person)}
           />
         }
       />
@@ -4042,6 +4045,8 @@ export default function App() {
               onOpenAnimeSeries={(id) => openAnimeSeriesDossier(id)}
               onOpenTmdb={openTmdbDossier}
               onOpenComic={openComicDossier}
+              onOpenStudio={(studio) => setWorkspaceStudio(studio)}
+              onOpenPerson={(person) => setWorkspacePerson(person)}
             />
           }
         />
@@ -4257,6 +4262,7 @@ export default function App() {
               onOpenStudio={(studio) => setWorkspaceStudio(studio)}
               activities={activities}
               activityDateOverrides={activityDateOverrides}
+              manualWatchEntries={manualWatchEntries}
               animeRatings={animeRatings}
             />
           ) : section === 'series' ? (
@@ -4886,6 +4892,25 @@ export default function App() {
         onOpenComic={(comicId) => {
           setWorkspaceStudio(null);
           openComicDossier(comicId);
+        }}
+      />
+
+      <PersonDossierModal
+        person={workspacePerson}
+        onClose={() => setWorkspacePerson(null)}
+        animeEntries={animeEntries}
+        mangaEntries={mangaEntries}
+        comicsEntries={comics}
+        manualWatchEntries={manualWatchEntries}
+        aliases={aliases}
+        onOpenTmdb={(id, mt) => {
+          setWorkspacePerson(null);
+          openTmdbDossier(id, mt);
+        }}
+        onOpenMediaById={(id, type) => {
+          setWorkspacePerson(null);
+          if (type === 'ANIME') openAnimeAniListDossier(id);
+          else openMangaDossier(id);
         }}
       />
 

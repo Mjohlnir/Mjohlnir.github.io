@@ -82,6 +82,7 @@ import {
   writeAnimeCoverCache,
 } from '@/src/lib/mediaHelpers';
 import {
+  BROAD_CROSS_MEDIA_GENRES,
   buildCandidateSummary,
   buildTmdbCoverCacheItem,
   extractTmdbSearchQueries,
@@ -1035,27 +1036,46 @@ export function MediaDossier({
   const similarLocal = useMemo(() => {
     if (target.kind !== 'anilist') return [];
     const baseGenres = target.entry.media.genres || [];
+    const baseTagSet = new Set(
+      (details?.tags || target.entry.media.tags || [])
+        .filter((t) => (t.rank ?? 60) >= 50)
+        .map((t) => String(t.name || '').toLowerCase())
+        .filter(Boolean),
+    );
     const pool = target.mediaType === 'MANGA' ? allMangaEntries : allAnimeEntries;
     return pool
       .filter((e) => e.media.id !== target.entry.media.id)
       .map((e) => {
         const matchedGenres = (e.media.genres || []).filter((g) => baseGenres.includes(g));
-        const common = matchedGenres.length;
-        const isRich = isRichThematicMatch(matchedGenres, baseGenres, 0);
-        const specificBonus = matchedGenres.filter(
-          (g) => !['Drama', 'Comedy', 'Action', 'Adventure', 'Slice of Life'].includes(g),
+        const matchedTagCount = (e.media.tags || []).filter((t) =>
+          baseTagSet.has(String(t.name || '').toLowerCase()),
         ).length;
+        const common = matchedGenres.length;
+        const specificBonus = matchedGenres.filter(
+          (g) => !BROAD_CROSS_MEDIA_GENRES.has(g),
+        ).length;
+        const hasBroadOnly =
+          matchedTagCount === 0 &&
+          specificBonus === 0 &&
+          (baseTagSet.size > 0 || baseGenres.some((g) => !BROAD_CROSS_MEDIA_GENRES.has(g)));
+        const isRich =
+          matchedTagCount > 0 ||
+          (!hasBroadOnly && isRichThematicMatch(matchedGenres, baseGenres, 0));
         return {
           entry: e,
-          common,
+          common: matchedTagCount > 0 ? matchedTagCount + specificBonus : common,
           isRich,
-          rank: specificBonus * 22 + (common - specificBonus) * 6 + (e.media.averageScore || 0) * 0.15,
+          rank:
+            matchedTagCount * 35 +
+            specificBonus * 26 +
+            (common - specificBonus) * 3 +
+            (e.media.averageScore || 0) * 0.15,
         };
       })
       .filter((x) => x.isRich)
       .sort((a, b) => b.rank - a.rank)
       .slice(0, 36);
-  }, [target, allMangaEntries, allAnimeEntries]);
+  }, [target, details, allMangaEntries, allAnimeEntries]);
 
   async function handleSearchMatch(queryTitle: string) {
     const clean = queryTitle.trim();
@@ -1809,7 +1829,9 @@ export function MediaDossier({
       ? `tmdb:${target.mediaType}:${target.tmdbId}`
       : target.kind === 'crunchyroll' && isTmdbMode && tmdbDossier?.id
         ? `tmdb:${tmdbDossier.mediaType}:${tmdbDossier.id}`
-        : null;
+        : target.kind === 'anilist'
+          ? `anilist:${target.mediaType}:${target.entry.media.id}`
+          : null;
   const currentManualWatch = currentManualWatchKey
     ? manualWatchEntries[currentManualWatchKey] ?? null
     : null;
@@ -1921,11 +1943,15 @@ export function MediaDossier({
                           ? `${kindLabel} · ${formatWatchProviderLabel(primaryProvider).toUpperCase()}`
                           : kindLabel;
                       })()
-                    : `${formatMediaFormatLabel(primaryMedia?.format || target.mediaType).toUpperCase()} · ${
-                        (target.mediaType === 'MANGA'
-                          ? MANGA_STATUS_LABELS[target.entry.status || '']
-                          : ANIME_STATUS_LABELS[target.entry.status || '']) || target.entry.status
-                      }`}
+                    : `${formatMediaFormatLabel(primaryMedia?.format || target.mediaType).toUpperCase()} · ${(() => {
+                        const overrideStatus = currentManualWatch?.status;
+                        const effectiveCode = overrideStatus || target.entry.status || '';
+                        return (
+                          (target.mediaType === 'MANGA'
+                            ? MANGA_STATUS_LABELS[effectiveCode]
+                            : ANIME_STATUS_LABELS[effectiveCode]) || effectiveCode
+                        );
+                      })()}`}
               </p>
               <h1 className="mt-1 font-display text-2xl font-bold tracking-tight text-white sm:text-4xl">
                 {pageTitle}
@@ -2964,26 +2990,214 @@ export function MediaDossier({
                 const effectiveProgress = Math.max(
                   target.entry.progress || 0,
                   linkedAnimeStreamingWatched,
+                  currentManualWatch?.episodesWatched ?? 0,
                 );
-                const pubTotal = publishedAnimeCount(primaryMedia);
-                const effectiveStatus = resolveEffectiveAniListStatus({
-                  entryStatus: target.entry.status,
-                  entryProgress: target.entry.progress,
-                  effectiveProgress,
-                  pubTotal,
-                  mediaStatus: primaryMedia?.status,
-                });
-                return (
-                  <ProgressBar
-                    model={computeProgress(
+                const pubTotal =
+                  currentManualWatch?.totalEpisodes && currentManualWatch.totalEpisodes > 0
+                    ? currentManualWatch.totalEpisodes
+                    : publishedAnimeCount(primaryMedia);
+                const effectiveStatus = currentManualWatch?.status
+                  ? currentManualWatch.status
+                  : resolveEffectiveAniListStatus({
+                      entryStatus: target.entry.status,
+                      entryProgress: target.entry.progress,
                       effectiveProgress,
                       pubTotal,
-                      effectiveStatus === 'COMPLETED',
+                      mediaStatus: primaryMedia?.status,
+                    });
+                return (
+                  <div className="space-y-2.5">
+                    <ProgressBar
+                      model={computeProgress(
+                        effectiveProgress,
+                        pubTotal,
+                        effectiveStatus === 'COMPLETED',
+                      )}
+                      unit="episódios assistidos"
+                      entryStatus={effectiveStatus}
+                      publicationStatus={primaryMedia?.status}
+                    />
+                    {!readOnly && onSaveManualWatchEntry && currentManualWatchKey && (
+                      <div className="space-y-2" data-section="anilist-manual-override">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setManualWatchOpen((v) => !v);
+                              setManualWatchError('');
+                              setManualWatchStatus(currentManualWatch?.status || (effectiveStatus === 'COMPLETED' ? 'COMPLETED' : 'CURRENT'));
+                              setManualWatchDate(currentManualWatch?.watchedDate || '');
+                              setManualWatchOrigin(currentManualWatch?.origin || 'streaming');
+                              setManualWatchEpisodes(
+                                currentManualWatch?.episodesWatched != null
+                                  ? String(currentManualWatch.episodesWatched)
+                                  : effectiveProgress > 0
+                                    ? String(effectiveProgress)
+                                    : '',
+                              );
+                              setManualWatchTotal(
+                                currentManualWatch?.totalEpisodes != null
+                                  ? String(currentManualWatch.totalEpisodes)
+                                  : pubTotal
+                                    ? String(pubTotal)
+                                    : '',
+                              );
+                            }}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-[#0b1019] px-3 py-1.5 text-[11px] font-semibold text-[#d7e0ec] transition hover:border-[#43c9bf]/50 hover:text-white"
+                          >
+                            {currentManualWatch
+                              ? 'Editar status/progresso manual'
+                              : 'Ajustar status/progresso local'}
+                          </button>
+                          {currentManualWatch && (
+                            <span className="text-[11px] text-emerald-300">
+                              Override local: {ANIME_STATUS_LABELS[currentManualWatch.status || ''] || currentManualWatch.status}
+                              {currentManualWatch.episodesWatched != null
+                                ? ` · ${currentManualWatch.episodesWatched}${pubTotal ? `/${pubTotal}` : ''} ep.`
+                                : ''}
+                              {currentManualWatch.watchedDate
+                                ? ` · ${formatIsoDate(currentManualWatch.watchedDate)}`
+                                : ''}
+                            </span>
+                          )}
+                        </div>
+                        {manualWatchOpen && (
+                          <div className="space-y-2 rounded-xl border border-white/10 bg-[#0b1019] p-3 text-xs">
+                            <div className="flex flex-wrap items-end gap-2">
+                              <label className="space-y-1">
+                                <span className="block text-[10px] text-[#8d9fb6]">Status local</span>
+                                <select
+                                  value={manualWatchStatus}
+                                  onChange={(e) => setManualWatchStatus(e.target.value as 'CURRENT' | 'COMPLETED')}
+                                  className="rounded-md border border-white/15 bg-[#111824] px-2 py-1 text-xs text-white"
+                                >
+                                  <option value="CURRENT">Em andamento</option>
+                                  <option value="COMPLETED">Concluído</option>
+                                </select>
+                              </label>
+                              <label className="space-y-1">
+                                <span className="block text-[10px] text-[#8d9fb6]">Ep. assistidos</span>
+                                <input
+                                  type="number"
+                                  min={0}
+                                  max={9999}
+                                  value={manualWatchEpisodes}
+                                  onChange={(e) => setManualWatchEpisodes(e.target.value)}
+                                  placeholder="Ex.: 6"
+                                  className="w-24 rounded-md border border-white/15 bg-[#111824] px-2 py-1 text-xs text-white tabular-nums"
+                                />
+                              </label>
+                              <label className="space-y-1">
+                                <span className="block text-[10px] text-[#8d9fb6]">Total</span>
+                                <input
+                                  type="number"
+                                  min={1}
+                                  max={9999}
+                                  value={manualWatchTotal}
+                                  onChange={(e) => setManualWatchTotal(e.target.value)}
+                                  placeholder={pubTotal ? String(pubTotal) : '12'}
+                                  className="w-20 rounded-md border border-white/15 bg-[#111824] px-2 py-1 text-xs text-white tabular-nums"
+                                />
+                              </label>
+                              <label className="space-y-1">
+                                <span className="block text-[10px] text-[#8d9fb6]">Data manual</span>
+                                <input
+                                  type="text"
+                                  value={manualWatchDate}
+                                  onChange={(e) => setManualWatchDate(e.target.value)}
+                                  placeholder="DD/MM/AAAA"
+                                  className="w-28 rounded-md border border-white/15 bg-[#111824] px-2 py-1 text-xs text-white tabular-nums"
+                                />
+                              </label>
+                            </div>
+                            {manualWatchError && (
+                              <p className="text-[11px] text-rose-300">{manualWatchError}</p>
+                            )}
+                            <div className="flex flex-wrap items-center gap-2">
+                              <button
+                                type="button"
+                                disabled={savingManualWatch}
+                                onClick={async () => {
+                                  const trimmedDate = manualWatchDate.trim();
+                                  const normalizedDate = trimmedDate
+                                    ? normalizeActivityOverrideDate(trimmedDate)
+                                    : new Date().toISOString().slice(0, 10);
+                                  if (trimmedDate && !normalizedDate) {
+                                    setManualWatchError('Informe uma data válida (DD/MM/AAAA ou AAAA-MM-DD).');
+                                    return;
+                                  }
+                                  setSavingManualWatch(true);
+                                  setManualWatchError('');
+                                  try {
+                                    const epNum =
+                                      manualWatchEpisodes.trim() !== '' && Number.isFinite(Number(manualWatchEpisodes))
+                                        ? Math.max(0, Math.trunc(Number(manualWatchEpisodes)))
+                                        : null;
+                                    const totNum =
+                                      manualWatchTotal.trim() !== '' && Number.isFinite(Number(manualWatchTotal)) && Number(manualWatchTotal) > 0
+                                        ? Math.trunc(Number(manualWatchTotal))
+                                        : null;
+                                    const finalEp =
+                                      manualWatchStatus === 'COMPLETED' && epNum == null && (totNum || pubTotal)
+                                        ? (totNum || pubTotal)
+                                        : epNum;
+                                    await onSaveManualWatchEntry(
+                                      {
+                                        key: currentManualWatchKey,
+                                        mediaType: 'tv',
+                                        tmdbId: 0,
+                                        title: pageTitle,
+                                        year: primaryMedia?.seasonYear || primaryMedia?.startDate?.year || null,
+                                        posterUrl: heroCoverUrl || null,
+                                        watchedDate: normalizedDate!,
+                                        origin: manualWatchOrigin,
+                                        status: manualWatchStatus,
+                                        ...(finalEp != null ? { episodesWatched: finalEp } : {}),
+                                        ...(totNum != null ? { totalEpisodes: totNum } : {}),
+                                        updatedAt: Date.now(),
+                                      },
+                                      currentManualWatchKey,
+                                    );
+                                    setManualWatchOpen(false);
+                                  } finally {
+                                    setSavingManualWatch(false);
+                                  }
+                                }}
+                                className="rounded-md bg-[#43c9bf] px-3 py-1 font-semibold text-[#061018] hover:bg-[#5ce0d6] disabled:opacity-50"
+                              >
+                                {savingManualWatch ? 'Salvando…' : 'Salvar'}
+                              </button>
+                              {currentManualWatch && (
+                                <button
+                                  type="button"
+                                  disabled={savingManualWatch}
+                                  onClick={async () => {
+                                    setSavingManualWatch(true);
+                                    try {
+                                      await onSaveManualWatchEntry(null, currentManualWatchKey);
+                                      setManualWatchOpen(false);
+                                    } finally {
+                                      setSavingManualWatch(false);
+                                    }
+                                  }}
+                                  className="rounded-md border border-rose-400/35 px-3 py-1 text-rose-200 hover:bg-rose-500/10"
+                                >
+                                  Remover override
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => setManualWatchOpen(false)}
+                                className="rounded-md border border-white/15 px-3 py-1 text-[#cbd5e1] hover:border-white/30"
+                              >
+                                Cancelar
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
                     )}
-                    unit="episódios assistidos"
-                    entryStatus={effectiveStatus}
-                    publicationStatus={primaryMedia?.status}
-                  />
+                  </div>
                 );
               })()}
             </div>

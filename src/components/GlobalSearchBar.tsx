@@ -1,19 +1,24 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { BookOpen, Clapperboard, Film, Search, Tv, X } from 'lucide-react';
+import { BookOpen, Building2, Clapperboard, Film, Search, Tv, UserRound, X } from 'lucide-react';
 import { MediaImage } from '@/src/components/MediaImage';
 import {
+  extractAniListStudioNames,
   findBestAnimeEntryForSeries,
   formatWatchProviderLabel,
   getGroupLatestThumbnail,
   inferGroupSingleSeason,
+  isNonWorkNoiseTitle,
   isSafeHttpUrl,
   isUnidentifiedWatchTitle,
+  normalizeStudioName,
   resolveCoverUrl,
   resolveMediaTitle,
   resolveWatchGroupTitle,
+  type StudioDossierTarget,
 } from '@/src/lib/mediaHelpers';
 import { normalizeSearchText, publishedAnimeCount, tokenizeSearchWords } from '@/src/lib/progress';
 import { resolvePreferredTmdbTitle } from '@/src/lib/tmdb';
+import type { PersonDossierTarget } from '@/src/components/PersonDossierModal';
 import type {
   AnimeCoverCacheItem,
   AnimeSeriesGroup,
@@ -27,7 +32,7 @@ import type {
   TmdbSummaryItem,
 } from '@/src/types/atlas';
 
-export type GlobalSearchCategory = 'anime' | 'manga' | 'comic' | 'series' | 'movie';
+export type GlobalSearchCategory = 'anime' | 'manga' | 'comic' | 'series' | 'movie' | 'person' | 'studio';
 
 export interface GlobalSearchItem {
   id: string;
@@ -58,6 +63,8 @@ interface GlobalSearchBarProps {
   onOpenAnimeSeries: (seriesId: string) => void;
   onOpenTmdb?: (tmdbId: number, mediaType: TmdbMediaType, preview?: TmdbSummaryItem) => void;
   onOpenComic?: (comicId: string) => void;
+  onOpenPerson?: (person: PersonDossierTarget) => void;
+  onOpenStudio?: (studio: StudioDossierTarget) => void;
   compact?: boolean;
 }
 
@@ -78,9 +85,19 @@ const CATEGORY_META: Record<
   comic: { label: 'Quadrinho', plural: 'Quadrinhos', accent: 'text-amber-300', Icon: BookOpen },
   series: { label: 'Série', plural: 'Séries', accent: 'text-violet-300', Icon: Clapperboard },
   movie: { label: 'Filme', plural: 'Filmes', accent: 'text-sky-300', Icon: Film },
+  person: { label: 'Pessoa', plural: 'Pessoas', accent: 'text-emerald-300', Icon: UserRound },
+  studio: { label: 'Estúdio', plural: 'Estúdios e emissoras', accent: 'text-cyan-300', Icon: Building2 },
 };
 
-const CATEGORY_ORDER: GlobalSearchCategory[] = ['anime', 'manga', 'comic', 'series', 'movie'];
+const CATEGORY_ORDER: GlobalSearchCategory[] = [
+  'anime',
+  'manga',
+  'comic',
+  'series',
+  'movie',
+  'studio',
+  'person',
+];
 
 const BILINGUAL_FRANCHISE_ALIASES: Array<[string, string[]]> = [
   ['lord of the rings', ['senhor dos aneis', 'sociedade do anel', 'duas torres', 'retorno do rei', 'fellowship of the ring', 'two towers', 'return of the king']],
@@ -185,6 +202,8 @@ export function GlobalSearchBar({
   onOpenAnimeSeries,
   onOpenTmdb,
   onOpenComic,
+  onOpenPerson,
+  onOpenStudio,
   compact = false,
 }: GlobalSearchBarProps) {
   const [query, setQuery] = useState('');
@@ -204,6 +223,10 @@ export function GlobalSearchBar({
   onOpenTmdbRef.current = onOpenTmdb;
   const onOpenComicRef = useRef(onOpenComic);
   onOpenComicRef.current = onOpenComic;
+  const onOpenPersonRef = useRef(onOpenPerson);
+  onOpenPersonRef.current = onOpenPerson;
+  const onOpenStudioRef = useRef(onOpenStudio);
+  onOpenStudioRef.current = onOpenStudio;
 
   // Build normalized search index lazily when the user focuses or types in the bar
   const searchItems = useMemo<GlobalSearchItem[]>(() => {
@@ -294,7 +317,13 @@ export function GlobalSearchBar({
         for (const r of g.rows) set.add(formatWatchProviderLabel(r.provider));
         providersByAniListId.set(matched.anilist_id, set);
       } else {
-        unmatchedAnimeGroups.push(g);
+        const isResidualHidden =
+          !animeMetadata[g.id]?.anilistId &&
+          !animeMetadata[g.id]?.tmdbId &&
+          (isUnidentifiedWatchTitle(candidateTitle) || isNonWorkNoiseTitle(candidateTitle));
+        if (!isResidualHidden) {
+          unmatchedAnimeGroups.push(g);
+        }
       }
     }
 
@@ -415,6 +444,13 @@ export function GlobalSearchBar({
         savedMeta?.customTitle?.trim() ||
         (cached && !cached.unmatched ? resolvePreferredTmdbTitle(cached) : '') ||
         g.title;
+      if (
+        !savedMeta?.tmdbId &&
+        !savedMeta?.anilistId &&
+        (isUnidentifiedWatchTitle(title) || isNonWorkNoiseTitle(title))
+      ) {
+        continue;
+      }
       const provLabels = [...new Set(g.rows.map((r) => formatWatchProviderLabel(r.provider)))];
       const year =
         (cached && !cached.unmatched && cached.year ? String(cached.year) : '') ||
@@ -474,6 +510,13 @@ export function GlobalSearchBar({
         savedMeta?.customTitle?.trim() ||
         (cached && !cached.unmatched ? resolvePreferredTmdbTitle(cached) : '') ||
         g.title;
+      if (
+        !savedMeta?.tmdbId &&
+        !savedMeta?.anilistId &&
+        (isUnidentifiedWatchTitle(title) || isNonWorkNoiseTitle(title))
+      ) {
+        continue;
+      }
       const provLabels = [...new Set(g.rows.map((r) => formatWatchProviderLabel(r.provider)))];
       const year =
         (cached && !cached.unmatched && cached.year ? String(cached.year) : '') ||
@@ -623,6 +666,105 @@ export function GlobalSearchBar({
       });
     }
 
+    // 7) Estúdios, emissoras e editoras já presentes no cache (sem leituras extras)
+    const studioAgg = new Map<
+      string,
+      { name: string; kind: StudioDossierTarget['kind']; source: StudioDossierTarget['source']; count: number }
+    >();
+    const addStudio = (
+      rawName: string | undefined | null,
+      kind: StudioDossierTarget['kind'],
+      source: StudioDossierTarget['source'],
+    ) => {
+      const clean = String(rawName || '').trim();
+      const norm = normalizeStudioName(clean);
+      if (!clean || !norm || norm.length < 2) return;
+      const existing = studioAgg.get(norm);
+      if (existing) {
+        existing.count += 1;
+      } else {
+        studioAgg.set(norm, { name: clean, kind, source, count: 1 });
+      }
+    };
+    for (const e of animeEntries) {
+      for (const st of extractAniListStudioNames(e.media, 6)) {
+        addStudio(st, 'studio', 'anilist');
+      }
+    }
+    for (const cached of Object.values(animeCoverCache)) {
+      if (!cached || cached.unmatched) continue;
+      for (const st of cached.studios || []) addStudio(st, 'studio', 'anilist');
+    }
+    for (const cached of Object.values(tmdbCoverCache)) {
+      if (!cached || cached.unmatched) continue;
+      for (const net of cached.networks || []) addStudio(net, 'network', 'tmdb');
+      for (const st of cached.studios || []) addStudio(st, 'studio', 'tmdb');
+    }
+    for (const c of comicsEntries) {
+      if (c.publisher) addStudio(c.publisher, 'publisher', 'comics');
+    }
+    for (const [normKey, info] of studioAgg.entries()) {
+      const kindLabel =
+        info.kind === 'network'
+          ? 'Emissora'
+          : info.kind === 'publisher'
+            ? 'Editora'
+            : 'Estúdio';
+      items.push({
+        id: `studio:${normKey}`,
+        category: 'studio',
+        title: info.name,
+        subtitle: `${kindLabel} · ${info.count} obra${info.count > 1 ? 's' : ''} no acervo`,
+        coverUrl: '',
+        searchText: normalizeSearchText(`${info.name} ${kindLabel} estudio emissora produtora editora`),
+        onSelect: () => onOpenStudioRef.current?.({ name: info.name, kind: info.kind, source: info.source }),
+      });
+    }
+
+    // 8) Pessoas já cacheadas no AniList (equipe de animes e mangás, sem leituras extras)
+    const peopleAgg = new Map<
+      number,
+      { id: number; name: string; role: string; count: number }
+    >();
+    const scanStaff = (entry: LibraryEntry) => {
+      const edges = entry.media.staff?.edges || [];
+      for (const edge of edges) {
+        const node = edge?.node;
+        const name = node?.name?.full?.trim();
+        if (!node?.id || !name) continue;
+        const existing = peopleAgg.get(node.id);
+        if (existing) {
+          existing.count += 1;
+        } else {
+          peopleAgg.set(node.id, {
+            id: node.id,
+            name,
+            role: edge.role || 'Equipe criativa',
+            count: 1,
+          });
+        }
+      }
+    };
+    for (const e of mangaEntries) scanStaff(e);
+    for (const e of animeEntries) scanStaff(e);
+    for (const p of peopleAgg.values()) {
+      items.push({
+        id: `person:al:${p.id}`,
+        category: 'person',
+        title: p.name,
+        subtitle: `${p.role} · ${p.count} obra${p.count > 1 ? 's' : ''} no acervo`,
+        coverUrl: '',
+        searchText: normalizeSearchText(`${p.name} ${p.role} autor diretor pessoa criador`),
+        onSelect: () =>
+          onOpenPersonRef.current?.({
+            kind: 'anilist',
+            id: p.id,
+            name: p.name,
+            role: p.role,
+          }),
+      });
+    }
+
     return items;
   }, [
     hasActivated,
@@ -647,6 +789,8 @@ export function GlobalSearchBar({
       comic: [],
       series: [],
       movie: [],
+      person: [],
+      studio: [],
     };
     if (!queryVariants.length) {
       return { grouped: byCat, flatResults: [] as GlobalSearchItem[], totalMatches: 0 };
