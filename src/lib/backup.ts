@@ -19,7 +19,7 @@ export function validateAccountBackup(payload: unknown): BackupPreview {
       watchEventCount: 0,
       criticalRatingCount: 0,
       preferenceCount: 0,
-      warnings: ['O arquivo JSON precisa ser um objeto de backup válido do Manga Atlas.'],
+      warnings: ['O arquivo JSON precisa ser um objeto de backup válido do Atlas.'],
       raw: {},
     };
   }

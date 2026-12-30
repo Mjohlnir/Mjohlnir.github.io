@@ -18,6 +18,11 @@ interface BannerHeaderProps {
   preference: BannerPreference;
   options: BannerOption[];
   fallbackImage?: string;
+  tall?: boolean;
+  avatar?: ReactNode;
+  titleBadge?: ReactNode;
+  headerActions?: ReactNode;
+  readOnly?: boolean;
   onSavePreference: (pref: BannerPreference) => Promise<void>;
   onUploadFile: (file: File) => Promise<void>;
   children?: ReactNode;
@@ -30,6 +35,11 @@ export function BannerHeader({
   preference,
   options,
   fallbackImage,
+  tall = false,
+  avatar,
+  titleBadge,
+  headerActions,
+  readOnly = false,
   onSavePreference,
   onUploadFile,
   children,
@@ -62,7 +72,11 @@ export function BannerHeader({
   }
 
   return (
-    <section className="relative overflow-hidden rounded-2xl border border-white/[0.08] bg-[#111824]">
+    <section
+      className={`relative overflow-hidden rounded-2xl border border-white/[0.08] bg-[#111824] ${
+        tall ? 'min-h-[260px] sm:min-h-[320px]' : ''
+      }`}
+    >
       {safeBg && (
         <div
           aria-hidden="true"
@@ -75,39 +89,58 @@ export function BannerHeader({
       )}
       <div
         aria-hidden="true"
-        className="absolute inset-0 bg-gradient-to-t from-[#090d14] via-[#090d14]/80 to-[#090d14]/45"
+        className={`absolute inset-0 ${
+          tall
+            ? 'bg-gradient-to-t from-[#090d14] via-[#090d14]/70 to-[#090d14]/25'
+            : 'bg-gradient-to-t from-[#090d14] via-[#090d14]/80 to-[#090d14]/45'
+        }`}
       />
 
-      <div className="relative z-10 flex flex-col justify-between gap-6 p-6 sm:p-8">
-        <div className="flex items-start justify-between gap-4">
-          <div className="min-w-0">
-            <p className="text-xs font-semibold tracking-[0.18em] text-[#eab56b]">{eyebrow}</p>
-            <h1 className="mt-1 font-display text-2xl font-bold tracking-tight text-white sm:text-4xl">
-              {title}
-            </h1>
-            {subtitle && (
-              <p className="mt-1.5 max-w-2xl text-sm text-[#b2c1d6]">{subtitle}</p>
-            )}
+      <div
+        className={`relative z-10 flex flex-col justify-between ${
+          tall ? 'min-h-[260px] gap-8 p-6 sm:min-h-[320px] sm:p-8' : 'gap-6 p-6 sm:p-8'
+        }`}
+      >
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="flex min-w-0 items-center gap-4 sm:gap-5">
+            {avatar ? <div className="shrink-0">{avatar}</div> : null}
+            <div className="min-w-0">
+              <p className="text-xs font-semibold tracking-[0.18em] text-[#eab56b]">{eyebrow}</p>
+              <div className="mt-1 flex flex-wrap items-center gap-2.5">
+                <h1 className="font-display text-2xl font-bold tracking-tight text-white sm:text-4xl">
+                  {title}
+                </h1>
+                {titleBadge}
+              </div>
+              {subtitle && (
+                <p className="mt-1.5 max-w-2xl text-sm text-[#b2c1d6]">{subtitle}</p>
+              )}
+            </div>
           </div>
 
-          <button
-            type="button"
-            onClick={() => setEditing((v) => !v)}
-            aria-label="Personalizar imagem de capa"
-            className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-white/15 bg-[#0d131d]/85 px-3 py-1.5 text-xs font-medium text-[#e2e8f0] backdrop-blur transition hover:border-[#eab56b]/60 hover:text-white"
-          >
-            {editing ? (
-              <>
-                <X className="h-3.5 w-3.5" aria-hidden="true" />
-                Fechar
-              </>
-            ) : (
-              <>
-                <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
-                Editar capa
-              </>
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
+            {headerActions}
+            {!readOnly && (
+              <button
+                type="button"
+                onClick={() => setEditing((v) => !v)}
+                aria-label="Personalizar imagem de capa"
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-white/15 bg-[#0d131d]/85 px-3 py-1.5 text-xs font-medium text-[#e2e8f0] backdrop-blur transition hover:border-[#eab56b]/60 hover:text-white"
+              >
+                {editing ? (
+                  <>
+                    <X className="h-3.5 w-3.5" aria-hidden="true" />
+                    Fechar
+                  </>
+                ) : (
+                  <>
+                    <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                    Editar capa
+                  </>
+                )}
+              </button>
             )}
-          </button>
+          </div>
         </div>
 
         {editing && (

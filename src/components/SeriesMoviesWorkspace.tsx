@@ -1117,47 +1117,62 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
 
   return (
     <div className="space-y-6">
-      {/* Top KPI summary bar */}
-      <div className="flex flex-wrap items-center justify-between gap-4 border-b border-white/[0.07] pb-4">
-        <div className="flex items-center gap-2.5 text-xs font-semibold text-white">
-          {isSeries ? (
-            <Tv className="h-4 w-4 text-violet-300" aria-hidden="true" />
-          ) : (
-            <Clapperboard className="h-4 w-4 text-violet-300" aria-hidden="true" />
-          )}
-          <span>
-            {isSeries ? 'Séries · Streaming no Atlas' : 'Filmes · Streaming no Atlas'}
-          </span>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-4 text-xs text-[#9eb0c7]">
-          <span className="tabular-nums">
-            <strong className="font-semibold text-white">{groups.length}</strong>{' '}
-            {isSeries ? (groups.length === 1 ? 'série' : 'séries') : groups.length === 1 ? 'filme' : 'filmes'}
-          </span>
-          {isSeries && (
-            <span className="tabular-nums">
-              <strong className="font-semibold text-white">
-                {kpiSummary.totalPlays.toLocaleString('pt-BR')}
-              </strong>{' '}
-              episódios assistidos
-            </span>
-          )}
-          {kpiSummary.totalHours > 0 && (
-            <span className="tabular-nums">
-              <strong className="font-semibold text-white">
-                {kpiSummary.totalHours.toLocaleString('pt-BR')}h
-              </strong>{' '}
-              assistidas
-            </span>
-          )}
-          {kpiSummary.latestDate && (
-            <span className="hidden tabular-nums text-[#7c8da5] sm:inline">
-              Último em {formatIsoDate(kpiSummary.latestDate)}
-            </span>
-          )}
-        </div>
-      </div>
+      {/* Standardized Per-Tab KPI Summary Strip */}
+      <section
+        data-section={isSeries ? 'series-summary' : 'filmes-summary'}
+        className="grid grid-cols-2 gap-3 sm:grid-cols-4"
+      >
+        {(isSeries
+          ? [
+              { label: 'Total de séries', value: groups.length, accent: 'text-violet-300' },
+              {
+                label: 'Concluídas',
+                value: enriched.filter((x) => x.isMarkedComplete || !x.hasIncompleteRow).length,
+                accent: 'text-emerald-300',
+              },
+              {
+                label: 'Episódios assistidos',
+                value: kpiSummary.totalPlays.toLocaleString('pt-BR'),
+                accent: 'text-white',
+              },
+              {
+                label: 'Horas registradas',
+                value: kpiSummary.totalHours > 0 ? `${kpiSummary.totalHours.toLocaleString('pt-BR')}h` : '—',
+                accent: 'text-[#eab56b]',
+              },
+            ]
+          : [
+              { label: 'Total de filmes', value: groups.length, accent: 'text-sky-300' },
+              {
+                label: 'Assistidos',
+                value: enriched.filter((x) => x.group.completeCount > 0).length,
+                accent: 'text-emerald-300',
+              },
+              {
+                label: 'Horas registradas',
+                value: kpiSummary.totalHours > 0 ? `${kpiSummary.totalHours.toLocaleString('pt-BR')}h` : '—',
+                accent: 'text-[#eab56b]',
+              },
+              {
+                label: 'Último registro',
+                value: kpiSummary.latestDate ? formatIsoDate(kpiSummary.latestDate) : '—',
+                accent: 'text-white',
+              },
+            ]
+        ).map((card) => (
+          <div
+            key={card.label}
+            className="rounded-2xl border border-white/[0.07] bg-[#111824] px-4 py-3.5"
+          >
+            <div className="text-[11px] font-medium uppercase tracking-wider text-[#8d9fb6]">
+              {card.label}
+            </div>
+            <div className={`mt-1 tabular-nums text-2xl font-bold ${card.accent}`}>
+              {card.value}
+            </div>
+          </div>
+        ))}
+      </section>
 
       {/* Filter Bar */}
       <section className="space-y-3 rounded-2xl border border-white/[0.07] bg-[#111824] p-4 sm:p-5">
@@ -1477,6 +1492,8 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
               resolvedTitle: displayTitle,
               jellyfinServerUrl,
               plexServerUrl,
+              includeLetterboxd: true,
+              excludeDefaultCrunchyroll: true,
             });
             const providerPillClass = (provider: string) =>
               provider === 'crunchyroll'

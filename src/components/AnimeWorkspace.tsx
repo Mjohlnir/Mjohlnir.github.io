@@ -1340,29 +1340,43 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
           </button>
         </div>
 
-        <div className="flex flex-wrap items-center gap-4 text-xs text-[#9eb0c7]">
-          <span className="tabular-nums">
-            <strong className="font-semibold text-white">{totalUnifiedCount}</strong> no total
-          </span>
-          <span className="tabular-nums">
-            <strong className="font-semibold text-white">{animeEntries.length}</strong> AniList
-          </span>
-          <span className="tabular-nums">
-            <strong className="font-semibold text-white">{animeGroups.length}</strong> em streaming
-          </span>
-          <span className="tabular-nums">
-            <strong className="font-semibold text-white">
-              {totalWatchDone.toLocaleString('pt-BR')}
-            </strong>{' '}
-            reproduções concluídas
-          </span>
+        <div className="flex flex-wrap items-center gap-3 text-xs text-[#7c8da5]">
           {animeLastSync && (
-            <span className="hidden tabular-nums text-[#7c8da5] xl:inline">
-              Sync {new Date(animeLastSync).toLocaleDateString('pt-BR')}
+            <span className="tabular-nums">
+              Última sync: {new Date(animeLastSync).toLocaleDateString('pt-BR')}
             </span>
           )}
         </div>
       </div>
+
+      {/* Standardized KPI Summary Strip */}
+      <section
+        data-section="animes-summary"
+        className="grid grid-cols-2 gap-3 sm:grid-cols-4"
+      >
+        {[
+          { label: 'Total na aba', value: totalUnifiedCount, accent: 'text-white' },
+          { label: 'Coleção AniList', value: animeEntries.length, accent: 'text-[#43c9bf]' },
+          { label: 'Em streaming', value: animeGroups.length, accent: 'text-sky-300' },
+          {
+            label: 'Episódios registrados',
+            value: totalWatchDone.toLocaleString('pt-BR'),
+            accent: 'text-[#eab56b]',
+          },
+        ].map((card) => (
+          <div
+            key={card.label}
+            className="rounded-2xl border border-white/[0.07] bg-[#111824] px-4 py-3.5"
+          >
+            <div className="text-[11px] font-medium uppercase tracking-wider text-[#8d9fb6]">
+              {card.label}
+            </div>
+            <div className={`mt-1 tabular-nums text-2xl font-bold ${card.accent}`}>
+              {card.value}
+            </div>
+          </div>
+        ))}
+      </section>
 
       {/* Streamlined Filter Bar */}
       <section className="space-y-3 rounded-2xl border border-white/[0.07] bg-[#111824] p-4 sm:p-5">
@@ -2418,7 +2432,7 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
       {/* Footer category banner for Animes */}
       <BannerHeader
         scope="animes"
-        eyebrow="ANIME ATLAS"
+        eyebrow="ATLAS · ANIMES"
         title="Animes"
         preference={bannerPref}
         options={bannerOptions}

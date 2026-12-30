@@ -48,3 +48,55 @@
 ::-webkit-scrollbar-thumb:hover {
   background: #394b68;
 }
+
+@keyframes atlas-platinum-sheen {
+  0% {
+    transform: translateX(-140%) skewX(-20deg);
+  }
+  100% {
+    transform: translateX(220%) skewX(-20deg);
+  }
+}
+
+.atlas-platinum-shimmer {
+  position: relative;
+  overflow: hidden;
+}
+
+.atlas-platinum-shimmer::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  width: 45%;
+  background: linear-gradient(
+    90deg,
+    transparent,
+    rgba(224, 242, 254, 0.38),
+    transparent
+  );
+  animation: atlas-platinum-sheen 4.2s ease-in-out infinite;
+  pointer-events: none;
+}
+
+@keyframes atlas-toast-enter {
+  0% {
+    opacity: 0;
+    transform: translateY(16px) scale(0.96);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.atlas-toast-enter {
+  animation: atlas-toast-enter 0.35s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .atlas-platinum-shimmer::after,
+  .atlas-toast-enter {
+    animation: none;
+  }
+}
+

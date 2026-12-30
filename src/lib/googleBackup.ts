@@ -91,7 +91,7 @@ export async function uploadBackupToGoogleDrive(
   const metadata = {
     name: fileName,
     mimeType: 'application/json',
-    description: 'Backup completo do Manga Atlas',
+    description: 'Backup completo do Atlas',
   };
   const body = [
     `--${boundary}`,
@@ -222,12 +222,12 @@ export async function sendBackupEmailViaGmail(
   }
 
   const boundary = `atlas_mail_${Math.random().toString(36).slice(2, 12)}`;
-  const subject = encodeMimeHeaderUtf8(`Backup Manga Atlas (${fileName.replace(/\.json$/, '')})`);
+  const subject = encodeMimeHeaderUtf8(`Backup Atlas (${fileName.replace(/\.json$/, '')})`);
   const dateLabel = new Date().toLocaleString('pt-BR');
   const textBody = [
     'Olá!',
     '',
-    `Segue em anexo a cópia de backup completo da sua conta no Manga Atlas gerada em ${dateLabel}.`,
+    `Segue em anexo a cópia de backup completo da sua conta no Atlas gerada em ${dateLabel}.`,
     'Para restaurar, acesse Importar e Backup > Restaurar a partir de backup (.json) e selecione o arquivo anexo.',
   ].join('\r\n');
 

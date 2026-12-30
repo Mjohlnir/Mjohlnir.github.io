@@ -5087,18 +5087,30 @@ export function formatDisplayJellyfinLibraryName(
  * - Em empate ou sem data, segue `providerPriorityRank`.
  */
 export function resolvePrimaryStreamingProvider(rows: WatchEvent[]): string | null {
+  const nonCrPrefixRe = /^(?:jf|jellyfin|plex|netflix|prime|primevideo|disney|disneyplus|max|hbo|letterboxd|manual|tmdb)(?:[:_-]|$)/i;
   const streamingRows = rows.filter((r) => {
-    const p = (r.provider || 'crunchyroll').trim().toLowerCase();
-    return p !== '' && p !== 'letterboxd';
+    const raw = (r.provider || '').trim().toLowerCase();
+    if (raw === 'letterboxd' || raw === 'manual') return false;
+    if (!raw) {
+      if (r.media_kind === 'series' || r.media_kind === 'movie') return false;
+      if (nonCrPrefixRe.test(String(r.id || '')) || nonCrPrefixRe.test(String(r.series_id || ''))) {
+        return false;
+      }
+      return true;
+    }
+    return true;
   });
   if (!streamingRows.length) return null;
 
-  let bestProvider = (streamingRows[0].provider || 'crunchyroll').trim().toLowerCase();
+  const resolveRowProvider = (r: WatchEvent): string =>
+    (r.provider || 'crunchyroll').trim().toLowerCase();
+
+  let bestProvider = resolveRowProvider(streamingRows[0]);
   let bestTs = Number.POSITIVE_INFINITY;
   let bestRank = providerPriorityRank(bestProvider);
 
   for (const r of streamingRows) {
-    const p = (r.provider || 'crunchyroll').trim().toLowerCase();
+    const p = resolveRowProvider(r);
     const rawTs = r.date ? Date.parse(r.date) : Number.NaN;
     const ts = Number.isFinite(rawTs) ? rawTs : Number.POSITIVE_INFINITY;
     const rank = providerPriorityRank(p);
@@ -6110,7 +6122,15 @@ const EXTERNAL_STREAMING_PROVIDERS: WatchLinkProvider[] = [
 ];
 
 function isCrunchyrollRow(row: WatchEvent): boolean {
-  return !row.provider || row.provider === 'crunchyroll';
+  const raw = (row.provider || '').trim().toLowerCase();
+  if (raw === 'crunchyroll') return true;
+  if (raw) return false;
+  if (row.media_kind === 'series' || row.media_kind === 'movie') return false;
+  const nonCrPrefixRe = /^(?:jf|jellyfin|plex|netflix|prime|primevideo|disney|disneyplus|max|hbo|letterboxd|manual|tmdb)(?:[:_-]|$)/i;
+  if (nonCrPrefixRe.test(String(row.id || '')) || nonCrPrefixRe.test(String(row.series_id || ''))) {
+    return false;
+  }
+  return true;
 }
 
 export function buildWatchEpisodeLinks(
@@ -6254,6 +6274,7 @@ export function buildWatchGroupExternalLinks(params: {
   includeJellyfinSearchFallback?: boolean;
   includePlexSearchFallback?: boolean;
   includeLetterboxd?: boolean;
+  excludeDefaultCrunchyroll?: boolean;
 }): WatchLinkItem[] {
   const {
     group,
@@ -6263,13 +6284,16 @@ export function buildWatchGroupExternalLinks(params: {
     includeJellyfinSearchFallback,
     includePlexSearchFallback,
     includeLetterboxd = false,
+    excludeDefaultCrunchyroll = false,
   } = params;
   const title = !isUnidentifiedWatchTitle(resolvedTitle)
     ? resolvedTitle!
     : !isUnidentifiedWatchTitle(group.title)
       ? group.title
       : '';
-  const hasCr = group.rows.some(isCrunchyrollRow);
+  const hasCr = excludeDefaultCrunchyroll
+    ? group.rows.some((r) => (r.provider || '').trim().toLowerCase() === 'crunchyroll')
+    : group.rows.some(isCrunchyrollRow);
   const hasJf = group.rows.some((r) => r.provider === 'jellyfin');
   const hasPx = group.rows.some((r) => r.provider === 'plex');
   const links: WatchLinkItem[] = [];

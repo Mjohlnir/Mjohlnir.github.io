@@ -2330,7 +2330,7 @@ export function ImportView({
                   setDriveFiles(files);
                   if (!files.length) {
                     setBackupNotice({
-                      text: 'Nenhum arquivo de backup do Manga Atlas encontrado no seu Google Drive.',
+                      text: 'Nenhum arquivo de backup do Atlas encontrado no seu Google Drive.',
                       tone: 'info',
                     });
                   }

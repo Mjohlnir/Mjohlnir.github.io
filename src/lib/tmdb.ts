@@ -571,24 +571,35 @@ export interface CrossMediaLibraryMatch {
 }
 
 const THEMATIC_KEYWORD_RULES: Array<{ label: string; re: RegExp }> = [
-  { label: 'Culinária', re: /\b(?:culin[aá]ri|gastron|cooking|chef|kitchen|cozinha|restaurante|restaurant|food|comida|ramen|bakery)\b/i },
+  { label: 'Culinária', re: /\b(?:culin[aá]ri|gastron|cooking|chef|kitchen|cozinha|restaurante|restaurant|food|comida|ramen|bakery|padaria)\b/i },
   { label: 'Medicina', re: /\b(?:medic|cirurg|surgery|surgeon|hospital|doctor|m[eé]dic|clinic|paciente|patient|enferm|nurse)\b/i },
   { label: 'Música', re: /\b(?:m[uú]sic|music|banda|band|orchestra|orquestra|jazz|rock|idol|piano|guitar|cantor|singer)\b/i },
-  { label: 'Esportes', re: /\b(?:esport|sport|futebol|soccer|football|basket|basquet|baseball|beisebol|boxe|boxing|tennis|t[eê]nis|volleyball|v[oô]lei|racing|corrida)\b/i },
-  { label: 'Espionagem', re: /\b(?:espion|spy|spies|secret agent|agente secreto|espia[og]?|miss[aã]o secreta|cold war|guerra fria)\b/i },
-  { label: 'Investigação', re: /\b(?:detetiv|detective|investig|forens|polic|crime|murder|assassinat|serial killer|mist[eé]rio|mystery)\b/i },
-  { label: 'Política', re: /\b(?:pol[ií]tic|politic|empire|imp[eé]rio|throne|trono|governo|government|conspira[cç]|senado|senate|diplom)\b/i },
-  { label: 'Espaço', re: /\b(?:espa[cç]o|space|astronaut|galaxy|gal[aá]xia|alien|planet|planeta|starship|nave espacial)\b/i },
-  { label: 'Tecnologia / IA', re: /\b(?:cyber|hacker|intelig[eê]ncia artificial|artificial intelligence|robot|rob[oô]|android|virtual reality|simulac)\b/i },
-  { label: 'Viagem no tempo', re: /\b(?:time travel|viagem no tempo|time loop|loop temporal|timeloop)\b/i },
+  { label: 'Esportes', re: /\b(?:esport|sport|futebol|soccer|football|basket|basquet|baseball|beisebol|boxe|boxing|tennis|t[eê]nis|volleyball|v[oô]lei|racing|corrida|atlet)\b/i },
+  { label: 'Espionagem', re: /\b(?:espion|spy|spies|secret agent|agente secreto|espi[aã]o?|miss[aã]o secreta|cold war|guerra fria|intelligence agency|cia|mi6|kgb|mossad)\b/i },
+  { label: 'Máfia / Crime organizado', re: /\b(?:m[aá]fia|mafia|yakuza|cartel|mobster|gangster|sindicate|sindicato do crime|fam[ií]lia criminosa|organized crime|crime organizado|tr[ií]ade|triad)\b/i },
+  { label: 'Cyberpunk', re: /\b(?:cyberpunk|cyber\s*punk|megacorpora|netrunner|implante cibern|neon dystop|high tech low life|transhuman|androide?|android|replicante?|replicant)\b/i },
+  { label: 'Investigação criminal', re: /\b(?:detetiv|detective|investig|forens|polic[ií]|serial killer|homic[ií]di|assassinat|murder|per[ií]cia|cold case)\b/i },
+  { label: 'Política', re: /\b(?:pol[ií]tic|politic|empire|imp[eé]rio|throne|trono|governo|government|conspira[cç]|senado|senate|diplom|golpe de estado|coup|monarqu|reino|kingdom)\b/i },
+  { label: 'Espaço', re: /\b(?:espa[cç]o|space|astronaut|galaxy|gal[aá]xia|alien|planet|planeta|starship|nave espacial|orbital|col[oô]nia espacial)\b/i },
+  { label: 'Tecnologia / IA', re: /\b(?:hacker|intelig[eê]ncia artificial|artificial intelligence|robot|rob[oô]|virtual reality|realidade virtual|simulac|singularity|algoritm)\b/i },
+  { label: 'Viagem no tempo', re: /\b(?:time travel|viagem no tempo|time loop|loop temporal|timeloop|linha temporal|timeline|paradoxo temporal)\b/i },
+  { label: 'Distopia', re: /\b(?:distop|dystop|totalit[aá]ri|vigil[aâ]ncia em massa|surveillance|authoritarian|regime opress|censura|big brother)\b/i },
+  { label: 'Pós-apocalipse', re: /\b(?:p[oó]s-?apocal|post-?apocal|wasteland|apocalipse|apocalypse|fim do mundo|end of the world|extin[cç][aã]o|pandemic|pandemia)\b/i },
+  { label: 'Sobrevivência', re: /\b(?:sobreviv[eê]ncia|survival|battle royale|death game|jogo mortal|ilha deserta|stranded)\b/i },
+  { label: 'Roubo / Heist', re: /\b(?:heist|assalto|roubo|golpista|con artist|vigari[cs]t|ladra[oõ]|thief|burglar|cofre|vault)\b/i },
+  { label: 'Assassinos', re: /\b(?:hitman|assassino de aluguel|contract killer|bounty hunter|ca[cç]ador de recompensa|mercen[aá]ri|mercenary)\b/i },
+  { label: 'Samurai / Feudal', re: /\b(?:samurai|ronin|shogun|katana|ninja|shinobi|feudal|edo period|per[ií]odo edo)\b/i },
+  { label: 'Mecha', re: /\b(?:mecha|rob[oô] gigante|giant robot|piloto de rob|mobile suit|gundam|evangelion)\b/i },
+  { label: 'Artes marciais', re: /\b(?:artes marciais|martial arts|kung fu|karate|dojo|torneio de luta|fighter|lutador)\b/i },
+  { label: 'Militar / Guerra', re: /\b(?:militar|military|soldado|soldier|trincheira|trench|batalh|battlefield|ex[eé]rcito|army|guerra mundial|world war|sniper)\b/i },
   { label: 'Jornalismo', re: /\b(?:jornal|journalis|reporter|rep[oó]rter|newsroom|imprensa|press)\b/i },
-  { label: 'Direito', re: /\b(?:advogad|lawyer|attorney|courtroom|tribunal|legal drama|promotor|prosecutor)\b/i },
-  { label: 'Economia', re: /\b(?:finan[cç]|finance|wall street|stock market|broker|crise econ|bankrupt|banco central)\b/i },
-  { label: 'Psicológico', re: /\b(?:psicol[oó]g|psycholog|trauma|paranoid|thriller psicol|suspense psicol)\b/i },
-  { label: 'Sobrenatural', re: /\b(?:sobrenatural|supernatural|ghost|fantasm|demon|dem[oô]ni|vampir|zombie|zumbi|occult|oculto|magic|magia)\b/i },
+  { label: 'Direito', re: /\b(?:advogad|lawyer|attorney|courtroom|tribunal|legal drama|promotor|prosecutor|julgamento)\b/i },
+  { label: 'Economia / Finanças', re: /\b(?:finan[cç]|finance|wall street|stock market|bolsa de valores|broker|crise econ|bankrupt|banco central|apostas|gambling)\b/i },
+  { label: 'Vampiros', re: /\b(?:vampir|dracula|sangue imortal|immortal blood)\b/i },
+  { label: 'Zumbis', re: /\b(?:zombie|zumbi|mortos-vivos|undead|infectad[oa]s?)\b/i },
 ];
 
-function extractThematicKeywords(parts: Array<string | null | undefined>): string[] {
+export function extractThematicKeywords(parts: Array<string | null | undefined>): string[] {
   const haystack = parts.filter(Boolean).join(' ');
   if (!haystack) return [];
   const found: string[] = [];
@@ -596,6 +607,59 @@ function extractThematicKeywords(parts: Array<string | null | undefined>): strin
     if (rule.re.test(haystack)) found.push(rule.label);
   }
   return found;
+}
+
+export function formatTmdbSeasonTitle(season: {
+  seasonNumber: number;
+  name?: string | null;
+}): string {
+  const num = Number(season.seasonNumber);
+  const raw = String(season.name || '').trim();
+  if (!Number.isFinite(num) || num <= 0) {
+    if (!raw || /^(?:specials?|especiais?)$/i.test(raw)) return 'Especiais';
+    if (/^(?:specials?|especiais?)\b/i.test(raw)) return raw;
+    return `Especiais · ${raw}`;
+  }
+  if (!raw || /^(?:temporada|season)\s*\d+$/i.test(raw)) {
+    return `Temporada ${num}`;
+  }
+  if (new RegExp(`^temporada\\s*0*${num}\\b`, 'i').test(raw)) {
+    return raw;
+  }
+  const enMatch = raw.match(new RegExp(`^season\\s*0*${num}\\b(.*)$`, 'i'));
+  if (enMatch) {
+    return `Temporada ${num}${enMatch[1] || ''}`;
+  }
+  return `Temporada ${num} · ${raw}`;
+}
+
+export function resolveTmdbSeasonOverview(
+  season: {
+    seasonNumber: number;
+    overview?: string | null;
+    overviewEn?: string | null;
+    englishOverview?: string | null;
+  },
+  dossier?: {
+    overview?: string | null;
+    seasons?: Array<{ seasonNumber: number }>;
+  } | null,
+): { text: string; isEnglishFallback: boolean; isSeriesFallback: boolean } {
+  const ptOrPrimary = String(season.overview || '').trim();
+  if (ptOrPrimary) {
+    return { text: ptOrPrimary, isEnglishFallback: false, isSeriesFallback: false };
+  }
+  const enFallback = String(season.overviewEn || season.englishOverview || '').trim();
+  if (enFallback) {
+    return { text: enFallback, isEnglishFallback: true, isSeriesFallback: false };
+  }
+  const regularSeasons = (dossier?.seasons || []).filter((s) => Number(s.seasonNumber) > 0);
+  const totalSeasons = (dossier?.seasons || []).length;
+  const seriesOverview = String(dossier?.overview || '').trim();
+  if (seriesOverview && (totalSeasons === 1 || (regularSeasons.length === 1 && season.seasonNumber > 0))) {
+    return { text: seriesOverview, isEnglishFallback: false, isSeriesFallback: true };
+  }
+  return { text: '', isEnglishFallback: false, isSeriesFallback: false };
 }
 
 const GENERIC_THEMATIC_GENRES = new Set([
@@ -667,7 +731,6 @@ export function findCrossMediaAnimeMangaMatches({
     title,
     overview,
     ...(keywords || []),
-    ...genres,
   ]);
   if (!targetGenres.length && !rawGenreTerms.length && !targetKeywords.length) return [];
 
@@ -683,14 +746,15 @@ export function findCrossMediaAnimeMangaMatches({
     seenIds.add(key);
 
     const entryGenres = entry.media.genres || [];
-    const entryTags = (entry.media.tags || []).map((t) => t.name);
+    const entryTags = (entry.media.tags || [])
+      .filter((t) => (t.rank ?? 60) >= 45)
+      .map((t) => t.name);
     const matchedGenres = targetGenres.filter((g) => entryGenres.includes(g));
     const entryKeywords = extractThematicKeywords([
       entry.media.title?.english,
       entry.media.title?.romaji,
       entry.media.description,
       ...entryTags,
-      ...entryGenres,
     ]);
     const matchedKeywords = targetKeywords.filter((k) => entryKeywords.includes(k));
     const entryTitle = resolveMediaTitle(entry.media, aliases);
@@ -718,11 +782,19 @@ export function findCrossMediaAnimeMangaMatches({
     ) {
       continue;
     }
+    if (
+      targetKeywords.length > 0 &&
+      matchedKeywords.length === 0 &&
+      titleAffinity === 0 &&
+      specificCount < 2
+    ) {
+      continue;
+    }
     const userScore = entry.score > 0 ? entry.score : 0;
     const commScore = (entry.media.averageScore || 0) / 10;
     const rank =
-      matchedKeywords.length * 80 +
-      specificCount * 30 +
+      matchedKeywords.length * 100 +
+      specificCount * 24 +
       (matchedGenres.length - specificCount) * 5 +
       titleAffinity +
       userScore * 1.5 +
@@ -769,7 +841,7 @@ export function findCrossMediaAnimeMangaMatches({
       comic.title,
       comic.description,
       comic.deck,
-      ...allComicTerms,
+      ...comicConcepts,
     ]);
     const matchedKeywords = targetKeywords.filter((k) => comicKeywords.includes(k));
     const comicNorm = normalizeSearchText(comic.title);
@@ -796,10 +868,18 @@ export function findCrossMediaAnimeMangaMatches({
     ) {
       continue;
     }
+    if (
+      targetKeywords.length > 0 &&
+      matchedKeywords.length === 0 &&
+      titleAffinity === 0 &&
+      specificCount < 2
+    ) {
+      continue;
+    }
     const userScore = comic.rating && comic.rating > 0 ? comic.rating : 0;
     const rank =
-      matchedKeywords.length * 80 +
-      specificCount * 28 +
+      matchedKeywords.length * 100 +
+      specificCount * 24 +
       (matchedGenres.length - specificCount) * 5 +
       titleAffinity +
       userScore * 1.4 +
@@ -859,7 +939,6 @@ export function findCrossMediaTmdbMatches({
     title,
     overview,
     ...(keywords || []),
-    ...genres,
   ]);
   if (!targetGenres.length && !targetKeywords.length) return [];
 
@@ -887,7 +966,7 @@ export function findCrossMediaTmdbMatches({
       cached.originalTitle,
       cached.englishTitle,
       cached.collectionName,
-      ...(cached.genres || []),
+      cached.overview,
     ]);
     const matchedKeywords = targetKeywords.filter((k) => candidateKeywords.includes(k));
     const displayTitle = resolvePreferredTmdbTitle(cached) || group.title;
@@ -915,9 +994,17 @@ export function findCrossMediaTmdbMatches({
     ) {
       continue;
     }
+    if (
+      targetKeywords.length > 0 &&
+      matchedKeywords.length === 0 &&
+      titleAffinity === 0 &&
+      specificCount < 2
+    ) {
+      continue;
+    }
     const rank =
-      matchedKeywords.length * 80 +
-      specificCount * 28 +
+      matchedKeywords.length * 100 +
+      specificCount * 24 +
       (matchedGenres.length - specificCount) * 5 +
       titleAffinity +
       (cached.voteAverage || 0) * 1.1;

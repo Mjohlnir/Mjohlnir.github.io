@@ -3724,7 +3724,7 @@ test('Admin badge, restrição de Auditoria de Dados, painel de convites e windo
       onOpenAnimeSeries: () => {},
     }),
   );
-  assert.match(adminProfileHtml, /PERFIL DO LEITOR · ADMIN/);
+  assert.match(adminProfileHtml, /PERFIL · ADMIN/);
 
   // 4) Invites UI moved to AdminUsersView (DataAuditView stays strictly diagnostic)
   const { AdminUsersView } = loadTsModule('src/components/AdminUsersView.tsx');
@@ -14445,6 +14445,402 @@ test('Bloco 4: residuais fora da grade, Pessoas/Estúdios na busca, override man
   assert.equal(tmdb.TMDB_MATCHER_VERSION, 10);
   assert.equal(mediaHelpers.ANIME_MATCHER_VERSION, 4);
 });
+
+test('Bloco 5: paridade Card↔Dossiê, prefixo Temporada N / fallback EN, peso de keywords, feed sem planejamento e busca sem curtas ocultos', async () => {
+  const fs = await import('node:fs');
+  const tmdb = loadTsModule('src/lib/tmdb.ts');
+  const mediaHelpers = loadTsModule('src/lib/mediaHelpers.ts');
+
+  // 1. Provedor/links não inventam Crunchyroll para séries/filmes sem provider explícito
+  assert.equal(
+    mediaHelpers.resolvePrimaryStreamingProvider([
+      { id: 'jf:1', series_id: 'jf-tv:1', media_kind: 'series', provider: '', date: '2025-01-01' },
+      { id: 'pv:1', series_id: 'pv-tv:1', media_kind: 'series', provider: 'primevideo', date: '2025-02-01' },
+    ]),
+    'primevideo',
+  );
+  const seriesLinks = mediaHelpers.buildWatchGroupExternalLinks({
+    group: {
+      id: 'tmdb-tv:99',
+      title: 'Serie Exemplo',
+      rows: [
+        { id: 'm:1', series_id: 'tmdb-tv:99', media_kind: 'series', provider: '', date: '2025-01-01' },
+        { id: 'nf:1', series_id: 'tmdb-tv:99', media_kind: 'series', provider: 'netflix', date: '2025-02-01' },
+      ],
+    },
+    resolvedTitle: 'Serie Exemplo',
+    includeLetterboxd: true,
+    excludeDefaultCrunchyroll: true,
+  });
+  assert.equal(seriesLinks.some((l) => l.provider === 'crunchyroll'), false);
+  assert.equal(seriesLinks.some((l) => l.provider === 'netflix'), true);
+
+  // 2. Temporadas no TMDb: prefixo "Temporada N" sempre presente e fallback EN/ausente
+  assert.equal(tmdb.formatTmdbSeasonTitle({ seasonNumber: 1, name: 'Miniseries' }), 'Temporada 1 · Miniseries');
+  assert.equal(tmdb.formatTmdbSeasonTitle({ seasonNumber: 2, name: 'Season 2: Return' }), 'Temporada 2: Return');
+  assert.equal(tmdb.formatTmdbSeasonTitle({ seasonNumber: 3, name: 'Temporada 3' }), 'Temporada 3');
+  assert.equal(tmdb.formatTmdbSeasonTitle({ seasonNumber: 0, name: 'Specials' }), 'Especiais');
+
+  const enOv = tmdb.resolveTmdbSeasonOverview(
+    { seasonNumber: 1, overview: '', overviewEn: 'English summary here.' },
+    { overview: '', seasons: [{ seasonNumber: 1 }, { seasonNumber: 2 }] },
+  );
+  assert.equal(enOv.text, 'English summary here.');
+  assert.equal(enOv.isEnglishFallback, true);
+
+  // 3. Keywords específicas (espionagem / máfia / cyberpunk) sobrepõem gêneros genéricos (Suspense/Mistério/Drama)
+  const kwMatches = tmdb.findCrossMediaAnimeMangaMatches({
+    title: 'Operação Noturna',
+    overview: 'Uma trama de espionagem e agentes secretos durante a guerra fria.',
+    genres: ['Thriller', 'Mystery', 'Drama'],
+    animeEntries: [
+      {
+        id: 1,
+        anilist_id: 10,
+        media_type: 'ANIME',
+        status: 'COMPLETED',
+        progress: 12,
+        score: 9,
+        media: {
+          id: 10,
+          title: { romaji: 'Agente Sombrio' },
+          description: 'A story about a secret agent in a spy agency.',
+          genres: ['Drama'],
+          tags: [{ name: 'Espionage', rank: 90 }],
+          averageScore: 80,
+        },
+      },
+      {
+        id: 2,
+        anilist_id: 20,
+        media_type: 'ANIME',
+        status: 'COMPLETED',
+        progress: 12,
+        score: 10,
+        media: {
+          id: 20,
+          title: { romaji: 'Drama Genérico' },
+          description: 'Uma história cotidiana sem relação.',
+          genres: ['Mystery', 'Drama'],
+          averageScore: 95,
+        },
+      },
+    ],
+    mangaEntries: [],
+  });
+  assert.equal(kwMatches[0]?.title, 'Agente Sombrio');
+  assert.equal(kwMatches.some((m) => m.title === 'Drama Genérico'), false);
+
+  // 4. Fiação de SeriesMoviesWorkspace, ProfileView, GlobalSearchBar e travas intactas
+  const wsSrc = fs.readFileSync('src/components/SeriesMoviesWorkspace.tsx', 'utf8');
+  assert.match(wsSrc, /excludeDefaultCrunchyroll:\s*true/);
+  assert.match(wsSrc, /includeLetterboxd:\s*true/);
+
+  const profileSrc = fs.readFileSync('src/components/ProfileView.tsx', 'utf8');
+  assert.match(profileSrc, /!\/\\bplans\?\\b\/i\.test/);
+  assert.match(profileSrc, /collapsedFeedActivities\.length \?/);
+
+  const searchSrc = fs.readFileSync('src/components/GlobalSearchBar.tsx', 'utf8');
+  assert.match(searchSrc, /isAnimeShortOrExtraGroup\(/);
+
+  const dossierSrc = fs.readFileSync('src/components/MediaDossier.tsx', 'utf8');
+  assert.match(dossierSrc, /formatTmdbSeasonTitle\(season\)/);
+  assert.match(dossierSrc, /resolveTmdbSeasonOverview\(season, tmdbDossier\)/);
+  assert.match(dossierSrc, /excludeDefaultCrunchyroll:\s*isTmdbMode/);
+
+  const edgeSrc = fs.readFileSync('supabase/functions/atlas-sync/index.ts', 'utf8');
+  assert.doesNotMatch(edgeSrc, /count:\s*'exact'/);
+  assert.equal(tmdb.TMDB_MATCHER_VERSION, 10);
+  assert.equal(mediaHelpers.ANIME_MATCHER_VERSION, 4);
+});
+
+test('Bloco 1D-A: marca Atlas, Perfil com 5 contadores separados e Top 5 opcional, e resumos por aba', async () => {
+  const fs = await import('node:fs');
+  const React = require('react');
+  const { renderToStaticMarkup } = require('react-dom/server');
+  const { ProfileView } = loadTsModule('src/components/ProfileView.tsx');
+  const tmdb = loadTsModule('src/lib/tmdb.ts');
+  const mediaHelpers = loadTsModule('src/lib/mediaHelpers.ts');
+
+  // 1. Marca e rótulos atualizados
+  const indexHtml = fs.readFileSync('index.html', 'utf8');
+  assert.match(indexHtml, /<title>Atlas —/);
+  assert.doesNotMatch(indexHtml, /Manga Atlas/);
+
+  const sidebarSrc = fs.readFileSync('src/components/SidebarNav.tsx', 'utf8');
+  assert.doesNotMatch(sidebarSrc, /Manga Atlas/);
+
+  // 2. ProfileView SSR: sem "Animes e séries", sem "Reproduções concluídas", com 5 mídias separadas e Top 5
+  const html = renderToStaticMarkup(
+    React.createElement(ProfileView, {
+      username: 'Rodrigo',
+      userRole: 'admin',
+      mangaEntries: [],
+      animeEntries: [],
+      seriesGroups: [{ id: 's:1', title: 'Série A', rows: [], completeCount: 1 }],
+      movieGroups: [{ id: 'm:1', title: 'Filme A', rows: [], completeCount: 1 }],
+      comicsEntries: [{ id: 'c:1', title: 'HQ A', publisher: 'Vertigo', issuesRead: 5, status: 'CURRENT' }],
+      watchEvents: [],
+      animeGroups: [],
+      animeMetadata: {},
+      aliases: {},
+      activities: [],
+      activityError: '',
+      activityLoading: false,
+      animeLastSync: null,
+      onRefreshActivity: () => {},
+      bannerPref: { mode: 'automatic' },
+      onSaveBanner: async () => {},
+      onUploadBanner: async () => {},
+      onOpenManga: () => {},
+      onOpenAnimeSeries: () => {},
+      onOpenAnimeAniList: () => {},
+    }),
+  );
+  assert.match(html, /PERFIL · ADMIN/);
+  assert.doesNotMatch(html, /PERFIL DO LEITOR/);
+  assert.doesNotMatch(html, /Animes e séries/);
+  assert.doesNotMatch(html, /Reproduções concluídas/);
+  assert.match(html, /data-section="profile-media-counters"/);
+  assert.match(html, /data-section="profile-top5"/);
+  assert.match(html, /Mangás/);
+  assert.match(html, /Animes/);
+  assert.match(html, /Séries/);
+  assert.match(html, /Filmes/);
+  assert.match(html, /Quadrinhos/);
+
+  // 3. Resumos por menu presentes nas 5 abas
+  assert.match(fs.readFileSync('src/components/MangaWorkspace.tsx', 'utf8'), /data-section="mangas-summary"/);
+  assert.match(fs.readFileSync('src/components/AnimeWorkspace.tsx', 'utf8'), /data-section="animes-summary"/);
+  assert.match(fs.readFileSync('src/components/SeriesMoviesWorkspace.tsx', 'utf8'), /series-summary/);
+  assert.match(fs.readFileSync('src/components/SeriesMoviesWorkspace.tsx', 'utf8'), /filmes-summary/);
+  assert.match(fs.readFileSync('src/components/ComicsWorkspace.tsx', 'utf8'), /Total de HQs/);
+
+  // 4. Travas intactas
+  const edgeSrc = fs.readFileSync('supabase/functions/atlas-sync/index.ts', 'utf8');
+  assert.doesNotMatch(edgeSrc, /count:\s*'exact'/);
+  assert.equal(tmdb.TMDB_MATCHER_VERSION, 10);
+  assert.equal(mediaHelpers.ANIME_MATCHER_VERSION, 4);
+});
+
+test('Bloco 1D-B: motor de XP/nível e insígnias escalonadas (Bronze/Prata/Ouro/Platina) no Perfil', async () => {
+  const fs = await import('node:fs');
+  const React = require('react');
+  const { renderToStaticMarkup } = require('react-dom/server');
+  const { computeAtlasProgression, BADGE_TIER_LABELS } = loadTsModule('src/lib/progression.ts');
+  const { ProfileView } = loadTsModule('src/components/ProfileView.tsx');
+  const tmdb = loadTsModule('src/lib/tmdb.ts');
+  const mediaHelpers = loadTsModule('src/lib/mediaHelpers.ts');
+
+  const nowMs = Date.UTC(2026, 11, 30, 12, 0, 0);
+  const stats = computeAtlasProgression({
+    mangaEntries: [
+      { id: 1, anilist_id: 1, media_type: 'MANGA', status: 'COMPLETED', progress: 120, score: 9, media: { id: 1, type: 'MANGA', title: { romaji: 'A' } } },
+    ],
+    animeEntries: [
+      { id: 2, anilist_id: 2, media_type: 'ANIME', status: 'COMPLETED', progress: 24, score: 8, media: { id: 2, type: 'ANIME', title: { romaji: 'B' } } },
+      { id: 3, anilist_id: 3, media_type: 'ANIME', status: 'COMPLETED', progress: 18, score: 0, media: { id: 3, type: 'ANIME', title: { romaji: 'C' } } },
+    ],
+    seriesGroups: [
+      { id: 's:1', title: 'Série 1', rows: [{ completed: true, date: '2026-12-28' }], completeCount: 10, uniqueEpisodeCount: 10 },
+    ],
+    movieGroups: [
+      { id: 'm:1', title: 'Filme 1', rows: [{ completed: true, date: '2026-12-29' }], completeCount: 1 },
+    ],
+    comicsEntries: [
+      { id: 'c:1', title: 'HQ 1', publisher: 'DC', issuesRead: 12, status: 'COMPLETED', rating: 8, notes: 'Ótima edição.' },
+    ],
+    watchEvents: [
+      { id: 'w:1', completed: true, date: '2026-12-27' },
+    ],
+    activities: [],
+    mangaRatings: {},
+    animeRatings: {},
+    userReviews: [
+      { id: 'r:1', mediaKey: 'manga:1', body: 'Crítica bem fundamentada', ratingOnly: false },
+      { id: 'r:2', mediaKey: 'anime:2', body: 'Excelente direção', ratingOnly: false },
+    ],
+    animeLastSync: '2026-12-30T10:00:00Z',
+    nowMs,
+  });
+
+  // Breakdown determinístico e nível positivo
+  assert.ok(stats.totalXp > 0);
+  assert.equal(
+    stats.totalXp,
+    stats.breakdown.completionsXp +
+      stats.breakdown.consumptionXp +
+      stats.breakdown.critiquesXp +
+      stats.breakdown.consistencyXp,
+  );
+  assert.ok(stats.level >= 1);
+  assert.ok(stats.currentLevelXp < stats.nextLevelXp);
+  assert.equal(stats.metrics.longestStreak, 4);
+  assert.equal(stats.metrics.recentSyncBonus, true);
+  assert.equal(stats.metrics.writtenCritiques, 3);
+  assert.equal(stats.metrics.ratingsCount, 3);
+
+  // Todas as 10 insígnias esperadas e formato de progresso até próximo tier
+  const byId = Object.fromEntries(stats.badges.map((b) => [b.id, b]));
+  for (const id of [
+    'critico',
+    'mestre-sequencia',
+    'completista',
+    'cinefilo',
+    'maratonista',
+    'midia-mangas',
+    'midia-animes',
+    'midia-series',
+    'midia-filmes',
+    'midia-quadrinhos',
+  ]) {
+    assert.ok(byId[id], `Insígnia ausente: ${id}`);
+    assert.equal(byId[id].tiers.length, 4);
+    assert.match(byId[id].progressLabel, /^\d+\/\d+/);
+  }
+  assert.equal(BADGE_TIER_LABELS.bronze, 'Bronze');
+  assert.equal(BADGE_TIER_LABELS.silver, 'Prata');
+  assert.equal(BADGE_TIER_LABELS.gold, 'Ouro');
+  assert.equal(BADGE_TIER_LABELS.platinum, 'Platina');
+  assert.equal(byId.critico.tier, 'bronze'); // 6 >= 5
+  assert.equal(byId.critico.progressLabel, '6/15');
+  assert.equal(byId['mestre-sequencia'].tier, 'bronze'); // 4 >= 3
+  assert.equal(byId.maratonista.progressLabel, '52/200'); // 42 anime + 10 series
+  assert.equal(byId['midia-mangas'].tier, 'bronze'); // 120 >= 100
+  assert.equal(byId['midia-quadrinhos'].tier, 'bronze'); // 12 >= 10
+
+  // SSR no ProfileView exibe barra de XP e seção de insígnias com todos os rótulos
+  const html = renderToStaticMarkup(
+    React.createElement(ProfileView, {
+      username: 'Rodrigo',
+      userRole: 'admin',
+      mangaEntries: [],
+      animeEntries: [],
+      seriesGroups: [{ id: 's:1', title: 'Série A', rows: [], completeCount: 1 }],
+      movieGroups: [{ id: 'm:1', title: 'Filme A', rows: [], completeCount: 1 }],
+      comicsEntries: [{ id: 'c:1', title: 'HQ A', publisher: 'Vertigo', issuesRead: 5, status: 'CURRENT' }],
+      watchEvents: [],
+      animeGroups: [],
+      animeMetadata: {},
+      aliases: {},
+      activities: [],
+      activityError: '',
+      activityLoading: false,
+      animeLastSync: null,
+      onRefreshActivity: () => {},
+      bannerPref: { mode: 'automatic' },
+      onSaveBanner: async () => {},
+      onUploadBanner: async () => {},
+      onOpenManga: () => {},
+      onOpenAnimeSeries: () => {},
+      onOpenAnimeAniList: () => {},
+    }),
+  );
+  assert.match(html, /data-section="profile-xp"/);
+  assert.match(html, /data-section="profile-badges"/);
+  for (const label of [
+    'Crítico',
+    'Mestre da Sequência',
+    'Completista',
+    'Cinéfilo',
+    'Maratonista',
+    'Mangás',
+    'Animes',
+    'Séries',
+    'Filmes',
+    'Quadrinhos',
+  ]) {
+    assert.ok(html.includes(label), `Rótulo ausente no Perfil SSR: ${label}`);
+  }
+
+  // Travas intactas
+  const edgeSrc = fs.readFileSync('supabase/functions/atlas-sync/index.ts', 'utf8');
+  assert.doesNotMatch(edgeSrc, /count:\s*'exact'/);
+  assert.equal(tmdb.TMDB_MATCHER_VERSION, 10);
+  assert.equal(mediaHelpers.ANIME_MATCHER_VERSION, 4);
+});
+
+test('Complemento Bloco 1D-B: emblemas por tier, títulos equipáveis e detecção de desbloqueio sem repetição', async () => {
+  const fs = await import('node:fs');
+  const React = require('react');
+  const { renderToStaticMarkup } = require('react-dom/server');
+  const {
+    computeAtlasProgression,
+    detectUnlockedBadgeUpgrades,
+    BADGE_TIER_RANK,
+  } = loadTsModule('src/lib/progression.ts');
+  const { BadgeEmblem, EquippedTitlePill } = loadTsModule('src/components/BadgeEmblem.tsx');
+  const tmdb = loadTsModule('src/lib/tmdb.ts');
+  const mediaHelpers = loadTsModule('src/lib/mediaHelpers.ts');
+
+  const stats = computeAtlasProgression({
+    mangaEntries: [
+      { id: 1, anilist_id: 1, media_type: 'MANGA', status: 'COMPLETED', progress: 150, score: 9, media: { id: 1, type: 'MANGA', title: { romaji: 'A' } } },
+    ],
+    animeEntries: [],
+    seriesGroups: [],
+    movieGroups: [],
+    comicsEntries: [],
+    watchEvents: [],
+    activities: [],
+  });
+
+  // Cada insígnia possui título equipável próprio
+  for (const b of stats.badges) {
+    assert.ok(b.equipTitle && b.equipTitle.length > 0, `equipTitle ausente em ${b.id}`);
+  }
+
+  // Detecção de upgrades sem repetição
+  const first = detectUnlockedBadgeUpgrades(stats.badges, {});
+  assert.ok(first.upgrades.some((u) => u.id === 'midia-mangas'));
+  assert.equal(first.nextSeen['midia-mangas'], BADGE_TIER_RANK.bronze);
+
+  const second = detectUnlockedBadgeUpgrades(stats.badges, first.nextSeen);
+  assert.equal(second.upgrades.length, 0, 'Não deve repetir alerta quando tier não mudou');
+
+  // Upgrade de Bronze -> Prata dispara apenas a insígnia que evoluiu
+  const upgradedBadges = stats.badges.map((b) =>
+    b.id === 'midia-mangas' ? { ...b, tier: 'silver', tierLabel: 'Prata' } : b,
+  );
+  const third = detectUnlockedBadgeUpgrades(upgradedBadges, second.nextSeen);
+  assert.equal(third.upgrades.length, 1);
+  assert.equal(third.upgrades[0].id, 'midia-mangas');
+  assert.equal(third.nextSeen['midia-mangas'], BADGE_TIER_RANK.silver);
+
+  // Arte distinta para Platina com selo especial e shimmer
+  const platHtml = renderToStaticMarkup(
+    React.createElement(BadgeEmblem, { badgeId: 'critico', tier: 'platinum', size: 'lg' }),
+  );
+  assert.match(platHtml, /atlas-platinum-shimmer/);
+  assert.match(platHtml, /Selo Platina/);
+
+  const bronzeHtml = renderToStaticMarkup(
+    React.createElement(BadgeEmblem, { badgeId: 'midia-mangas', tier: 'bronze', size: 'md' }),
+  );
+  assert.doesNotMatch(bronzeHtml, /Selo Platina/);
+
+  const titleHtml = renderToStaticMarkup(
+    React.createElement(EquippedTitlePill, {
+      badgeId: 'critico',
+      title: 'Crítico',
+      tier: 'platinum',
+      tierLabel: 'Platina',
+    }),
+  );
+  assert.match(titleHtml, /profile-equipped-title/);
+  assert.match(titleHtml, /atlas-platinum-shimmer/);
+  assert.match(titleHtml, /Crítico/);
+  assert.match(titleHtml, /Platina/);
+
+  // Travas intactas
+  const edgeSrc = fs.readFileSync('supabase/functions/atlas-sync/index.ts', 'utf8');
+  assert.doesNotMatch(edgeSrc, /count:\s*'exact'/);
+  assert.equal(tmdb.TMDB_MATCHER_VERSION, 10);
+  assert.equal(mediaHelpers.ANIME_MATCHER_VERSION, 4);
+});
+
+
+
 
 
 

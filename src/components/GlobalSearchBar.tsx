@@ -7,6 +7,7 @@ import {
   formatWatchProviderLabel,
   getGroupLatestThumbnail,
   inferGroupSingleSeason,
+  isAnimeShortOrExtraGroup,
   isNonWorkNoiseTitle,
   isSafeHttpUrl,
   isUnidentifiedWatchTitle,
@@ -317,11 +318,13 @@ export function GlobalSearchBar({
         for (const r of g.rows) set.add(formatWatchProviderLabel(r.provider));
         providersByAniListId.set(matched.anilist_id, set);
       } else {
-        const isResidualHidden =
+        const isHiddenFromGrid =
           !animeMetadata[g.id]?.anilistId &&
           !animeMetadata[g.id]?.tmdbId &&
-          (isUnidentifiedWatchTitle(candidateTitle) || isNonWorkNoiseTitle(candidateTitle));
-        if (!isResidualHidden) {
+          (isUnidentifiedWatchTitle(candidateTitle) ||
+            isNonWorkNoiseTitle(candidateTitle) ||
+            isAnimeShortOrExtraGroup(g, animeCoverCache[g.id], animeMetadata[g.id]));
+        if (!isHiddenFromGrid) {
           unmatchedAnimeGroups.push(g);
         }
       }

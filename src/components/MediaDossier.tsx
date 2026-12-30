@@ -89,10 +89,12 @@ import {
   fetchTmdbDossierCloud,
   findCrossMediaAnimeMangaMatches,
   findCrossMediaTmdbMatches,
+  formatTmdbSeasonTitle,
   isRichThematicMatch,
   readTmdbCoverCache,
   resolveEffectiveSeriesMetadata,
   resolvePreferredTmdbTitle,
+  resolveTmdbSeasonOverview,
   runUnifiedTmdbSearchPipeline,
   searchTmdbBestMatchWithFallback,
   TMDB_MATCHER_VERSION,
@@ -1043,12 +1045,12 @@ export function MediaDossier({
         .filter(Boolean),
     );
     const pool = target.mediaType === 'MANGA' ? allMangaEntries : allAnimeEntries;
-    return pool
+    const scored = pool
       .filter((e) => e.media.id !== target.entry.media.id)
       .map((e) => {
         const matchedGenres = (e.media.genres || []).filter((g) => baseGenres.includes(g));
-        const matchedTagCount = (e.media.tags || []).filter((t) =>
-          baseTagSet.has(String(t.name || '').toLowerCase()),
+        const matchedTagCount = (e.media.tags || []).filter(
+          (t) => (t.rank ?? 60) >= 45 && baseTagSet.has(String(t.name || '').toLowerCase()),
         ).length;
         const common = matchedGenres.length;
         const specificBonus = matchedGenres.filter(
@@ -1064,15 +1066,19 @@ export function MediaDossier({
         return {
           entry: e,
           common: matchedTagCount > 0 ? matchedTagCount + specificBonus : common,
+          matchedTagCount,
           isRich,
           rank:
-            matchedTagCount * 35 +
-            specificBonus * 26 +
-            (common - specificBonus) * 3 +
+            matchedTagCount * 85 +
+            specificBonus * 18 +
+            (common - specificBonus) * 2 +
             (e.media.averageScore || 0) * 0.15,
         };
       })
-      .filter((x) => x.isRich)
+      .filter((x) => x.isRich);
+    const hasEnoughTagMatches =
+      baseTagSet.size >= 3 && scored.filter((x) => x.matchedTagCount > 0).length >= 4;
+    return (hasEnoughTagMatches ? scored.filter((x) => x.matchedTagCount > 0) : scored)
       .sort((a, b) => b.rank - a.rank)
       .slice(0, 36);
   }, [target, details, allMangaEntries, allAnimeEntries]);
@@ -1591,6 +1597,7 @@ export function MediaDossier({
         jellyfinServerUrl,
         plexServerUrl,
         includeLetterboxd: true,
+        excludeDefaultCrunchyroll: isTmdbMode,
       });
     }
     if (target.kind === 'anilist' && target.mediaType === 'ANIME') {
@@ -1681,10 +1688,19 @@ export function MediaDossier({
       ...(rawTmdbCacheEntry?.studios || []),
       ...(rawTmdbCacheEntry?.networks || []),
     ].filter((x): x is string => Boolean(x && x.trim()));
+    const combinedOverview = [
+      tmdbDossier?.overview,
+      tmdbDossier?.tagline,
+      rawTmdbCacheEntry?.overview,
+      watchMeta?.overview,
+      ...(tmdbDossier?.seasons || []).map((s) => s.overview),
+    ]
+      .filter((x): x is string => Boolean(x && x.trim()))
+      .join(' ');
     return findCrossMediaAnimeMangaMatches({
       genres,
       title: pageTitle,
-      overview: tmdbDossier?.overview || rawTmdbCacheEntry?.overview || null,
+      overview: combinedOverview || null,
       keywords,
       animeEntries: allAnimeEntries,
       mangaEntries: allMangaEntries,
@@ -4355,20 +4371,21 @@ export function MediaDossier({
                       <MediaImage src={season.posterUrl || tmdbDossier.posterUrl} alt={season.name} kind="anime" />
                     </div>
                     <div className="min-w-0 flex-1 space-y-1">
-                      <p className="truncate text-xs font-semibold text-white">{season.name}</p>
+                      <p className="truncate text-xs font-semibold text-white">
+                        {formatTmdbSeasonTitle(season)}
+                      </p>
                       <p className="tabular-nums text-[11px] text-violet-300">
                         {season.episodeCount} episódios
                         {season.airDate ? ` · ${season.airDate.slice(0, 4)}` : ''}
                       </p>
                       {(() => {
                         const sKey = String(season.id || season.seasonNumber);
-                        const fullOverview =
-                          season.overview ||
-                          (tmdbDossier.seasons!.length === 1 ? tmdbDossier.overview || '' : '');
+                        const resolvedOverview = resolveTmdbSeasonOverview(season, tmdbDossier);
+                        const fullOverview = resolvedOverview.text;
                         if (!fullOverview) {
                           return (
                             <p className="text-[11px] italic text-[#6d7f98]">
-                              Sinopse desta temporada não informada pelo TMDB.
+                              Sinopse desta temporada não informada pelo TMDB. Sem resumo disponível em pt-BR ou en-US.
                             </p>
                           );
                         }
@@ -4383,6 +4400,11 @@ export function MediaDossier({
                                   : 'line-clamp-3'
                               }`}
                             >
+                              {resolvedOverview.isEnglishFallback ? (
+                                <span className="mr-1 rounded bg-white/[0.06] px-1 py-0.5 text-[9px] font-semibold uppercase tracking-wide text-[#9eb0c7]">
+                                  en-US
+                                </span>
+                              ) : null}
                               {fullOverview}
                             </p>
                             {canExpand && (

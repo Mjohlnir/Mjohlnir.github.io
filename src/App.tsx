@@ -3357,7 +3357,7 @@ export default function App() {
             onClick={exitSharedMode}
             className="rounded-xl bg-[#eab56b] px-5 py-2.5 text-sm font-bold text-[#140e06]"
           >
-            Voltar para o Manga Atlas
+            Voltar para o Atlas
           </button>
         </div>
       );
@@ -3519,7 +3519,7 @@ export default function App() {
             onClick={exitSharedMode}
             className="rounded-lg border border-emerald-400/35 bg-emerald-500/15 px-3 py-1 font-semibold text-emerald-100 hover:bg-emerald-500/25"
           >
-            {user ? 'Voltar para minha conta' : 'Entrar no Manga Atlas'}
+            {user ? 'Voltar para minha conta' : 'Entrar no Atlas'}
           </button>
         </div>
 
@@ -3690,15 +3690,20 @@ export default function App() {
                   readOnly
                   mangaEntries={spMangas}
                   animeEntries={spAnimes}
+                  seriesGroups={sharedClassification.seriesGroups}
+                  movieGroups={sharedClassification.movieGroups}
+                  comicsEntries={sharedProfile.comics || []}
                   watchEvents={sharedClassification.animeOnlyWatchEvents}
                   animeGroups={sharedClassification.animeOnlyGroups}
                   animeMetadata={spMeta}
                   animeCoverCache={spAnimeCache}
+                  tmdbCoverCache={spTmdbCache}
                   aliases={spAliases}
                   chapterRefs={sharedProfile.chapterRefs || {}}
                   chapterSources={sharedProfile.chapterSources || {}}
                   mangaRatings={sharedProfile.mangaRatings || {}}
                   animeRatings={sharedProfile.animeRatings || {}}
+                  userReviews={spReviews}
                   activities={sharedProfile.activities || []}
                   activityError=""
                   activityLoading={false}
@@ -3711,6 +3716,12 @@ export default function App() {
                   onOpenManga={(id, dm) => openSharedManga(id, dm)}
                   onOpenAnimeSeries={openSharedWatchGroup}
                   onOpenAnimeAniList={(id, dm) => openSharedAnimeAniList(id, dm)}
+                  onOpenTmdb={(id, mt) => openSharedTmdb(id, mt)}
+                  onOpenComic={(id) => {
+                    setSharedDossierTarget(null);
+                    setPendingComicId(id);
+                    setSharedSection('quadrinhos');
+                  }}
                   onNavigateSection={(next) => {
                     if (allowedSections.includes(next)) {
                       setSharedTagFilter(null);
@@ -3921,7 +3932,7 @@ export default function App() {
     return (
       <div className="flex min-h-screen flex-col items-center justify-center gap-4 bg-[#090d14] text-[#eab56b]">
         <div className="h-10 w-10 animate-spin rounded-full border-2 border-[#253145] border-t-[#eab56b]" />
-        <p className="text-sm font-medium text-[#cbd5e1]">Carregando Manga Atlas…</p>
+        <p className="text-sm font-medium text-[#cbd5e1]">Carregando Atlas…</p>
       </div>
     );
   }
@@ -4161,10 +4172,14 @@ export default function App() {
               userRole={userRole}
               mangaEntries={mangaEntries}
               animeEntries={animeEntries}
+              seriesGroups={watchGroupClassification.seriesGroups}
+              movieGroups={watchGroupClassification.movieGroups}
+              comicsEntries={comics}
               watchEvents={watchGroupClassification.animeOnlyWatchEvents}
               animeGroups={watchGroupClassification.animeOnlyGroups}
               animeMetadata={animeMetadata}
               animeCoverCache={animeCoverCache}
+              tmdbCoverCache={tmdbCoverCache}
               onUpdateAnimeCoverCache={handleUpdateAnimeCoverCache}
               aliases={aliases}
               chapterRefs={chapterRefs}
@@ -4175,6 +4190,9 @@ export default function App() {
               activityError={activityError}
               activityLoading={activityLoading}
               animeLastSync={animeLastSync}
+              syncing={syncing}
+              syncStatusLabel={syncStatusLabel || undefined}
+              onSyncAll={() => void handleFullSync()}
               onRefreshActivity={() => void refreshActivity(true)}
               onRefreshChapterSources={handleRefreshChapters}
               onRefreshMissingStaff={handleRefreshMissingStaff}
@@ -4190,6 +4208,8 @@ export default function App() {
               onOpenManga={(id, discoverMedia) => openMangaDossier(id, discoverMedia)}
               onOpenAnimeSeries={openAnimeSeriesDossier}
               onOpenAnimeAniList={(id, discoverMedia) => openAnimeAniListDossier(id, discoverMedia)}
+              onOpenTmdb={(id, mt) => openTmdbDossier(id, mt)}
+              onOpenComic={(id) => openComicDossier(id)}
               onNavigateSection={(next) => {
                 setGlobalTagFilter(null);
                 setSection(next);

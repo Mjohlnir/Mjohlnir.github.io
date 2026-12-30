@@ -220,8 +220,8 @@ export function SidebarNav({
         >
           <button
             type="button"
-            title={isCollapsed ? 'Manga Atlas — Início' : undefined}
-            aria-label={isCollapsed ? 'Manga Atlas — Ir para Meu perfil' : undefined}
+            title={isCollapsed ? 'Atlas — Início' : undefined}
+            aria-label={isCollapsed ? 'Atlas — Ir para Meu perfil' : undefined}
             onClick={() => handleSelect('perfil')}
             className={`flex min-w-0 items-center text-left focus-visible:outline-2 focus-visible:outline-[#eab56b] ${
               isCollapsed ? 'justify-center' : 'gap-2.5'
@@ -231,8 +231,8 @@ export function SidebarNav({
               <BookMarked className="h-4 w-4" aria-hidden="true" />
             </span>
             {!isCollapsed && (
-              <span className="truncate font-display text-base font-bold tracking-tight text-white">
-                Manga <span className="text-[#eab56b]">Atlas</span>
+              <span className="truncate font-display text-base font-bold tracking-tight text-[#eab56b]">
+                Atlas
               </span>
             )}
           </button>

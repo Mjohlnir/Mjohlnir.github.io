@@ -464,16 +464,37 @@ export const MangaWorkspace = memo(function MangaWorkspace({
 
   return (
     <div className="space-y-6">
-      {/* KPI strip */}
-      <div className="flex flex-wrap items-center justify-between gap-4 border-b border-white/[0.07] pb-4">
-        <div className="flex flex-wrap items-center gap-5 text-xs text-[#9eb0c7]">
-          {kpis.map((k) => (
-            <span key={k.label} className="tabular-nums">
-              <strong className="text-sm font-semibold text-white">{k.value}</strong>{' '}
-              {k.label.toLowerCase()}
-            </span>
-          ))}
-        </div>
+      {/* Standardized KPI Summary Strip */}
+      <section
+        data-section="mangas-summary"
+        className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5"
+      >
+        {kpis.map((k, idx) => (
+          <div
+            key={k.label}
+            className="rounded-2xl border border-white/[0.07] bg-[#111824] px-4 py-3.5"
+          >
+            <div className="text-[11px] font-medium uppercase tracking-wider text-[#8d9fb6]">
+              {k.label}
+            </div>
+            <div
+              className={`mt-1 tabular-nums text-2xl font-bold ${
+                idx === 1
+                  ? 'text-[#eab56b]'
+                  : idx === 2
+                    ? 'text-emerald-300'
+                    : idx === 3
+                      ? 'text-sky-300'
+                      : 'text-white'
+              }`}
+            >
+              {k.value}
+            </div>
+          </div>
+        ))}
+      </section>
+
+      <div className="flex flex-wrap items-center justify-end gap-4 border-b border-white/[0.07] pb-4">
 
         <div className="flex flex-wrap items-center gap-2">
           {missingStaffCount > 0 && onRefreshMissingStaff && (
