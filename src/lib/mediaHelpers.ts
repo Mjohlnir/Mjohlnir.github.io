@@ -2557,10 +2557,15 @@ export function resolveWatchGroupTitle(
     const fromMedia = resolveMediaDisplayTitle(matchedMedia, aliases, ambiguousTitleKeys);
     if (!isUnidentifiedWatchTitle(fromMedia)) return fromMedia;
   }
+  const isExplicitlyLinked = Boolean(
+    (metadata?.anilistId && cached?.id && metadata.anilistId === cached.id) ||
+      (metadata?.tmdbId && !cached?.id),
+  );
   if (
     cached?.title &&
     !isUnidentifiedWatchTitle(cached.title) &&
-    (isUnidentifiedWatchTitle(group.title) ||
+    (isExplicitlyLinked ||
+      isUnidentifiedWatchTitle(group.title) ||
       isCompatibleCachedAnimeMatch(
         group.title,
         cached.title,
@@ -3968,6 +3973,42 @@ const SHORT_SPINOFF_MATCH_RE =
 
 function isShortOrMiniTitle(norm: string): boolean {
   return SHORT_SPINOFF_MATCH_RE.test(norm);
+}
+
+const ANIME_EXTRA_GROUP_RE =
+  /\b(?:curtas?|web[\s-]?shorts?|bonus|trailer|teaser|preview|promo|featurette|omake|chibi|petit|puchi|mini[\s-]?anime|shorts?|theater|theatre|gekijou|recap)\b/i;
+
+export function isAnimeShortOrExtraGroup(
+  group: Pick<AnimeSeriesGroup, 'id' | 'title' | 'uniqueEpisodeCount'>,
+  cached?: AnimeCoverCacheItem | null,
+  metadata?: AnimeSeriesMetadata | null,
+): boolean {
+  // Never hide works explicitly linked by the user
+  if (metadata?.anilistId || metadata?.tmdbId) return false;
+  const candidateTitle = metadata?.customTitle?.trim() || group.title || '';
+  const norm = normalizeZeroTokens(collapseTitleKey(candidateTitle));
+  const hasCover = Boolean(cached && !cached.unmatched && cached.url && isSafeHttpUrl(cached.url));
+  const hasTotal = Boolean(
+    cached && !cached.unmatched && ((cached.seriesEpisodes ?? 0) > 0 || (cached.episodes ?? 0) > 0),
+  );
+  // Explicit TV_SHORT format with neither cover nor total episodes belongs in shorts/extras
+  if (cached && !cached.unmatched && cached.format === 'TV_SHORT' && !hasCover && !hasTotal) {
+    return true;
+  }
+  if (!norm) return false;
+  // Unmatched or coverless/total-less short/mini-anime/extra spinoff
+  if (isShortOrMiniTitle(norm) && (!hasCover || !hasTotal)) {
+    return true;
+  }
+  if (
+    ANIME_EXTRA_GROUP_RE.test(norm) &&
+    !hasCover &&
+    !hasTotal &&
+    (group.uniqueEpisodeCount ?? 0) <= 2
+  ) {
+    return true;
+  }
+  return false;
 }
 
 export function isCompatibleCachedAnimeMatch(

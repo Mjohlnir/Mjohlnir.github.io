@@ -20,7 +20,11 @@ import type {
   AnimeSeriesMetadata,
   ComicEntry,
   LibraryEntry,
+  ManualWatchEntriesMap,
+  ManualWatchOrigin,
   TmdbCoverCacheItem,
+  TmdbMediaType,
+  TmdbSummaryItem,
 } from '@/src/types/atlas';
 
 export type GlobalSearchCategory = 'anime' | 'manga' | 'comic' | 'series' | 'movie';
@@ -48,12 +52,22 @@ interface GlobalSearchBarProps {
   animeCoverCache: Record<string, AnimeCoverCacheItem>;
   tmdbCoverCache: Record<string, TmdbCoverCacheItem>;
   aliases: Record<string, string>;
+  manualWatchEntries?: ManualWatchEntriesMap;
   onOpenManga: (anilistId: number) => void;
   onOpenAnimeAniList: (anilistId: number) => void;
   onOpenAnimeSeries: (seriesId: string) => void;
+  onOpenTmdb?: (tmdbId: number, mediaType: TmdbMediaType, preview?: TmdbSummaryItem) => void;
   onOpenComic?: (comicId: string) => void;
   compact?: boolean;
 }
+
+const MANUAL_ORIGIN_LABELS: Record<ManualWatchOrigin, string> = {
+  streaming: 'Streaming (não importado)',
+  bluray: 'Blu-ray',
+  tv: 'TV',
+  cinema: 'Cinema',
+  outro: 'Outro',
+};
 
 const CATEGORY_META: Record<
   GlobalSearchCategory,
@@ -165,9 +179,11 @@ export function GlobalSearchBar({
   animeCoverCache,
   tmdbCoverCache,
   aliases,
+  manualWatchEntries = {},
   onOpenManga,
   onOpenAnimeAniList,
   onOpenAnimeSeries,
+  onOpenTmdb,
   onOpenComic,
   compact = false,
 }: GlobalSearchBarProps) {
@@ -184,6 +200,8 @@ export function GlobalSearchBar({
   onOpenAnimeAniListRef.current = onOpenAnimeAniList;
   const onOpenAnimeSeriesRef = useRef(onOpenAnimeSeries);
   onOpenAnimeSeriesRef.current = onOpenAnimeSeries;
+  const onOpenTmdbRef = useRef(onOpenTmdb);
+  onOpenTmdbRef.current = onOpenTmdb;
   const onOpenComicRef = useRef(onOpenComic);
   onOpenComicRef.current = onOpenComic;
 
@@ -192,6 +210,69 @@ export function GlobalSearchBar({
     if (!hasActivated) return [];
     const items: GlobalSearchItem[] = [];
     const matchedAniListIds = new Set<number>();
+    const indexedTmdbKeys = new Set<string>();
+    const tmdbCacheByIdType = new Map<string, TmdbCoverCacheItem>();
+
+    for (const c of Object.values(tmdbCoverCache)) {
+      if (!c || c.unmatched || !c.id) continue;
+      if (c.mediaType === 'movie' || c.mediaType === 'tv') {
+        const key = `${c.mediaType}:${c.id}`;
+        const prev = tmdbCacheByIdType.get(key);
+        if (
+          !prev ||
+          (!prev.collectionName && c.collectionName) ||
+          (!prev.ptTitle && c.ptTitle) ||
+          (!prev.englishTitle && c.englishTitle) ||
+          (!prev.originalTitle && c.originalTitle) ||
+          (!prev.url && c.url)
+        ) {
+          tmdbCacheByIdType.set(key, {
+            ...prev,
+            ...c,
+            url: c.url || prev?.url || null,
+            ptTitle: c.ptTitle || prev?.ptTitle,
+            englishTitle: c.englishTitle || prev?.englishTitle,
+            originalTitle: c.originalTitle || prev?.originalTitle,
+            collectionName: c.collectionName || prev?.collectionName,
+            genres: c.genres?.length ? c.genres : prev?.genres,
+          });
+        }
+      }
+    }
+
+    const resolveTmdbCacheForGroup = (
+      groupId: string,
+      fallbackType: TmdbMediaType,
+      savedMeta?: AnimeSeriesMetadata,
+    ): TmdbCoverCacheItem | undefined => {
+      const direct = tmdbCoverCache[groupId];
+      const tmdbId =
+        savedMeta?.tmdbId || (!direct?.unmatched && direct?.id ? direct.id : undefined);
+      const mediaType: TmdbMediaType =
+        savedMeta?.tmdbMediaType === 'movie' || savedMeta?.tmdbMediaType === 'tv'
+          ? savedMeta.tmdbMediaType
+          : direct?.mediaType === 'movie' || direct?.mediaType === 'tv'
+            ? direct.mediaType
+            : fallbackType;
+      const shared = tmdbId ? tmdbCacheByIdType.get(`${mediaType}:${tmdbId}`) : undefined;
+      if (!direct && !shared) return undefined;
+      if (direct?.unmatched && !shared) return direct;
+      if (direct?.unmatched && shared && savedMeta?.tmdbId) return shared;
+      if (!direct) return shared;
+      if (!shared) return direct;
+      return {
+        ...shared,
+        ...direct,
+        url: direct.url || shared.url || null,
+        title: direct.title || shared.title,
+        ptTitle: direct.ptTitle || shared.ptTitle,
+        englishTitle: direct.englishTitle || shared.englishTitle,
+        originalTitle: direct.originalTitle || shared.originalTitle,
+        collectionName: direct.collectionName || shared.collectionName,
+        genres: direct.genres?.length ? direct.genres : shared.genres,
+        year: direct.year ?? shared.year,
+      };
+    };
 
     // Track AniList anime entries paired with watch groups to avoid duplicate search entries
     const unmatchedAnimeGroups: AnimeSeriesGroup[] = [];
@@ -325,7 +406,11 @@ export function GlobalSearchBar({
     // 4) Séries (Jellyfin / Netflix / Prime Video / Disney+ / Max)
     for (const g of seriesGroups) {
       const savedMeta = animeMetadata[g.id];
-      const cached = tmdbCoverCache[g.id];
+      const cached = resolveTmdbCacheForGroup(g.id, 'tv', savedMeta);
+      const effectiveTmdbId = savedMeta?.tmdbId || (!cached?.unmatched ? cached?.id : undefined);
+      if (effectiveTmdbId) {
+        indexedTmdbKeys.add(`tv:${effectiveTmdbId}`);
+      }
       const title =
         savedMeta?.customTitle?.trim() ||
         (cached && !cached.unmatched ? resolvePreferredTmdbTitle(cached) : '') ||
@@ -359,7 +444,7 @@ export function GlobalSearchBar({
           .join(' '),
       );
       const altTitlesText = normalizeSearchText(
-        [g.title, cached?.title, cached?.ptTitle, cached?.originalTitle, cached?.englishTitle]
+        [g.title, savedMeta?.customTitle, cached?.title, cached?.ptTitle, cached?.originalTitle, cached?.englishTitle]
           .filter(Boolean)
           .join(' '),
       );
@@ -380,7 +465,11 @@ export function GlobalSearchBar({
     // 5) Filmes (Jellyfin / Netflix / Prime Video / Disney+ / Max)
     for (const g of movieGroups) {
       const savedMeta = animeMetadata[g.id];
-      const cached = tmdbCoverCache[g.id];
+      const cached = resolveTmdbCacheForGroup(g.id, 'movie', savedMeta);
+      const effectiveTmdbId = savedMeta?.tmdbId || (!cached?.unmatched ? cached?.id : undefined);
+      if (effectiveTmdbId) {
+        indexedTmdbKeys.add(`movie:${effectiveTmdbId}`);
+      }
       const title =
         savedMeta?.customTitle?.trim() ||
         (cached && !cached.unmatched ? resolvePreferredTmdbTitle(cached) : '') ||
@@ -414,7 +503,7 @@ export function GlobalSearchBar({
           .join(' '),
       );
       const altTitlesText = normalizeSearchText(
-        [g.title, cached?.title, cached?.ptTitle, cached?.originalTitle, cached?.englishTitle]
+        [g.title, savedMeta?.customTitle, cached?.title, cached?.ptTitle, cached?.originalTitle, cached?.englishTitle]
           .filter(Boolean)
           .join(' '),
       );
@@ -429,6 +518,77 @@ export function GlobalSearchBar({
         altTitlesText,
         collectionText,
         onSelect: () => onOpenAnimeSeriesRef.current(g.id),
+      });
+    }
+
+    // 5b) Entradas manuais / descoberta (ex.: marcadas como Cinema, Blu-ray, TV, Streaming não importado)
+    for (const m of Object.values(manualWatchEntries)) {
+      if (!m?.tmdbId || (m.mediaType !== 'movie' && m.mediaType !== 'tv')) continue;
+      const tmdbKey = `${m.mediaType}:${m.tmdbId}`;
+      if (indexedTmdbKeys.has(tmdbKey)) continue;
+      indexedTmdbKeys.add(tmdbKey);
+      const cached =
+        (tmdbCoverCache[m.key] && !tmdbCoverCache[m.key].unmatched ? tmdbCoverCache[m.key] : undefined) ||
+        tmdbCacheByIdType.get(tmdbKey);
+      const title = (cached ? resolvePreferredTmdbTitle(cached) : '') || m.title;
+      if (!title) continue;
+      const yearNum = m.year ?? cached?.year ?? null;
+      const year = yearNum ? String(yearNum) : '';
+      const originLabel = MANUAL_ORIGIN_LABELS[m.origin] || 'Manual';
+      const epText =
+        m.mediaType === 'tv' && m.episodesWatched != null
+          ? m.totalEpisodes
+            ? `${m.episodesWatched}/${m.totalEpisodes} ep.`
+            : `${m.episodesWatched} ep.`
+          : '';
+      const coverUrl =
+        (m.posterUrl && isSafeHttpUrl(m.posterUrl) ? m.posterUrl : '') ||
+        (cached?.url && isSafeHttpUrl(cached.url) ? cached.url : '');
+      const parts = [year, epText, originLabel].filter(Boolean);
+      const category: GlobalSearchCategory = m.mediaType === 'movie' ? 'movie' : 'series';
+      const searchText = normalizeSearchText(
+        [
+          title,
+          m.title,
+          cached?.title,
+          cached?.ptTitle,
+          cached?.originalTitle,
+          cached?.englishTitle,
+          cached?.collectionName,
+          ...(cached?.genres || []),
+          year,
+          originLabel,
+          m.origin,
+          category === 'movie' ? 'filme movie' : 'serie series',
+        ]
+          .filter(Boolean)
+          .join(' '),
+      );
+      const altTitlesText = normalizeSearchText(
+        [m.title, cached?.title, cached?.ptTitle, cached?.originalTitle, cached?.englishTitle]
+          .filter(Boolean)
+          .join(' '),
+      );
+      const collectionText = normalizeSearchText(cached?.collectionName || '');
+      items.push({
+        id: `manual:${tmdbKey}`,
+        category,
+        title,
+        subtitle: parts.join(' · '),
+        coverUrl,
+        searchText,
+        altTitlesText,
+        collectionText,
+        onSelect: () => {
+          onOpenTmdbRef.current?.(m.tmdbId, m.mediaType, {
+            id: m.tmdbId,
+            mediaType: m.mediaType,
+            title,
+            originalTitle: cached?.originalTitle ?? null,
+            year: yearNum,
+            posterUrl: coverUrl || null,
+          });
+        },
       });
     }
 
@@ -476,6 +636,7 @@ export function GlobalSearchBar({
     animeCoverCache,
     tmdbCoverCache,
     aliases,
+    manualWatchEntries,
   ]);
 
   const { grouped, flatResults, totalMatches } = useMemo(() => {

@@ -960,6 +960,36 @@ export async function removeSingleLibraryEntry(
   }
 }
 
+export async function removeWatchGroupFromCloud(
+  userId: string,
+  groupId: string,
+): Promise<{ deletedCount: number; hidden: boolean }> {
+  const db = getSupabase();
+  let deletedCount = 0;
+  try {
+    const { data: deletedRows, error } = await db
+      .from('watch_events')
+      .delete()
+      .eq('user_id', userId)
+      .eq('crunchyroll_series_id', groupId)
+      .select('source_event_id');
+    if (!error && Array.isArray(deletedRows)) {
+      deletedCount = deletedRows.length;
+    }
+  } catch {
+    // Keep fallback hidden list even if remote delete is partially blocked
+  }
+
+  const prevHidden = await getPreference<string[]>(userId, 'hidden_watch_group_ids', []);
+  const safePrev = Array.isArray(prevHidden)
+    ? prevHidden.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+    : [];
+  const nextHidden = safePrev.includes(groupId) ? safePrev : [...safePrev, groupId];
+  await setPreference(userId, 'hidden_watch_group_ids', nextHidden);
+
+  return { deletedCount, hidden: true };
+}
+
 export async function importAniListFileToCloud(
   userId: string,
   file: File,

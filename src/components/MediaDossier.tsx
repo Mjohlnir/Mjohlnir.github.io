@@ -187,10 +187,17 @@ interface MediaDossierProps {
   onEditModal: (target: ModalTarget) => void;
   onSaveCrunchyMetadata: (seriesId: string, patch: AnimeSeriesMetadata) => Promise<void>;
   onReclassifyWatchGroup?: (groupId: string, nextKind: WatchMediaKind | null) => Promise<void>;
-  onUpdateAnimeCoverCache?: (patch: Record<string, AnimeCoverCacheItem>) => void;
-  onUpdateTmdbCoverCache?: (patch: Record<string, TmdbCoverCacheItem>) => void;
+  onUpdateAnimeCoverCache?: (
+    patch: Record<string, AnimeCoverCacheItem>,
+    options?: { flush?: boolean },
+  ) => void;
+  onUpdateTmdbCoverCache?: (
+    patch: Record<string, TmdbCoverCacheItem>,
+    options?: { flush?: boolean },
+  ) => void;
   onSaveChapterRef?: (id: number, count: number | null) => Promise<void>;
   onRemoveFromLibrary?: (mediaType: 'MANGA' | 'ANIME', anilistId: number) => Promise<void>;
+  onDeleteFromAtlas?: (target: ModalTarget) => Promise<void>;
   onOpenManga: (id: number, discoverMedia?: AniListMedia) => void;
   onOpenAnimeAniList: (id: number, discoverMedia?: AniListMedia) => void;
   onOpenAnimeSeries?: (seriesId: string) => void;
@@ -255,6 +262,7 @@ export function MediaDossier({
   onUpdateTmdbCoverCache,
   onSaveChapterRef,
   onRemoveFromLibrary,
+  onDeleteFromAtlas,
   onOpenManga,
   onOpenAnimeAniList,
   onOpenAnimeSeries,
@@ -348,6 +356,9 @@ export function MediaDossier({
   const [statusMsg, setStatusMsg] = useState('');
   const [confirmRemove, setConfirmRemove] = useState(false);
   const [removing, setRemoving] = useState(false);
+  const [confirmDeleteAtlasOpen, setConfirmDeleteAtlasOpen] = useState(false);
+  const [deletingFromAtlas, setDeletingFromAtlas] = useState(false);
+  const [deleteAtlasError, setDeleteAtlasError] = useState('');
   const [editingChapterRef, setEditingChapterRef] = useState(false);
   const [chapterRefDraft, setChapterRefDraft] = useState('');
 
@@ -600,6 +611,8 @@ export function MediaDossier({
     setActivePerson(null);
     setActiveStudio(null);
     setManualWatchOpen(false);
+    setConfirmDeleteAtlasOpen(false);
+    setDeleteAtlasError('');
     // Only reset scroll & view state when switching to a different media dossier
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [targetIdentity]);
@@ -1072,15 +1085,20 @@ export function MediaDossier({
       const effectiveMedia = full || m;
       const candTitle = resolveMediaTitle(effectiveMedia, aliases);
       const curMeta = animeMetadata[target.group.id];
-      const resolvedCustomTitle = isUnidentifiedWatchTitle(target.group.title)
-        ? curMeta?.customTitle || candTitle
-        : curMeta?.customTitle;
+      const switchedAniListId = Boolean(curMeta?.anilistId && curMeta.anilistId !== effectiveMedia.id);
+      const prevCachedTitle = animeCoverCache?.[target.group.id]?.title || '';
+      const resolvedCustomTitle =
+        isUnidentifiedWatchTitle(target.group.title) ||
+        (switchedAniListId && (!curMeta?.customTitle || curMeta.customTitle === prevCachedTitle))
+          ? candTitle
+          : curMeta?.customTitle;
 
       const isMultiSeason = watchedSeasons.length > 1;
       const seriesEps = isMultiSeason ? await fetchMainlineSeriesEpisodes(m.id) : null;
       const published = publishedAnimeCount(effectiveMedia);
       const totalEps = seriesEps && seriesEps > 0 ? seriesEps : published;
       const seasonNum = Number(confirmSeason) || 1;
+      const nextStudios = extractAniListStudioNames(effectiveMedia, 6);
 
       const coverPatch: AnimeCoverCacheItem = {
         url: effectiveMedia.coverImage?.extraLarge || effectiveMedia.coverImage?.large || null,
@@ -1089,6 +1107,7 @@ export function MediaDossier({
         title: candTitle,
         averageScore: effectiveMedia.averageScore ?? null,
         genres: effectiveMedia.genres || undefined,
+        ...(nextStudios.length > 0 ? { studios: nextStudios } : {}),
         format: effectiveMedia.format || undefined,
         seasonYear: effectiveMedia.seasonYear || undefined,
         status: effectiveMedia.status || undefined,
@@ -1097,10 +1116,11 @@ export function MediaDossier({
         seriesEpisodes: seriesEps ?? undefined,
         popularity: effectiveMedia.popularity || undefined,
         siteUrl: effectiveMedia.siteUrl || undefined,
+        unmatched: false,
         matcherVersion: ANIME_MATCHER_VERSION,
       };
       if (!readOnly && onUpdateAnimeCoverCacheRef.current) {
-        onUpdateAnimeCoverCacheRef.current({ [target.group.id]: coverPatch });
+        onUpdateAnimeCoverCacheRef.current({ [target.group.id]: coverPatch }, { flush: true });
       } else if (!readOnly) {
         const cur = readAnimeCoverCache();
         cur[target.group.id] = coverPatch;
@@ -1150,6 +1170,45 @@ export function MediaDossier({
         ...curMeta,
         customTitle: cleaned || null,
       });
+
+      if (!readOnly && isTmdbMode) {
+        const existingTmdb = tmdbCoverCache?.[target.group.id];
+        if (existingTmdb && !existingTmdb.unmatched) {
+          const fallbackTitle = tmdbDossier
+            ? resolvePreferredTmdbTitle(tmdbDossier) || tmdbDossier.title
+            : existingTmdb.ptTitle || existingTmdb.originalTitle || existingTmdb.englishTitle || target.group.title;
+          const nextTmdb: TmdbCoverCacheItem = {
+            ...existingTmdb,
+            title: cleaned || fallbackTitle,
+          };
+          if (onUpdateTmdbCoverCacheRef.current) {
+            onUpdateTmdbCoverCacheRef.current({ [target.group.id]: nextTmdb }, { flush: true });
+          } else if (!readOnly) {
+            const cur = readTmdbCoverCache();
+            cur[target.group.id] = nextTmdb;
+            writeTmdbCoverCache(cur);
+          }
+        }
+      } else if (!readOnly) {
+        const existingAnime = animeCoverCache?.[target.group.id];
+        if (existingAnime && !existingAnime.unmatched) {
+          const fallbackTitle = primaryMedia
+            ? resolveMediaTitle(primaryMedia, aliases)
+            : target.group.title;
+          const nextAnime: AnimeCoverCacheItem = {
+            ...existingAnime,
+            title: cleaned || fallbackTitle,
+          };
+          if (onUpdateAnimeCoverCacheRef.current) {
+            onUpdateAnimeCoverCacheRef.current({ [target.group.id]: nextAnime }, { flush: true });
+          } else if (!readOnly) {
+            const cur = readAnimeCoverCache();
+            cur[target.group.id] = nextAnime;
+            writeAnimeCoverCache(cur);
+          }
+        }
+      }
+
       setStatusMsg(cleaned ? `Título salvo: ${cleaned}.` : 'Título personalizado removido.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Erro ao salvar título.');
@@ -1195,25 +1254,64 @@ export function MediaDossier({
     setError('');
     try {
       const curMeta = animeMetadata[target.group.id] || { userStatus: null };
+      const immediateTitle = resolvePreferredTmdbTitle(item) || item.title;
+      const immediatePatch: TmdbCoverCacheItem = {
+        id: item.id,
+        mediaType: item.mediaType,
+        url: item.posterUrl || null,
+        backdropUrl: item.backdropUrl || null,
+        title: immediateTitle,
+        ptTitle: item.ptTitle ?? null,
+        originalTitle: item.originalTitle ?? null,
+        englishTitle: item.englishTitle ?? null,
+        originalLanguage: item.originalLanguage ?? null,
+        originCountries: item.originCountries ?? [],
+        overview: item.overview ? item.overview.trim().slice(0, 240) : null,
+        voteAverage: item.voteAverage ?? null,
+        year: item.year ?? null,
+        unmatched: false,
+        reviewStatus: 'matched',
+        matcherVersion: TMDB_MATCHER_VERSION,
+      };
+      if (!readOnly && onUpdateTmdbCoverCacheRef.current) {
+        onUpdateTmdbCoverCacheRef.current({ [target.group.id]: immediatePatch }, { flush: true });
+      } else if (!readOnly) {
+        const cur = readTmdbCoverCache();
+        cur[target.group.id] = immediatePatch;
+        writeTmdbCoverCache(cur);
+      }
+
+      const switchedTmdbId = Boolean(curMeta.tmdbId && curMeta.tmdbId !== item.id);
+      const prevTmdbTitle = tmdbCoverCache?.[target.group.id]?.title || '';
+      const nextCustomTitle =
+        switchedTmdbId && (!curMeta.customTitle || curMeta.customTitle === prevTmdbTitle)
+          ? null
+          : curMeta.customTitle ?? null;
+
       await onSaveCrunchyMetadata(target.group.id, {
         ...curMeta,
         tmdbId: item.id,
         tmdbMediaType: item.mediaType,
+        customTitle: nextCustomTitle,
       });
+      if (switchedTmdbId && nextCustomTitle === null) {
+        setCustomTitleInput('');
+      }
+
       const res = await fetchTmdbDossierCloud(item.id, item.mediaType);
       const dossier = res.dossier;
       if (dossier) {
         setTmdbDossier(dossier);
         const patchItem = buildTmdbCoverCacheItem(dossier);
         if (!readOnly && onUpdateTmdbCoverCacheRef.current) {
-          onUpdateTmdbCoverCacheRef.current({ [target.group.id]: patchItem });
+          onUpdateTmdbCoverCacheRef.current({ [target.group.id]: patchItem }, { flush: true });
         } else if (!readOnly) {
           const cur = readTmdbCoverCache();
           cur[target.group.id] = patchItem;
           writeTmdbCoverCache(cur);
         }
       }
-      setStatusMsg(`Associado no TMDB: ${item.title}${item.year ? ` (${item.year})` : ''}.`);
+      setStatusMsg(`Associado no TMDB: ${immediateTitle}${item.year ? ` (${item.year})` : ''}.`);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Erro ao carregar dossiê TMDB.');
     } finally {
@@ -1548,11 +1646,26 @@ export function MediaDossier({
     if (!isTmdbMode) return [];
     const genres = tmdbDossier?.genres?.length
       ? tmdbDossier.genres
-      : watchMeta?.genres || [];
+      : watchMeta?.genres?.length
+        ? watchMeta.genres
+        : rawTmdbCacheEntry?.genres || [];
+    const keywords = [
+      tmdbDossier?.originalTitle,
+      tmdbDossier?.englishTitle,
+      tmdbDossier?.collection?.name,
+      ...(tmdbDossier?.studios || []),
+      ...(tmdbDossier?.networks || []),
+      rawTmdbCacheEntry?.originalTitle,
+      rawTmdbCacheEntry?.englishTitle,
+      rawTmdbCacheEntry?.collectionName,
+      ...(rawTmdbCacheEntry?.studios || []),
+      ...(rawTmdbCacheEntry?.networks || []),
+    ].filter((x): x is string => Boolean(x && x.trim()));
     return findCrossMediaAnimeMangaMatches({
       genres,
       title: pageTitle,
-      overview: tmdbDossier?.overview || null,
+      overview: tmdbDossier?.overview || rawTmdbCacheEntry?.overview || null,
+      keywords,
       animeEntries: allAnimeEntries,
       mangaEntries: allMangaEntries,
       comicsEntries,
@@ -1563,6 +1676,7 @@ export function MediaDossier({
     isTmdbMode,
     tmdbDossier,
     watchMeta,
+    rawTmdbCacheEntry,
     pageTitle,
     allAnimeEntries,
     allMangaEntries,
@@ -1572,14 +1686,23 @@ export function MediaDossier({
 
   const crossMediaForAniList = useMemo(() => {
     if (isTmdbMode) return [];
-    const sourceMedia = target.kind === 'anilist' ? target.entry.media : primaryMedia;
+    const baseEntry = target.kind === 'anilist' ? target.entry.media : primaryMedia;
+    const sourceMedia = details || baseEntry;
     if (!sourceMedia) return [];
-    const baseGenres = sourceMedia.genres || [];
-    const baseTags = (sourceMedia.tags || []).map((t) => t.name);
+    const baseGenres = [
+      ...new Set([...(details?.genres || []), ...(baseEntry?.genres || [])]),
+    ];
+    const baseTags = [
+      ...new Set([
+        ...(details?.tags || []).map((t) => t.name),
+        ...(baseEntry?.tags || []).map((t) => t.name),
+      ]),
+    ];
+    const overview = details?.description || baseEntry?.description || null;
     const tmdbHits = findCrossMediaTmdbMatches({
       genres: baseGenres,
       title: pageTitle,
-      overview: sourceMedia.description || null,
+      overview,
       keywords: baseTags,
       seriesGroups,
       movieGroups,
@@ -1589,7 +1712,7 @@ export function MediaDossier({
     const comicHits = findCrossMediaAnimeMangaMatches({
       genres: baseGenres,
       title: pageTitle,
-      overview: sourceMedia.description || null,
+      overview,
       keywords: baseTags,
       animeEntries: [],
       mangaEntries: [],
@@ -1598,7 +1721,7 @@ export function MediaDossier({
       limit: 12,
     });
     return [...tmdbHits, ...comicHits].sort((a, b) => b.score - a.score).slice(0, 24);
-  }, [isTmdbMode, target, primaryMedia, pageTitle, seriesGroups, movieGroups, tmdbCoverCache, comicsEntries, aliases]);
+  }, [isTmdbMode, target, details, primaryMedia, pageTitle, seriesGroups, movieGroups, tmdbCoverCache, comicsEntries, aliases]);
 
   const tmdbWatchGroupsByKey = useMemo(() => {
     const map = new Map<
@@ -3264,6 +3387,20 @@ export function MediaDossier({
                     Remover da lista
                   </button>
                 ))}
+
+              {!readOnly && currentUserRole === 'admin' && onDeleteFromAtlas && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDeleteAtlasError('');
+                    setConfirmDeleteAtlasOpen(true);
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs font-semibold text-rose-200 transition hover:bg-rose-500/20"
+                >
+                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  Excluir do Atlas
+                </button>
+              )}
             </div>
 
             {seasonWatchLinks.length > 0 && (
@@ -3551,16 +3688,64 @@ export function MediaDossier({
 
       {/* Watch History immediately below Synopsis / Pickers */}
       {(() => {
+        const manualHistoryRows: Array<{
+          id: string;
+          date: string;
+          label: string;
+          status: string;
+          isCompleted: boolean;
+        }> = [];
+        if (currentManualWatch) {
+          const originLabel =
+            MANUAL_WATCH_ORIGIN_LABELS[currentManualWatch.origin] ||
+            currentManualWatch.origin ||
+            'Manual';
+          const isPartial = currentManualWatch.status === 'CURRENT';
+          const seasonSuffix =
+            currentManualWatch.season != null ? ` · T${currentManualWatch.season}` : '';
+          const epSuffix =
+            currentManualWatch.episodesWatched != null
+              ? currentManualWatch.totalEpisodes
+                ? ` · ${currentManualWatch.episodesWatched}/${currentManualWatch.totalEpisodes} ep.`
+                : ` · ${currentManualWatch.episodesWatched} ep.`
+              : '';
+          manualHistoryRows.push({
+            id: `manual-primary:${currentManualWatch.key}`,
+            date: currentManualWatch.watchedDate || '',
+            label: `Exibição manual (${originLabel})${seasonSuffix}${epSuffix}`,
+            status: isPartial ? 'Em andamento' : 'Concluída',
+            isCompleted: !isPartial,
+          });
+          const rewatches = Array.isArray(currentManualWatch.rewatches)
+            ? currentManualWatch.rewatches
+            : [];
+          rewatches.forEach((rw, idx) => {
+            const rwOriginLabel = MANUAL_WATCH_ORIGIN_LABELS[rw.origin] || rw.origin || 'Manual';
+            manualHistoryRows.push({
+              id: `manual-rewatch:${currentManualWatch.key}:${idx}`,
+              date: rw.watchedDate || '',
+              label: `Reassistência (${rwOriginLabel})${rw.note ? ` · ${rw.note}` : ''}`,
+              status: 'Concluída',
+              isCompleted: true,
+            });
+          });
+          manualHistoryRows.sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')));
+        }
+
         const isCrMovie = target.kind === 'crunchyroll' && isWatchMovie;
         const isCrHistory = target.kind === 'crunchyroll';
+        const isTmdbManualHistory = target.kind === 'tmdb' && manualHistoryRows.length > 0;
         const isAniListHistory =
           target.kind === 'anilist' && target.mediaType === 'ANIME' && matchedAnimeWatchRows.length > 0;
-        if (!isCrHistory && !isAniListHistory) return null;
+        if (!isCrHistory && !isAniListHistory && !isTmdbManualHistory) return null;
 
         const rawRows = isCrHistory ? target.group.rows : matchedAnimeWatchRows;
-        if (isCrMovie) {
+        if (isCrMovie || isTmdbManualHistory) {
           return (
-            <section className="rounded-2xl border border-white/[0.07] bg-[#111824] p-6">
+            <section
+              data-section="watch-history"
+              className="rounded-2xl border border-white/[0.07] bg-[#111824] p-6"
+            >
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <h2 className="font-display text-lg font-semibold text-white">Registro de exibição</h2>
                 {heroWatchLinks.length > 0 && (
@@ -3588,51 +3773,69 @@ export function MediaDossier({
                 )}
               </div>
               <div className="mt-4 max-h-96 divide-y divide-white/[0.06] overflow-y-auto pr-1">
-                {rawRows
-                  .slice()
-                  .sort(compareWatchEventsByDayAndEpisode)
-                  .map((r) => {
-                    const epLinks = buildWatchEpisodeLinks(r, pageTitle, jellyfinServerUrl, plexServerUrl);
-                    return (
-                      <div
-                        key={r.id}
-                        className="grid grid-cols-[100px_1fr_auto] items-center gap-4 py-2.5 text-xs"
-                      >
-                        <span className="tabular-nums text-[#8d9fb6]">{formatIsoDate(r.date)}</span>
-                        <span className="min-w-0 text-white">
-                          {(() => {
-                            const cleanedLib = formatDisplayJellyfinLibraryName(
-                              watchMeta?.libraryName,
-                              { omitGeneric: true },
-                            );
-                            return cleanedLib
-                              ? `Exibição completa (${cleanedLib})`
-                              : 'Exibição completa';
-                          })()}
-                        </span>
-                        <div className="flex flex-wrap items-center justify-end gap-2">
-                          {epLinks.map((lnk) => (
-                            <a
-                              key={`${r.id}-${lnk.provider}`}
-                              href={lnk.url}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-semibold transition ${
-                                lnk.provider === 'crunchyroll'
-                                  ? 'border-[#f47521]/40 bg-[#f47521]/10 text-[#ffb074] hover:bg-[#f47521]/20'
-                                  : 'border-violet-400/40 bg-violet-400/10 text-violet-200 hover:bg-violet-400/20'
-                              }`}
-                            >
-                              {lnk.label} <ExternalLink className="h-3 w-3" aria-hidden="true" />
-                            </a>
-                          ))}
-                          <span className={r.completed ? 'text-emerald-400' : 'text-[#9eb0c7]'}>
-                            {r.completed ? 'Concluída' : 'Não concluída'}
+                {manualHistoryRows.map((mr) => (
+                  <div
+                    key={mr.id}
+                    data-history-source="manual"
+                    className="grid grid-cols-[100px_1fr_auto] items-center gap-4 py-2.5 text-xs"
+                  >
+                    <span className="tabular-nums text-[#8d9fb6]">
+                      {mr.date ? formatIsoDate(mr.date) : 'Sem data'}
+                    </span>
+                    <span className="min-w-0 text-white">{mr.label}</span>
+                    <div className="flex flex-wrap items-center justify-end gap-2">
+                      <span className={mr.isCompleted ? 'text-emerald-400' : 'text-amber-300'}>
+                        {mr.status}
+                      </span>
+                    </div>
+                  </div>
+                ))}
+                {isCrMovie &&
+                  rawRows
+                    .slice()
+                    .sort(compareWatchEventsByDayAndEpisode)
+                    .map((r) => {
+                      const epLinks = buildWatchEpisodeLinks(r, pageTitle, jellyfinServerUrl, plexServerUrl);
+                      return (
+                        <div
+                          key={r.id}
+                          className="grid grid-cols-[100px_1fr_auto] items-center gap-4 py-2.5 text-xs"
+                        >
+                          <span className="tabular-nums text-[#8d9fb6]">{formatIsoDate(r.date)}</span>
+                          <span className="min-w-0 text-white">
+                            {(() => {
+                              const cleanedLib = formatDisplayJellyfinLibraryName(
+                                watchMeta?.libraryName,
+                                { omitGeneric: true },
+                              );
+                              return cleanedLib
+                                ? `Exibição completa (${cleanedLib})`
+                                : 'Exibição completa';
+                            })()}
                           </span>
+                          <div className="flex flex-wrap items-center justify-end gap-2">
+                            {epLinks.map((lnk) => (
+                              <a
+                                key={`${r.id}-${lnk.provider}`}
+                                href={lnk.url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-semibold transition ${
+                                  lnk.provider === 'crunchyroll'
+                                    ? 'border-[#f47521]/40 bg-[#f47521]/10 text-[#ffb074] hover:bg-[#f47521]/20'
+                                    : 'border-violet-400/40 bg-violet-400/10 text-violet-200 hover:bg-violet-400/20'
+                                }`}
+                              >
+                                {lnk.label} <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                              </a>
+                            ))}
+                            <span className={r.completed ? 'text-emerald-400' : 'text-[#9eb0c7]'}>
+                              {r.completed ? 'Concluída' : 'Não concluída'}
+                            </span>
+                          </div>
                         </div>
-                      </div>
-                    );
-                  })}
+                      );
+                    })}
               </div>
             </section>
           );
@@ -4981,63 +5184,14 @@ export function MediaDossier({
           });
         }
 
-        for (const match of crossMediaForAniList) {
-          if (match.mediaType === 'COMIC' && match.comic) {
-            const k = `comic:${match.comic.id}`;
-            if (seenKeys.has(k)) continue;
-            seenKeys.add(k);
-            const cid = match.comic.id;
-            cards.push({
-              key: k,
-              title: match.title,
-              coverUrl: match.comic.coverUrl || '',
-              kind: 'manga',
-              badge: 'Quadrinho',
-              badgeClass: 'text-amber-300',
-              subtitle: match.reason,
-              cta: 'Na biblioteca',
-              onOpen: onOpenComic ? () => onOpenComic(cid) : undefined,
-            });
-          } else if (match.tmdbCache?.id && (match.mediaType === 'SERIES' || match.mediaType === 'MOVIE')) {
-            const mt: TmdbMediaType = match.mediaType === 'MOVIE' ? 'movie' : 'tv';
-            const k = `tmdb:${mt}:${match.tmdbCache.id}`;
-            if (seenKeys.has(k)) continue;
-            seenKeys.add(k);
-            const tid = match.tmdbCache.id;
-            const tCache = match.tmdbCache;
-            cards.push({
-              key: k,
-              title: match.title,
-              coverUrl: tCache.url || '',
-              kind: 'anime',
-              badge: mt === 'movie' ? 'Filme' : 'Série',
-              badgeClass: mt === 'movie' ? 'text-sky-300' : 'text-violet-300',
-              subtitle: match.reason,
-              cta: 'Na biblioteca',
-              onOpen: onOpenTmdb
-                ? () =>
-                    onOpenTmdb(tid, mt, {
-                      id: tid,
-                      mediaType: mt,
-                      title: match.title,
-                      originalTitle: tCache.originalTitle ?? null,
-                      year: tCache.year ?? null,
-                      posterUrl: tCache.url ?? null,
-                      backdropUrl: tCache.backdropUrl ?? null,
-                      overview: null,
-                      voteAverage: tCache.voteAverage ?? null,
-                    })
-                : undefined,
-            });
-          }
-        }
-
         const totalPages = Math.max(1, Math.ceil(cards.length / RELATED_PER_PAGE));
         const safePage = Math.min(aniRecsPage, totalPages - 1);
         const visibleCards = cards.slice(
           safePage * RELATED_PER_PAGE,
           (safePage + 1) * RELATED_PER_PAGE,
         );
+        const showMainRecs = cards.length > 0 || (Boolean(details) && crossMediaForAniList.length === 0);
+        if (!showMainRecs) return null;
         return (
           <section className="rounded-2xl border border-white/[0.07] bg-[#111824] p-6" data-section="recomendacoes-descoberta">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -5123,6 +5277,129 @@ export function MediaDossier({
                   Nenhuma recomendação ou obra semelhante encontrada ainda.
                 </p>
               )}
+            </div>
+          </section>
+        );
+      })()}
+
+      {/* Dedicated Cross-Media Recommendations for Animes and Mangás (parity with TMDb Series/Movies) */}
+      {!isTmdbMode && crossMediaForAniList.length > 0 && (() => {
+        const totalPages = Math.max(1, Math.ceil(crossMediaForAniList.length / RELATED_PER_PAGE));
+        const safePage = Math.min(crossMediaPage, totalPages - 1);
+        const visibleMatches = crossMediaForAniList.slice(
+          safePage * RELATED_PER_PAGE,
+          (safePage + 1) * RELATED_PER_PAGE,
+        );
+        return (
+          <section className="rounded-2xl border border-white/[0.07] bg-[#111824] p-6" data-section="temas-semelhantes">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="font-display text-lg font-semibold text-white">
+                  Séries, filmes e quadrinhos com temas semelhantes na sua coleção
+                </h2>
+                <p className="mt-1 text-xs text-[#8d9fb6]">
+                  Conexões temáticas cruzadas entre esta obra e sua biblioteca.
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <span className="tabular-nums text-xs text-[#8d9fb6]">
+                  {crossMediaForAniList.length} correspondências
+                </span>
+                {totalPages > 1 && (
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={safePage === 0}
+                      onClick={() => setCrossMediaPage((p) => Math.max(0, p - 1))}
+                      aria-label="Página anterior de temas semelhantes"
+                      className="flex h-7 w-7 items-center justify-center rounded-md border border-white/15 text-white transition hover:border-[#eab56b]/50 disabled:cursor-not-allowed disabled:opacity-35"
+                    >
+                      <ChevronLeft className="h-4 w-4" aria-hidden="true" />
+                    </button>
+                    <span className="tabular-nums text-[11px] text-[#9eb0c7]">
+                      {safePage + 1}/{totalPages}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={safePage >= totalPages - 1}
+                      onClick={() => setCrossMediaPage((p) => Math.min(totalPages - 1, p + 1))}
+                      aria-label="Próxima página de temas semelhantes"
+                      className="flex h-7 w-7 items-center justify-center rounded-md border border-white/15 text-white transition hover:border-[#eab56b]/50 disabled:cursor-not-allowed disabled:opacity-35"
+                    >
+                      <ChevronRight className="h-4 w-4" aria-hidden="true" />
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+            <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4 md:grid-cols-6">
+              {visibleMatches.map((match) => {
+                if (match.mediaType === 'COMIC' && match.comic) {
+                  const comicId = match.comic.id;
+                  return (
+                    <button
+                      key={`COMIC:${comicId}`}
+                      type="button"
+                      disabled={!onOpenComic}
+                      onClick={() => onOpenComic?.(comicId)}
+                      className="flex flex-col overflow-hidden rounded-xl border border-white/[0.08] bg-[#0b1019] text-left transition hover:border-amber-400/60 disabled:cursor-default"
+                    >
+                      <div className="relative aspect-[2/3] w-full overflow-hidden">
+                        <MediaImage src={match.comic.coverUrl} alt={match.title} kind="manga" />
+                        <span className="absolute left-2 top-2 rounded bg-[#0b1019]/90 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300 ring-1 ring-white/10">
+                          Quadrinho
+                        </span>
+                      </div>
+                      <div className="flex flex-1 flex-col justify-between gap-1.5 p-2.5">
+                        <p className="line-clamp-2 text-xs font-semibold text-white">{match.title}</p>
+                        <p className="line-clamp-2 text-[11px] text-[#8d9fb6]">{match.reason}</p>
+                      </div>
+                    </button>
+                  );
+                }
+                if (match.tmdbCache?.id && (match.mediaType === 'SERIES' || match.mediaType === 'MOVIE')) {
+                  const mt: TmdbMediaType = match.mediaType === 'MOVIE' ? 'movie' : 'tv';
+                  const tid = match.tmdbCache.id;
+                  const tCache = match.tmdbCache;
+                  return (
+                    <button
+                      key={`tmdb:${mt}:${tid}`}
+                      type="button"
+                      disabled={!onOpenTmdb}
+                      onClick={() =>
+                        onOpenTmdb?.(tid, mt, {
+                          id: tid,
+                          mediaType: mt,
+                          title: match.title,
+                          originalTitle: tCache.originalTitle ?? null,
+                          year: tCache.year ?? null,
+                          posterUrl: tCache.url ?? null,
+                          backdropUrl: tCache.backdropUrl ?? null,
+                          overview: null,
+                          voteAverage: tCache.voteAverage ?? null,
+                        })
+                      }
+                      className="flex flex-col overflow-hidden rounded-xl border border-white/[0.08] bg-[#0b1019] text-left transition hover:border-violet-400/60 disabled:cursor-default"
+                    >
+                      <div className="relative aspect-[2/3] w-full overflow-hidden">
+                        <MediaImage src={tCache.url || ''} alt={match.title} kind="anime" />
+                        <span
+                          className={`absolute left-2 top-2 rounded bg-[#0b1019]/90 px-1.5 py-0.5 text-[10px] font-semibold ring-1 ring-white/10 ${
+                            mt === 'movie' ? 'text-sky-300' : 'text-violet-300'
+                          }`}
+                        >
+                          {mt === 'movie' ? 'Filme' : 'Série'}
+                        </span>
+                      </div>
+                      <div className="flex flex-1 flex-col justify-between gap-1.5 p-2.5">
+                        <p className="line-clamp-2 text-xs font-semibold text-white">{match.title}</p>
+                        <p className="line-clamp-2 text-[11px] text-[#8d9fb6]">{match.reason}</p>
+                      </div>
+                    </button>
+                  );
+                }
+                return null;
+              })}
             </div>
           </section>
         );
@@ -5238,6 +5515,66 @@ export function MediaDossier({
             : undefined
         }
       />
+
+      {!readOnly && currentUserRole === 'admin' && onDeleteFromAtlas && confirmDeleteAtlasOpen && (
+        <div
+          className="fixed inset-0 z-[98] flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Confirmar exclusão do Atlas"
+          data-modal="confirm-delete-atlas"
+          onClick={() => {
+            if (!deletingFromAtlas) setConfirmDeleteAtlasOpen(false);
+          }}
+        >
+          <div
+            className="w-full max-w-md rounded-2xl border border-rose-500/35 bg-[#111824] p-6 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 className="font-display text-lg font-bold text-white">Excluir do Atlas</h3>
+            <p className="mt-3 text-sm leading-relaxed text-[#d7e0ec]">
+              Tem certeza que deseja excluir essa entrada do Atlas? Ela não irá mais aparecer tanto
+              na busca quanto na sua biblioteca.
+            </p>
+            {deleteAtlasError && (
+              <p className="mt-3 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+                {deleteAtlasError}
+              </p>
+            )}
+            <div className="mt-5 flex items-center justify-end gap-2.5">
+              <button
+                type="button"
+                disabled={deletingFromAtlas}
+                onClick={() => setConfirmDeleteAtlasOpen(false)}
+                className="rounded-lg border border-white/15 px-4 py-2 text-xs font-medium text-[#d7e0ec] transition hover:border-white/30 disabled:opacity-50"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                disabled={deletingFromAtlas}
+                onClick={async () => {
+                  setDeletingFromAtlas(true);
+                  setDeleteAtlasError('');
+                  try {
+                    await onDeleteFromAtlas(target);
+                    setConfirmDeleteAtlasOpen(false);
+                  } catch (err) {
+                    setDeleteAtlasError(
+                      err instanceof Error ? err.message : 'Não foi possível excluir esta entrada.',
+                    );
+                  } finally {
+                    setDeletingFromAtlas(false);
+                  }
+                }}
+                className="rounded-lg bg-rose-600 px-4 py-2 text-xs font-bold text-white transition hover:bg-rose-500 disabled:opacity-50"
+              >
+                {deletingFromAtlas ? 'Excluindo…' : 'Excluir do Atlas'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

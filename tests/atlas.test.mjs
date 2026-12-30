@@ -14124,6 +14124,222 @@ test('Prompt 1C-2: cache de estúdios/emissoras, normalização, cruzamento de c
   assert.equal(mediaHelpers.ANIME_MATCHER_VERSION, 4);
 });
 
+test('Bloco 1: propagação imediata de ID/título (Card ↔ Dossiê) e exclusão manual admin com confirmação explícita', async () => {
+  const fs = await import('node:fs');
+  const tmdb = loadTsModule('src/lib/tmdb.ts');
+  const mediaHelpers = loadTsModule('src/lib/mediaHelpers.ts');
+
+  // 1. mergeTmdbCoverCaches não pode herdar metadados antigos ao trocar tmdbId
+  const prevCache = {
+    'grp-relink': {
+      id: 100,
+      mediaType: 'movie',
+      url: 'https://img/old.jpg',
+      title: 'Título Antigo Errado',
+      ptTitle: 'Título Antigo PT',
+      originalTitle: 'Old Wrong Title',
+      englishTitle: 'Old Wrong EN',
+      originalLanguage: 'en',
+      originCountries: ['US'],
+      networks: ['OldNet'],
+      studios: ['OldStudio'],
+      numberOfEpisodes: 99,
+      numberOfSeasons: 9,
+      status: 'Ended',
+      matcherVersion: 10,
+    },
+  };
+  const nextPatch = {
+    'grp-relink': {
+      id: 200,
+      mediaType: 'movie',
+      url: 'https://img/new.jpg',
+      title: 'Novo Filme Correto',
+      matcherVersion: 10,
+    },
+  };
+  const merged = tmdb.mergeTmdbCoverCaches(prevCache, nextPatch, { preferPatch: true });
+  assert.equal(merged['grp-relink'].id, 200);
+  assert.equal(merged['grp-relink'].title, 'Novo Filme Correto');
+  assert.equal(merged['grp-relink'].ptTitle, undefined);
+  assert.equal(merged['grp-relink'].originalTitle, undefined);
+  assert.equal(merged['grp-relink'].englishTitle, undefined);
+  assert.equal(merged['grp-relink'].networks, undefined);
+  assert.equal(merged['grp-relink'].studios, undefined);
+  assert.equal(merged['grp-relink'].numberOfEpisodes, undefined);
+
+  // 2. resolveWatchGroupTitle prioriza título do vínculo explícito do usuário
+  const linkedTitle = mediaHelpers.resolveWatchGroupTitle(
+    {
+      id: 'grp-explicit',
+      title: 'Nome Bruto Exportado',
+    },
+    { userStatus: null, anilistId: 999 },
+    null,
+    {
+      id: 999,
+      url: null,
+      title: 'Título Oficial Vinculado',
+      matcherVersion: 4,
+    },
+  );
+  assert.equal(linkedTitle, 'Título Oficial Vinculado');
+
+  // 3. Fiação de flush imediato + exclusão admin com confirmação literal
+  const appSrc = fs.readFileSync('src/App.tsx', 'utf8');
+  const dossierSrc = fs.readFileSync('src/components/MediaDossier.tsx', 'utf8');
+  const cloudSrc = fs.readFileSync('src/lib/cloud.ts', 'utf8');
+  const edgeSrc = fs.readFileSync('supabase/functions/atlas-sync/index.ts', 'utf8');
+
+  assert.match(appSrc, /async function handleDeleteFromAtlas\(/);
+  assert.match(appSrc, /userRole !== 'admin'/);
+  assert.match(appSrc, /hidden_watch_group_ids/);
+  assert.match(appSrc, /hiddenWatchGroupSet/);
+  assert.match(appSrc, /onDeleteFromAtlas=\{userRole === 'admin' \? handleDeleteFromAtlas : undefined\}/);
+  assert.match(appSrc, /options\?:\s*\{\s*flush\?:\s*boolean\s*\}/);
+  assert.match(appSrc, /async function handleSaveAlias\(/);
+  assert.match(appSrc, /coverLocalWriteTimerRef/);
+  assert.match(appSrc, /tmdbLocalWriteTimerRef/);
+
+  assert.match(dossierSrc, /!readOnly && currentUserRole === 'admin' && onDeleteFromAtlas/);
+  assert.match(dossierSrc, /data-modal="confirm-delete-atlas"/);
+  assert.match(
+    dossierSrc,
+    /Tem certeza que deseja excluir essa entrada do Atlas\? Ela não irá mais aparecer tanto\s+na busca quanto na sua biblioteca\./,
+  );
+  assert.match(dossierSrc, /Excluir do Atlas/);
+  assert.match(dossierSrc, /\{\s*flush:\s*true\s*\}/);
+
+  assert.match(cloudSrc, /export async function removeWatchGroupFromCloud\(/);
+  assert.match(cloudSrc, /\.eq\('user_id', userId\)/);
+  assert.match(cloudSrc, /\.eq\('crunchyroll_series_id', groupId\)/);
+  assert.doesNotMatch(edgeSrc, /count:\s*'exact'/);
+  assert.equal(tmdb.TMDB_MATCHER_VERSION, 10);
+  assert.equal(mediaHelpers.ANIME_MATCHER_VERSION, 4);
+});
+
+test('Bloco 2: busca global indexa entradas manuais/alternativos/coleções e dossiê exibe registro manual sem streaming', async () => {
+  const fs = await import('node:fs');
+  const tmdb = loadTsModule('src/lib/tmdb.ts');
+  const mediaHelpers = loadTsModule('src/lib/mediaHelpers.ts');
+
+  const searchSrc = fs.readFileSync('src/components/GlobalSearchBar.tsx', 'utf8');
+  const dossierSrc = fs.readFileSync('src/components/MediaDossier.tsx', 'utf8');
+  const appSrc = fs.readFileSync('src/App.tsx', 'utf8');
+  const edgeSrc = fs.readFileSync('supabase/functions/atlas-sync/index.ts', 'utf8');
+
+  // 1. GlobalSearchBar indexa entradas manuais + ptTitle/englishTitle/originalTitle/collectionName sem duplicar
+  assert.match(searchSrc, /manualWatchEntries\?:\s*ManualWatchEntriesMap/);
+  assert.match(searchSrc, /onOpenTmdb\?:/);
+  assert.match(searchSrc, /MANUAL_ORIGIN_LABELS/);
+  assert.match(searchSrc, /tmdbCacheByIdType/);
+  assert.match(searchSrc, /resolveTmdbCacheForGroup/);
+  assert.match(searchSrc, /indexedTmdbKeys/);
+  assert.match(searchSrc, /cached\?\.ptTitle/);
+  assert.match(searchSrc, /cached\?\.englishTitle/);
+  assert.match(searchSrc, /cached\?\.originalTitle/);
+  assert.match(searchSrc, /cached\?\.collectionName/);
+  assert.match(searchSrc, /id:\s*`manual:\$\{tmdbKey\}`/);
+  assert.match(searchSrc, /onOpenTmdbRef\.current\?\.\(m\.tmdbId,\s*m\.mediaType/);
+
+  // App.tsx conecta manualWatchEntries e onOpenTmdb nos dois GlobalSearchBar (mobile + desktop)
+  assert.equal((appSrc.match(/manualWatchEntries=\{manualWatchEntries\}/g) || []).length >= 3, true);
+  assert.equal((appSrc.match(/onOpenTmdb=\{openTmdbDossier\}/g) || []).length >= 5, true);
+
+  // 2. MediaDossier renderiza Registro de exibição para histórico manual sem streaming e rewatches
+  assert.match(dossierSrc, /const manualHistoryRows:/);
+  assert.match(dossierSrc, /const isTmdbManualHistory = target\.kind === 'tmdb' && manualHistoryRows\.length > 0/);
+  assert.match(dossierSrc, /if \(!isCrHistory && !isAniListHistory && !isTmdbManualHistory\) return null/);
+  assert.match(dossierSrc, /data-section="watch-history"/);
+  assert.match(dossierSrc, /data-history-source="manual"/);
+  assert.match(dossierSrc, /Exibição manual \(/);
+  assert.match(dossierSrc, /Reassistência \(/);
+
+  // 3. Travas intactas
+  assert.doesNotMatch(edgeSrc, /count:\s*'exact'/);
+  assert.equal(tmdb.TMDB_MATCHER_VERSION, 10);
+  assert.equal(mediaHelpers.ANIME_MATCHER_VERSION, 4);
+});
+
+test('Bloco 3: separação de curtas/shorts em Animes e paridade de recomendações cruzadas nos dossiês', async () => {
+  const fs = await import('node:fs');
+  const tmdb = loadTsModule('src/lib/tmdb.ts');
+  const mediaHelpers = loadTsModule('src/lib/mediaHelpers.ts');
+  const streamingImport = loadTsModule('src/lib/streamingImport.ts');
+
+  // 1. isAnimeShortOrExtraGroup separa curtas/mini-animes sem vínculo/capa/total, mas preserva obras vinculadas
+  assert.equal(
+    mediaHelpers.isAnimeShortOrExtraGroup(
+      { id: 'cr:shorts-1', title: 'Obra Exemplo - SHORTS', uniqueEpisodeCount: 1 },
+      { url: null, unmatched: true, matcherVersion: 4 },
+      null,
+    ),
+    true,
+  );
+  assert.equal(
+    mediaHelpers.isAnimeShortOrExtraGroup(
+      { id: 'cr:shorts-linked', title: 'Obra Exemplo - SHORTS', uniqueEpisodeCount: 1 },
+      { url: null, unmatched: false, matcherVersion: 4 },
+      { userStatus: null, anilistId: 12345 },
+    ),
+    false,
+  );
+  assert.equal(
+    mediaHelpers.isAnimeShortOrExtraGroup(
+      { id: 'cr:main-1', title: 'Obra Principal', uniqueEpisodeCount: 12 },
+      { url: null, unmatched: true, matcherVersion: 4 },
+      null,
+    ),
+    false,
+  );
+  assert.equal(
+    mediaHelpers.isAnimeShortOrExtraGroup(
+      { id: 'cr:tv-short-bare', title: 'Mini Obra', uniqueEpisodeCount: 1 },
+      { url: null, format: 'TV_SHORT', unmatched: false, matcherVersion: 4 },
+      null,
+    ),
+    true,
+  );
+
+  // streamingImport descarta shorts/mini-animes explícitos sem bloquear títulos legítimos como "The Big Short"
+  const parsed = streamingImport.parseStreamingHistoryFile(
+    'NetflixViewingHistory.csv',
+    [
+      'Title,Date',
+      '"The Big Short",2025-01-10',
+      '"Anime Exemplo - SHORTS",2025-01-11',
+      '"Anime Exemplo: Mini-Anime",2025-01-12',
+    ].join('\n'),
+    'netflix',
+  );
+  const importedTitles = (parsed.records || []).map((r) => r.seriesTitle || r.title);
+  assert.equal(importedTitles.some((t) => /The Big Short/i.test(t)), true);
+  assert.equal(importedTitles.some((t) => /Anime Exemplo/i.test(t)), false);
+
+  // 2. AnimeWorkspace separa curtas/extras em seção recolhível fora da grade principal
+  const animeWsSrc = fs.readFileSync('src/components/AnimeWorkspace.tsx', 'utf8');
+  assert.match(animeWsSrc, /isAnimeShortOrExtraGroup/);
+  assert.match(animeWsSrc, /unmatchedShortExtras/);
+  assert.match(animeWsSrc, /data-section="anime-shorts-extras"/);
+  assert.match(animeWsSrc, /Curtas, extras e mini-animes/);
+
+  // 3. MediaDossier entrega trilha dedicada de temas semelhantes cruzados em todos os formatos (Séries/Filmes/Animes/Mangás)
+  const dossierSrc = fs.readFileSync('src/components/MediaDossier.tsx', 'utf8');
+  const temasMatches = dossierSrc.match(/data-section="temas-semelhantes"/g) || [];
+  assert.equal(temasMatches.length, 2);
+  assert.match(dossierSrc, /rawTmdbCacheEntry\?\.genres/);
+  assert.match(dossierSrc, /rawTmdbCacheEntry\?\.overview/);
+  assert.match(dossierSrc, /const sourceMedia = details \|\| baseEntry;/);
+  assert.match(dossierSrc, /Séries, filmes e quadrinhos com temas semelhantes na sua coleção/);
+  assert.match(dossierSrc, /similarLocal\.length > 0 \|\| crossMediaForAniList\.length > 0/);
+
+  // 4. Travas intactas
+  const edgeSrc = fs.readFileSync('supabase/functions/atlas-sync/index.ts', 'utf8');
+  assert.doesNotMatch(edgeSrc, /count:\s*'exact'/);
+  assert.equal(tmdb.TMDB_MATCHER_VERSION, 10);
+  assert.equal(mediaHelpers.ANIME_MATCHER_VERSION, 4);
+});
+
 
 
 

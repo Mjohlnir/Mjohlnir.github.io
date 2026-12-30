@@ -1298,22 +1298,37 @@ export function mergeTmdbCoverCaches(
     const aMatched = !a.unmatched && Boolean(a.id || a.url);
     const bMatched = !b.unmatched && Boolean(b.id || b.url);
     if (options.preferPatch && bMatched) {
+      const sameId = !a.id || !b.id || a.id === b.id;
       merged[key] = {
         ...b,
-        ptTitle: b.ptTitle ?? a.ptTitle,
-        originalTitle: b.originalTitle ?? a.originalTitle,
-        englishTitle: b.englishTitle ?? a.englishTitle,
-        originalLanguage: b.originalLanguage ?? a.originalLanguage,
+        ptTitle: b.ptTitle ?? (sameId ? a.ptTitle : undefined),
+        originalTitle: b.originalTitle ?? (sameId ? a.originalTitle : undefined),
+        englishTitle: b.englishTitle ?? (sameId ? a.englishTitle : undefined),
+        originalLanguage: b.originalLanguage ?? (sameId ? a.originalLanguage : undefined),
         originCountries:
           Array.isArray(b.originCountries) && b.originCountries.length > 0
             ? b.originCountries
-            : a.originCountries,
+            : sameId
+              ? a.originCountries
+              : undefined,
         networks:
-          Array.isArray(b.networks) && b.networks.length > 0 ? b.networks : a.networks,
+          Array.isArray(b.networks) && b.networks.length > 0
+            ? b.networks
+            : sameId
+              ? a.networks
+              : undefined,
         studios:
-          Array.isArray(b.studios) && b.studios.length > 0 ? b.studios : a.studios,
+          Array.isArray(b.studios) && b.studios.length > 0
+            ? b.studios
+            : sameId
+              ? a.studios
+              : undefined,
         seasons:
-          Array.isArray(b.seasons) && b.seasons.length > 0 ? b.seasons : a.seasons,
+          Array.isArray(b.seasons) && b.seasons.length > 0
+            ? b.seasons
+            : sameId
+              ? a.seasons
+              : undefined,
       };
       continue;
     }
@@ -1341,35 +1356,37 @@ export function mergeTmdbCoverCaches(
             (!aHasUrl && !bHasUrl && reviewRank(b) > reviewRank(a))));
       const primary = preferB ? b : a;
       const secondary = preferB ? a : b;
+      const sameId = !primary.id || !secondary.id || primary.id === secondary.id;
+      const keep = sameId ? secondary : undefined;
       merged[key] = {
-        ...secondary,
+        ...keep,
         ...primary,
-        url: primary.url ?? secondary.url ?? null,
-        ptTitle: primary.ptTitle ?? secondary.ptTitle,
-        originalTitle: primary.originalTitle ?? secondary.originalTitle,
-        englishTitle: primary.englishTitle ?? secondary.englishTitle,
-        originalLanguage: primary.originalLanguage ?? secondary.originalLanguage,
+        url: primary.url ?? keep?.url ?? null,
+        ptTitle: primary.ptTitle ?? keep?.ptTitle,
+        originalTitle: primary.originalTitle ?? keep?.originalTitle,
+        englishTitle: primary.englishTitle ?? keep?.englishTitle,
+        originalLanguage: primary.originalLanguage ?? keep?.originalLanguage,
         originCountries:
           Array.isArray(primary.originCountries) && primary.originCountries.length > 0
             ? primary.originCountries
-            : secondary.originCountries,
+            : keep?.originCountries,
         networks:
           Array.isArray(primary.networks) && primary.networks.length > 0
             ? primary.networks
-            : secondary.networks,
+            : keep?.networks,
         studios:
           Array.isArray(primary.studios) && primary.studios.length > 0
             ? primary.studios
-            : secondary.studios,
+            : keep?.studios,
         seasons:
           Array.isArray(primary.seasons) && primary.seasons.length > 0
             ? primary.seasons
-            : secondary.seasons,
-        numberOfEpisodes: primary.numberOfEpisodes ?? secondary.numberOfEpisodes,
-        numberOfSeasons: primary.numberOfSeasons ?? secondary.numberOfSeasons,
-        status: primary.status ?? secondary.status,
-        lastAirDate: primary.lastAirDate ?? secondary.lastAirDate,
-        lastAiredSeason: primary.lastAiredSeason ?? secondary.lastAiredSeason,
+            : keep?.seasons,
+        numberOfEpisodes: primary.numberOfEpisodes ?? keep?.numberOfEpisodes,
+        numberOfSeasons: primary.numberOfSeasons ?? keep?.numberOfSeasons,
+        status: primary.status ?? keep?.status,
+        lastAirDate: primary.lastAirDate ?? keep?.lastAirDate,
+        lastAiredSeason: primary.lastAiredSeason ?? keep?.lastAiredSeason,
         lastAiredEpisode: primary.lastAiredEpisode ?? secondary.lastAiredEpisode,
         nextAiredSeason: primary.nextAiredSeason ?? secondary.nextAiredSeason,
         nextAiredEpisode: primary.nextAiredEpisode ?? secondary.nextAiredEpisode,

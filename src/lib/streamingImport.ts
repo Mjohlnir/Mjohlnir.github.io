@@ -383,17 +383,17 @@ function detectPlatformFromContext(
 }
 
 const TITLE_EXTRA_OR_TRAILER_RE =
-  /^(?:(?:official\s+)?(?:trailer|teaser|preview|recap|promo|sneak\s+peek|featurette|bonus(?:\s+clip|\s+content|\s+feature)?|clip|behind\s+the\s+scenes)\s+(?:of\b|for\b|[-–—:])|(?:ep(?:isode|\.)?\s*\d+\s+)?(?:preview|trailer|teaser|recap)\s*[-–—:])/i;
+  /^(?:(?:official\s+)?(?:trailer|teaser|preview|recap|promo|sneak\s+peek|featurette|bonus(?:\s+clip|\s+content|\s+feature)?|clip|behind\s+the\s+scenes)\s+(?:of\b|for\b|[-–—:])|(?:ep(?:isode|\.)?\s*\d+\s+)?(?:preview|trailer|teaser|recap)\s*[-–—:])|\b(?:mini[\s-]?anime|web[\s-]?shorts?|bonus[\s-]?shorts?|promotional[\s-]?shorts?)\b|(?:[-–—:(]\s*(?:shorts?|mini[\s-]?animes?|curtas?|chibi|puchi|petit)\s*\)?\s*$)/i;
 
 function isExtraOrTrailer(supplemental: string, contentType: string, rawTitle = ''): boolean {
   const s = supplemental.trim().toUpperCase();
   if (s && s !== 'NONE' && s !== 'EPISODE' && s !== 'MOVIE' && s !== 'FILM') {
-    if (/TRAILER|TEASER|HOOK|RECAP|PREVIEW|PROMO|BONUS|CLIP|EXTRA|FEATURETTE|INTRO/.test(s)) {
+    if (/TRAILER|TEASER|HOOK|RECAP|PREVIEW|PROMO|BONUS|CLIP|EXTRA|FEATURETTE|INTRO|SHORTS?|MINI[\s_-]?ANIME|CURTAS?/.test(s)) {
       return true;
     }
   }
   const c = contentType.trim().toLowerCase();
-  if (/^(trailer|teaser|promo|preview|clip|extra|bonus|featurette|recap|hook)$/.test(c)) {
+  if (/^(trailer|teaser|promo|preview|clip|extra|bonus|featurette|recap|hook|short|shorts|mini-anime|mini anime|curta|curtas)$/.test(c)) {
     return true;
   }
   const t = rawTitle.trim();

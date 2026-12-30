@@ -379,16 +379,18 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
         hasTmdbMatch &&
           (isSafeHttpUrl(tmdbCached?.url) || isSafeHttpUrl(localDossier?.posterUrl)),
       );
-      const preferredTmdbTitle = hasValidTmdbPoster
-        ? resolvePreferredTmdbTitle({
-            title: localDossier?.title || tmdbCached?.title,
-            ptTitle: tmdbCached?.ptTitle,
-            originalTitle: localDossier?.originalTitle || tmdbCached?.originalTitle,
-            englishTitle: localDossier?.englishTitle || tmdbCached?.englishTitle,
-            originalLanguage: localDossier?.originalLanguage || tmdbCached?.originalLanguage,
-            originCountries: localDossier?.originCountries || tmdbCached?.originCountries,
-          })
-        : '';
+      const isUserLinkedTmdb = Boolean(savedMeta?.tmdbId && tmdbCached?.id === savedMeta.tmdbId);
+      const preferredTmdbTitle =
+        hasValidTmdbPoster || (hasTmdbMatch && (isUserLinkedTmdb || Boolean(tmdbCached?.title)))
+          ? resolvePreferredTmdbTitle({
+              title: localDossier?.title || tmdbCached?.title,
+              ptTitle: tmdbCached?.ptTitle,
+              originalTitle: localDossier?.originalTitle || tmdbCached?.originalTitle,
+              englishTitle: localDossier?.englishTitle || tmdbCached?.englishTitle,
+              originalLanguage: localDossier?.originalLanguage || tmdbCached?.originalLanguage,
+              originCountries: localDossier?.originCountries || tmdbCached?.originCountries,
+            })
+          : '';
 
       const baseDisplayTitle = resolveWatchGroupTitle(
         g,

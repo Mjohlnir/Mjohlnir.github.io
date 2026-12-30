@@ -68,6 +68,7 @@ import {
   refreshMissingMangaStaffDetailed,
   refreshMissingMangaStaffInCloud,
   removeSingleLibraryEntry,
+  removeWatchGroupFromCloud,
   resolveBannerPreference,
   restoreAccountBackup,
   saveActivityDateOverrides,
@@ -568,6 +569,7 @@ export default function App() {
   const [categoryOverrides, setCategoryOverrides] = useState<Record<string, WatchMediaKind>>({});
   const [activityDateOverrides, setActivityDateOverrides] = useState<ActivityDateOverridesMap>({});
   const [manualWatchEntries, setManualWatchEntries] = useState<ManualWatchEntriesMap>({});
+  const [hiddenWatchGroupIds, setHiddenWatchGroupIds] = useState<string[]>([]);
   const [rejectedTmdbSuggestions, setRejectedTmdbSuggestions] = useState<Record<string, string[]>>({});
   const [banners, setBanners] = useState<Record<BannerScope, BannerPreference>>({
     profile: { mode: 'automatic' },
@@ -660,44 +662,70 @@ export default function App() {
   }, []);
 
   const handleUpdateAnimeCoverCache = useCallback(
-    (patch: Record<string, AnimeCoverCacheItem>) => {
+    (patch: Record<string, AnimeCoverCacheItem>, options?: { flush?: boolean }) => {
       if (!patch || !Object.keys(patch).length) return;
       const prev = animeCoverCacheRef.current;
       const merged = mergeAnimeCoverCaches(prev, patch, { preferPatch: true });
       animeCoverCacheRef.current = merged;
-      scheduleWriteAnimeCoverLocal();
+      if (options?.flush) {
+        if (coverLocalWriteTimerRef.current) {
+          window.clearTimeout(coverLocalWriteTimerRef.current);
+          coverLocalWriteTimerRef.current = null;
+        }
+        writeAnimeCoverCache(merged);
+      } else {
+        scheduleWriteAnimeCoverLocal();
+      }
       setAnimeCoverCache(merged);
       if (user?.id) {
         if (coverSaveTimerRef.current) {
           window.clearTimeout(coverSaveTimerRef.current);
+          coverSaveTimerRef.current = null;
         }
         const uid = user.id;
-        coverSaveTimerRef.current = window.setTimeout(() => {
-          coverSaveTimerRef.current = null;
+        if (options?.flush) {
           void saveSyncedAnimeCoverCache(uid, animeCoverCacheRef.current).catch(() => {});
-        }, 15000);
+        } else {
+          coverSaveTimerRef.current = window.setTimeout(() => {
+            coverSaveTimerRef.current = null;
+            void saveSyncedAnimeCoverCache(uid, animeCoverCacheRef.current).catch(() => {});
+          }, 15000);
+        }
       }
     },
     [user?.id, scheduleWriteAnimeCoverLocal],
   );
 
   const handleUpdateTmdbCoverCache = useCallback(
-    (patch: Record<string, TmdbCoverCacheItem>) => {
+    (patch: Record<string, TmdbCoverCacheItem>, options?: { flush?: boolean }) => {
       if (!patch || !Object.keys(patch).length) return;
       const prev = tmdbCoverCacheRef.current;
       const merged = mergeTmdbCoverCaches(prev, patch, { preferPatch: true });
       tmdbCoverCacheRef.current = merged;
-      scheduleWriteTmdbCoverLocal();
+      if (options?.flush) {
+        if (tmdbLocalWriteTimerRef.current) {
+          window.clearTimeout(tmdbLocalWriteTimerRef.current);
+          tmdbLocalWriteTimerRef.current = null;
+        }
+        writeTmdbCoverCache(merged);
+      } else {
+        scheduleWriteTmdbCoverLocal();
+      }
       setTmdbCoverCache(merged);
       if (user?.id) {
         if (tmdbCoverSaveTimerRef.current) {
           window.clearTimeout(tmdbCoverSaveTimerRef.current);
+          tmdbCoverSaveTimerRef.current = null;
         }
         const uid = user.id;
-        tmdbCoverSaveTimerRef.current = window.setTimeout(() => {
-          tmdbCoverSaveTimerRef.current = null;
+        if (options?.flush) {
           void saveSyncedTmdbCoverCache(uid, tmdbCoverCacheRef.current).catch(() => {});
-        }, 15000);
+        } else {
+          tmdbCoverSaveTimerRef.current = window.setTimeout(() => {
+            tmdbCoverSaveTimerRef.current = null;
+            void saveSyncedTmdbCoverCache(uid, tmdbCoverCacheRef.current).catch(() => {});
+          }, 15000);
+        }
       }
     },
     [user?.id, scheduleWriteTmdbCoverLocal],
@@ -769,7 +797,11 @@ export default function App() {
     }
   }, [sidebarCollapsed]);
 
-  const animeGroups = useMemo(() => groupWatchEventsBySeries(watchEvents), [watchEvents]);
+  const hiddenWatchGroupSet = useMemo(() => new Set(hiddenWatchGroupIds), [hiddenWatchGroupIds]);
+  const animeGroups = useMemo(
+    () => groupWatchEventsBySeries(watchEvents).filter((g) => !hiddenWatchGroupSet.has(g.id)),
+    [watchEvents, hiddenWatchGroupSet],
+  );
 
   const animeMatchedCacheSig = useMemo(() => {
     const entries: string[] = [];
@@ -1069,6 +1101,7 @@ export default function App() {
             'media_category_overrides',
             'tmdb_review_rejections',
             'manual_watch_entries',
+            'hidden_watch_group_ids',
             'profile_banner',
             'mangas_banner',
             'animes_banner',
@@ -1156,7 +1189,12 @@ export default function App() {
         setAnimeMetadata(animeMeta);
         setComics(savedComics);
         setActivityDateOverrides(savedDateOverrides);
+        const rawHiddenGroups = lightPrefs.hidden_watch_group_ids;
+        const savedHiddenGroups: string[] = Array.isArray(rawHiddenGroups)
+          ? [...new Set(rawHiddenGroups.filter((x): x is string => typeof x === 'string' && x.trim().length > 0))]
+          : [];
         setManualWatchEntries(savedManualWatch);
+        setHiddenWatchGroupIds(savedHiddenGroups);
         setRejectedTmdbSuggestions(savedRejectedTmdb);
         setBanners(rawBanners);
 
@@ -3103,6 +3141,141 @@ export default function App() {
     pushToast(entry ? 'Registro manual salvo.' : 'Registro manual removido.', 'success');
   }
 
+  async function handleDeleteFromAtlas(target: ModalTarget) {
+    if (!user || userRole !== 'admin') {
+      throw new Error('Apenas administradores podem excluir entradas do Atlas.');
+    }
+    if (target.kind === 'anilist') {
+      await removeSingleLibraryEntry(user.id, target.mediaType, target.entry.media.id);
+      const lib = await loadLibraryEntries(user.id);
+      setMangaEntries(lib.mangas);
+      setAnimeEntries(lib.animes);
+      const manualKey = `anilist:${target.mediaType}:${target.entry.media.id}`;
+      if (manualWatchEntries[manualKey]) {
+        const nextManual = { ...manualWatchEntries };
+        delete nextManual[manualKey];
+        await setPreference(user.id, 'manual_watch_entries', nextManual);
+        setManualWatchEntries(nextManual);
+      }
+      clearMainDossierStack();
+      setDossierTarget(null);
+      pushToast('Entrada excluída do Atlas.', 'success');
+      return;
+    }
+
+    if (target.kind === 'crunchyroll') {
+      const groupId = target.group.id;
+      await removeWatchGroupFromCloud(user.id, groupId);
+      setHiddenWatchGroupIds((prev) => (prev.includes(groupId) ? prev : [...prev, groupId]));
+      setWatchEvents((prev) => prev.filter((ev) => ev.series_id !== groupId));
+      const nextAnimeCache = { ...animeCoverCacheRef.current };
+      if (groupId in nextAnimeCache) {
+        delete nextAnimeCache[groupId];
+        animeCoverCacheRef.current = nextAnimeCache;
+        writeAnimeCoverCache(nextAnimeCache);
+        setAnimeCoverCache(nextAnimeCache);
+        void saveSyncedAnimeCoverCache(user.id, nextAnimeCache).catch(() => {});
+      }
+      const nextTmdbCache = { ...tmdbCoverCacheRef.current };
+      if (groupId in nextTmdbCache) {
+        delete nextTmdbCache[groupId];
+        tmdbCoverCacheRef.current = nextTmdbCache;
+        writeTmdbCoverCache(nextTmdbCache);
+        setTmdbCoverCache(nextTmdbCache);
+        void saveSyncedTmdbCoverCache(user.id, nextTmdbCache).catch(() => {});
+      }
+      const manualKey = `group:${groupId}`;
+      if (manualWatchEntries[manualKey]) {
+        const nextManual = { ...manualWatchEntries };
+        delete nextManual[manualKey];
+        await setPreference(user.id, 'manual_watch_entries', nextManual);
+        setManualWatchEntries(nextManual);
+      }
+      clearMainDossierStack();
+      setDossierTarget(null);
+      pushToast('Entrada excluída do Atlas.', 'success');
+      return;
+    }
+
+    if (target.kind === 'tmdb') {
+      const manualKey = `tmdb:${target.mediaType}:${target.tmdbId}`;
+      if (manualWatchEntries[manualKey]) {
+        const nextManual = { ...manualWatchEntries };
+        delete nextManual[manualKey];
+        await setPreference(user.id, 'manual_watch_entries', nextManual);
+        setManualWatchEntries(nextManual);
+      }
+      const matchingGroupIds = Object.entries(tmdbCoverCacheRef.current)
+        .filter(([, item]) => item?.id === target.tmdbId && (!item.mediaType || item.mediaType === target.mediaType))
+        .map(([gid]) => gid);
+      for (const gid of matchingGroupIds) {
+        await removeWatchGroupFromCloud(user.id, gid);
+      }
+      if (matchingGroupIds.length > 0) {
+        const removedSet = new Set(matchingGroupIds);
+        setHiddenWatchGroupIds((prev) => [...new Set([...prev, ...matchingGroupIds])]);
+        setWatchEvents((prev) => prev.filter((ev) => !ev.series_id || !removedSet.has(ev.series_id)));
+        const nextTmdbCache = { ...tmdbCoverCacheRef.current };
+        let changedTmdb = false;
+        for (const gid of matchingGroupIds) {
+          if (gid in nextTmdbCache) {
+            delete nextTmdbCache[gid];
+            changedTmdb = true;
+          }
+        }
+        if (changedTmdb) {
+          tmdbCoverCacheRef.current = nextTmdbCache;
+          writeTmdbCoverCache(nextTmdbCache);
+          setTmdbCoverCache(nextTmdbCache);
+          void saveSyncedTmdbCoverCache(user.id, nextTmdbCache).catch(() => {});
+        }
+        const nextAnimeCache = { ...animeCoverCacheRef.current };
+        let changedAnime = false;
+        for (const gid of matchingGroupIds) {
+          if (gid in nextAnimeCache) {
+            delete nextAnimeCache[gid];
+            changedAnime = true;
+          }
+        }
+        if (changedAnime) {
+          animeCoverCacheRef.current = nextAnimeCache;
+          writeAnimeCoverCache(nextAnimeCache);
+          setAnimeCoverCache(nextAnimeCache);
+          void saveSyncedAnimeCoverCache(user.id, nextAnimeCache).catch(() => {});
+        }
+      }
+      clearMainDossierStack();
+      setDossierTarget(null);
+      pushToast('Entrada excluída do Atlas.', 'success');
+    }
+  }
+
+  async function handleSaveAlias(id: number, alias: string) {
+    if (!user) return;
+    const next = { ...aliases };
+    if (alias) next[String(id)] = alias;
+    else delete next[String(id)];
+    await setPreference(user.id, 'aliases', next);
+    setAliases(next);
+    const linkedEntry = animeEntriesRef.current.find((entry) => entry.media.id === id);
+    const fallbackTitle = linkedEntry ? resolveMediaTitle(linkedEntry.media, next) : '';
+    const nextTitle = alias || fallbackTitle;
+    if (nextTitle) {
+      const cachePatch: Record<string, AnimeCoverCacheItem> = {};
+      for (const [gid, item] of Object.entries(animeCoverCacheRef.current)) {
+        if (!item || item.unmatched) continue;
+        const metaId = animeMetadata[gid]?.anilistId;
+        if (item.id === id || metaId === id) {
+          cachePatch[gid] = { ...item, title: nextTitle };
+        }
+      }
+      if (Object.keys(cachePatch).length > 0) {
+        handleUpdateAnimeCoverCache(cachePatch, { flush: true });
+      }
+    }
+    pushToast('Título preferido atualizado.', 'success');
+  }
+
   const sharedWatchGroups = useMemo(
     () => (sharedProfile ? groupWatchEventsBySeries(sharedProfile.watchEvents || []) : []),
     [sharedProfile],
@@ -3829,9 +4002,11 @@ export default function App() {
             animeCoverCache={animeCoverCache}
             tmdbCoverCache={tmdbCoverCache}
             aliases={aliases}
+            manualWatchEntries={manualWatchEntries}
             onOpenManga={(id) => openMangaDossier(id)}
             onOpenAnimeAniList={(id) => openAnimeAniListDossier(id)}
             onOpenAnimeSeries={(id) => openAnimeSeriesDossier(id)}
+            onOpenTmdb={openTmdbDossier}
             onOpenComic={openComicDossier}
           />
         }
@@ -3861,9 +4036,11 @@ export default function App() {
               animeCoverCache={animeCoverCache}
               tmdbCoverCache={tmdbCoverCache}
               aliases={aliases}
+              manualWatchEntries={manualWatchEntries}
               onOpenManga={(id) => openMangaDossier(id)}
               onOpenAnimeAniList={(id) => openAnimeAniListDossier(id)}
               onOpenAnimeSeries={(id) => openAnimeSeriesDossier(id)}
+              onOpenTmdb={openTmdbDossier}
               onOpenComic={openComicDossier}
             />
           }
@@ -3922,6 +4099,7 @@ export default function App() {
                 setDossierTarget(null);
                 pushToast('Obra removida da biblioteca local.', 'success');
               }}
+              onDeleteFromAtlas={userRole === 'admin' ? handleDeleteFromAtlas : undefined}
               onOpenManga={(id, discoverMedia) => openMangaDossier(id, discoverMedia)}
               onOpenAnimeAniList={(id, discoverMedia) => openAnimeAniListDossier(id, discoverMedia)}
               onOpenAnimeSeries={openAnimeSeriesDossier}
@@ -3950,14 +4128,7 @@ export default function App() {
                 }
                 pushToast('Avaliação crítica salva.', 'success');
               }}
-              onSaveAlias={async (id, alias) => {
-                const next = { ...aliases };
-                if (alias) next[String(id)] = alias;
-                else delete next[String(id)];
-                await setPreference(user.id, 'aliases', next);
-                setAliases(next);
-                pushToast('Título preferido atualizado.', 'success');
-              }}
+              onSaveAlias={handleSaveAlias}
               currentUserId={user.id}
               currentUserRole={userRole}
               onNotify={pushToast}
@@ -4654,14 +4825,7 @@ export default function App() {
         animeMetadata={animeMetadata}
         tmdbCoverCache={tmdbCoverCache}
         onClose={() => setModalTarget(null)}
-        onSaveAlias={async (id, alias) => {
-          const next = { ...aliases };
-          if (alias) next[String(id)] = alias;
-          else delete next[String(id)];
-          await setPreference(user.id, 'aliases', next);
-          setAliases(next);
-          pushToast('Título preferido atualizado.', 'success');
-        }}
+        onSaveAlias={handleSaveAlias}
         onSaveRating={async (mediaType, id, dimensions) => {
           await saveCriticalRating(user.id, mediaType, id, dimensions);
           if (mediaType === 'ANIME') {

@@ -63,6 +63,7 @@ import {
   getEntryFallbackUpdatedTs,
   getGroupLatestThumbnail,
   inferGroupSingleSeason,
+  isAnimeShortOrExtraGroup,
   isCompatibleCachedAnimeMatch,
   isSafeHttpUrl,
   isUnidentifiedWatchTitle,
@@ -212,6 +213,7 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
   const [platformFilter, setPlatformFilter] = useState(() =>
     typeof initialFilters.platformFilter === 'string' ? initialFilters.platformFilter : 'all',
   );
+  const [showShortsSection, setShowShortsSection] = useState(false);
   const [sort, setSort] = useState<CanonicalSortKey>(() =>
     normalizeSortKey(initialFilters.sort, 'recent'),
   );
@@ -861,8 +863,12 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
       );
     return animeGroups
       .filter((g) => {
-        const localMedia = matchedEntryByGroupId.get(g.id)?.media;
+        const matchedEntry = matchedEntryByGroupId.get(g.id);
+        const localMedia = matchedEntry?.media;
         const cached = coverCache[g.id];
+        if (!matchedEntry && isAnimeShortOrExtraGroup(g, cached, animeMetadata[g.id])) {
+          return false;
+        }
         const genres = localMedia?.genres || cached?.genres || [];
         const studios = [
           ...(localMedia ? extractAniListStudioNames(localMedia, 8) : []),
@@ -886,8 +892,23 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
   }, [animeGroups, matchedEntryByGroupId, coverCache, animeMetadata, animeRatings, aliases, statusFilter, yearFilter, genreFilter, studioFilter, platformFilter, query, sort, activityDateOverrides]);
 
   const unmatchedStreamingAll = useMemo(
-    () => animeGroups.filter((g) => !matchedEntryByGroupId.get(g.id)),
-    [animeGroups, matchedEntryByGroupId],
+    () =>
+      animeGroups.filter(
+        (g) =>
+          !matchedEntryByGroupId.get(g.id) &&
+          !isAnimeShortOrExtraGroup(g, coverCache[g.id], animeMetadata[g.id]),
+      ),
+    [animeGroups, matchedEntryByGroupId, coverCache, animeMetadata],
+  );
+
+  const unmatchedShortExtras = useMemo(
+    () =>
+      animeGroups.filter(
+        (g) =>
+          !matchedEntryByGroupId.get(g.id) &&
+          isAnimeShortOrExtraGroup(g, coverCache[g.id], animeMetadata[g.id]),
+      ),
+    [animeGroups, matchedEntryByGroupId, coverCache, animeMetadata],
   );
 
   const unmatchedStreamingGroups = useMemo(() => {
@@ -2324,6 +2345,42 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
                   Mostrar todos ({activeTotalCount})
                 </button>
               </div>
+            )}
+
+            {sourceTab !== 'anilist' && unmatchedShortExtras.length > 0 && (
+              <section
+                data-section="anime-shorts-extras"
+                className="rounded-2xl border border-white/[0.07] bg-[#111824]/70 p-4"
+              >
+                <button
+                  type="button"
+                  aria-expanded={showShortsSection}
+                  onClick={() => setShowShortsSection((prev) => !prev)}
+                  className="flex w-full items-center justify-between gap-3 text-left"
+                >
+                  <div>
+                    <h3 className="font-display text-sm font-semibold text-[#d7e0ec]">
+                      Curtas, extras e mini-animes ({unmatchedShortExtras.length})
+                    </h3>
+                    <p className="mt-0.5 text-[11px] text-[#8d9fb6]">
+                      Separados da grade principal por não terem vínculo ou metadados completos.
+                    </p>
+                  </div>
+                  <span className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-white/10 bg-[#0b1019] px-3 py-1.5 text-[11px] font-semibold text-[#cbd5e1]">
+                    {showShortsSection ? 'Ocultar' : 'Mostrar'}
+                    {showShortsSection ? (
+                      <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
+                    ) : (
+                      <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+                    )}
+                  </span>
+                </button>
+                {showShortsSection && (
+                  <div data-layout={layout} className={`mt-4 ${standardGridClass}`}>
+                    {unmatchedShortExtras.map((group) => renderStreamingCard(group, 'short'))}
+                  </div>
+                )}
+              </section>
             )}
           </>
         );
