@@ -10907,9 +10907,9 @@ test('107. Shared profile catalog parity: get_shared_profile keys/pagination, un
   assert.ok(gridStart > 0);
   const gridHtml = recentSectionHtml.slice(gridStart);
   const bleachCards = gridHtml.match(/<button type="button"[^>]*>[\s\S]*?<\/button>/g) || [];
-  const bleachCardTitles = gridHtml.match(/<p class="truncate text-sm font-semibold text-white">BLEACH: Sennen Kessen-hen<\/p>/g) || [];
+  const bleachCardTitles = gridHtml.match(/<p class="truncate text-sm font-semibold text-white">BLEACH: Thousand-Year Blood War<\/p>/g) || [];
   assert.equal(bleachCards.length, 1, 'recentAnimes must render exactly 1 card per consolidated group.id');
-  assert.equal(bleachCardTitles.length, 1, 'recentAnimes must render JP anime romaji title once per consolidated group.id');
+  assert.equal(bleachCardTitles.length, 1, 'recentAnimes must render JP anime English title once per consolidated group.id');
 
   // (d) readOnly isolation guards across ProfileView, AnimeWorkspace, SeriesMoviesWorkspace, MediaDossier
   const profileSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/ProfileView.tsx'), 'utf8');
@@ -11104,7 +11104,7 @@ test('108. Systemic parity: cache compaction/merge, Union-Find dedupe, multi-sea
   assert.equal(ordinalGroups[0].rows[0].episode, 1);
   assert.equal(ordinalGroups[0].rows[0].season, 1);
 
-  // (d) JP anime prefers romaji over English while KR/CN/TW keeps English priority (Prompt 7) and aliases/customTitle still win
+  // (d) Anime and KR/CN/TW titles prefer English over romaji (Prompt 5) while aliases/customTitle still win
   const shokugeki = {
     id: 20923,
     type: 'ANIME',
@@ -11123,17 +11123,17 @@ test('108. Systemic parity: cache compaction/merge, Union-Find dedupe, multi-sea
     countryOfOrigin: 'KR',
     title: { romaji: 'Geomjega Namgungsegareul Seuneun Beop', english: "The Sword Emperor's Rise of Namgung", native: '검제가 남궁세가를 세우는 법' },
   };
-  assert.equal(mh.resolveMediaTitle(shokugeki, {}), 'Shokugeki no Soma');
-  assert.equal(mh.resolveMediaTitle(dungeonMeshi, {}), 'Dungeon Meshi');
+  assert.equal(mh.resolveMediaTitle(shokugeki, {}), 'Food Wars!');
+  assert.equal(mh.resolveMediaTitle(dungeonMeshi, {}), 'Delicious in Dungeon');
   assert.equal(mh.resolveMediaTitle(dungeonMeshi, { '153518': 'Meu Alias' }), 'Meu Alias');
   assert.equal(mh.resolveMediaTitle(krWebtoon, {}), "The Sword Emperor's Rise of Namgung");
   assert.equal(
     mh.resolveWatchGroupTitle({ id: 'g-fw', title: 'Food Wars!' }, null, shokugeki, null, {}),
-    'Shokugeki no Soma',
+    'Food Wars!',
   );
   assert.equal(
     mh.resolveWatchGroupTitle({ id: 'g-dm', title: 'Delicious in Dungeon' }, null, dungeonMeshi, null, {}),
-    'Dungeon Meshi',
+    'Delicious in Dungeon',
   );
   assert.equal(
     mh.resolveWatchGroupTitle({ id: 'g-dm', title: 'Delicious in Dungeon' }, { customTitle: 'Custom Title' }, dungeonMeshi, null, {}),
@@ -13718,8 +13718,10 @@ test('Prompt 1B Etapa 2B-1: streaming import, Chernobyl, trilogia PT-BR, datas f
   assert.match(dossierSrc, /unmatched-title:/);
   assert.match(dossierSrc, /data-section="recomendacoes-descoberta"/);
 
+  const progressSrc = fs.readFileSync('src/lib/progress.ts', 'utf8');
+  assert.match(progressSrc, /BILINGUAL_FRANCHISE_ALIASES/);
   const searchSrc = fs.readFileSync('src/components/GlobalSearchBar.tsx', 'utf8');
-  assert.match(searchSrc, /BILINGUAL_FRANCHISE_ALIASES/);
+  assert.match(searchSrc, /expandSearchQueryVariants/);
   assert.match(searchSrc, /byCat\[item\.category\]\.length\s*<\s*12/);
 
   const appSrc = fs.readFileSync('src/App.tsx', 'utf8');
@@ -14951,7 +14953,7 @@ test('Prompt 1: banner full-bleed real, título clicável, subtítulos removidos
   // 1. Subtítulo de "Meu Perfil" removido no App.tsx e <main> full-bleed fora do container quando em perfil
   const appSrc = fs.readFileSync('src/App.tsx', 'utf8');
   assert.match(appSrc, /perfil:\s*\{[^}]*subtitle:\s*''/);
-  assert.match(appSrc, /!dossierTarget && !globalTagFilter && section === 'perfil'/);
+  assert.match(appSrc, /!dossierTarget && !globalTagFilter && !workspaceStudio && !workspacePerson && section === 'perfil'/);
 
   // 2. BannerHeader full-bleed real sem -mx-4 e com título clicável
   const bannerHtml = renderToStaticMarkup(
@@ -15402,4 +15404,332 @@ test('Prompt 4: edição modular do Perfil, paridade de recentes, emblemas por t
   assert.doesNotMatch(edgeSrc, /count:\s*'exact'/);
   assert.equal(tmdb.TMDB_MATCHER_VERSION, 10);
   assert.equal(mediaHelpers.ANIME_MATCHER_VERSION, 4);
+
+  // 6. Banner sem linha clara inferior e gradiente mais baixo preservando o centro da arte
+  const bannerSrc = fs.readFileSync('src/components/BannerHeader.tsx', 'utf8');
+  assert.doesNotMatch(bannerSrc, /fullBleed\s*\?\s*'w-full rounded-none border-b/);
+  assert.match(bannerSrc, /w-full rounded-none border-0/);
+  assert.match(bannerSrc, /rgba\(9,13,20,0\)_54%/);
+
+  // 7. Drag handle acessível e paridade visual de recentes (Mangás compacto + Séries com ProgressBar)
+  assert.match(profileSrc, /draggingSectionIdRef/);
+  assert.match(profileSrc, /role="button"\s*\n\s*tabIndex=\{0\}\s*\n\s*draggable/);
+  assert.match(html, /data-section="profile-recent-mangas"[\s\S]*?w-10 shrink-0/);
+  assert.match(html, /data-section="profile-recent-series"[\s\S]*?episódios assistidos/);
+
+  // 8. Classificação genérica evita vazar anime como série (originalTitle nativo, genreIds 16, manualMeta.anilistId)
+  const genericEntries = [
+    {
+      anilist_id: 999999,
+      media_type: 'ANIME',
+      status: 'CURRENT',
+      progress: 1,
+      media: {
+        id: 999999,
+        format: 'TV',
+        title: {
+          romaji: 'Nippon Sangoku: The Three Nations of the Crimson Sun',
+          english: 'The Three Nations of the Crimson Sun',
+          native: '日本三國',
+        },
+      },
+    },
+  ];
+  assert.equal(
+    mediaHelpers.classifyWatchGroupKind(
+      {
+        id: 'pv:series:localized',
+        title: 'Três Nações do Sol Carmesim',
+        rows: [{ id: '1', provider: 'prime', series: 'Três Nações do Sol Carmesim', episode: 1, date: '2026-12-01' }],
+      },
+      genericEntries,
+      {},
+      {},
+      {},
+      { 'pv:series:localized': { id: 123, mediaType: 'tv', originalLanguage: 'ja', originCountries: ['JP'], originalTitle: '日本三國' } },
+    ),
+    'anime',
+  );
+  assert.equal(
+    mediaHelpers.classifyWatchGroupKind(
+      {
+        id: 'pv:series:genre-id',
+        title: 'Obra JP Animada',
+        rows: [{ id: '2', provider: 'prime', series: 'Obra JP Animada', episode: 1, date: '2026-12-01' }],
+      },
+      [],
+      {},
+      {},
+      {},
+      { 'pv:series:genre-id': { id: 456, mediaType: 'tv', originalLanguage: 'ja', originCountries: ['JP'], genreIds: [16, 18] } },
+    ),
+    'anime',
+  );
+  assert.equal(
+    mediaHelpers.classifyWatchGroupKind(
+      {
+        id: 'pv:series:linked',
+        title: 'Título Diferente',
+        rows: [{ id: '3', provider: 'prime', series: 'Título Diferente', episode: 1, date: '2026-12-01' }],
+      },
+      [],
+      {},
+      {},
+      {},
+      {},
+      undefined,
+      { 'pv:series:linked': { anilistId: 999999 } },
+    ),
+    'anime',
+  );
+  // Live-action japonês sem gênero de animação continua sendo série
+  assert.equal(
+    mediaHelpers.classifyWatchGroupKind(
+      {
+        id: 'nf:series:jdrama',
+        title: 'Drama Japonês Live',
+        rows: [{ id: '4', provider: 'netflix', series: 'Drama Japonês Live', episode: 1, date: '2026-12-01' }],
+      },
+      [],
+      {},
+      {},
+      {},
+      { 'nf:series:jdrama': { id: 789, mediaType: 'tv', originalLanguage: 'ja', originCountries: ['JP'], genres: ['Drama'] } },
+    ),
+    'series',
+  );
+  // 9. Grade de 3 colunas restaurada (Top 5 full-width + esquerda/centro/direita + mapa de calor compacto)
+  assert.match(html, /data-column="full"[\s\S]*?data-section="profile-top5"/);
+  assert.match(html, /data-section="profile-3col-grid"/);
+  assert.match(html, /data-column="left"[\s\S]*?Gêneros favoritos/);
+  assert.match(html, /data-column="center"[\s\S]*?data-section="profile-recent-mangas"/);
+  assert.match(html, /data-column="right"[\s\S]*?Mapa de atividade/);
+  const activitySrc = fs.readFileSync('src/components/ActivityCharts.tsx', 'utf8');
+  assert.match(activitySrc, /compact \? 'max-w-\[320px\]'/);
 });
+
+test('134. Prompt 5: Top 5 com normalização GlobalSearchBar/manuais/coroa/auto-save/homônimos, nota bayesiana, títulos de anime em inglês, enriquecimento global TMDb e sem duplicatas no MediaDossier', () => {
+  const fs = require('node:fs');
+  const mh = loadTsModule('src/lib/mediaHelpers.ts');
+  const progress = loadTsModule('src/lib/progress.ts');
+  const sortHelpers = loadTsModule('src/lib/sortHelpers.ts');
+
+  // 1. Títulos de anime em inglês com fallback romaji, prioridade para alias e normalização Gin Tama -> Gintama
+  assert.equal(mh.normalizeKnownTitleVariant('Gin Tama'), 'Gintama');
+  assert.equal(mh.normalizeKnownTitleVariant('gin tama°'), 'Gintama°');
+  const elusive = {
+    id: 162896,
+    type: 'ANIME',
+    countryOfOrigin: 'JP',
+    title: { english: 'The Elusive Samurai', romaji: 'Nige Jouzu no Wakagimi', native: '逃げ上手の若君' },
+  };
+  assert.equal(mh.resolveMediaTitle(elusive, {}), 'The Elusive Samurai');
+  assert.equal(mh.resolveMediaTitle(elusive, { '162896': 'Samurai Esquivo' }), 'Samurai Esquivo');
+  const noEnglish = {
+    id: 1,
+    type: 'ANIME',
+    countryOfOrigin: 'JP',
+    title: { english: null, romaji: 'Gin Tama', native: '銀魂' },
+  };
+  assert.equal(mh.resolveMediaTitle(noEnglish, {}), 'Gintama');
+
+  // 2. Normalização compartilhada (Se7en <-> Seven, PT/EN Silêncio dos Inocentes <-> Silence of the Lambs, 007 intacto)
+  assert.match(progress.normalizeSearchStylizedText('Se7en'), /\bseven\b/);
+  assert.equal(progress.normalizeSearchStylizedText('007'), '007');
+  const silVariants = progress.expandSearchQueryVariants('O Silêncio dos Inocentes').map((v) => v.phrase);
+  assert.ok(silVariants.some((p) => p.includes('silence of the lambs')));
+  const sevenVariants = progress.expandSearchQueryVariants('Seven').map((v) => v.phrase);
+  assert.ok(sevenVariants.includes('se7en'));
+
+  // 3. Ordenação bayesiana ponderada (IMDb Top 250) com fallback seguro sem voteCount
+  const prior = sortHelpers.computeBayesianPriorMean([10, 8.8, 7.0, 6.2]);
+  const obscureTen = sortHelpers.computeWeightedRating(10.0, 5, prior, 1000, true);
+  const classic = sortHelpers.computeWeightedRating(8.8, 20000, prior, 1000, true);
+  assert.ok(classic > obscureTen, 'classic with many votes must outrank obscure 10.0 with 5 votes');
+  assert.equal(sortHelpers.computeWeightedRating(9.3, null, prior, 1000, false), 9.3, 'legacy fallback when no voteCount exists');
+
+  // 4. Reuso em GlobalSearchBar & ProfileView + preservação de sequências de filmes
+  const gsbSrc = fs.readFileSync('src/components/GlobalSearchBar.tsx', 'utf8');
+  assert.match(gsbSrc, /expandSearchQueryVariants/);
+  assert.match(gsbSrc, /normalizeSearchStylizedText/);
+
+  const profileSrc = fs.readFileSync('src/components/ProfileView.tsx', 'utf8');
+  assert.match(profileSrc, /manualWatchEntries\?: ManualWatchEntriesMap;/);
+  assert.match(profileSrc, /function updateTop5\(updater: \(prev: Top5Map\) => Top5Map\)/);
+  assert.match(profileSrc, /const withHomonymYears =/);
+  assert.match(profileSrc, /expandSearchQueryVariants/);
+  assert.match(profileSrc, /normalizeSearchStylizedText/);
+  assert.match(profileSrc, /if \(!q && top5Tab !== 'filmes'\)/);
+  assert.match(profileSrc, /for \(const \[mKey, mVal\] of Object\.entries\(manualWatchEntries \|\| \{\}\)\)/);
+  assert.match(profileSrc, /mt-6 grid grid-cols-2 gap-3 pt-2 sm:grid-cols-3 lg:grid-cols-5/);
+  assert.match(profileSrc, /data-top5-slot=\{idx \+ 1\}/);
+  assert.match(profileSrc, /<Crown className="h-3\.5 w-3\.5" aria-hidden="true" \/>/);
+
+  // 5. SeriesMoviesWorkspace usa nota bayesiana no sort 'public' e bannerOptions
+  const seriesSrc = fs.readFileSync('src/components/SeriesMoviesWorkspace.tsx', 'utf8');
+  assert.match(seriesSrc, /computeWeightedRating/);
+  assert.match(seriesSrc, /bayesianStats\.scoreByGroupId\.get\(a\.group\.id\)/);
+
+  // 6. MediaDossier sem barra de progresso duplicada e sem selo duplicado quando formulário manual está aberto
+  const dossierSrc = fs.readFileSync('src/components/MediaDossier.tsx', 'utf8');
+  assert.match(dossierSrc, /\{!manualWatchOpen && \(\s*<div className="inline-flex flex-wrap items-center gap-2 rounded-lg border border-emerald-400\/35/);
+  assert.match(dossierSrc, /\{target\.kind === 'tmdb' &&\s*effectiveMediaType === 'tv' &&\s*manualProg &&/);
+
+  // 7. App.tsx passa manualWatchEntries ao ProfileView, propaga genreIds e executa enriquecimento global TMDb
+  const appSrc = fs.readFileSync('src/App.tsx', 'utf8');
+  assert.match(appSrc, /<ProfileView[\s\S]*?manualWatchEntries=\{manualWatchEntries\}/);
+  assert.match(appSrc, /globalTmdbAttemptedRef/);
+  assert.match(appSrc, /parsedGenreIds\.length > 0 \? \{ genreIds: parsedGenreIds \} : \{\}/);
+
+  // 8. Travas e tipos preservados
+  assert.doesNotMatch(appSrc, /count:\s*'exact'/);
+  const atlasTypesSrc = fs.readFileSync('src/types/atlas.ts', 'utf8');
+  assert.match(atlasTypesSrc, /genreIds\?: number\[\];/);
+  assert.match(atlasTypesSrc, /voteCount\?: number \| null;/);
+  const tmdbSrc = fs.readFileSync('src/lib/tmdb.ts', 'utf8');
+  assert.match(tmdbSrc, /TMDB_MATCHER_VERSION\s*=\s*10/);
+  assert.match(tmdbSrc, /voteCount: dossier\.voteCount \?\? null/);
+  assert.match(fs.readFileSync('src/lib/mediaHelpers.ts', 'utf8'), /ANIME_MATCHER_VERSION\s*=\s*4/);
+});
+
+test('135. Prompt 6: páginas dedicadas de Estúdios e Pessoas, busca de pessoas, recomendações por tags e seção de Livros com timer/CSV/Kindle', () => {
+  const fs = require('node:fs');
+  const books = loadTsModule('src/lib/books.ts');
+  const tmdb = loadTsModule('src/lib/tmdb.ts');
+
+  // 1. Estúdios e Pessoas em página dedicada com alternância Na minha coleção / Catálogo completo
+  const studioSrc = fs.readFileSync('src/components/StudioDossierModal.tsx', 'utf8');
+  assert.match(studioSrc, /variant\?: 'modal' \| 'page'/);
+  assert.match(studioSrc, /data-page="studio-dossier"/);
+  assert.match(studioSrc, /Na minha coleção/);
+  assert.match(studioSrc, /Catálogo completo/);
+  assert.match(studioSrc, /fetchAniListStudioCatalog/);
+  assert.match(studioSrc, /Nenhum resultado encontrado/);
+  assert.doesNotMatch(studioSrc, /Nenhuma obra/);
+
+  const personSrc = fs.readFileSync('src/components/PersonDossierModal.tsx', 'utf8');
+  assert.match(personSrc, /variant\?: 'modal' \| 'page'/);
+  assert.match(personSrc, /data-page="person-dossier"/);
+  assert.match(personSrc, /Na minha coleção/);
+  assert.match(personSrc, /Catálogo completo/);
+  assert.match(personSrc, /Nenhum resultado encontrado/);
+  assert.doesNotMatch(personSrc, /Nenhuma obra/);
+
+  // 2. Busca global inclui pessoas (TMDB cache + AniList staff) e usa "Nenhum resultado encontrado"
+  const gsbSrc = fs.readFileSync('src/components/GlobalSearchBar.tsx', 'utf8');
+  assert.match(gsbSrc, /readCachedTmdbPeopleIndex/);
+  assert.match(gsbSrc, /searchAniListStaff/);
+  assert.match(gsbSrc, /Nenhum resultado encontrado para/);
+  assert.doesNotMatch(gsbSrc, /Nenhuma obra encontrada/);
+  assert.doesNotMatch(fs.readFileSync('src/components/MangaWorkspace.tsx', 'utf8'), /Nenhuma obra encontrada/);
+  assert.doesNotMatch(fs.readFileSync('src/components/ReviewsHubView.tsx', 'utf8'), /Nenhuma obra encontrada/);
+
+  // 3. App.tsx renderiza Estúdios e Pessoas como páginas dedicadas e inclui rota Livros
+  const appSrc = fs.readFileSync('src/App.tsx', 'utf8');
+  assert.match(appSrc, /<StudioDossierModal\s+variant="page"/);
+  assert.match(appSrc, /<PersonDossierModal\s+variant="page"/);
+  assert.match(appSrc, /section === 'livros'/);
+  assert.match(appSrc, /<BooksView userId=\{user\.id\}/);
+  assert.match(fs.readFileSync('src/components/SidebarNav.tsx', 'utf8'), /id: 'livros'/);
+  assert.match(fs.readFileSync('src/types/atlas.ts', 'utf8'), /\| 'livros'/);
+
+  // 4. Recomendações cruzadas priorizam tags/keywords específicas antes de gêneros genéricos
+  const animeHits = tmdb.findCrossMediaAnimeMangaMatches({
+    genres: ['Drama', 'Crime', 'Thriller'],
+    title: 'Breaking Bad',
+    overview: 'A chemistry teacher builds a cartel empire.',
+    keywords: ['cartel', 'chemistry', 'methamphetamine'],
+    animeEntries: [
+      {
+        anilist_id: 1,
+        media_type: 'ANIME',
+        status: 'COMPLETED',
+        score: 8,
+        progress: 12,
+        media: {
+          id: 1,
+          format: 'TV',
+          title: { english: 'Generic Drama Show', romaji: 'Generic Drama Show' },
+          genres: ['Drama', 'Crime', 'Thriller'],
+          averageScore: 80,
+          tags: [],
+        },
+      },
+      {
+        anilist_id: 2,
+        media_type: 'ANIME',
+        status: 'COMPLETED',
+        score: 9,
+        progress: 12,
+        media: {
+          id: 2,
+          format: 'TV',
+          title: { english: 'Cartel Chemistry Story', romaji: 'Cartel Chemistry Story' },
+          genres: ['Drama'],
+          averageScore: 78,
+          tags: [{ name: 'Cartel', rank: 80 }, { name: 'Chemistry', rank: 85 }],
+        },
+      },
+    ],
+    mangaEntries: [],
+  });
+  assert.ok(animeHits.length >= 1);
+  assert.equal(animeHits[0].title, 'Cartel Chemistry Story');
+
+  // 5. Livros: timer persistente, sessão manual e importadores CSV (Goodreads/Calibre) + Kindle My Clippings.txt
+  const t0 = 1_700_000_000_000;
+  const started = books.startBookTimer('b1', 'Duna', t0);
+  assert.equal(books.getBookTimerElapsedMs(started, t0 + 120_000), 120_000);
+  const paused = books.pauseBookTimer(started, t0 + 120_000);
+  assert.equal(paused.running, false);
+  assert.equal(books.getBookTimerElapsedMs(paused, t0 + 500_000), 120_000);
+  const resumed = books.resumeBookTimer(paused, t0 + 500_000);
+  const sess = books.buildSessionFromTimer(resumed, 15, 'Cap. 1', t0 + 680_000);
+  assert.equal(sess.minutes, 5);
+  assert.equal(sess.pagesRead, 15);
+  assert.equal(sess.origin, 'timer');
+
+  const grCsv = [
+    'Title,Author,Number of Pages,My Rating,Exclusive Shelf,Date Read,ISBN13',
+    '"Duna","Frank Herbert",688,5,read,2026/05/10,="9788576573135"',
+    '"O Hobbit","J.R.R. Tolkien",336,0,currently-reading,,',
+  ].join('\n');
+  const grParsed = books.parseCalibreOrGoodreadsCsv(grCsv, t0);
+  assert.equal(grParsed.format, 'goodreads');
+  assert.equal(grParsed.books.length, 2);
+  assert.equal(grParsed.books[0].status, 'COMPLETED');
+  assert.equal(grParsed.books[0].rating, 10);
+  assert.equal(grParsed.books[1].status, 'READING');
+
+  const calCsv = [
+    'title,authors,author_sort,pages,rating,tags',
+    '"Fundação","Isaac Asimov","Asimov, Isaac",256,4,"sci-fi, clássico"',
+  ].join('\n');
+  const calParsed = books.parseCalibreOrGoodreadsCsv(calCsv, t0);
+  assert.equal(calParsed.format, 'calibre');
+  assert.equal(calParsed.books.length, 1);
+
+  const kindleTxt = [
+    'Neuromancer (William Gibson)',
+    '- Your Highlight on page 12 | Location 180-185 | Added on Monday, June 1, 2026 9:00:00 PM',
+    '',
+    'The sky above the port was the color of television, tuned to a dead channel.',
+    '==========',
+    'Neuromancer (William Gibson)',
+    '- Your Note on page 12 | Location 185 | Added on Monday, June 1, 2026 9:01:00 PM',
+    '',
+    'Frase clássica de abertura.',
+    '==========',
+  ].join('\n');
+  const kindleParsed = books.parseKindleClippings(kindleTxt, t0);
+  assert.equal(kindleParsed.books.length, 1);
+  assert.equal(kindleParsed.books[0].title, 'Neuromancer');
+  assert.equal(kindleParsed.highlights.length, 2);
+  assert.equal(kindleParsed.highlights[0].type, 'highlight');
+  assert.equal(kindleParsed.highlights[1].type, 'note');
+
+  // 6. Travas intactas
+  assert.doesNotMatch(appSrc, /count:\s*'exact'/);
+});
+
+

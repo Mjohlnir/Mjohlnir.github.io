@@ -78,9 +78,9 @@ export function BannerHeader({
   return (
     <section
       data-section={fullBleed ? 'profile-banner-fullbleed' : undefined}
-      className={`relative overflow-hidden bg-[#111824] ${
+      className={`relative overflow-hidden bg-[#090d14] ${
         fullBleed
-          ? 'w-full rounded-none border-b border-white/[0.08]'
+          ? 'w-full rounded-none border-0'
           : 'rounded-2xl border border-white/[0.08]'
       } ${tall ? (fullBleed ? 'min-h-[210px] sm:min-h-[250px]' : 'min-h-[240px] sm:min-h-[300px]') : ''}`}
     >
@@ -97,15 +97,17 @@ export function BannerHeader({
       <div
         aria-hidden="true"
         className={`absolute inset-0 ${
-          tall
-            ? 'bg-gradient-to-t from-[#090d14] via-[#090d14]/65 to-[#090d14]/25'
-            : 'bg-gradient-to-t from-[#090d14] via-[#090d14]/80 to-[#090d14]/45'
+          fullBleed
+            ? 'bg-[linear-gradient(to_bottom,rgba(9,13,20,0)_0%,rgba(9,13,20,0)_54%,rgba(9,13,20,0.42)_72%,rgba(9,13,20,0.88)_90%,#090d14_100%)]'
+            : tall
+              ? 'bg-[linear-gradient(to_bottom,rgba(9,13,20,0)_0%,rgba(9,13,20,0)_45%,rgba(9,13,20,0.55)_72%,#090d14_100%)]'
+              : 'bg-gradient-to-t from-[#090d14] via-[#090d14]/80 to-[#090d14]/45'
         }`}
       />
       {fullBleed && (
         <div
           aria-hidden="true"
-          className="absolute inset-0 bg-gradient-to-r from-[#090d14]/75 via-[#090d14]/25 to-[#090d14]/40"
+          className="absolute inset-0 bg-[linear-gradient(to_right,rgba(9,13,20,0.72)_0%,rgba(9,13,20,0.2)_24%,rgba(9,13,20,0)_48%,rgba(9,13,20,0)_82%,rgba(9,13,20,0.34)_100%)]"
         />
       )}
 

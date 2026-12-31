@@ -49,6 +49,7 @@ interface SidebarNavProps {
     series?: number;
     filmes?: number;
     quadrinhos?: number;
+    livros?: number;
     criticas?: number;
     ongoingPending: number;
     auditIssues: number;
@@ -145,6 +146,13 @@ export function SidebarNav({
           label: 'Quadrinhos',
           icon: Library,
           badge: counts.quadrinhos && counts.quadrinhos > 0 ? counts.quadrinhos : undefined,
+          badgeTone: 'amber',
+        },
+        {
+          id: 'livros',
+          label: 'Livros',
+          icon: BookMarked,
+          badge: counts.livros && counts.livros > 0 ? counts.livros : undefined,
           badgeTone: 'amber',
         },
       ],

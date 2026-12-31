@@ -69,6 +69,49 @@ export function compareOptionalNumberDesc(
   return titleA || titleB ? collator.compare(titleA, titleB) : 0;
 }
 
+/**
+ * Computes the catalog prior mean (C) across entries with valid positive ratings.
+ */
+export function computeBayesianPriorMean(
+  ratings: Array<number | null | undefined>,
+  fallbackMean = 6.8,
+): number {
+  let sum = 0;
+  let count = 0;
+  for (const r of ratings) {
+    if (typeof r === 'number' && Number.isFinite(r) && r > 0) {
+      sum += r;
+      count++;
+    }
+  }
+  return count > 0 ? sum / count : fallbackMean;
+}
+
+/**
+ * IMDb Top 250 Bayesian weighted rating:
+ *   WR = (v / (v + m)) * R + (m / (v + m)) * C
+ * Safe fallback: when catalogHasVotes is false (no item has cached voteCount yet),
+ * returns raw rating R so legacy caches still sort meaningfully.
+ */
+export function computeWeightedRating(
+  rating: number | null | undefined,
+  voteCount: number | null | undefined,
+  priorMean: number,
+  minVotes = 1000,
+  catalogHasVotes = true,
+): number | null {
+  if (typeof rating !== 'number' || !Number.isFinite(rating) || rating <= 0) {
+    return null;
+  }
+  if (!catalogHasVotes) return rating;
+  const v =
+    typeof voteCount === 'number' && Number.isFinite(voteCount) && voteCount > 0
+      ? voteCount
+      : 0;
+  const m = Math.max(1, minVotes);
+  return (v / (v + m)) * rating + (m / (v + m)) * priorMean;
+}
+
 export const SORT_OPTION_LABELS = {
   manga: {
     recent: 'Lidos recentemente',

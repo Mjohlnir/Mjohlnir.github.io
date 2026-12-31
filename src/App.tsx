@@ -4,6 +4,7 @@ import { X } from 'lucide-react';
 import { AdminUsersView } from '@/src/components/AdminUsersView';
 import { AnimeWorkspace } from '@/src/components/AnimeWorkspace';
 import { AuthGate, PENDING_INVITE_STORAGE_KEY } from '@/src/components/AuthGate';
+import BooksView from '@/src/components/BooksView';
 import { ComicsWorkspace } from '@/src/components/ComicsWorkspace';
 import { DataAuditView } from '@/src/components/DataAuditView';
 import { DiscoverView } from '@/src/components/DiscoverView';
@@ -267,6 +268,10 @@ const SECTION_META: Record<MainSection, { title: string; subtitle: string }> = {
     title: 'Quadrinhos',
     subtitle: 'Estante de HQs e graphic novels preparada para Comic Vine / Metron',
   },
+  livros: {
+    title: 'Livros',
+    subtitle: 'Biblioteca local com timer de leitura, sessões manuais e importador CSV/Kindle',
+  },
   criticas: {
     title: 'Críticas',
     subtitle: 'Notas e análises da comunidade com comentários e menções @usuario',
@@ -306,7 +311,12 @@ type StableTmdbClassifyCache = Record<
   {
     id?: number;
     mediaType?: string;
+    title?: string | null;
+    ptTitle?: string | null;
+    originalTitle?: string | null;
+    englishTitle?: string | null;
     genres?: string[];
+    genreIds?: number[];
     originalLanguage?: string | null;
     originCountries?: string[];
   }
@@ -338,18 +348,23 @@ function buildStableTmdbCacheForClassify(
     if (!v || v.unmatched) continue;
     const hasId = typeof v.id === 'number' && v.id > 0;
     const hasAnimMeta =
-      Array.isArray(v.genres) &&
-      v.genres.length > 0 &&
+      ((Array.isArray(v.genres) && v.genres.length > 0) ||
+        (Array.isArray(v.genreIds) && v.genreIds.length > 0)) &&
       Boolean(v.originalLanguage || (Array.isArray(v.originCountries) && v.originCountries.length));
     if (!hasId && !hasAnimMeta) continue;
     obj[k] = {
       ...(hasId ? { id: v.id } : {}),
       ...(v.mediaType === 'tv' || v.mediaType === 'movie' ? { mediaType: v.mediaType } : {}),
+      ...(v.title ? { title: v.title } : {}),
+      ...(v.ptTitle ? { ptTitle: v.ptTitle } : {}),
+      ...(v.originalTitle ? { originalTitle: v.originalTitle } : {}),
+      ...(v.englishTitle ? { englishTitle: v.englishTitle } : {}),
       ...(v.originalLanguage ? { originalLanguage: v.originalLanguage } : {}),
       ...(Array.isArray(v.originCountries) && v.originCountries.length
         ? { originCountries: v.originCountries }
         : {}),
       ...(Array.isArray(v.genres) && v.genres.length ? { genres: v.genres } : {}),
+      ...(Array.isArray(v.genreIds) && v.genreIds.length ? { genreIds: v.genreIds } : {}),
     };
   }
   return obj;
@@ -402,6 +417,7 @@ function classifyCatalogWatchGroups(params: {
     params.aliases,
     params.categoryOverrides,
     params.tmdbCoverCache,
+    params.manualTmdbMeta,
   );
   const kindById: Record<string, WatchMediaKind> = {};
   const animeOnlyGroups: AnimeSeriesGroup[] = [];
@@ -417,6 +433,7 @@ function classifyCatalogWatchGroups(params: {
       params.categoryOverrides,
       params.tmdbCoverCache,
       seriesParentKeys,
+      params.manualTmdbMeta,
     );
     kindById[g.id] = kind;
     if (kind === 'series') seriesGroups.push(g);
@@ -608,6 +625,8 @@ export default function App() {
   const prevSharedSlugRef = useRef<string | null>(null);
   const autoActivityAttemptedKey = useRef('');
   const autoStaffAttemptedKey = useRef('');
+  const globalTmdbAttemptedRef = useRef<Set<string>>(new Set());
+  const globalTmdbUnavailableRef = useRef(false);
   const mangaEntriesRef = useRef<LibraryEntry[]>([]);
   mangaEntriesRef.current = mangaEntries;
   const animeEntriesRef = useRef<LibraryEntry[]>([]);
@@ -842,42 +861,46 @@ export default function App() {
       if (!v || v.unmatched) continue;
       const hasId = typeof v.id === 'number' && v.id > 0;
       const hasAnimMeta =
-        Array.isArray(v.genres) &&
-        v.genres.length > 0 &&
+        ((Array.isArray(v.genres) && v.genres.length > 0) ||
+          (Array.isArray(v.genreIds) && v.genreIds.length > 0)) &&
         Boolean(v.originalLanguage || (Array.isArray(v.originCountries) && v.originCountries.length));
       if (!hasId && !hasAnimMeta) continue;
       const mType = v.mediaType === 'tv' ? 'tv' : v.mediaType === 'movie' ? 'movie' : '';
       const lang = v.originalLanguage || '';
       const countries = (v.originCountries || []).join(',');
       const genres = (v.genres || []).join(',');
-      entries.push(`${k}\t${mType}\t${hasId ? v.id : 0}\t${lang}\t${countries}\t${genres}`);
+      const genreIds = (v.genreIds || []).join(',');
+      const tTitle = String(v.title || '').replace(/[\t\n]/g, ' ');
+      const tPt = String(v.ptTitle || '').replace(/[\t\n]/g, ' ');
+      const tOrig = String(v.originalTitle || '').replace(/[\t\n]/g, ' ');
+      const tEng = String(v.englishTitle || '').replace(/[\t\n]/g, ' ');
+      entries.push(`${k}\t${mType}\t${hasId ? v.id : 0}\t${lang}\t${countries}\t${genres}\t${genreIds}\t${tTitle}\t${tPt}\t${tOrig}\t${tEng}`);
     }
     entries.sort();
     return entries.join('\n');
   }, [tmdbCoverCache]);
 
   const stableTmdbCoverCacheForMerge = useMemo(() => {
-    const obj: Record<
-      string,
-      {
-        id?: number;
-        mediaType?: string;
-        genres?: string[];
-        originalLanguage?: string | null;
-        originCountries?: string[];
-      }
-    > = {};
+    const obj: StableTmdbClassifyCache = {};
     if (!tmdbMatchedCacheSig) return obj;
     for (const entry of tmdbMatchedCacheSig.split('\n')) {
-      const [key, mediaType, idStr, lang, countriesStr, genresStr] = entry.split('\t');
+      const [key, mediaType, idStr, lang, countriesStr, genresStr, genreIdsStr, tTitle, tPt, tOrig, tEng] = entry.split('\t');
       if (!key) continue;
       const id = Number(idStr);
+      const parsedGenreIds = genreIdsStr
+        ? genreIdsStr.split(',').map((n) => Number(n)).filter((n) => Number.isFinite(n) && n > 0)
+        : [];
       obj[key] = {
         ...(id > 0 ? { id } : {}),
         ...(mediaType ? { mediaType } : {}),
+        ...(tTitle ? { title: tTitle } : {}),
+        ...(tPt ? { ptTitle: tPt } : {}),
+        ...(tOrig ? { originalTitle: tOrig } : {}),
+        ...(tEng ? { englishTitle: tEng } : {}),
         ...(lang ? { originalLanguage: lang } : {}),
         ...(countriesStr ? { originCountries: countriesStr.split(',').filter(Boolean) } : {}),
         ...(genresStr ? { genres: genresStr.split(',').filter(Boolean) } : {}),
+        ...(parsedGenreIds.length > 0 ? { genreIds: parsedGenreIds } : {}),
       };
     }
     return obj;
@@ -1566,6 +1589,8 @@ export default function App() {
         loadedUserId.current = '';
         autoActivityAttemptedKey.current = '';
         autoStaffAttemptedKey.current = '';
+        globalTmdbAttemptedRef.current.clear();
+        globalTmdbUnavailableRef.current = false;
         dossierOriginSectionRef.current = null;
         clearAllWorkspaceViewStates();
         setDossierTarget(null);
@@ -1902,6 +1927,119 @@ export default function App() {
       cancelled = true;
     };
   }, [user, loadingAccount, accountHydratedForUid, activityLoading, missingMangaStaffCount]);
+
+  // Lightweight global TMDb enrichment so uncached watch groups (e.g., Prime/Netflix/Jellyfin animes)
+  // are classified consistently across Perfil/Animes/Séries before opening individual tabs.
+  useEffect(() => {
+    if (
+      !user ||
+      loadingAccount ||
+      accountHydratedForUid !== user.id ||
+      watchEvents.length === 0 ||
+      globalTmdbUnavailableRef.current
+    ) {
+      return;
+    }
+
+    const candidates: Array<{ group: AnimeSeriesGroup; expectedType: 'tv' | 'movie' }> = [];
+    const seen = new Set<string>();
+    const enqueue = (list: AnimeSeriesGroup[], expectedType: 'tv' | 'movie') => {
+      for (const g of list) {
+        if (!g?.id || seen.has(g.id)) continue;
+        seen.add(g.id);
+        if (globalTmdbAttemptedRef.current.has(g.id)) continue;
+        if (categoryOverrides[g.id] === 'anime') continue;
+        const cached = tmdbCoverCacheRef.current[g.id];
+        const cachedVer = cached?.matcherVersion ?? 1;
+        const hasClassifyMeta = Boolean(
+          cached &&
+            !cached.unmatched &&
+            ((Array.isArray(cached.genres) && cached.genres.length > 0) ||
+              (Array.isArray(cached.genreIds) && cached.genreIds.length > 0)) &&
+            (cached.originalLanguage ||
+              (Array.isArray(cached.originCountries) && cached.originCountries.length > 0)),
+        );
+        if (cached && cachedVer >= TMDB_MATCHER_VERSION && (hasClassifyMeta || cached.unmatched || cached.reviewStatus)) {
+          continue;
+        }
+        const manualTmdbId = animeMetadata[g.id]?.tmdbId;
+        if ((isUnidentifiedWatchTitle(g.title) || isNonWorkNoiseTitle(g.title)) && !manualTmdbId && !cached?.id) {
+          continue;
+        }
+        candidates.push({ group: g, expectedType });
+      }
+    };
+
+    enqueue(watchGroupClassification.seriesGroups, 'tv');
+    enqueue(watchGroupClassification.movieGroups, 'movie');
+
+    if (candidates.length === 0) return;
+    candidates.sort((a, b) => (b.group.latestDate || '').localeCompare(a.group.latestDate || ''));
+    const batch = candidates.slice(0, 10);
+    for (const item of batch) {
+      globalTmdbAttemptedRef.current.add(item.group.id);
+    }
+
+    let cancelled = false;
+    void (async () => {
+      const patch: Record<string, TmdbCoverCacheItem> = {};
+      for (const { group, expectedType } of batch) {
+        if (cancelled || globalTmdbUnavailableRef.current) break;
+        const cached = tmdbCoverCacheRef.current[group.id];
+        const manualTmdbId = animeMetadata[group.id]?.tmdbId;
+        const yearMatch = (group.latestDate || '').match(/\b(19|20)\d{2}\b/);
+        const year = yearMatch ? Number(yearMatch[0]) : null;
+        try {
+          let targetId = manualTmdbId || (cached && !cached.unmatched && cached.id ? cached.id : 0);
+          let resolvedType: 'tv' | 'movie' =
+            cached?.mediaType === 'movie' || cached?.mediaType === 'tv' ? cached.mediaType : expectedType;
+          if (!targetId) {
+            const res = await searchTmdbBestMatchWithFallback({
+              title: group.title,
+              year,
+              expectedType,
+              originalTitle: cached?.originalTitle ?? null,
+              originalLanguage: cached?.originalLanguage ?? null,
+            });
+            if (!res.configured) {
+              globalTmdbUnavailableRef.current = true;
+              break;
+            }
+            if (!res.match) continue;
+            targetId = res.match.id;
+            resolvedType = res.match.mediaType;
+          }
+          const dossierRes = await fetchTmdbDossierCloud(targetId, resolvedType);
+          if (!dossierRes.configured) {
+            globalTmdbUnavailableRef.current = true;
+            break;
+          }
+          if (dossierRes.dossier) {
+            patch[group.id] = buildTmdbCoverCacheItem(dossierRes.dossier);
+          }
+        } catch {
+          // Non-blocking background enrichment
+        }
+      }
+      if (!cancelled && Object.keys(patch).length > 0) {
+        handleUpdateTmdbCoverCache(patch);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    user,
+    loadingAccount,
+    accountHydratedForUid,
+    watchEvents.length,
+    watchGroupClassification.seriesGroups,
+    watchGroupClassification.movieGroups,
+    animeMetadata,
+    categoryOverrides,
+    handleUpdateTmdbCoverCache,
+  ]);
 
   async function handleSyncAniList(targetUsername?: string, mediaType: MediaType = 'MANGA') {
     if (!user) return;
@@ -3949,23 +4087,33 @@ export default function App() {
     return <AuthGate initialError={authError} />;
   }
 
-  const activeMeta = dossierTarget
+  const activeMeta = workspaceStudio
     ? {
-        title: 'Dossiê da Obra',
-        subtitle:
-          dossierTarget.kind === 'crunchyroll'
-            ? resolveWatchGroupTitle(
-                dossierTarget.group,
-                animeMetadata[dossierTarget.group.id],
-                null,
-                animeCoverCache[dossierTarget.group.id],
-                aliases,
-              )
-            : dossierTarget.kind === 'tmdb'
-              ? dossierTarget.preview?.title || 'Detalhes completos (TMDB)'
-              : resolveMediaTitle(dossierTarget.entry.media, aliases) || 'Detalhes completos',
+        title: workspaceStudio.name,
+        subtitle: 'Estúdio / Produtora · página dedicada',
       }
-    : SECTION_META[section];
+    : workspacePerson
+      ? {
+          title: workspacePerson.name,
+          subtitle: workspacePerson.role || 'Ficha de pessoa · página dedicada',
+        }
+      : dossierTarget
+        ? {
+            title: 'Dossiê da Obra',
+            subtitle:
+              dossierTarget.kind === 'crunchyroll'
+                ? resolveWatchGroupTitle(
+                    dossierTarget.group,
+                    animeMetadata[dossierTarget.group.id],
+                    null,
+                    animeCoverCache[dossierTarget.group.id],
+                    aliases,
+                  )
+                : dossierTarget.kind === 'tmdb'
+                  ? dossierTarget.preview?.title || 'Detalhes completos (TMDB)'
+                  : resolveMediaTitle(dossierTarget.entry.media, aliases) || 'Detalhes completos',
+          }
+        : SECTION_META[section];
 
   const mainBackLabel =
     dossierHistoryStack.length > 0
@@ -3980,6 +4128,8 @@ export default function App() {
           clearMainDossierStack();
           setDossierTarget(null);
           setGlobalTagFilter(null);
+          setWorkspaceStudio(null);
+          setWorkspacePerson(null);
           setSection(next);
         }}
         collapsed={sidebarCollapsed}
@@ -4072,12 +4222,64 @@ export default function App() {
 
         <main
           className={
-            !dossierTarget && !globalTagFilter && section === 'perfil'
+            !dossierTarget && !globalTagFilter && !workspaceStudio && !workspacePerson && section === 'perfil'
               ? 'w-full flex-1'
               : 'mx-auto w-full max-w-[1440px] flex-1 px-4 py-7 sm:px-6 lg:px-8'
           }
         >
-          {dossierTarget ? (
+          {workspaceStudio ? (
+            <StudioDossierModal
+              variant="page"
+              studio={workspaceStudio}
+              onClose={() => setWorkspaceStudio(null)}
+              animeEntries={animeEntries}
+              comicsEntries={comics}
+              animeGroups={watchGroupClassification.animeOnlyGroups}
+              seriesGroups={watchGroupClassification.seriesGroups}
+              movieGroups={watchGroupClassification.movieGroups}
+              animeMetadata={animeMetadata}
+              animeCoverCache={animeCoverCache}
+              tmdbCoverCache={tmdbCoverCache}
+              aliases={aliases}
+              animeRatings={animeRatings}
+              onOpenAnimeAniList={(id) => {
+                setWorkspaceStudio(null);
+                openAnimeAniListDossier(id);
+              }}
+              onOpenAnimeSeries={(seriesId) => {
+                setWorkspaceStudio(null);
+                openAnimeSeriesDossier(seriesId);
+              }}
+              onOpenTmdb={(id, mt) => {
+                setWorkspaceStudio(null);
+                openTmdbDossier(id, mt);
+              }}
+              onOpenComic={(comicId) => {
+                setWorkspaceStudio(null);
+                openComicDossier(comicId);
+              }}
+            />
+          ) : workspacePerson ? (
+            <PersonDossierModal
+              variant="page"
+              person={workspacePerson}
+              onClose={() => setWorkspacePerson(null)}
+              animeEntries={animeEntries}
+              mangaEntries={mangaEntries}
+              comicsEntries={comics}
+              manualWatchEntries={manualWatchEntries}
+              aliases={aliases}
+              onOpenTmdb={(id, mt) => {
+                setWorkspacePerson(null);
+                openTmdbDossier(id, mt);
+              }}
+              onOpenMediaById={(id, type) => {
+                setWorkspacePerson(null);
+                if (type === 'ANIME') openAnimeAniListDossier(id);
+                else openMangaDossier(id);
+              }}
+            />
+          ) : dossierTarget ? (
             <MediaDossier
               target={dossierTarget}
               watchGroupKind={
@@ -4229,6 +4431,7 @@ export default function App() {
                 setGlobalTagFilter(null);
                 setSection(next);
               }}
+              manualWatchEntries={manualWatchEntries}
               layoutEditToken={profileLayoutEditToken}
             />
           ) : section === 'acompanhamento' ? (
@@ -4372,6 +4575,8 @@ export default function App() {
               }}
               onNotify={pushToast}
             />
+          ) : section === 'livros' ? (
+            <BooksView userId={user.id} onNotify={pushToast} />
           ) : section === 'criticas' ? (
             <ReviewsHubView
               currentUserId={user.id}
@@ -4899,56 +5104,6 @@ export default function App() {
         onOpenDossier={(t) => {
           setModalTarget(null);
           navigateToDossier(t);
-        }}
-      />
-
-      <StudioDossierModal
-        studio={workspaceStudio}
-        onClose={() => setWorkspaceStudio(null)}
-        animeEntries={animeEntries}
-        comicsEntries={comics}
-        animeGroups={watchGroupClassification.animeOnlyGroups}
-        seriesGroups={watchGroupClassification.seriesGroups}
-        movieGroups={watchGroupClassification.movieGroups}
-        animeMetadata={animeMetadata}
-        animeCoverCache={animeCoverCache}
-        tmdbCoverCache={tmdbCoverCache}
-        aliases={aliases}
-        animeRatings={animeRatings}
-        onOpenAnimeAniList={(id) => {
-          setWorkspaceStudio(null);
-          openAnimeAniListDossier(id);
-        }}
-        onOpenAnimeSeries={(seriesId) => {
-          setWorkspaceStudio(null);
-          openAnimeSeriesDossier(seriesId);
-        }}
-        onOpenTmdb={(id, mt) => {
-          setWorkspaceStudio(null);
-          openTmdbDossier(id, mt);
-        }}
-        onOpenComic={(comicId) => {
-          setWorkspaceStudio(null);
-          openComicDossier(comicId);
-        }}
-      />
-
-      <PersonDossierModal
-        person={workspacePerson}
-        onClose={() => setWorkspacePerson(null)}
-        animeEntries={animeEntries}
-        mangaEntries={mangaEntries}
-        comicsEntries={comics}
-        manualWatchEntries={manualWatchEntries}
-        aliases={aliases}
-        onOpenTmdb={(id, mt) => {
-          setWorkspacePerson(null);
-          openTmdbDossier(id, mt);
-        }}
-        onOpenMediaById={(id, type) => {
-          setWorkspacePerson(null);
-          if (type === 'ANIME') openAnimeAniListDossier(id);
-          else openMangaDossier(id);
         }}
       />
 

@@ -2387,19 +2387,21 @@ export function MediaDossier({
                       : [];
                     return (
                       <div className="space-y-2">
-                        <div className="inline-flex flex-wrap items-center gap-2 rounded-lg border border-emerald-400/35 bg-emerald-500/10 px-3 py-1.5 text-xs text-emerald-200">
-                          <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
-                          <span>
-                            {isPartial ? 'Em andamento' : 'Assistido'} (
-                            {MANUAL_WATCH_ORIGIN_LABELS[currentManualWatch.origin] || 'Manual'})
-                            {currentManualWatch.watchedDate
-                              ? ` em ${formatIsoDate(currentManualWatch.watchedDate)}`
-                              : ''}
-                            {currentManualWatch.season != null
-                              ? ` · T${currentManualWatch.season}`
-                              : ''}
-                          </span>
-                        </div>
+                        {!manualWatchOpen && (
+                          <div className="inline-flex flex-wrap items-center gap-2 rounded-lg border border-emerald-400/35 bg-emerald-500/10 px-3 py-1.5 text-xs text-emerald-200">
+                            <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>
+                              {isPartial ? 'Em andamento' : 'Assistido'} (
+                              {MANUAL_WATCH_ORIGIN_LABELS[currentManualWatch.origin] || 'Manual'})
+                              {currentManualWatch.watchedDate
+                                ? ` em ${formatIsoDate(currentManualWatch.watchedDate)}`
+                                : ''}
+                              {currentManualWatch.season != null
+                                ? ` · T${currentManualWatch.season}`
+                                : ''}
+                            </span>
+                          </div>
+                        )}
                         {rewatches.length > 0 && (
                           <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[#cbd5e1]">
                             {rewatches.map((rw, idx) => (
@@ -2436,7 +2438,8 @@ export function MediaDossier({
                             ))}
                           </div>
                         )}
-                        {effectiveMediaType === 'tv' &&
+                        {target.kind === 'tmdb' &&
+                          effectiveMediaType === 'tv' &&
                           manualProg &&
                           (currentManualWatch.episodesWatched != null ||
                             currentManualWatch.totalEpisodes != null) && (

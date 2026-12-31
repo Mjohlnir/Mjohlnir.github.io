@@ -793,13 +793,14 @@ export function findCrossMediaAnimeMangaMatches({
     const userScore = entry.score > 0 ? entry.score : 0;
     const commScore = (entry.media.averageScore || 0) / 10;
     const rank =
-      matchedKeywords.length * 100 +
+      matchedKeywords.length * 140 +
       specificCount * 24 +
-      (matchedGenres.length - specificCount) * 5 +
+      (matchedGenres.length - specificCount) * 4 +
       titleAffinity +
       userScore * 1.5 +
       commScore * 0.8 +
-      (entry.status === 'COMPLETED' ? 3 : 0);
+      (entry.status === 'COMPLETED' ? 3 : 0) -
+      (targetKeywords.length > 0 && matchedKeywords.length === 0 && titleAffinity === 0 ? 40 : 0);
 
     const orderedMatched = [...matchedGenres].sort(
       (a, b) =>
@@ -878,12 +879,13 @@ export function findCrossMediaAnimeMangaMatches({
     }
     const userScore = comic.rating && comic.rating > 0 ? comic.rating : 0;
     const rank =
-      matchedKeywords.length * 100 +
+      matchedKeywords.length * 140 +
       specificCount * 24 +
-      (matchedGenres.length - specificCount) * 5 +
+      (matchedGenres.length - specificCount) * 4 +
       titleAffinity +
       userScore * 1.4 +
-      (comic.status === 'COMPLETED' ? 3 : 0);
+      (comic.status === 'COMPLETED' ? 3 : 0) -
+      (targetKeywords.length > 0 && matchedKeywords.length === 0 && titleAffinity === 0 ? 40 : 0);
     const orderedMatched = [...matchedGenres].sort(
       (a, b) =>
         Number(!BROAD_CROSS_MEDIA_GENRES.has(b)) - Number(!BROAD_CROSS_MEDIA_GENRES.has(a)),
@@ -910,7 +912,14 @@ export function findCrossMediaAnimeMangaMatches({
   }
 
   const effectiveLimit = Number.isFinite(limit) && limit > 0 ? Math.trunc(limit) : 12;
-  return results.sort((a, b) => b.score - a.score).slice(0, effectiveLimit);
+  const keywordBacked = results.filter(
+    (r) =>
+      r.reason.includes('Tema específico:') ||
+      r.reason.includes('Tema:') ||
+      r.reason.includes('Título / franquia'),
+  );
+  const pool = keywordBacked.length >= Math.min(3, effectiveLimit) ? keywordBacked : results;
+  return pool.sort((a, b) => b.score - a.score).slice(0, effectiveLimit);
 }
 
 export function findCrossMediaTmdbMatches({
@@ -1003,11 +1012,12 @@ export function findCrossMediaTmdbMatches({
       continue;
     }
     const rank =
-      matchedKeywords.length * 100 +
+      matchedKeywords.length * 140 +
       specificCount * 24 +
-      (matchedGenres.length - specificCount) * 5 +
+      (matchedGenres.length - specificCount) * 4 +
       titleAffinity +
-      (cached.voteAverage || 0) * 1.1;
+      (cached.voteAverage || 0) * 1.1 -
+      (targetKeywords.length > 0 && matchedKeywords.length === 0 && titleAffinity === 0 ? 40 : 0);
 
     const orderedMatched = [...matchedGenres].sort(
       (a, b) =>
@@ -1035,7 +1045,11 @@ export function findCrossMediaTmdbMatches({
   }
 
   const effectiveLimit = Number.isFinite(limit) && limit > 0 ? Math.trunc(limit) : 12;
-  return results.sort((a, b) => b.score - a.score).slice(0, effectiveLimit);
+  const keywordBacked = results.filter(
+    (r) => r.reason.includes('Tema:') || r.reason.includes('Tema específico:') || r.reason.includes('Título / franquia'),
+  );
+  const pool = keywordBacked.length >= Math.min(3, effectiveLimit) ? keywordBacked : results;
+  return pool.sort((a, b) => b.score - a.score).slice(0, effectiveLimit);
 }
 
 export function readTmdbCoverCache(): Record<string, TmdbCoverCacheItem> {
@@ -1079,6 +1093,9 @@ export function compactTmdbCoverCacheItem(
       : {}),
     ...(overview ? { overview } : {}),
     ...(Array.isArray(item.genres) && item.genres.length > 0 ? { genres: item.genres } : {}),
+    ...(Array.isArray(item.genreIds) && item.genreIds.length > 0
+      ? { genreIds: item.genreIds.filter((n) => typeof n === 'number' && Number.isFinite(n) && n > 0) }
+      : {}),
     ...(Array.isArray(item.networks) && item.networks.length > 0
       ? {
           networks: [...new Set(item.networks.map((n) => String(n || '').trim()).filter(Boolean))].slice(0, 6),
@@ -1090,6 +1107,9 @@ export function compactTmdbCoverCacheItem(
         }
       : {}),
     ...(typeof item.voteAverage === 'number' ? { voteAverage: item.voteAverage } : {}),
+    ...(typeof item.voteCount === 'number' && Number.isFinite(item.voteCount) && item.voteCount >= 0
+      ? { voteCount: Math.trunc(item.voteCount) }
+      : {}),
     ...(typeof item.year === 'number' ? { year: item.year } : {}),
     ...(item.imdbId ? { imdbId: item.imdbId } : {}),
     ...(item.status ? { status: item.status } : {}),
@@ -1187,6 +1207,7 @@ export function buildTmdbCoverCacheItem(dossier: TmdbDossier): TmdbCoverCacheIte
     ...(networks.length > 0 ? { networks } : {}),
     ...(studios.length > 0 ? { studios } : {}),
     voteAverage: dossier.voteAverage ?? null,
+    voteCount: dossier.voteCount ?? null,
     year: dossier.year ?? null,
     imdbId: dossier.imdbId ?? null,
     status: dossier.status ?? null,
@@ -1445,6 +1466,18 @@ export function mergeTmdbCoverCaches(
             ? b.originCountries
             : sameId
               ? a.originCountries
+              : undefined,
+        genreIds:
+          Array.isArray(b.genreIds) && b.genreIds.length > 0
+            ? b.genreIds
+            : sameId
+              ? a.genreIds
+              : undefined,
+        voteCount:
+          typeof b.voteCount === 'number' && Number.isFinite(b.voteCount)
+            ? b.voteCount
+            : sameId
+              ? a.voteCount
               : undefined,
         networks:
           Array.isArray(b.networks) && b.networks.length > 0
@@ -1717,6 +1750,64 @@ function getParsedTmdbPersonStore(): Record<
   } catch {
     return {};
   }
+}
+
+export interface CachedTmdbPersonIndexEntry {
+  id: number;
+  name: string;
+  role: string;
+  photoUrl: string | null;
+  count: number;
+}
+
+/**
+ * Reads cast/crew and full person profiles already cached in localStorage
+ * so GlobalSearchBar can match actors/directors (e.g., James Gandolfini, Ryan Gosling)
+ * immediately without extra backend calls.
+ */
+export function readCachedTmdbPeopleIndex(): CachedTmdbPersonIndexEntry[] {
+  if (typeof window === 'undefined') return [];
+  const agg = new Map<number, CachedTmdbPersonIndexEntry>();
+  const add = (id: number, name: string, role: string, photoUrl?: string | null) => {
+    const cleanName = (name || '').trim();
+    if (!Number.isFinite(id) || id <= 0 || !cleanName) return;
+    const prev = agg.get(id);
+    if (prev) {
+      prev.count += 1;
+      if (!prev.photoUrl && photoUrl) prev.photoUrl = photoUrl;
+      return;
+    }
+    agg.set(id, { id: Math.trunc(id), name: cleanName, role: role || 'Elenco / Equipe', photoUrl: photoUrl || null, count: 1 });
+  };
+  try {
+    const personStore = getParsedTmdbPersonStore();
+    for (const entry of Object.values(personStore || {})) {
+      const p = entry?.person;
+      if (!p?.id || !p?.name) continue;
+      add(p.id, p.name, p.knownForDepartment || 'Elenco / Equipe', p.profileUrl || null);
+    }
+  } catch {
+    // ignore
+  }
+  try {
+    const rawDossiers = JSON.parse(localStorage.getItem(TMDB_DOSSIER_CACHE_KEY) || '{}') as Record<
+      string,
+      { dossier?: TmdbDossier }
+    >;
+    for (const entry of Object.values(rawDossiers || {})) {
+      const d = entry?.dossier;
+      if (!d) continue;
+      for (const c of d.cast || []) {
+        if (c?.id && c?.name) add(c.id, c.name, c.character ? `Atuação (${c.character})` : 'Atuação', c.profileUrl || null);
+      }
+      for (const c of d.crew || []) {
+        if (c?.id && c?.name) add(c.id, c.name, c.job || c.department || 'Equipe', c.profileUrl || null);
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return [...agg.values()];
 }
 
 export function readCachedTmdbPerson(personId: number): TmdbPersonDossier | null {

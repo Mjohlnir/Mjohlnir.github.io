@@ -65,6 +65,8 @@ import {
 import { doesReviewMatchMedia } from '@/src/lib/reviews';
 import {
   compareOptionalNumberDesc,
+  computeBayesianPriorMean,
+  computeWeightedRating,
   normalizeSortKey,
   SORT_OPTION_LABELS,
   type CanonicalSortKey,
@@ -330,7 +332,9 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
       const localDossier =
         !readOnly &&
         tmdbId &&
-        ((isSeries && !hasTmdbSeriesEpisodeMeta(tmdbCached)) || !isSafeHttpUrl(tmdbCached?.url))
+        ((isSeries && !hasTmdbSeriesEpisodeMeta(tmdbCached)) ||
+          !isSafeHttpUrl(tmdbCached?.url) ||
+          typeof tmdbCached?.voteCount !== 'number')
           ? readCachedTmdbDossier(tmdbMediaTypeForLocal, tmdbId)
           : null;
       const meta = hasTmdbMatch
@@ -342,6 +346,12 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
             communityRating: baseMeta.communityRating ?? tmdbCached?.voteAverage ?? null,
           }
         : baseMeta;
+      const voteCount =
+        typeof localDossier?.voteCount === 'number' && Number.isFinite(localDossier.voteCount)
+          ? localDossier.voteCount
+          : typeof tmdbCached?.voteCount === 'number' && Number.isFinite(tmdbCached.voteCount)
+            ? tmdbCached.voteCount
+            : null;
 
       const seasons = [
         ...new Set(
@@ -482,11 +492,28 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
         tmdbCached,
         personalScore,
         popularity: cachedPopularity,
+        voteCount,
         uniqueEpisodeCount,
         studioNames,
       };
     });
   }, [groups, animeMetadata, tmdbCoverCache, isSeries, ambiguousTitleKeys, activityDateOverrides, bulkBatchByGroupId, readOnly, userReviews]);
+
+  const bayesianStats = useMemo(() => {
+    const priorMean = computeBayesianPriorMean(enriched.map((x) => x.meta.communityRating));
+    const hasAnyVotes = enriched.some(
+      (x) => typeof x.voteCount === 'number' && Number.isFinite(x.voteCount) && x.voteCount > 0,
+    );
+    const minVotes = isSeries ? 500 : 1000;
+    const scoreByGroupId = new Map<string, number | null>();
+    for (const x of enriched) {
+      scoreByGroupId.set(
+        x.group.id,
+        computeWeightedRating(x.meta.communityRating, x.voteCount, priorMean, minVotes, hasAnyVotes),
+      );
+    }
+    return { priorMean, hasAnyVotes, minVotes, scoreByGroupId };
+  }, [enriched, isSeries]);
 
   const availablePlatforms = useMemo(() => {
     const counts = new Map<string, number>();
@@ -629,8 +656,8 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
         }
         if (sort === 'public') {
           return compareOptionalNumberDesc(
-            a.meta.communityRating,
-            b.meta.communityRating,
+            bayesianStats.scoreByGroupId.get(a.group.id) ?? null,
+            bayesianStats.scoreByGroupId.get(b.group.id) ?? null,
             a.displayTitle,
             b.displayTitle,
           );
@@ -1087,7 +1114,11 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
   const bannerOptions: BannerOption[] = useMemo(() => {
     return enriched
       .slice()
-      .sort((a, b) => (b.meta.communityRating ?? 0) - (a.meta.communityRating ?? 0))
+      .sort(
+        (a, b) =>
+          (bayesianStats.scoreByGroupId.get(b.group.id) ?? 0) -
+          (bayesianStats.scoreByGroupId.get(a.group.id) ?? 0),
+      )
       .slice(0, 25)
       .map((item) => ({
         id: item.group.id,
@@ -1095,7 +1126,7 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
         image: item.coverUrl,
         score: item.meta.communityRating ?? 0,
       }));
-  }, [enriched]);
+  }, [enriched, bayesianStats]);
 
   const activeAdvancedCount = [
     genreFilter,

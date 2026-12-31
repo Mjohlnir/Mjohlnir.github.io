@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  ArrowLeft,
   ChevronLeft,
   ChevronRight,
   ExternalLink,
@@ -62,6 +63,7 @@ interface PersonDossierModalProps {
     type: 'ANIME' | 'MANGA',
     fromPerson?: PersonDossierTarget,
   ) => void;
+  variant?: 'modal' | 'page';
 }
 
 const CREDITS_PER_PAGE = 12;
@@ -113,7 +115,9 @@ export default function PersonDossierModal({
   aliases = {},
   onOpenTmdb,
   onOpenMediaById,
+  variant = 'modal',
 }: PersonDossierModalProps) {
+  const [scopeMode, setScopeMode] = useState<'collection' | 'catalog'>('catalog');
   const [tmdbData, setTmdbData] = useState<TmdbPersonDossier | null>(null);
   const [anilistData, setAnilistData] = useState<AniListStaffDossier | null>(null);
   const [loading, setLoading] = useState(false);
@@ -122,6 +126,7 @@ export default function PersonDossierModal({
 
   useEffect(() => {
     if (!person) return;
+    setScopeMode('catalog');
     setPage(0);
     setError(null);
     setTmdbData(null);
@@ -226,9 +231,11 @@ export default function PersonDossierModal({
     tmdbData?.birthday ? `Nasc. ${tmdbData.birthday}` : null,
   ].filter(Boolean);
 
-  const totalPages = Math.max(1, Math.ceil(portfolio.works.length / CREDITS_PER_PAGE));
+  const scopedWorks =
+    scopeMode === 'collection' ? portfolio.works.filter((w) => w.inCatalog) : portfolio.works;
+  const totalPages = Math.max(1, Math.ceil(scopedWorks.length / CREDITS_PER_PAGE));
   const safePage = Math.min(page, totalPages - 1);
-  const visibleWorks = portfolio.works.slice(
+  const visibleWorks = scopedWorks.slice(
     safePage * CREDITS_PER_PAGE,
     (safePage + 1) * CREDITS_PER_PAGE,
   );
@@ -246,26 +253,47 @@ export default function PersonDossierModal({
     }
   };
 
-  return (
-    <div
-      className="fixed inset-0 z-[90] flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs"
-      role="dialog"
-      aria-modal="true"
-      aria-label={`Ficha de ${displayName}`}
-      onClick={onClose}
-    >
+  const innerContent = (
       <div
-        className="relative max-h-[88vh] w-full max-w-3xl overflow-y-auto rounded-xl border border-ink/15 bg-paper shadow-2xl"
+        className={
+          variant === 'page'
+            ? 'relative w-full rounded-2xl border border-ink/15 bg-paper shadow-lg'
+            : 'relative max-h-[88vh] w-full max-w-3xl overflow-y-auto rounded-xl border border-ink/15 bg-paper shadow-2xl'
+        }
         onClick={(e) => e.stopPropagation()}
       >
-        <button
-          type="button"
-          onClick={onClose}
-          aria-label="Fechar ficha"
-          className="absolute right-4 top-4 z-10 flex h-8 w-8 items-center justify-center rounded-md border border-ink/15 bg-surface text-muted transition hover:border-ink/40 hover:text-ink"
-        >
-          <X className="h-4 w-4" />
-        </button>
+        {variant === 'page' ? (
+          <div className="flex items-center justify-between border-b border-ink/10 px-6 py-3 md:px-8">
+            <button
+              type="button"
+              onClick={onClose}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-ink/15 bg-surface px-3 py-1.5 text-xs font-semibold text-ink transition hover:border-ink/35"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+              Voltar
+            </button>
+            {externalUrl && (
+              <a
+                href={externalUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1 text-xs font-medium text-muted hover:text-ink"
+              >
+                Perfil externo
+                <ExternalLink className="h-3 w-3" aria-hidden="true" />
+              </a>
+            )}
+          </div>
+        ) : (
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Fechar ficha"
+            className="absolute right-4 top-4 z-10 flex h-8 w-8 items-center justify-center rounded-md border border-ink/15 bg-surface text-muted transition hover:border-ink/40 hover:text-ink"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        )}
 
         <div className="p-6 md:p-8">
           <div className="flex flex-col gap-5 sm:flex-row sm:items-start">
@@ -347,9 +375,36 @@ export default function PersonDossierModal({
 
           <div className="mt-6 border-t border-ink/10 pt-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <h3 className="font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-muted">
-                Obras e créditos ({portfolio.works.length})
-              </h3>
+              <div className="inline-flex rounded-lg border border-ink/15 bg-surface p-0.5" role="tablist" aria-label="Escopo da pessoa">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={scopeMode === 'collection'}
+                  onClick={() => {
+                    setScopeMode('collection');
+                    setPage(0);
+                  }}
+                  className={`rounded-md px-2.5 py-1 text-xs font-semibold transition ${
+                    scopeMode === 'collection' ? 'bg-ink text-paper' : 'text-muted hover:text-ink'
+                  }`}
+                >
+                  Na minha coleção ({portfolio.catalogCount})
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={scopeMode === 'catalog'}
+                  onClick={() => {
+                    setScopeMode('catalog');
+                    setPage(0);
+                  }}
+                  className={`rounded-md px-2.5 py-1 text-xs font-semibold transition ${
+                    scopeMode === 'catalog' ? 'bg-ink text-paper' : 'text-muted hover:text-ink'
+                  }`}
+                >
+                  Catálogo completo ({portfolio.works.length})
+                </button>
+              </div>
               {totalPages > 1 && (
                 <div className="flex items-center gap-1.5">
                   <button
@@ -381,7 +436,7 @@ export default function PersonDossierModal({
               <p className="mt-3 text-xs text-muted">
                 {loading
                   ? 'Consultando créditos…'
-                  : 'Nenhuma obra encontrada para esta pessoa ainda.'}
+                  : 'Nenhum resultado encontrado para esta pessoa ainda.'}
               </p>
             ) : (
               <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4">
@@ -460,6 +515,25 @@ export default function PersonDossierModal({
           </div>
         </div>
       </div>
+  );
+
+  if (variant === 'page') {
+    return (
+      <div className="w-full" data-page="person-dossier" aria-label={`Ficha de ${displayName}`}>
+        {innerContent}
+      </div>
+    );
+  }
+
+  return (
+    <div
+      className="fixed inset-0 z-[90] flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs"
+      role="dialog"
+      aria-modal="true"
+      aria-label={`Ficha de ${displayName}`}
+      onClick={onClose}
+    >
+      {innerContent}
     </div>
   );
 }

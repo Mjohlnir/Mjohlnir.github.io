@@ -1652,6 +1652,193 @@ const STAFF_DOSSIER_QUERY = `
   }
 `;
 
+const STUDIO_CATALOG_QUERY = `
+  query StudioCatalog($search: String!, $page: Int!, $perPage: Int!) {
+    Studio(search: $search) {
+      id
+      name
+      isAnimationStudio
+      favourites
+      siteUrl
+      media(page: $page, perPage: $perPage, sort: POPULARITY_DESC) {
+        pageInfo {
+          hasNextPage
+          total
+        }
+        nodes {
+          id
+          type
+          format
+          seasonYear
+          averageScore
+          episodes
+          siteUrl
+          startDate {
+            year
+          }
+          coverImage {
+            large
+            medium
+          }
+          title {
+            romaji
+            english
+            native
+          }
+        }
+      }
+    }
+  }
+`;
+
+const STAFF_SEARCH_QUERY = `
+  query StaffSearch($search: String!, $perPage: Int!) {
+    Page(page: 1, perPage: $perPage) {
+      staff(search: $search, sort: FAVOURITES_DESC) {
+        id
+        name {
+          full
+          native
+        }
+        primaryOccupations
+        image {
+          medium
+          large
+        }
+      }
+    }
+  }
+`;
+
+export interface AniListStudioCatalogItem {
+  id: number;
+  title: string;
+  format: string | null;
+  year: number | null;
+  averageScore: number | null;
+  episodes: number | null;
+  coverUrl: string | null;
+  siteUrl: string | null;
+}
+
+export interface AniListStudioCatalogResult {
+  id: number;
+  name: string;
+  isAnimationStudio: boolean;
+  favourites: number;
+  siteUrl: string | null;
+  hasNextPage: boolean;
+  total: number;
+  items: AniListStudioCatalogItem[];
+}
+
+export async function fetchAniListStudioCatalog(
+  studioName: string,
+  page = 1,
+  perPage = 24,
+): Promise<AniListStudioCatalogResult | null> {
+  const cleanName = studioName.trim();
+  if (!cleanName) return null;
+  const safePage = Math.max(1, Math.trunc(page));
+  const safePerPage = Math.min(48, Math.max(1, Math.trunc(perPage)));
+  const data = await anilistQuery<{
+    Studio?: {
+      id?: number;
+      name?: string;
+      isAnimationStudio?: boolean;
+      favourites?: number;
+      siteUrl?: string | null;
+      media?: {
+        pageInfo?: { hasNextPage?: boolean; total?: number | null } | null;
+        nodes?: Array<{
+          id?: number;
+          format?: string | null;
+          seasonYear?: number | null;
+          averageScore?: number | null;
+          episodes?: number | null;
+          siteUrl?: string | null;
+          startDate?: { year?: number | null } | null;
+          coverImage?: { large?: string | null; medium?: string | null } | null;
+          title?: { romaji?: string | null; english?: string | null; native?: string | null } | null;
+        } | null> | null;
+      } | null;
+    } | null;
+  }>(
+    STUDIO_CATALOG_QUERY,
+    { search: cleanName, page: safePage, perPage: safePerPage },
+    {
+      persistKey: `studio-catalog:v1:${cleanName.toLowerCase()}:p${safePage}`,
+      ttlMs: ANILIST_STAFF_DOSSIER_TTL_MS,
+    },
+  );
+  const studio = data?.Studio;
+  if (!studio?.id || !studio.name) return null;
+  const nodes = studio.media?.nodes || [];
+  const items: AniListStudioCatalogItem[] = [];
+  for (const node of nodes) {
+    if (!node?.id) continue;
+    const title =
+      node.title?.english?.trim() ||
+      node.title?.romaji?.trim() ||
+      node.title?.native?.trim() ||
+      `Anime #${node.id}`;
+    items.push({
+      id: node.id,
+      title,
+      format: node.format ?? null,
+      year: node.seasonYear ?? node.startDate?.year ?? null,
+      averageScore: typeof node.averageScore === 'number' ? node.averageScore : null,
+      episodes: typeof node.episodes === 'number' ? node.episodes : null,
+      coverUrl: node.coverImage?.large || node.coverImage?.medium || null,
+      siteUrl: node.siteUrl ?? null,
+    });
+  }
+  return {
+    id: studio.id,
+    name: studio.name,
+    isAnimationStudio: Boolean(studio.isAnimationStudio),
+    favourites: typeof studio.favourites === 'number' ? studio.favourites : 0,
+    siteUrl: studio.siteUrl ?? null,
+    hasNextPage: Boolean(studio.media?.pageInfo?.hasNextPage),
+    total: typeof studio.media?.pageInfo?.total === 'number' ? studio.media.pageInfo.total : items.length,
+    items,
+  };
+}
+
+export async function searchAniListStaff(
+  query: string,
+  perPage = 6,
+): Promise<Array<{ id: number; name: string; role: string; photoUrl: string | null }>> {
+  const clean = query.trim();
+  if (clean.length < 3) return [];
+  const data = await anilistQuery<{
+    Page?: {
+      staff?: Array<{
+        id?: number;
+        name?: { full?: string | null; native?: string | null } | null;
+        primaryOccupations?: Array<string | null> | null;
+        image?: { medium?: string | null; large?: string | null } | null;
+      } | null> | null;
+    } | null;
+  }>(
+    STAFF_SEARCH_QUERY,
+    { search: clean, perPage: Math.min(12, Math.max(1, perPage)) },
+    {
+      persistKey: `staff-search:v1:${clean.toLowerCase()}`,
+      ttlMs: ANILIST_STAFF_DOSSIER_TTL_MS,
+    },
+  );
+  const staff = data?.Page?.staff || [];
+  return staff
+    .filter((s): s is NonNullable<typeof s> & { id: number } => Boolean(s?.id && s?.name?.full?.trim()))
+    .map((s) => ({
+      id: s.id,
+      name: s.name!.full!.trim(),
+      role: (s.primaryOccupations || []).filter(Boolean).slice(0, 2).join(', ') || 'Equipe criativa',
+      photoUrl: s.image?.medium || s.image?.large || null,
+    }));
+}
+
 export async function fetchAniListStaffDossier(
   staffId: number,
   options: { skipCache?: boolean } = {},

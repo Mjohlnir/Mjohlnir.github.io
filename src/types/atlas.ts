@@ -6,6 +6,7 @@ export type MainSection =
   | 'series'
   | 'filmes'
   | 'quadrinhos'
+  | 'livros'
   | 'criticas'
   | 'ranking'
   | 'estatisticas'
@@ -369,9 +370,11 @@ export interface TmdbCoverCacheItem {
   originCountries?: string[];
   overview?: string | null;
   genres?: string[];
+  genreIds?: number[];
   networks?: string[];
   studios?: string[];
   voteAverage?: number | null;
+  voteCount?: number | null;
   year?: number | null;
   imdbId?: string | null;
   status?: string | null;

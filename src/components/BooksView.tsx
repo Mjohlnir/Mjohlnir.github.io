@@ -1,0 +1,793 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  BookOpen,
+  CheckCircle2,
+  Clock,
+  FileUp,
+  Highlighter,
+  Pause,
+  Play,
+  Plus,
+  Search,
+  Square,
+  Trash2,
+} from 'lucide-react';
+import {
+  buildSessionFromTimer,
+  getBookTimerElapsedMs,
+  makeBookId,
+  mergeImportedBooks,
+  mergeImportedHighlights,
+  parseCalibreOrGoodreadsCsv,
+  parseKindleClippings,
+  pauseBookTimer,
+  readBooksStore,
+  readBookTimer,
+  resumeBookTimer,
+  startBookTimer,
+  writeBooksStore,
+  writeBookTimer,
+  type BookEntry,
+  type BookReadingSession,
+  type BooksStore,
+  type BookStatus,
+  type BookTimerState,
+} from '@/src/lib/books';
+
+interface BooksViewProps {
+  userId?: string | null;
+  onNotify?: (msg: string, tone?: 'info' | 'success' | 'error') => void;
+}
+
+const STATUS_LABELS: Record<BookStatus, string> = {
+  READING: 'Lendo',
+  COMPLETED: 'Concluído',
+  PLANNING: 'Quero ler',
+};
+
+function formatDurationClock(ms: number): string {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return h > 0 ? `${pad(h)}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
+}
+
+export default function BooksView({ userId, onNotify }: BooksViewProps) {
+  const [store, setStore] = useState<BooksStore>(() => readBooksStore(userId));
+  const [timer, setTimer] = useState<BookTimerState | null>(() => readBookTimer(userId));
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [selectedTimerBookId, setSelectedTimerBookId] = useState('');
+  const [timerPagesRead, setTimerPagesRead] = useState('');
+  const [timerNote, setTimerNote] = useState('');
+
+  // Filters & manual book form
+  const [searchQuery, setSearchQuery] = useState('');
+  const [statusFilter, setStatusFilter] = useState<'ALL' | BookStatus>('ALL');
+  const [showAddBook, setShowAddBook] = useState(false);
+  const [newTitle, setNewTitle] = useState('');
+  const [newAuthor, setNewAuthor] = useState('');
+  const [newPages, setNewPages] = useState('');
+  const [newStatus, setNewStatus] = useState<BookStatus>('READING');
+
+  // Manual reading session form
+  const [manualBookId, setManualBookId] = useState('');
+  const [manualMinutes, setManualMinutes] = useState('30');
+  const [manualPages, setManualPages] = useState('');
+  const [manualDate, setManualDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [manualNote, setManualNote] = useState('');
+
+  // Import state
+  const [importStatus, setImportStatus] = useState('');
+  const [expandedBookId, setExpandedBookId] = useState<string | null>(null);
+  const csvInputRef = useRef<HTMLInputElement | null>(null);
+  const kindleInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    setStore(readBooksStore(userId));
+    setTimer(readBookTimer(userId));
+  }, [userId]);
+
+  useEffect(() => {
+    if (!timer?.running) return;
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [timer?.running]);
+
+  const persistStore = (updater: (prev: BooksStore) => BooksStore) => {
+    setStore((prev) => {
+      const next = updater(prev);
+      writeBooksStore(next, userId);
+      return next;
+    });
+  };
+
+  const persistTimer = (next: BookTimerState | null) => {
+    setTimer(next);
+    writeBookTimer(next, userId);
+  };
+
+  const activeBookId = timer?.bookId || selectedTimerBookId || store.books[0]?.id || '';
+  const activeBook = store.books.find((b) => b.id === activeBookId) || null;
+  const elapsedMs = getBookTimerElapsedMs(timer, nowMs);
+
+  const filteredBooks = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return store.books
+      .filter((b) => statusFilter === 'ALL' || b.status === statusFilter)
+      .filter((b) =>
+        !q
+          ? true
+          : b.title.toLowerCase().includes(q) ||
+            b.author.toLowerCase().includes(q) ||
+            (b.tags || []).some((t) => t.toLowerCase().includes(q)),
+      )
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+  }, [store.books, searchQuery, statusFilter]);
+
+  const totalMinutes = useMemo(
+    () => store.sessions.reduce((acc, s) => acc + (s.minutes || 0), 0),
+    [store.sessions],
+  );
+  const completedCount = useMemo(
+    () => store.books.filter((b) => b.status === 'COMPLETED').length,
+    [store.books],
+  );
+
+  const handleStartTimer = () => {
+    const target = activeBook;
+    if (!target) {
+      onNotify?.('Adicione ou importe um livro para iniciar o timer.', 'info');
+      return;
+    }
+    const now = Date.now();
+    setNowMs(now);
+    persistTimer(startBookTimer(target.id, target.title, now));
+  };
+
+  const handlePauseOrResume = () => {
+    if (!timer) return;
+    const now = Date.now();
+    setNowMs(now);
+    persistTimer(timer.running ? pauseBookTimer(timer, now) : resumeBookTimer(timer, now));
+  };
+
+  const handleFinishTimer = () => {
+    if (!timer) return;
+    const now = Date.now();
+    const pagesNum = Number(timerPagesRead) || 0;
+    const session = buildSessionFromTimer(timer, pagesNum, timerNote, now);
+    persistStore((prev) => ({
+      ...prev,
+      sessions: [session, ...prev.sessions],
+      books: prev.books.map((b) =>
+        b.id === session.bookId
+          ? {
+              ...b,
+              pagesRead: (b.pagesRead || 0) + session.pagesRead,
+              updatedAt: now,
+            }
+          : b,
+      ),
+    }));
+    persistTimer(null);
+    setTimerPagesRead('');
+    setTimerNote('');
+    onNotify?.(`Sessão salva: ${session.minutes} min em ${session.bookTitle}.`, 'success');
+  };
+
+  const handleAddBook = (e: React.FormEvent) => {
+    e.preventDefault();
+    const title = newTitle.trim();
+    if (!title) return;
+    const author = newAuthor.trim() || 'Autor desconhecido';
+    const pages = Number(newPages) > 0 ? Math.trunc(Number(newPages)) : null;
+    const now = Date.now();
+    const entry: BookEntry = {
+      id: makeBookId(title, author),
+      title,
+      author,
+      pages,
+      pagesRead: newStatus === 'COMPLETED' && pages ? pages : 0,
+      status: newStatus,
+      source: 'manual',
+      createdAt: now,
+      updatedAt: now,
+    };
+    persistStore((prev) => {
+      const merged = mergeImportedBooks(prev.books, [entry]);
+      return { ...prev, books: merged.books };
+    });
+    setSelectedTimerBookId(entry.id);
+    setManualBookId(entry.id);
+    setNewTitle('');
+    setNewAuthor('');
+    setNewPages('');
+    setShowAddBook(false);
+    onNotify?.(`Livro adicionado: ${entry.title}.`, 'success');
+  };
+
+  const handleAddManualSession = (e: React.FormEvent) => {
+    e.preventDefault();
+    const targetId = manualBookId || store.books[0]?.id;
+    const book = store.books.find((b) => b.id === targetId);
+    const minutes = Math.max(1, Math.trunc(Number(manualMinutes) || 0));
+    if (!book || !minutes) return;
+    const pagesRead = Math.max(0, Math.trunc(Number(manualPages) || 0));
+    const now = Date.now();
+    const session: BookReadingSession = {
+      id: `sess:manual:${now}:${Math.random().toString(36).slice(2, 7)}`,
+      bookId: book.id,
+      bookTitle: book.title,
+      minutes,
+      pagesRead,
+      date: manualDate || new Date(now).toISOString().slice(0, 10),
+      ...(manualNote.trim() ? { note: manualNote.trim() } : {}),
+      origin: 'manual',
+      createdAt: now,
+    };
+    persistStore((prev) => ({
+      ...prev,
+      sessions: [session, ...prev.sessions],
+      books: prev.books.map((b) =>
+        b.id === book.id
+          ? {
+              ...b,
+              pagesRead: (b.pagesRead || 0) + pagesRead,
+              updatedAt: now,
+            }
+          : b,
+      ),
+    }));
+    setManualPages('');
+    setManualNote('');
+    onNotify?.(`Sessão manual registrada (${minutes} min).`, 'success');
+  };
+
+  const handleCsvFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = parseCalibreOrGoodreadsCsv(text);
+      if (!parsed.books.length) {
+        setImportStatus('Nenhum livro encontrado no CSV. Verifique as colunas (Title/Author).');
+        return;
+      }
+      persistStore((prev) => {
+        const merged = mergeImportedBooks(prev.books, parsed.books);
+        setImportStatus(
+          `CSV (${parsed.format}) importado: ${merged.added} novos, ${merged.updated} atualizados.`,
+        );
+        return { ...prev, books: merged.books };
+      });
+      onNotify?.(`${parsed.books.length} livro(s) lidos do CSV (${parsed.format}).`, 'success');
+    } catch {
+      setImportStatus('Falha ao ler o arquivo CSV.');
+    }
+  };
+
+  const handleKindleFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = parseKindleClippings(text);
+      if (!parsed.highlights.length && !parsed.books.length) {
+        setImportStatus('Nenhum destaque válido encontrado no arquivo My Clippings.txt.');
+        return;
+      }
+      persistStore((prev) => {
+        const mergedBooks = mergeImportedBooks(prev.books, parsed.books);
+        const mergedHighlights = mergeImportedHighlights(prev.highlights, parsed.highlights);
+        setImportStatus(
+          `Kindle importado: ${mergedBooks.added} livros novos e ${mergedHighlights.added} destaques adicionados.`,
+        );
+        return {
+          ...prev,
+          books: mergedBooks.books,
+          highlights: mergedHighlights.highlights,
+        };
+      });
+      onNotify?.(`${parsed.highlights.length} destaque(s) Kindle processados.`, 'success');
+    } catch {
+      setImportStatus('Falha ao ler o arquivo My Clippings.txt.');
+    }
+  };
+
+  const handleStatusChange = (bookId: string, status: BookStatus) => {
+    persistStore((prev) => ({
+      ...prev,
+      books: prev.books.map((b) =>
+        b.id === bookId
+          ? {
+              ...b,
+              status,
+              pagesRead: status === 'COMPLETED' && b.pages ? b.pages : b.pagesRead,
+              updatedAt: Date.now(),
+            }
+          : b,
+      ),
+    }));
+  };
+
+  const handleDeleteBook = (bookId: string) => {
+    persistStore((prev) => ({
+      ...prev,
+      books: prev.books.filter((b) => b.id !== bookId),
+      sessions: prev.sessions.filter((s) => s.bookId !== bookId),
+    }));
+    if (timer?.bookId === bookId) persistTimer(null);
+  };
+
+  const handleDeleteSession = (sessionId: string) => {
+    persistStore((prev) => ({
+      ...prev,
+      sessions: prev.sessions.filter((s) => s.id !== sessionId),
+    }));
+  };
+
+  return (
+    <div className="space-y-6" data-section="books-workspace">
+      {/* KPI Strip */}
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+        <div className="rounded-xl border border-white/[0.08] bg-[#111824] p-4">
+          <div className="text-[11px] font-medium uppercase tracking-wider text-[#8d9fb6]">Livros</div>
+          <div className="mt-1 tabular-nums text-2xl font-bold text-white">{store.books.length}</div>
+        </div>
+        <div className="rounded-xl border border-white/[0.08] bg-[#111824] p-4">
+          <div className="text-[11px] font-medium uppercase tracking-wider text-[#8d9fb6]">Concluídos</div>
+          <div className="mt-1 tabular-nums text-2xl font-bold text-emerald-300">{completedCount}</div>
+        </div>
+        <div className="rounded-xl border border-white/[0.08] bg-[#111824] p-4">
+          <div className="text-[11px] font-medium uppercase tracking-wider text-[#8d9fb6]">Tempo lido</div>
+          <div className="mt-1 tabular-nums text-2xl font-bold text-[#eab56b]">
+            {totalMinutes >= 60 ? `${(totalMinutes / 60).toFixed(1)}h` : `${totalMinutes} min`}
+          </div>
+        </div>
+        <div className="rounded-xl border border-white/[0.08] bg-[#111824] p-4">
+          <div className="text-[11px] font-medium uppercase tracking-wider text-[#8d9fb6]">Destaques Kindle</div>
+          <div className="mt-1 tabular-nums text-2xl font-bold text-sky-300">{store.highlights.length}</div>
+        </div>
+      </div>
+
+      {/* Timer + Manual session + Importers */}
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
+        {/* Persistent Timer */}
+        <section className="rounded-2xl border border-white/[0.08] bg-[#111824] p-5" data-section="books-timer">
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="flex items-center gap-2 text-sm font-semibold text-white">
+              <Clock className="h-4 w-4 text-[#eab56b]" aria-hidden="true" />
+              Timer de leitura
+            </h2>
+            {timer && (
+              <span className="font-mono text-[10px] uppercase tracking-wider text-emerald-300">
+                {timer.running ? 'Ativo' : 'Pausado'}
+              </span>
+            )}
+          </div>
+
+          <div className="mt-3">
+            <select
+              aria-label="Livro do timer"
+              value={activeBookId}
+              disabled={Boolean(timer)}
+              onChange={(e) => setSelectedTimerBookId(e.target.value)}
+              className="w-full rounded-lg border border-white/12 bg-[#0b1019] px-3 py-2 text-xs text-white outline-none disabled:opacity-60"
+            >
+              {store.books.length === 0 ? (
+                <option value="">Adicione um livro primeiro</option>
+              ) : (
+                store.books.map((b) => (
+                  <option key={b.id} value={b.id}>
+                    {b.title}
+                  </option>
+                ))
+              )}
+            </select>
+          </div>
+
+          <div className="mt-4 flex items-center justify-center rounded-xl border border-white/[0.06] bg-[#0b1019] py-5 font-mono text-3xl font-bold tabular-nums text-white">
+            {formatDurationClock(elapsedMs)}
+          </div>
+
+          {timer && (
+            <div className="mt-3 grid grid-cols-2 gap-2">
+              <input
+                type="number"
+                min={0}
+                placeholder="Páginas lidas"
+                value={timerPagesRead}
+                onChange={(e) => setTimerPagesRead(e.target.value)}
+                className="rounded-lg border border-white/12 bg-[#0b1019] px-2.5 py-1.5 text-xs text-white outline-none"
+              />
+              <input
+                type="text"
+                placeholder="Nota rápida"
+                value={timerNote}
+                onChange={(e) => setTimerNote(e.target.value)}
+                className="rounded-lg border border-white/12 bg-[#0b1019] px-2.5 py-1.5 text-xs text-white outline-none"
+              />
+            </div>
+          )}
+
+          <div className="mt-3 flex flex-wrap gap-2">
+            {!timer ? (
+              <button
+                type="button"
+                onClick={handleStartTimer}
+                disabled={!activeBook}
+                className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-[#eab56b] px-3 py-2 text-xs font-semibold text-[#0b1019] transition hover:bg-[#f2c583] disabled:opacity-45"
+              >
+                <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                Iniciar
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={handlePauseOrResume}
+                  className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg border border-white/15 bg-[#0b1019] px-3 py-2 text-xs font-semibold text-white transition hover:border-white/30"
+                >
+                  {timer.running ? (
+                    <>
+                      <Pause className="h-3.5 w-3.5" aria-hidden="true" />
+                      Pausar
+                    </>
+                  ) : (
+                    <>
+                      <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                      Retomar
+                    </>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleFinishTimer}
+                  className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-2 text-xs font-semibold text-[#04130d] transition hover:bg-emerald-400"
+                >
+                  <Square className="h-3.5 w-3.5" aria-hidden="true" />
+                  Finalizar
+                </button>
+              </>
+            )}
+          </div>
+        </section>
+
+        {/* Manual Reading Session */}
+        <section className="rounded-2xl border border-white/[0.08] bg-[#111824] p-5" data-section="books-manual-session">
+          <h2 className="flex items-center gap-2 text-sm font-semibold text-white">
+            <BookOpen className="h-4 w-4 text-[#43c9bf]" aria-hidden="true" />
+            Registrar sessão manual
+          </h2>
+          <form onSubmit={handleAddManualSession} className="mt-3 space-y-2.5">
+            <select
+              aria-label="Livro da sessão"
+              value={manualBookId || store.books[0]?.id || ''}
+              onChange={(e) => setManualBookId(e.target.value)}
+              className="w-full rounded-lg border border-white/12 bg-[#0b1019] px-3 py-2 text-xs text-white outline-none"
+            >
+              {store.books.length === 0 ? (
+                <option value="">Adicione um livro primeiro</option>
+              ) : (
+                store.books.map((b) => (
+                  <option key={b.id} value={b.id}>
+                    {b.title}
+                  </option>
+                ))
+              )}
+            </select>
+            <div className="grid grid-cols-3 gap-2">
+              <label className="space-y-1">
+                <span className="block text-[10px] text-[#8d9fb6]">Minutos</span>
+                <input
+                  type="number"
+                  min={1}
+                  required
+                  value={manualMinutes}
+                  onChange={(e) => setManualMinutes(e.target.value)}
+                  className="w-full rounded-lg border border-white/12 bg-[#0b1019] px-2.5 py-1.5 text-xs text-white tabular-nums outline-none"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="block text-[10px] text-[#8d9fb6]">Páginas</span>
+                <input
+                  type="number"
+                  min={0}
+                  value={manualPages}
+                  onChange={(e) => setManualPages(e.target.value)}
+                  placeholder="0"
+                  className="w-full rounded-lg border border-white/12 bg-[#0b1019] px-2.5 py-1.5 text-xs text-white tabular-nums outline-none"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="block text-[10px] text-[#8d9fb6]">Data</span>
+                <input
+                  type="date"
+                  value={manualDate}
+                  onChange={(e) => setManualDate(e.target.value)}
+                  className="w-full rounded-lg border border-white/12 bg-[#0b1019] px-2 py-1.5 text-xs text-white outline-none"
+                />
+              </label>
+            </div>
+            <input
+              type="text"
+              placeholder="Nota opcional (ex.: capítulo 4)"
+              value={manualNote}
+              onChange={(e) => setManualNote(e.target.value)}
+              className="w-full rounded-lg border border-white/12 bg-[#0b1019] px-3 py-1.5 text-xs text-white outline-none"
+            />
+            <button
+              type="submit"
+              disabled={!store.books.length}
+              className="w-full rounded-lg border border-[#43c9bf]/40 bg-[#43c9bf]/15 px-3 py-2 text-xs font-semibold text-[#43c9bf] transition hover:bg-[#43c9bf]/25 disabled:opacity-45"
+            >
+              Salvar sessão
+            </button>
+          </form>
+        </section>
+
+        {/* Local Importers */}
+        <section className="rounded-2xl border border-white/[0.08] bg-[#111824] p-5" data-section="books-importers">
+          <h2 className="flex items-center gap-2 text-sm font-semibold text-white">
+            <FileUp className="h-4 w-4 text-sky-300" aria-hidden="true" />
+            Importar localmente
+          </h2>
+          <div className="mt-3 space-y-2.5">
+            <input
+              ref={csvInputRef}
+              type="file"
+              accept=".csv,text/csv"
+              className="sr-only"
+              onChange={handleCsvFile}
+            />
+            <button
+              type="button"
+              onClick={() => csvInputRef.current?.click()}
+              className="flex w-full items-center justify-between rounded-lg border border-white/12 bg-[#0b1019] px-3 py-2.5 text-left text-xs text-white transition hover:border-sky-400/50"
+            >
+              <span className="font-semibold">CSV (Calibre / Goodreads)</span>
+              <span className="text-[11px] text-[#8d9fb6]">.csv</span>
+            </button>
+
+            <input
+              ref={kindleInputRef}
+              type="file"
+              accept=".txt,text/plain"
+              className="sr-only"
+              onChange={handleKindleFile}
+            />
+            <button
+              type="button"
+              onClick={() => kindleInputRef.current?.click()}
+              className="flex w-full items-center justify-between rounded-lg border border-white/12 bg-[#0b1019] px-3 py-2.5 text-left text-xs text-white transition hover:border-amber-400/50"
+            >
+              <span className="font-semibold">My Clippings.txt (Kindle)</span>
+              <span className="text-[11px] text-[#8d9fb6]">.txt</span>
+            </button>
+
+            {importStatus && (
+              <p className="rounded-lg border border-emerald-400/25 bg-emerald-500/10 px-3 py-2 text-[11px] text-emerald-200">
+                {importStatus}
+              </p>
+            )}
+          </div>
+        </section>
+      </div>
+
+      {/* Books Library */}
+      <section className="rounded-2xl border border-white/[0.08] bg-[#111824] p-5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <h2 className="text-sm font-semibold text-white">Biblioteca ({filteredBooks.length})</h2>
+            <div className="flex flex-wrap gap-1">
+              {(['ALL', 'READING', 'COMPLETED', 'PLANNING'] as const).map((st) => (
+                <button
+                  key={st}
+                  type="button"
+                  onClick={() => setStatusFilter(st)}
+                  className={`rounded-md border px-2 py-1 text-[11px] font-medium transition ${
+                    statusFilter === st
+                      ? 'border-[#eab56b] bg-[#eab56b]/15 text-[#eab56b]'
+                      : 'border-white/10 bg-[#0b1019] text-[#8d9fb6] hover:text-white'
+                  }`}
+                >
+                  {st === 'ALL' ? 'Todos' : STATUS_LABELS[st]}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative">
+              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#8d9fb6]" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Buscar livro ou autor..."
+                className="w-48 rounded-lg border border-white/12 bg-[#0b1019] py-1.5 pl-8 pr-2.5 text-xs text-white outline-none placeholder:text-[#6f8096] focus:border-white/30"
+              />
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowAddBook((v) => !v)}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[#eab56b] px-3 py-1.5 text-xs font-semibold text-[#0b1019] transition hover:bg-[#f2c583]"
+            >
+              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+              Adicionar livro
+            </button>
+          </div>
+        </div>
+
+        {showAddBook && (
+          <form onSubmit={handleAddBook} className="mt-4 grid grid-cols-1 gap-2 rounded-xl border border-white/10 bg-[#0b1019] p-3 sm:grid-cols-5">
+            <input
+              type="text"
+              required
+              placeholder="Título do livro"
+              value={newTitle}
+              onChange={(e) => setNewTitle(e.target.value)}
+              className="rounded-lg border border-white/12 bg-[#111824] px-2.5 py-1.5 text-xs text-white outline-none sm:col-span-2"
+            />
+            <input
+              type="text"
+              placeholder="Autor"
+              value={newAuthor}
+              onChange={(e) => setNewAuthor(e.target.value)}
+              className="rounded-lg border border-white/12 bg-[#111824] px-2.5 py-1.5 text-xs text-white outline-none"
+            />
+            <input
+              type="number"
+              min={1}
+              placeholder="Páginas"
+              value={newPages}
+              onChange={(e) => setNewPages(e.target.value)}
+              className="rounded-lg border border-white/12 bg-[#111824] px-2.5 py-1.5 text-xs text-white tabular-nums outline-none"
+            />
+            <div className="flex gap-1.5">
+              <select
+                value={newStatus}
+                onChange={(e) => setNewStatus(e.target.value as BookStatus)}
+                className="flex-1 rounded-lg border border-white/12 bg-[#111824] px-2 py-1.5 text-xs text-white outline-none"
+              >
+                <option value="READING">Lendo</option>
+                <option value="COMPLETED">Concluído</option>
+                <option value="PLANNING">Quero ler</option>
+              </select>
+              <button
+                type="submit"
+                className="rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-[#04130d] hover:bg-emerald-400"
+              >
+                Salvar
+              </button>
+            </div>
+          </form>
+        )}
+
+        {filteredBooks.length === 0 ? (
+          <p className="mt-4 rounded-xl border border-dashed border-white/10 bg-[#0b1019] px-4 py-8 text-center text-xs text-[#8d9fb6]">
+            Nenhum resultado encontrado.
+          </p>
+        ) : (
+          <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-2">
+            {filteredBooks.map((book) => {
+              const bookHighlights = store.highlights.filter(
+                (h) => h.bookTitle.toLowerCase() === book.title.toLowerCase(),
+              );
+              const isExpanded = expandedBookId === book.id;
+              return (
+                <div
+                  key={book.id}
+                  className="rounded-xl border border-white/[0.08] bg-[#0b1019] p-4"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <h3 className="truncate text-sm font-semibold text-white">{book.title}</h3>
+                      <p className="truncate text-xs text-[#8d9fb6]">
+                        {book.author}
+                        {book.pages ? ` · ${book.pagesRead || 0}/${book.pages} pág.` : ''}
+                        {book.rating ? ` · ★ ${book.rating.toFixed(1)}` : ''}
+                      </p>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <select
+                        aria-label={`Status de ${book.title}`}
+                        value={book.status}
+                        onChange={(e) => handleStatusChange(book.id, e.target.value as BookStatus)}
+                        className="rounded-md border border-white/12 bg-[#111824] px-2 py-1 text-[11px] text-white outline-none"
+                      >
+                        <option value="READING">Lendo</option>
+                        <option value="COMPLETED">Concluído</option>
+                        <option value="PLANNING">Quero ler</option>
+                      </select>
+                      <button
+                        type="button"
+                        aria-label={`Remover ${book.title}`}
+                        onClick={() => handleDeleteBook(book.id)}
+                        className="rounded-md border border-white/10 p-1 text-[#8d9fb6] hover:border-rose-400/40 hover:text-rose-300"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                    </div>
+                  </div>
+                  {bookHighlights.length > 0 && (
+                    <div className="mt-2">
+                      <button
+                        type="button"
+                        onClick={() => setExpandedBookId(isExpanded ? null : book.id)}
+                        className="inline-flex items-center gap-1 text-[11px] font-medium text-sky-300 hover:text-sky-200"
+                      >
+                        <Highlighter className="h-3 w-3" aria-hidden="true" />
+                        {bookHighlights.length} destaque{bookHighlights.length > 1 ? 's' : ''} Kindle
+                      </button>
+                      {isExpanded && (
+                        <div className="mt-2 space-y-1.5 border-t border-white/[0.06] pt-2">
+                          {bookHighlights.slice(0, 8).map((hl) => (
+                            <blockquote
+                              key={hl.id}
+                              className="rounded-lg border-l-2 border-[#eab56b]/60 bg-[#111824] px-2.5 py-1.5 text-[11px] text-[#d7e0ec]"
+                            >
+                              <p>{hl.text}</p>
+                              <span className="mt-0.5 block text-[10px] text-[#7c8da5]">
+                                {[hl.page ? `pág. ${hl.page}` : '', hl.location ? `pos. ${hl.location}` : '']
+                                  .filter(Boolean)
+                                  .join(' · ')}
+                              </span>
+                            </blockquote>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      {/* Session History */}
+      <section className="rounded-2xl border border-white/[0.08] bg-[#111824] p-5" data-section="books-history">
+        <h2 className="flex items-center gap-2 text-sm font-semibold text-white">
+          <CheckCircle2 className="h-4 w-4 text-emerald-300" aria-hidden="true" />
+          Histórico de sessões ({store.sessions.length})
+        </h2>
+        {store.sessions.length === 0 ? (
+          <p className="mt-3 text-xs text-[#8d9fb6]">
+            Nenhuma sessão registrada ainda. Inicie o timer ou registre uma sessão manual.
+          </p>
+        ) : (
+          <div className="mt-3 space-y-2">
+            {store.sessions.slice(0, 25).map((s) => (
+              <div
+                key={s.id}
+                className="flex items-center justify-between gap-3 rounded-lg border border-white/[0.06] bg-[#0b1019] px-3 py-2 text-xs"
+              >
+                <div className="min-w-0">
+                  <span className="font-semibold text-white">{s.bookTitle}</span>
+                  <span className="ml-2 text-[#8d9fb6]">
+                    {s.date} · {s.minutes} min
+                    {s.pagesRead > 0 ? ` · ${s.pagesRead} pág.` : ''}
+                    {s.origin === 'timer' ? ' · timer' : ' · manual'}
+                  </span>
+                  {s.note && <p className="truncate text-[11px] text-[#7c8da5]">{s.note}</p>}
+                </div>
+                <button
+                  type="button"
+                  aria-label="Remover sessão"
+                  onClick={() => handleDeleteSession(s.id)}
+                  className="shrink-0 text-[#8d9fb6] hover:text-rose-300"
+                >
+                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}

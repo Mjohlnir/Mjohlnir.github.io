@@ -10,6 +10,7 @@ import {
   ChevronDown,
   ChevronUp,
   Clapperboard,
+  Crown,
   Film,
   GripVertical,
   Layers,
@@ -79,6 +80,7 @@ import {
   isSafeHttpUrl,
   isUnidentifiedWatchTitle,
   MANGA_STATUS_LABELS,
+  normalizeKnownTitleVariant,
   readAnimeCoverCache,
   resolveCoverUrl,
   resolveEffectiveAnimeMetadata,
@@ -88,7 +90,14 @@ import {
   translateGenre,
   writeAnimeCoverCache,
 } from '@/src/lib/mediaHelpers';
-import { computeAnimeWatchProgress } from '@/src/lib/progress';
+import {
+  computeAnimeWatchProgress,
+  expandSearchQueryVariants,
+  haystackMatchesTokens,
+  normalizeSearchStylizedText,
+  normalizeSearchText,
+  tokenizeSearchWords,
+} from '@/src/lib/progress';
 import {
   BADGE_TIER_RANK,
   computeAtlasProgression,
@@ -108,6 +117,7 @@ import type {
   ChapterReference,
   ComicEntry,
   LibraryEntry,
+  ManualWatchEntriesMap,
   TmdbCoverCacheItem,
   TmdbMediaType,
   WatchEvent,
@@ -156,6 +166,7 @@ interface ProfileViewProps {
   animeMetadata: Record<string, AnimeSeriesMetadata>;
   animeCoverCache?: Record<string, AnimeCoverCacheItem>;
   tmdbCoverCache?: Record<string, TmdbCoverCacheItem>;
+  manualWatchEntries?: ManualWatchEntriesMap;
   onUpdateAnimeCoverCache?: (patch: Record<string, AnimeCoverCacheItem>) => void;
   aliases: Record<string, string>;
   mangaRatings?: Record<string, Record<string, number>>;
@@ -200,6 +211,7 @@ export function ProfileView({
   animeMetadata,
   animeCoverCache: syncedCoverCache,
   tmdbCoverCache = {},
+  manualWatchEntries = {},
   onUpdateAnimeCoverCache,
   aliases,
   mangaRatings = {},
@@ -246,6 +258,7 @@ export function ProfileView({
   const [editingLayout, setEditingLayout] = useState(false);
   const [layoutSnapshot, setLayoutSnapshot] = useState<ProfileSectionConfig[] | null>(null);
   const [draggingSectionId, setDraggingSectionId] = useState<ProfileSectionId | null>(null);
+  const draggingSectionIdRef = useRef<ProfileSectionId | null>(null);
   const [dragOverSectionId, setDragOverSectionId] = useState<ProfileSectionId | null>(null);
   const [addSectionAnchorId, setAddSectionAnchorId] = useState<ProfileSectionId | null | undefined>(
     undefined,
@@ -315,6 +328,20 @@ export function ProfileView({
       // ignore storage quota errors
     }
   }, [readOnly, avatarStorageKey, avatarUrl]);
+
+  function updateTop5(updater: (prev: Top5Map) => Top5Map) {
+    setTop5Map((prev) => {
+      const next = updater(prev);
+      if (!readOnly && typeof window !== 'undefined') {
+        try {
+          window.localStorage.setItem(top5StorageKey, JSON.stringify(next));
+        } catch {
+          // ignore storage quota errors
+        }
+      }
+      return next;
+    });
+  }
 
   useEffect(() => {
     if (readOnly || typeof window === 'undefined') return;
@@ -814,48 +841,151 @@ export function ProfileView({
     type Candidate = {
       id: string;
       title: string;
+      baseTitle: string;
+      year: number | null;
+      format: string;
+      popularity: number;
+      score: number;
       coverUrl: string;
+      searchText: string;
+      altTitlesText: string;
+      collectionText: string;
       kind: 'manga' | 'anime';
       open: () => void;
     };
-    const mangas: Candidate[] = mangaEntries.map((e) => ({
-      id: `manga:${e.anilist_id}`,
-      title: resolveMediaTitle(e.media, aliases),
-      coverUrl: resolveCoverUrl(e.media),
-      kind: 'manga',
-      open: () => onOpenManga(e.media.id, e.media),
-    }));
-    const animes: Candidate[] = animeEntries.map((e) => ({
-      id: `anime:${e.anilist_id}`,
-      title: resolveMediaTitle(e.media, aliases),
-      coverUrl: resolveCoverUrl(e.media),
-      kind: 'anime',
-      open: () => onOpenAnimeAniList(e.media.id, e.media),
-    }));
+    const stripSub = (s: string) =>
+      normalizeKnownTitleVariant(s)
+        .replace(/\s*\((?:19|20)\d{2}\)\s*$/g, '')
+        .replace(/\s*(?:season|temporada|part|parte)\s+\d+.*$/i, '')
+        .replace(/\s*[:\-–—].*$/, '')
+        .trim()
+        .toLowerCase();
+    const withHomonymYears = (list: Candidate[]): Candidate[] => {
+      const yearsByKey = new Map<string, Set<number>>();
+      for (const item of list) {
+        const key = item.title.trim().toLowerCase().replace(/\s*\((?:19|20)\d{2}\)\s*$/, '');
+        if (!yearsByKey.has(key)) yearsByKey.set(key, new Set());
+        if (item.year) yearsByKey.get(key)!.add(item.year);
+      }
+      return list.map((item) => {
+        const key = item.title.trim().toLowerCase().replace(/\s*\((?:19|20)\d{2}\)\s*$/, '');
+        const years = yearsByKey.get(key);
+        if (years && years.size >= 2 && item.year && !/\((?:19|20)\d{2}\)/.test(item.title)) {
+          return { ...item, title: `${item.title} (${item.year})` };
+        }
+        return item;
+      });
+    };
+
+    const mangas: Candidate[] = withHomonymYears(
+      mangaEntries.map((e) => {
+        const t = normalizeKnownTitleVariant(resolveMediaTitle(e.media, aliases));
+        const altParts = [
+          t,
+          e.media.title?.english,
+          e.media.title?.romaji,
+          e.media.title?.native,
+          ...(e.media.synonyms || []),
+          aliases[String(e.media.id)],
+        ].filter(Boolean);
+        return {
+          id: `manga:${e.anilist_id}`,
+          title: t,
+          baseTitle: stripSub(t),
+          year: e.media.seasonYear || e.media.startDate?.year || null,
+          format: String(e.media.format || 'MANGA').toUpperCase(),
+          popularity: e.media.popularity || 0,
+          score: typeof e.score === 'number' ? e.score : 0,
+          coverUrl: resolveCoverUrl(e.media),
+          searchText: normalizeSearchStylizedText(altParts.join(' ')),
+          altTitlesText: normalizeSearchStylizedText(altParts.join(' ')),
+          collectionText: '',
+          kind: 'manga',
+          open: () => onOpenManga(e.media.id, e.media),
+        };
+      }),
+    );
+
+    const animesRaw: Candidate[] = animeEntries.map((e) => {
+      const t = normalizeKnownTitleVariant(resolveMediaTitle(e.media, aliases));
+      const altParts = [
+        t,
+        e.media.title?.english,
+        e.media.title?.romaji,
+        e.media.title?.native,
+        ...(e.media.synonyms || []),
+        aliases[String(e.media.id)],
+      ].filter(Boolean);
+      return {
+        id: `anime:${e.anilist_id}`,
+        title: t,
+        baseTitle: stripSub(t),
+        year: e.media.seasonYear || e.media.startDate?.year || null,
+        format: String(e.media.format || 'TV').toUpperCase(),
+        popularity: e.media.popularity || 0,
+        score: typeof e.score === 'number' ? e.score : 0,
+        coverUrl: resolveCoverUrl(e.media),
+        searchText: normalizeSearchStylizedText(altParts.join(' ')),
+        altTitlesText: normalizeSearchStylizedText(altParts.join(' ')),
+        collectionText: '',
+        kind: 'anime',
+        open: () => onOpenAnimeAniList(e.media.id, e.media),
+      };
+    });
     const seenAnimeIds = new Set(animeEntries.map((e) => e.anilist_id));
     for (const g of animeGroups) {
       const saved = animeMetadata[g.id];
       const cached = coverCache[g.id];
       if (saved?.anilistId && seenAnimeIds.has(saved.anilistId)) continue;
       if (cached?.id && seenAnimeIds.has(cached.id)) continue;
-      const title = resolveWatchGroupTitle(g, saved, null, cached, aliases);
+      const title = normalizeKnownTitleVariant(resolveWatchGroupTitle(g, saved, null, cached, aliases));
       if (isUnidentifiedWatchTitle(title)) continue;
-      animes.push({
+      const altParts = [title, g.title, saved?.customTitle, cached?.title].filter(Boolean);
+      animesRaw.push({
         id: `watch:${g.id}`,
         title,
+        baseTitle: stripSub(title),
+        year: extractGroupYearHint(g) || null,
+        format: String(cached?.format || 'TV').toUpperCase(),
+        popularity: cached?.popularity || 0,
+        score: 0,
         coverUrl: (cached?.url && isSafeHttpUrl(cached.url) ? cached.url : '') || getGroupLatestThumbnail(g.rows) || '',
+        searchText: normalizeSearchStylizedText(altParts.join(' ')),
+        altTitlesText: normalizeSearchStylizedText(altParts.join(' ')),
+        collectionText: '',
         kind: 'anime',
         open: () => onOpenAnimeSeries(g.id),
       });
     }
-    const series: Candidate[] = seriesGroups.map((g) => {
+
+    const seriesRaw: Candidate[] = seriesGroups.map((g) => {
       const cached = tmdbCoverCache[g.id];
       const saved = animeMetadata[g.id];
-      const title = saved?.customTitle?.trim() || resolvePreferredTmdbTitle(cached) || g.title;
+      const title = normalizeKnownTitleVariant(
+        saved?.customTitle?.trim() || resolvePreferredTmdbTitle(cached) || g.title,
+      );
+      const altParts = [
+        title,
+        g.title,
+        saved?.customTitle,
+        cached?.title,
+        cached?.ptTitle,
+        cached?.originalTitle,
+        cached?.englishTitle,
+        cached?.collectionName,
+      ].filter(Boolean);
       return {
         id: `series:${g.id}`,
         title,
+        baseTitle: stripSub(title),
+        year: cached?.year || extractGroupYearHint(g) || null,
+        format: 'TV',
+        popularity: 0,
+        score: cached?.voteAverage || 0,
         coverUrl: (cached?.url && isSafeHttpUrl(cached.url) ? cached.url : '') || getGroupLatestThumbnail(g.rows) || '',
+        searchText: normalizeSearchStylizedText(altParts.join(' ')),
+        altTitlesText: normalizeSearchStylizedText(altParts.join(' ')),
+        collectionText: normalizeSearchText(cached?.collectionName || ''),
         kind: 'anime',
         open: () => {
           const tid = saved?.tmdbId || (!cached?.unmatched ? cached?.id : 0);
@@ -864,14 +994,35 @@ export function ProfileView({
         },
       };
     });
-    const filmes: Candidate[] = movieGroups.map((g) => {
+
+    const filmesRaw: Candidate[] = movieGroups.map((g) => {
       const cached = tmdbCoverCache[g.id];
       const saved = animeMetadata[g.id];
-      const title = saved?.customTitle?.trim() || resolvePreferredTmdbTitle(cached) || g.title;
+      const title = normalizeKnownTitleVariant(
+        saved?.customTitle?.trim() || resolvePreferredTmdbTitle(cached) || g.title,
+      );
+      const altParts = [
+        title,
+        g.title,
+        saved?.customTitle,
+        cached?.title,
+        cached?.ptTitle,
+        cached?.originalTitle,
+        cached?.englishTitle,
+        cached?.collectionName,
+      ].filter(Boolean);
       return {
         id: `movie:${g.id}`,
         title,
+        baseTitle: stripSub(title),
+        year: cached?.year || extractGroupYearHint(g) || null,
+        format: 'MOVIE',
+        popularity: 0,
+        score: cached?.voteAverage || 0,
         coverUrl: (cached?.url && isSafeHttpUrl(cached.url) ? cached.url : '') || getGroupLatestThumbnail(g.rows) || '',
+        searchText: normalizeSearchStylizedText(altParts.join(' ')),
+        altTitlesText: normalizeSearchStylizedText(altParts.join(' ')),
+        collectionText: normalizeSearchText(cached?.collectionName || ''),
         kind: 'anime',
         open: () => {
           const tid = saved?.tmdbId || (!cached?.unmatched ? cached?.id : 0);
@@ -880,14 +1031,106 @@ export function ProfileView({
         },
       };
     });
-    const quadrinhos: Candidate[] = comicsEntries.map((c) => ({
-      id: `comic:${c.id}`,
-      title: c.title,
-      coverUrl: c.coverUrl && isSafeHttpUrl(c.coverUrl) ? c.coverUrl : '',
-      kind: 'manga',
-      open: () => onOpenComic?.(c.id),
-    }));
-    return { mangas, animes, series, filmes, quadrinhos };
+
+    // Include manual/non-imported streaming entries (e.g., The Wire, Breaking Bad) in Top 5 selector
+    const seenSeriesKeys = new Set(seriesRaw.map((x) => x.baseTitle));
+    const seenMovieKeys = new Set(filmesRaw.map((x) => normalizeSearchText(x.title)));
+    const seenManualTmdb = new Set<string>();
+    for (const [mKey, mVal] of Object.entries(manualWatchEntries || {})) {
+      if (!mVal || !mVal.title?.trim()) continue;
+      const cleanTitle = normalizeKnownTitleVariant(mVal.title.trim());
+      const base = stripSub(cleanTitle);
+      const tmdbId = Number(mVal.tmdbId || 0);
+      const cached =
+        tmdbId > 0
+          ? Object.values(tmdbCoverCache).find((c) => c && !c.unmatched && c.id === tmdbId)
+          : undefined;
+      const altParts = [
+        cleanTitle,
+        mVal.title,
+        cached?.title,
+        cached?.ptTitle,
+        cached?.originalTitle,
+        cached?.englishTitle,
+        cached?.collectionName,
+      ].filter(Boolean);
+      const searchText = normalizeSearchStylizedText(altParts.join(' '));
+      const collectionText = normalizeSearchText(cached?.collectionName || '');
+      if (mVal.mediaType === 'movie') {
+        const dedup = tmdbId > 0 ? `movie:${tmdbId}` : `movie:${normalizeSearchText(cleanTitle)}`;
+        if (seenManualTmdb.has(dedup) || seenMovieKeys.has(normalizeSearchText(cleanTitle))) continue;
+        seenManualTmdb.add(dedup);
+        filmesRaw.push({
+          id: `manual:${mKey}`,
+          title: cleanTitle,
+          baseTitle: base,
+          year: cached?.year || (mVal.watchedDate ? Number(mVal.watchedDate.slice(0, 4)) || null : null),
+          format: 'MOVIE',
+          popularity: 0,
+          score: cached?.voteAverage || 0,
+          coverUrl:
+            (mVal.posterUrl && isSafeHttpUrl(mVal.posterUrl) ? mVal.posterUrl : '') ||
+            (cached?.url && isSafeHttpUrl(cached.url) ? cached.url : ''),
+          searchText,
+          altTitlesText: searchText,
+          collectionText,
+          kind: 'anime',
+          open: () => {
+            if (onOpenTmdb && tmdbId > 0) onOpenTmdb(tmdbId, 'movie');
+          },
+        });
+      } else if (mVal.mediaType === 'tv' || mKey.startsWith('tmdb:tv:')) {
+        const dedup = tmdbId > 0 ? `tv:${tmdbId}` : `tv:${base}`;
+        if (seenManualTmdb.has(dedup) || seenSeriesKeys.has(base)) continue;
+        seenManualTmdb.add(dedup);
+        seriesRaw.push({
+          id: `manual:${mKey}`,
+          title: cleanTitle,
+          baseTitle: base,
+          year: cached?.year || (mVal.watchedDate ? Number(mVal.watchedDate.slice(0, 4)) || null : null),
+          format: 'TV',
+          popularity: 0,
+          score: cached?.voteAverage || 0,
+          coverUrl:
+            (mVal.posterUrl && isSafeHttpUrl(mVal.posterUrl) ? mVal.posterUrl : '') ||
+            (cached?.url && isSafeHttpUrl(cached.url) ? cached.url : ''),
+          searchText,
+          altTitlesText: searchText,
+          collectionText,
+          kind: 'anime',
+          open: () => {
+            if (onOpenTmdb && tmdbId > 0) onOpenTmdb(tmdbId, 'tv');
+          },
+        });
+      }
+    }
+
+    const quadrinhos: Candidate[] = comicsEntries.map((c) => {
+      const sText = normalizeSearchStylizedText(c.title);
+      return {
+        id: `comic:${c.id}`,
+        title: c.title,
+        baseTitle: stripSub(c.title),
+        year: null,
+        format: 'COMIC',
+        popularity: 0,
+        score: 0,
+        coverUrl: c.coverUrl && isSafeHttpUrl(c.coverUrl) ? c.coverUrl : '',
+        searchText: sText,
+        altTitlesText: sText,
+        collectionText: '',
+        kind: 'manga',
+        open: () => onOpenComic?.(c.id),
+      };
+    });
+
+    return {
+      mangas,
+      animes: withHomonymYears(animesRaw),
+      series: withHomonymYears(seriesRaw),
+      filmes: withHomonymYears(filmesRaw),
+      quadrinhos,
+    };
   }, [
     mangaEntries,
     animeEntries,
@@ -895,6 +1138,7 @@ export function ProfileView({
     seriesGroups,
     movieGroups,
     comicsEntries,
+    manualWatchEntries,
     animeMetadata,
     coverCache,
     tmdbCoverCache,
@@ -917,12 +1161,72 @@ export function ProfileView({
     .map((id) => activeTop5ById.get(id))
     .filter((x): x is NonNullable<typeof x> => Boolean(x));
   const top5Suggestions = useMemo(() => {
-    const q = top5Query.trim().toLowerCase();
-    return activeTop5Pool
+    const q = top5Query.trim();
+    const queryVariants = q ? expandSearchQueryVariants(q) : [];
+    const formatPriority = (fmt: string) => {
+      if (fmt === 'TV' || fmt === 'MANGA' || fmt === 'COMIC') return 0;
+      if (fmt === 'MOVIE' || fmt === 'ONE_SHOT') return 1;
+      if (fmt === 'ONA') return 2;
+      if (fmt === 'OVA' || fmt === 'SPECIAL') return 3;
+      return 2;
+    };
+    const scored = activeTop5Pool
       .filter((item) => !activeTop5Ids.includes(item.id))
-      .filter((item) => (!q ? true : item.title.toLowerCase().includes(q)))
-      .slice(0, 12);
-  }, [activeTop5Pool, activeTop5Ids, top5Query]);
+      .map((item) => {
+        if (!queryVariants.length) return { item, matchScore: 0 };
+        const hayWords = tokenizeSearchWords(item.searchText);
+        const hayPhrase = hayWords.join(' ');
+        const titleWords = tokenizeSearchWords(normalizeSearchStylizedText(item.title));
+        const titlePhrase = titleWords.join(' ');
+        const colWords = item.collectionText ? tokenizeSearchWords(item.collectionText) : [];
+        const colPhrase = colWords.join(' ');
+        let best = -1;
+        for (const variant of queryVariants) {
+          const res = haystackMatchesTokens(hayWords, hayPhrase, variant.tokens, variant.phrase);
+          if (!res.matched) continue;
+          let s = variant.isAlias ? 20 : 25;
+          if (titlePhrase === variant.phrase) s = 120;
+          else if (titlePhrase.startsWith(variant.phrase)) s = 100;
+          else if (` ${titlePhrase} `.includes(` ${variant.phrase} `)) s = 90;
+          else if (colPhrase && ` ${colPhrase} `.includes(` ${variant.phrase} `)) s = 85;
+          else if (res.exactPhrase) s = 60;
+          else if (res.allWordStarts) s = 45;
+          if (variant.isFranchiseRoot && (s >= 80 || (colPhrase && /lord of the rings|senhor dos aneis/.test(colPhrase)))) {
+            s += 30;
+          }
+          if (s > best) best = s;
+        }
+        return { item, matchScore: best };
+      })
+      .filter((x) => !queryVariants.length || x.matchScore >= 0)
+      .sort((a, b) => {
+        if (queryVariants.length && b.matchScore !== a.matchScore) return b.matchScore - a.matchScore;
+        const fp = formatPriority(a.item.format) - formatPriority(b.item.format);
+        if (fp !== 0) return fp;
+        if (b.item.score !== a.item.score) return b.item.score - a.item.score;
+        if (b.item.popularity !== a.item.popularity) return b.item.popularity - a.item.popularity;
+        if (a.item.year && b.item.year && a.item.year !== b.item.year) return a.item.year - b.item.year;
+        return a.item.title.localeCompare(b.item.title, 'pt-BR');
+      })
+      .map((x) => x.item);
+
+    // When not actively searching, group anime/manga/series seasons under 1 main entry per franchise root,
+    // while keeping all distinct movie entries/sequels available on the 'filmes' tab.
+    if (!q && top5Tab !== 'filmes') {
+      const deduped: typeof scored = [];
+      const seenRoots = new Set<string>();
+      for (const item of scored) {
+        const isHomonymWithYear = /\((?:19|20)\d{2}\)$/.test(item.title);
+        const rootKey = isHomonymWithYear ? item.title.toLowerCase() : item.baseTitle || item.title.toLowerCase();
+        if (seenRoots.has(rootKey)) continue;
+        seenRoots.add(rootKey);
+        deduped.push(item);
+        if (deduped.length >= 12) break;
+      }
+      return deduped;
+    }
+    return scored.slice(0, queryVariants.length ? 20 : 12);
+  }, [activeTop5Pool, activeTop5Ids, top5Query, top5Tab]);
   const hasAnyTop5 = Object.values(top5Map).some((list) => list.length > 0);
 
   const initials = (username || 'U').trim().slice(0, 2).toUpperCase();
@@ -1221,6 +1525,7 @@ export function ProfileView({
     setLayoutSnapshot(null);
     setAddSectionAnchorId(undefined);
     setEditingSectionConfigId(null);
+    draggingSectionIdRef.current = null;
     setDraggingSectionId(null);
     setDragOverSectionId(null);
     setEditingLayout(false);
@@ -1233,6 +1538,7 @@ export function ProfileView({
     setLayoutSnapshot(null);
     setAddSectionAnchorId(undefined);
     setEditingSectionConfigId(null);
+    draggingSectionIdRef.current = null;
     setDraggingSectionId(null);
     setDragOverSectionId(null);
     setEditingLayout(false);
@@ -1486,16 +1792,29 @@ export function ProfileView({
                     </div>
                   </div>
 
-                  <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
+                  <div className="mt-6 grid grid-cols-2 gap-3 pt-2 sm:grid-cols-3 lg:grid-cols-5">
                     {Array.from({ length: 5 }).map((_, idx) => {
                       const item = activeTop5Selected[idx];
+                      const isFirst = idx === 0;
                       if (!item) {
                         return (
                           <div
                             key={`empty-${top5Tab}-${idx}`}
-                            className="flex aspect-[2/3] flex-col items-center justify-center rounded-xl border border-dashed border-white/15 bg-[#0b1019]/70 px-3 text-center"
+                            className={`relative flex aspect-[2/3] flex-col items-center justify-center rounded-xl border border-dashed px-3 text-center ${
+                              isFirst
+                                ? 'border-[#eab56b]/45 bg-[#191611]/55'
+                                : 'border-white/15 bg-[#0b1019]/70'
+                            }`}
                           >
-                            <span className="tabular-nums text-xs font-semibold text-[#6d7f98]">
+                            {isFirst && (
+                              <span
+                                aria-hidden="true"
+                                className="absolute -top-3.5 left-1/2 flex h-7 w-7 -translate-x-1/2 items-center justify-center rounded-full border border-[#eab56b]/55 bg-[#191611] text-[#eab56b] shadow-md"
+                              >
+                                <Crown className="h-3.5 w-3.5" aria-hidden="true" />
+                              </span>
+                            )}
+                            <span className={`tabular-nums text-xs font-semibold ${isFirst ? 'text-[#eab56b]' : 'text-[#6d7f98]'}`}>
                               #{idx + 1}
                             </span>
                             <span className="mt-1 text-[11px] text-[#6d7f98]">
@@ -1507,12 +1826,26 @@ export function ProfileView({
                       return (
                         <div
                           key={item.id}
-                          className="group relative flex flex-col overflow-hidden rounded-xl border border-white/[0.08] bg-[#0b1019]"
+                          data-top5-slot={idx + 1}
+                          className={`group relative flex flex-col rounded-xl border bg-[#0b1019] ${
+                            isFirst
+                              ? 'border-[#eab56b]/65 ring-1 ring-[#eab56b]/30 shadow-[0_0_24px_rgba(234,181,107,0.14)]'
+                              : 'border-white/[0.08]'
+                          }`}
                         >
+                          {isFirst && (
+                            <span
+                              aria-label="Destaque número 1"
+                              title="#1 Favorito"
+                              className="absolute -top-3.5 left-1/2 z-10 flex h-7 w-7 -translate-x-1/2 items-center justify-center rounded-full border border-[#eab56b]/70 bg-[#1a140c] text-[#eab56b] shadow-lg shadow-[#eab56b]/20"
+                            >
+                              <Crown className="h-3.5 w-3.5" aria-hidden="true" />
+                            </span>
+                          )}
                           <button
                             type="button"
                             onClick={item.open}
-                            className="flex flex-1 flex-col text-left"
+                            className="flex flex-1 flex-col overflow-hidden rounded-xl text-left"
                           >
                             <div className="relative aspect-[2/3] w-full overflow-hidden">
                               <MediaImage
@@ -1522,7 +1855,13 @@ export function ProfileView({
                                 kind={item.kind}
                                 className="transition-transform duration-300 group-hover:scale-[1.03]"
                               />
-                              <span className="tabular-nums absolute left-2 top-2 rounded bg-[#090d14]/90 px-2 py-0.5 text-[11px] font-bold text-[#eab56b] ring-1 ring-white/15">
+                              <span
+                                className={`tabular-nums absolute left-2 top-2 rounded px-2 py-0.5 text-[11px] font-bold ring-1 ${
+                                  isFirst
+                                    ? 'bg-[#eab56b] text-[#140e06] ring-[#f4cb8d]/60'
+                                    : 'bg-[#090d14]/90 text-[#eab56b] ring-white/15'
+                                }`}
+                              >
                                 #{idx + 1}
                               </span>
                             </div>
@@ -1531,14 +1870,14 @@ export function ProfileView({
                             </p>
                           </button>
                           {!readOnly && editingTop5 && (
-                            <div className="flex items-center justify-between gap-1 border-t border-white/[0.06] bg-[#111824] px-2 py-1.5">
+                            <div className="flex items-center justify-between gap-1 rounded-b-xl border-t border-white/[0.06] bg-[#111824] px-2 py-1.5">
                               <div className="flex items-center gap-1">
                                 <button
                                   type="button"
                                   disabled={idx === 0}
                                   aria-label="Mover para cima"
                                   onClick={() =>
-                                    setTop5Map((prev) => {
+                                    updateTop5((prev) => {
                                       const next = [...prev[top5Tab]];
                                       if (idx <= 0) return prev;
                                       [next[idx - 1], next[idx]] = [next[idx], next[idx - 1]];
@@ -1554,7 +1893,7 @@ export function ProfileView({
                                   disabled={idx >= activeTop5Selected.length - 1}
                                   aria-label="Mover para baixo"
                                   onClick={() =>
-                                    setTop5Map((prev) => {
+                                    updateTop5((prev) => {
                                       const next = [...prev[top5Tab]];
                                       if (idx >= next.length - 1) return prev;
                                       [next[idx + 1], next[idx]] = [next[idx], next[idx + 1]];
@@ -1570,7 +1909,7 @@ export function ProfileView({
                                 type="button"
                                 aria-label="Remover do Top 5"
                                 onClick={() =>
-                                  setTop5Map((prev) => ({
+                                  updateTop5((prev) => ({
                                     ...prev,
                                     [top5Tab]: prev[top5Tab].filter((id) => id !== item.id),
                                   }))
@@ -1611,7 +1950,7 @@ export function ProfileView({
                               key={cand.id}
                               type="button"
                               onClick={() =>
-                                setTop5Map((prev) => {
+                                updateTop5((prev) => {
                                   if (prev[top5Tab].length >= 5 || prev[top5Tab].includes(cand.id)) {
                                     return prev;
                                   }
@@ -1642,16 +1981,16 @@ export function ProfileView({
               return (
                 <section
                   data-section="profile-recent-mangas"
-                  className="rounded-2xl border border-white/[0.07] bg-[#111824] p-5"
+                  className="rounded-2xl border border-white/[0.07] bg-[#111824] px-4 py-3.5"
                 >
-                  <div className="flex flex-wrap items-center justify-between gap-3">
-                    <h2 className="font-display text-base font-semibold text-white">{title}</h2>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h2 className="font-display text-sm font-semibold text-white">{title}</h2>
                     <div className="flex items-center gap-2">
                       {onNavigateSection && (
                         <button
                           type="button"
                           onClick={() => onNavigateSection('mangas')}
-                          className="text-xs font-medium text-[#eab56b] hover:underline"
+                          className="text-[11px] font-medium text-[#eab56b] hover:underline"
                         >
                           Ver todos →
                         </button>
@@ -1670,7 +2009,7 @@ export function ProfileView({
                             ? 'Feed em modo somente leitura'
                             : 'Atualizar feed de atividades do AniList'
                         }
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#172030] px-3 py-1.5 text-xs font-medium text-[#d7e0ec] transition hover:border-[#eab56b]/50 disabled:cursor-not-allowed disabled:opacity-50"
+                        className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-[#172030] px-2.5 py-1 text-[11px] font-medium text-[#d7e0ec] transition hover:border-[#eab56b]/50 disabled:cursor-not-allowed disabled:opacity-50"
                       >
                         <RefreshCw
                           className={`h-3 w-3 ${!readOnly && activityLoading ? 'animate-spin' : ''}`}
@@ -1682,9 +2021,9 @@ export function ProfileView({
                   </div>
 
                   {activityError ? (
-                    <p className="mt-3 text-xs text-[#9eb0c7]">{activityError}</p>
+                    <p className="mt-2.5 text-xs text-[#9eb0c7]">{activityError}</p>
                   ) : items.length ? (
-                    <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6">
+                    <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
                       {items.map((a) => {
                         const richMedia = enrichActivityMedia(a.media);
                         const actTitle = resolveMediaTitle(richMedia, aliases);
@@ -1707,9 +2046,9 @@ export function ProfileView({
                                 ? onOpenAnimeAniList(a.media.id, richMedia)
                                 : onOpenManga(a.media.id, richMedia)
                             }
-                            className="group text-left focus-visible:outline-2 focus-visible:outline-[#eab56b]"
+                            className="group flex items-center gap-2.5 rounded-xl border border-white/[0.06] bg-[#0c121c] p-2 text-left transition hover:border-[#eab56b]/45 focus-visible:outline-2 focus-visible:outline-[#eab56b]"
                           >
-                            <div className="aspect-[2/3] overflow-hidden rounded-xl border border-white/10 bg-[#0c121c]">
+                            <div className="aspect-[2/3] w-10 shrink-0 overflow-hidden rounded-md border border-white/10 bg-[#090d14]">
                               <MediaImage
                                 src={resolveCoverUrl(richMedia)}
                                 alt={actTitle}
@@ -1717,23 +2056,25 @@ export function ProfileView({
                                 kind={a.media.type === 'ANIME' ? 'anime' : 'manga'}
                               />
                             </div>
-                            <p className="mt-2 truncate text-xs font-semibold text-[#eef2f7] group-hover:text-[#eab56b]">
-                              {actTitle}
-                            </p>
-                            <p className="truncate text-[11px] text-[#9eb0c7]">
-                              {activityActionText(a)}
-                            </p>
-                            <p className="tabular-nums text-[10px] text-[#7c8da5]">
-                              {showCompletedYear
-                                ? `Concl. ${completedYear}`
-                                : new Date(a.createdAt * 1000).toLocaleDateString('pt-BR')}
-                            </p>
+                            <div className="min-w-0 flex-1">
+                              <p className="truncate text-xs font-semibold text-[#eef2f7] group-hover:text-[#eab56b]">
+                                {actTitle}
+                              </p>
+                              <p className="truncate text-[11px] text-[#9eb0c7]">
+                                {activityActionText(a)}
+                              </p>
+                              <p className="tabular-nums text-[10px] text-[#7c8da5]">
+                                {showCompletedYear
+                                  ? `Concl. ${completedYear}`
+                                  : new Date(a.createdAt * 1000).toLocaleDateString('pt-BR')}
+                              </p>
+                            </div>
                           </button>
                         );
                       })}
                     </div>
                   ) : fallbackMangas.length > 0 ? (
-                    <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6">
+                    <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
                       {fallbackMangas.map((e) => {
                         const mTitle = resolveMediaTitle(e.media, aliases);
                         return (
@@ -1741,9 +2082,9 @@ export function ProfileView({
                             key={e.anilist_id}
                             type="button"
                             onClick={() => onOpenManga(e.anilist_id)}
-                            className="group text-left"
+                            className="group flex items-center gap-2.5 rounded-xl border border-white/[0.06] bg-[#0c121c] p-2 text-left transition hover:border-[#eab56b]/45"
                           >
-                            <div className="aspect-[2/3] overflow-hidden rounded-xl border border-white/10 bg-[#0c121c]">
+                            <div className="aspect-[2/3] w-10 shrink-0 overflow-hidden rounded-md border border-white/10 bg-[#090d14]">
                               <MediaImage
                                 src={resolveCoverUrl(e.media)}
                                 alt={mTitle}
@@ -1751,15 +2092,20 @@ export function ProfileView({
                                 kind="manga"
                               />
                             </div>
-                            <p className="mt-2 truncate text-xs font-semibold text-white group-hover:text-[#eab56b]">
-                              {mTitle}
-                            </p>
+                            <div className="min-w-0 flex-1">
+                              <p className="truncate text-xs font-semibold text-white group-hover:text-[#eab56b]">
+                                {mTitle}
+                              </p>
+                              <p className="tabular-nums text-[10px] text-[#7c8da5]">
+                                {e.progress ? `Cap. ${e.progress}` : 'Na biblioteca'}
+                              </p>
+                            </div>
                           </button>
                         );
                       })}
                     </div>
                   ) : (
-                    <p className="mt-3 text-xs text-[#8d9fb6]">
+                    <p className="mt-2.5 text-xs text-[#8d9fb6]">
                       {activityLoading
                         ? 'Consultando atividades do AniList…'
                         : 'Nenhuma atividade recente encontrada.'}
@@ -1791,7 +2137,7 @@ export function ProfileView({
                   </div>
 
                   {rowsToShow.length > 0 ? (
-                    <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                    <div className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                       {rowsToShow.map(({ row, group, workId }) => {
                         const seriesId = workId;
                         const rows = group?.rows || [row];
@@ -1851,7 +2197,7 @@ export function ProfileView({
                       })}
                     </div>
                   ) : (
-                    <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+                    <div className="mt-3 grid grid-cols-2 gap-2.5 sm:grid-cols-3">
                       {animeEntries.slice(0, limit ?? 6).map((e) => (
                         <button
                           key={e.anilist_id}
@@ -1897,20 +2243,38 @@ export function ProfileView({
                       </button>
                     )}
                   </div>
-                  <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                  <div className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                     {items.map(({ group, latestRow, latestDate }) => {
+                      const cachedTmdb = tmdbCoverCache[group.id];
+                      const seriesMeta = animeMetadata[group.id];
                       const seriesTitle = resolveWatchGroupTitle(
                         group,
-                        animeMetadata[group.id],
+                        seriesMeta,
                         null,
                         coverCache[group.id],
                         aliases,
                       );
-                      const cachedArt = tmdbCoverCache[group.id]?.url || coverCache[group.id]?.url;
+                      const cachedArt = cachedTmdb?.url || coverCache[group.id]?.url;
                       const cardArt =
                         (cachedArt && isSafeHttpUrl(cachedArt) ? cachedArt : '') ||
                         (latestRow?.thumbnail && isSafeHttpUrl(latestRow.thumbnail) ? latestRow.thumbnail : '') ||
                         getGroupLatestThumbnail(group.rows);
+                      const seriesTotal =
+                        (typeof cachedTmdb?.numberOfEpisodes === 'number' && cachedTmdb.numberOfEpisodes > 0
+                          ? cachedTmdb.numberOfEpisodes
+                          : undefined) ??
+                        (typeof seriesMeta?.episodes === 'number' && seriesMeta.episodes > 0
+                          ? seriesMeta.episodes
+                          : undefined) ??
+                        (typeof seriesMeta?.seriesEpisodes === 'number' && seriesMeta.seriesEpisodes > 0
+                          ? seriesMeta.seriesEpisodes
+                          : undefined);
+                      const seriesProgressModel = computeAnimeWatchProgress(
+                        group.rows,
+                        seriesTotal
+                          ? { ...(seriesMeta || { userStatus: null }), episodes: seriesTotal }
+                          : seriesMeta,
+                      );
                       return (
                         <button
                           key={group.id}
@@ -1926,15 +2290,18 @@ export function ProfileView({
                               kind="anime"
                             />
                           </div>
-                          <div className="min-w-0 flex-1 space-y-1">
-                            <p className="truncate text-sm font-semibold text-white">{seriesTitle}</p>
-                            <p className="truncate text-xs text-[#8d9fb6]">
-                              {latestDate ? formatIsoDate(latestDate) : 'Sem data'}
-                              {latestRow?.episode != null ? ` · Ep. ${latestRow.episode}` : ''}
-                            </p>
-                            <p className="tabular-nums text-[11px] text-violet-300/90">
-                              {group.completeCount || group.rows.length} reg.
-                            </p>
+                          <div className="min-w-0 flex-1 space-y-2">
+                            <div>
+                              <p className="truncate text-sm font-semibold text-white">{seriesTitle}</p>
+                              <p className="mt-0.5 truncate text-xs text-[#8d9fb6]">
+                                {latestDate ? formatIsoDate(latestDate) : 'Sem data'} ·{' '}
+                                {latestRow?.episode != null
+                                  ? `Ep. ${latestRow.episode}`
+                                  : 'Episódio não informado'}{' '}
+                                · {latestRow?.completed ? 'Concluída' : 'Parcial'}
+                              </p>
+                            </div>
+                            <ProgressBar model={seriesProgressModel} unit="episódios assistidos" compact />
                           </div>
                         </button>
                       );
@@ -1964,7 +2331,7 @@ export function ProfileView({
                       </button>
                     )}
                   </div>
-                  <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                  <div className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                     {items.map(({ group, latestRow, latestDate }) => {
                       const movieTitle = resolveWatchGroupTitle(
                         group,
@@ -2013,15 +2380,15 @@ export function ProfileView({
             case 'genres': {
               const items = topGenres.slice(0, limit ?? 8);
               return (
-                <section className="rounded-2xl border border-white/[0.07] bg-[#111824] p-5">
-                  <h2 className="font-display text-base font-semibold text-white">{title}</h2>
-                  <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <section className="rounded-2xl border border-white/[0.07] bg-[#111824] p-4">
+                  <h2 className="font-display text-sm font-semibold text-white">{title}</h2>
+                  <div className="mt-3 space-y-2.5">
                     {items.length ? (
                       items.map(([genre, info]) => (
                         <div key={genre} className="space-y-1">
                           <div className="flex items-center justify-between text-xs">
-                            <span className="font-medium text-[#e2e8f0]">{translateGenre(genre)}</span>
-                            <span className="tabular-nums text-[#9eb0c7]">
+                            <span className="truncate font-medium text-[#e2e8f0]">{translateGenre(genre)}</span>
+                            <span className="shrink-0 tabular-nums text-[#9eb0c7]">
                               {info.count} · ★{' '}
                               {info.scores.length ? computeMean(info.scores).toFixed(1) : '—'}
                             </span>
@@ -2046,9 +2413,9 @@ export function ProfileView({
 
             case 'status':
               return (
-                <section className="rounded-2xl border border-white/[0.07] bg-[#111824] p-5">
-                  <h2 className="font-display text-base font-semibold text-white">{title}</h2>
-                  <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <section className="rounded-2xl border border-white/[0.07] bg-[#111824] p-4">
+                  <h2 className="font-display text-sm font-semibold text-white">{title}</h2>
+                  <div className="mt-3 space-y-2.5">
                     {statusCounts.length ? (
                       statusCounts.map((item) => (
                         <div key={item.label} className="space-y-1">
@@ -2075,21 +2442,21 @@ export function ProfileView({
 
             case 'formats':
               return (
-                <section className="rounded-2xl border border-white/[0.07] bg-[#111824] p-5">
-                  <h2 className="font-display text-base font-semibold text-white">{title}</h2>
-                  <div className="mt-3 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+                <section className="rounded-2xl border border-white/[0.07] bg-[#111824] p-4">
+                  <h2 className="font-display text-sm font-semibold text-white">{title}</h2>
+                  <div className="mt-3 grid grid-cols-2 gap-2">
                     {formatCounts.length ? (
                       formatCounts.map(([fmt, count]) => (
                         <div
                           key={fmt}
-                          className="flex items-center justify-between rounded-lg border border-white/[0.06] bg-[#0b1019] px-3 py-2 text-xs"
+                          className="flex items-center justify-between gap-1 rounded-lg border border-white/[0.06] bg-[#0b1019] px-2.5 py-1.5 text-xs"
                         >
                           <span className="truncate text-[#cbd5e1]">{formatMediaFormatLabel(fmt)}</span>
-                          <span className="tabular-nums font-semibold text-[#eab56b]">{count}</span>
+                          <span className="shrink-0 tabular-nums font-semibold text-[#eab56b]">{count}</span>
                         </div>
                       ))
                     ) : (
-                      <p className="text-xs text-[#7c8da5]">Sem formatos registrados.</p>
+                      <p className="col-span-2 text-xs text-[#7c8da5]">Sem formatos registrados.</p>
                     )}
                   </div>
                 </section>
@@ -2097,8 +2464,8 @@ export function ProfileView({
 
             case 'activity-charts':
               return (
-                <section className="rounded-2xl border border-white/[0.07] bg-[#111824] p-5">
-                  <h2 className="mb-3 font-display text-base font-semibold text-white">{title}</h2>
+                <section className="rounded-2xl border border-white/[0.07] bg-[#111824] p-4">
+                  <h2 className="mb-3 font-display text-sm font-semibold text-white">{title}</h2>
                   <ActivityCharts
                     activities={activities}
                     watchEvents={watchEvents}
@@ -2112,9 +2479,9 @@ export function ProfileView({
             case 'longest-reads': {
               const items = longestActiveReads.slice(0, limit ?? 5);
               return (
-                <section className="rounded-2xl border border-white/[0.07] bg-[#111824] p-5">
-                  <h2 className="font-display text-base font-semibold text-white">{title}</h2>
-                  <div className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+                <section className="rounded-2xl border border-white/[0.07] bg-[#111824] p-4">
+                  <h2 className="font-display text-sm font-semibold text-white">{title}</h2>
+                  <div className="mt-3 space-y-2">
                     {items.length ? (
                       items.map(({ entry, days }) => {
                         const name = resolveMediaTitle(entry.media, aliases);
@@ -2123,7 +2490,7 @@ export function ProfileView({
                             key={entry.media.id}
                             type="button"
                             onClick={() => onOpenManga(entry.media.id)}
-                            className="flex items-center gap-3 rounded-lg border border-white/[0.06] bg-[#0b1019] p-2 text-left transition hover:border-[#eab56b]/40"
+                            className="flex w-full items-center gap-3 rounded-lg border border-white/[0.06] bg-[#0b1019] p-2 text-left transition hover:border-[#eab56b]/40"
                           >
                             <div className="h-11 w-8 shrink-0 overflow-hidden rounded bg-[#0c121c]">
                               <MediaImage src={resolveCoverUrl(entry.media)} alt={name} />
@@ -2163,6 +2530,168 @@ export function ProfileView({
         const rendered = visibleLayoutSections
           .map((cfg) => ({ cfg, node: renderSectionBody(cfg) }))
           .filter((entry) => entry.node !== null);
+
+        const fullZone = rendered.filter((e) => PROFILE_SECTION_META[e.cfg.id].column === 'full');
+        const leftZone = rendered.filter((e) => PROFILE_SECTION_META[e.cfg.id].column === 'left');
+        const centerZone = rendered.filter((e) => PROFILE_SECTION_META[e.cfg.id].column === 'center');
+        const rightZone = rendered.filter((e) => PROFILE_SECTION_META[e.cfg.id].column === 'right');
+
+        const renderSectionCard = (
+          { cfg, node }: { cfg: ProfileSectionConfig; node: React.ReactNode },
+          zoneItems: Array<{ cfg: ProfileSectionConfig; node: React.ReactNode }>,
+          idxInZone: number,
+        ) => {
+          const isDragging = draggingSectionId === cfg.id;
+          const isDragOver = dragOverSectionId === cfg.id && draggingSectionId !== cfg.id;
+          const moveInZone = (dir: 'up' | 'down') => {
+            const targetIdx = dir === 'up' ? idxInZone - 1 : idxInZone + 1;
+            const neighbor = zoneItems[targetIdx];
+            if (neighbor) {
+              setProfileLayout((prev) => reorderProfileSection(prev, cfg.id, neighbor.cfg.id));
+            } else {
+              setProfileLayout((prev) => moveProfileSection(prev, cfg.id, dir));
+            }
+          };
+
+          return (
+            <div key={cfg.id} className="space-y-4">
+              <div
+                data-section-frame={cfg.id}
+                draggable={!readOnly && editingLayout}
+                onDragStart={(e) => {
+                  if (!editingLayout) return;
+                  const target = e.target as HTMLElement | null;
+                  if (target && target.closest('input, textarea, select')) {
+                    e.preventDefault();
+                    return;
+                  }
+                  draggingSectionIdRef.current = cfg.id;
+                  setDraggingSectionId(cfg.id);
+                  e.dataTransfer.effectAllowed = 'move';
+                  e.dataTransfer.setData('text/plain', cfg.id);
+                }}
+                onDragOver={(e) => {
+                  const activeSrc = draggingSectionIdRef.current || draggingSectionId;
+                  if (!editingLayout || !activeSrc) return;
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = 'move';
+                  if (dragOverSectionId !== cfg.id) setDragOverSectionId(cfg.id);
+                }}
+                onDragLeave={(e) => {
+                  if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                    if (dragOverSectionId === cfg.id) setDragOverSectionId(null);
+                  }
+                }}
+                onDrop={(e) => {
+                  if (!editingLayout) return;
+                  e.preventDefault();
+                  const src =
+                    (e.dataTransfer.getData('text/plain') as ProfileSectionId) ||
+                    draggingSectionIdRef.current ||
+                    draggingSectionId;
+                  if (src && src !== cfg.id) {
+                    setProfileLayout((prev) => reorderProfileSection(prev, src, cfg.id));
+                  }
+                  draggingSectionIdRef.current = null;
+                  setDraggingSectionId(null);
+                  setDragOverSectionId(null);
+                }}
+                onDragEnd={() => {
+                  draggingSectionIdRef.current = null;
+                  setDraggingSectionId(null);
+                  setDragOverSectionId(null);
+                }}
+                className={`relative rounded-2xl transition ${
+                  !readOnly && editingLayout
+                    ? isDragOver
+                      ? 'ring-2 ring-[#eab56b] shadow-[0_0_0_4px_rgba(234,181,107,0.16)]'
+                      : isDragging
+                        ? 'opacity-50 ring-1 ring-[#eab56b]/60'
+                        : 'ring-1 ring-[#eab56b]/30'
+                    : ''
+                }`}
+              >
+                {node}
+
+                {!readOnly && editingLayout && (
+                  <div
+                    data-testid={`section-controls-${cfg.id}`}
+                    className="absolute right-2 top-2 z-20 flex flex-col gap-1 rounded-xl border border-white/15 bg-[#0b1019]/95 p-1 shadow-xl backdrop-blur sm:-right-3 sm:top-3"
+                  >
+                    <div
+                      role="button"
+                      tabIndex={0}
+                      draggable
+                      aria-label={`Arrastar ${resolveSectionTitle(cfg)}`}
+                      title="Arrastar para reordenar (ou use as setas)"
+                      onDragStart={(e) => {
+                        e.stopPropagation();
+                        draggingSectionIdRef.current = cfg.id;
+                        setDraggingSectionId(cfg.id);
+                        e.dataTransfer.effectAllowed = 'move';
+                        e.dataTransfer.setData('text/plain', cfg.id);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'ArrowUp') {
+                          e.preventDefault();
+                          moveInZone('up');
+                        } else if (e.key === 'ArrowDown') {
+                          e.preventDefault();
+                          moveInZone('down');
+                        }
+                      }}
+                      className="cursor-grab rounded-lg p-1.5 text-[#9eb0c7] hover:bg-white/10 hover:text-white active:cursor-grabbing focus-visible:outline-2 focus-visible:outline-[#eab56b]"
+                    >
+                      <GripVertical className="h-3.5 w-3.5" aria-hidden="true" />
+                    </div>
+                    <button
+                      type="button"
+                      disabled={idxInZone === 0}
+                      aria-label={`Subir ${resolveSectionTitle(cfg)}`}
+                      title="Subir seção"
+                      onClick={() => moveInZone('up')}
+                      className="rounded-lg p-1.5 text-[#9eb0c7] hover:bg-white/10 hover:text-white disabled:opacity-30"
+                    >
+                      <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={idxInZone === zoneItems.length - 1}
+                      aria-label={`Descer ${resolveSectionTitle(cfg)}`}
+                      title="Descer seção"
+                      onClick={() => moveInZone('down')}
+                      className="rounded-lg p-1.5 text-[#9eb0c7] hover:bg-white/10 hover:text-white disabled:opacity-30"
+                    >
+                      <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`Editar ${resolveSectionTitle(cfg)}`}
+                      title="Editar conteúdo da seção"
+                      onClick={() => openSectionConfigEditor(cfg)}
+                      className="rounded-lg p-1.5 text-[#f4cb8d] hover:bg-[#eab56b]/15"
+                    >
+                      <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`Remover ${resolveSectionTitle(cfg)}`}
+                      title="Remover seção"
+                      onClick={() =>
+                        setProfileLayout((prev) => hideProfileSection(prev, cfg.id))
+                      }
+                      className="rounded-lg p-1.5 text-rose-300 hover:bg-rose-500/15"
+                    >
+                      <X className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {renderAddSectionDivider(cfg.id, cfg.id)}
+            </div>
+          );
+        };
 
         return (
           <div className="space-y-6">
@@ -2224,121 +2753,30 @@ export function ProfileView({
 
             {renderAddSectionDivider(null, 'start')}
 
-            {rendered.map(({ cfg, node }, idx) => {
-              const isDragging = draggingSectionId === cfg.id;
-              const isDragOver = dragOverSectionId === cfg.id && draggingSectionId !== cfg.id;
-              return (
-                <div key={cfg.id} className="space-y-4">
-                  <div
-                    data-section-frame={cfg.id}
-                    draggable={!readOnly && editingLayout}
-                    onDragStart={(e) => {
-                      if (!editingLayout) return;
-                      setDraggingSectionId(cfg.id);
-                      e.dataTransfer.effectAllowed = 'move';
-                      e.dataTransfer.setData('text/plain', cfg.id);
-                    }}
-                    onDragOver={(e) => {
-                      if (!editingLayout || !draggingSectionId) return;
-                      e.preventDefault();
-                      if (dragOverSectionId !== cfg.id) setDragOverSectionId(cfg.id);
-                    }}
-                    onDragLeave={() => {
-                      if (dragOverSectionId === cfg.id) setDragOverSectionId(null);
-                    }}
-                    onDrop={(e) => {
-                      if (!editingLayout) return;
-                      e.preventDefault();
-                      const src =
-                        (e.dataTransfer.getData('text/plain') as ProfileSectionId) ||
-                        draggingSectionId;
-                      if (src && src !== cfg.id) {
-                        setProfileLayout((prev) => reorderProfileSection(prev, src, cfg.id));
-                      }
-                      setDraggingSectionId(null);
-                      setDragOverSectionId(null);
-                    }}
-                    onDragEnd={() => {
-                      setDraggingSectionId(null);
-                      setDragOverSectionId(null);
-                    }}
-                    className={`relative rounded-2xl transition ${
-                      !readOnly && editingLayout
-                        ? isDragOver
-                          ? 'ring-2 ring-[#eab56b]'
-                          : isDragging
-                            ? 'opacity-50 ring-1 ring-[#eab56b]/60'
-                            : 'ring-1 ring-[#eab56b]/30'
-                        : ''
-                    }`}
-                  >
-                    {node}
+            {/* Full-width top zone (Favoritos · Top 5) */}
+            {fullZone.length > 0 && (
+              <div data-column="full" className="space-y-4">
+                {fullZone.map((item, idx) => renderSectionCard(item, fullZone, idx))}
+              </div>
+            )}
 
-                    {!readOnly && editingLayout && (
-                      <div
-                        data-testid={`section-controls-${cfg.id}`}
-                        className="absolute right-2 top-2 z-20 flex flex-col gap-1 rounded-xl border border-white/15 bg-[#0b1019]/95 p-1 shadow-xl backdrop-blur sm:-right-3 sm:top-3"
-                      >
-                        <button
-                          type="button"
-                          aria-label={`Arrastar ${resolveSectionTitle(cfg)}`}
-                          title="Arrastar para reordenar"
-                          className="cursor-grab rounded-lg p-1.5 text-[#9eb0c7] hover:bg-white/10 hover:text-white active:cursor-grabbing"
-                        >
-                          <GripVertical className="h-3.5 w-3.5" aria-hidden="true" />
-                        </button>
-                        <button
-                          type="button"
-                          disabled={idx === 0}
-                          aria-label={`Subir ${resolveSectionTitle(cfg)}`}
-                          title="Subir seção"
-                          onClick={() =>
-                            setProfileLayout((prev) => moveProfileSection(prev, cfg.id, 'up'))
-                          }
-                          className="rounded-lg p-1.5 text-[#9eb0c7] hover:bg-white/10 hover:text-white disabled:opacity-30"
-                        >
-                          <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
-                        </button>
-                        <button
-                          type="button"
-                          disabled={idx === rendered.length - 1}
-                          aria-label={`Descer ${resolveSectionTitle(cfg)}`}
-                          title="Descer seção"
-                          onClick={() =>
-                            setProfileLayout((prev) => moveProfileSection(prev, cfg.id, 'down'))
-                          }
-                          className="rounded-lg p-1.5 text-[#9eb0c7] hover:bg-white/10 hover:text-white disabled:opacity-30"
-                        >
-                          <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
-                        </button>
-                        <button
-                          type="button"
-                          aria-label={`Editar ${resolveSectionTitle(cfg)}`}
-                          title="Editar conteúdo da seção"
-                          onClick={() => openSectionConfigEditor(cfg)}
-                          className="rounded-lg p-1.5 text-[#f4cb8d] hover:bg-[#eab56b]/15"
-                        >
-                          <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
-                        </button>
-                        <button
-                          type="button"
-                          aria-label={`Remover ${resolveSectionTitle(cfg)}`}
-                          title="Remover seção"
-                          onClick={() =>
-                            setProfileLayout((prev) => hideProfileSection(prev, cfg.id))
-                          }
-                          className="rounded-lg p-1.5 text-rose-300 hover:bg-rose-500/15"
-                        >
-                          <X className="h-3.5 w-3.5" aria-hidden="true" />
-                        </button>
-                      </div>
-                    )}
-                  </div>
-
-                  {renderAddSectionDivider(cfg.id, cfg.id)}
+            {/* Restored 3-column grid: Left (stats), Center (recent feeds), Right (compact heatmap + insights) */}
+            {(leftZone.length > 0 || centerZone.length > 0 || rightZone.length > 0) && (
+              <div
+                data-section="profile-3col-grid"
+                className="grid grid-cols-1 items-start gap-5 lg:grid-cols-[260px_minmax(0,1fr)_310px] xl:grid-cols-[280px_minmax(0,1fr)_350px]"
+              >
+                <div data-column="left" className="min-w-0 space-y-5">
+                  {leftZone.map((item, idx) => renderSectionCard(item, leftZone, idx))}
                 </div>
-              );
-            })}
+                <div data-column="center" className="min-w-0 space-y-5">
+                  {centerZone.map((item, idx) => renderSectionCard(item, centerZone, idx))}
+                </div>
+                <div data-column="right" className="min-w-0 space-y-5">
+                  {rightZone.map((item, idx) => renderSectionCard(item, rightZone, idx))}
+                </div>
+              </div>
+            )}
 
             {!readOnly && editingLayout && rendered.length === 0 && (
               <div className="rounded-2xl border border-dashed border-white/20 bg-[#0b111b] px-6 py-10 text-center">

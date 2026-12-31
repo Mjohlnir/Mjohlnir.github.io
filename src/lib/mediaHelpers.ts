@@ -1361,24 +1361,23 @@ function isJapaneseMedia(media: Partial<AniListMedia>): boolean {
   return /[\u3040-\u30FF]/.test(nativeTitle);
 }
 
+export function normalizeKnownTitleVariant(raw: string): string {
+  return String(raw || '').replace(/\bGin\s+Tama\b/gi, 'Gintama');
+}
+
 export function resolveMediaTitle(
   media?: Partial<AniListMedia> | null,
   aliases: Record<string, string> = {},
 ): string {
   if (!media) return 'Sem título';
   const manual = media.id != null ? aliases[String(media.id)] : undefined;
-  if (manual) return manual;
-  if (String(media.type || '').toUpperCase() === 'ANIME' && isJapaneseMedia(media)) {
-    if (media.title?.romaji) return media.title.romaji;
-    if (media.title?.english) return media.title.english;
-    return media.title?.native || 'Sem título';
-  }
-  if (media.title?.english) return media.title.english;
+  if (manual) return normalizeKnownTitleVariant(manual);
+  if (media.title?.english) return normalizeKnownTitleVariant(media.title.english);
   if (isNonJapaneseEastAsianMedia(media)) {
     const western = pickBestEnglishSynonym(media.synonyms, media.title?.romaji);
-    if (western) return western;
+    if (western) return normalizeKnownTitleVariant(western);
   }
-  return media.title?.romaji || media.title?.native || 'Sem título';
+  return normalizeKnownTitleVariant(media.title?.romaji || media.title?.native || 'Sem título');
 }
 
 const TRAILING_YEAR_RE = /\s*\((19\d{2}|20\d{2})\)\s*$/;
@@ -5621,6 +5620,7 @@ export function isMovieWatchGroup(group: AnimeSeriesGroup): boolean {
 export function isAnimeByTmdbMetadata(
   tmdb?: {
     genres?: string[];
+    genreIds?: number[];
     originalLanguage?: string | null;
     originCountries?: string[];
     unmatched?: boolean;
@@ -5628,10 +5628,13 @@ export function isAnimeByTmdbMetadata(
 ): boolean {
   if (!tmdb || tmdb.unmatched) return false;
   const genres = Array.isArray(tmdb.genres) ? tmdb.genres : [];
-  const hasAnimationGenre = genres.some((g) => {
-    const norm = normalizeSearchText(String(g || ''));
-    return norm === 'animation' || norm === 'animacao' || norm === 'anime';
-  });
+  const genreIds = Array.isArray(tmdb.genreIds) ? tmdb.genreIds : [];
+  const hasAnimationGenre =
+    genreIds.includes(16) ||
+    genres.some((g) => {
+      const norm = normalizeSearchText(String(g || ''));
+      return /\b(?:animation|animacao|anime|animated|desenho animado)\b/.test(norm);
+    });
   if (!hasAnimationGenre) return false;
   const lang = String(tmdb.originalLanguage || '').trim().toLowerCase();
   if (lang === 'ja' || lang === 'zh') return true;
@@ -5653,12 +5656,18 @@ export function buildNonAnimeSeriesParentKeys(
     {
       id?: number;
       mediaType?: string;
+      title?: string | null;
+      ptTitle?: string | null;
+      originalTitle?: string | null;
+      englishTitle?: string | null;
       genres?: string[];
+      genreIds?: number[];
       originalLanguage?: string | null;
       originCountries?: string[];
       unmatched?: boolean;
     }
   > = {},
+  manualMeta: Record<string, { tmdbId?: number; anilistId?: number }> = {},
 ): Set<string> {
   const keys = new Set<string>();
   for (const g of groups || []) {
@@ -5675,6 +5684,8 @@ export function buildNonAnimeSeriesParentKeys(
       aliases,
       categoryOverrides,
       tmdbCoverCache,
+      undefined,
+      manualMeta,
     );
     if (kind === 'series') {
       const key = normalizeCrossPlatformTitleKey(stripTrailingLoosePunctuation(g.title));
@@ -5695,13 +5706,19 @@ export function classifyWatchGroupKind(
     {
       id?: number;
       mediaType?: string;
+      title?: string | null;
+      ptTitle?: string | null;
+      originalTitle?: string | null;
+      englishTitle?: string | null;
       genres?: string[];
+      genreIds?: number[];
       originalLanguage?: string | null;
       originCountries?: string[];
       unmatched?: boolean;
     }
   > = {},
   existingSeriesParentKeys?: Set<string>,
+  manualMeta: Record<string, { tmdbId?: number; anilistId?: number }> = {},
 ): 'anime' | 'series' | 'movie' {
   const override = categoryOverrides?.[group.id];
   if (override === 'anime' || override === 'series' || override === 'movie') {
@@ -5749,7 +5766,40 @@ export function classifyWatchGroupKind(
   // Taxonomy mandate: Japanese animated feature films (format === 'MOVIE' or confirmed TMDB movie)
   // belong in Filmes, never Animes — unless multi-season series evidence overrides.
   const singleSeason = inferGroupSingleSeason(group.rows);
-  const matchedEntry = findBestAnimeEntryForSeries(group.title, animeEntries, aliases, singleSeason);
+  const tmdbMeta = tmdbCoverCache?.[group.id];
+  const altTmdbTitles = [
+    tmdbMeta?.originalTitle,
+    tmdbMeta?.englishTitle,
+    tmdbMeta?.title,
+    tmdbMeta?.ptTitle,
+  ]
+    .map((t) => String(t || '').trim())
+    .filter((t) => t.length >= 2);
+  let matchedEntry = findBestAnimeEntryForSeries(group.title, animeEntries, aliases, singleSeason);
+  if (!matchedEntry && animeEntries.length > 0 && altTmdbTitles.length > 0 && !tmdbMeta?.unmatched) {
+    for (const candidate of altTmdbTitles) {
+      if (NON_ANIME_LIVE_ACTION_RE.test(candidate)) continue;
+      // Direct native script equality (e.g. Japanese kanji/kana originalTitle from TMDB)
+      if (/[\u3040-\u30ff\u4e00-\u9fff]/.test(candidate)) {
+        const nativeHit = animeEntries.find(
+          (e) => String(e.media?.title?.native || '').trim() === candidate,
+        );
+        if (nativeHit) {
+          matchedEntry = nativeHit;
+          break;
+        }
+      }
+      const hit = findBestAnimeEntryForSeries(candidate, animeEntries, aliases, singleSeason);
+      if (hit) {
+        matchedEntry = hit;
+        break;
+      }
+    }
+  }
+  const manualAniListId = Number(manualMeta?.[group.id]?.anilistId || 0);
+  if (!matchedEntry && manualAniListId > 0) {
+    matchedEntry = animeEntries.find((e) => e.media?.id === manualAniListId || e.anilist_id === manualAniListId) || null;
+  }
   const cached = animeCoverCache?.[group.id];
   const cachedCompatible = Boolean(
     cached &&
@@ -5757,7 +5807,6 @@ export function classifyWatchGroupKind(
       cached.id &&
       isCompatibleCachedAnimeMatch(group.title, cached.title, aliases),
   );
-  const tmdbMeta = tmdbCoverCache?.[group.id];
   const isConfirmedTmdbMovie = Boolean(
     tmdbMeta && !tmdbMeta.unmatched && tmdbMeta.mediaType === 'movie' && !hasMultiSeasonEvidence,
   );
@@ -5772,7 +5821,7 @@ export function classifyWatchGroupKind(
   }
 
   // Keep anime series/OVA/ONA inside Animes even if synced from Jellyfin/Netflix/Prime/Disney+/Max
-  if (matchedEntry) {
+  if (matchedEntry || manualAniListId > 0) {
     return 'anime';
   }
   if (cachedCompatible) {

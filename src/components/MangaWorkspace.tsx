@@ -758,7 +758,7 @@ export const MangaWorkspace = memo(function MangaWorkspace({
             <p role="status" className="tabular-nums text-xs text-[#9eb0c7]">
               {filtered.length
                 ? `Mostrando ${Math.min(filtered.length, visibleLimit)} de ${filtered.length} obras`
-                : 'Nenhuma obra encontrada'}
+                : 'Nenhum resultado encontrado'}
             </p>
 
             {(query ||

@@ -1075,7 +1075,7 @@ export const ReviewsHubView: React.FC<ReviewsHubViewProps> = ({
                       <div className="max-h-64 space-y-1.5 overflow-y-auto pr-1">
                         {localSearchResults.length === 0 ? (
                           <div className="rounded-xl border border-dashed border-white/10 bg-[#0a0d12] px-4 py-4 text-center text-xs text-slate-400">
-                            Nenhuma obra encontrada na sua biblioteca para &ldquo;{catalogQuery}&rdquo;.
+                            Nenhum resultado encontrado na sua biblioteca para &ldquo;{catalogQuery}&rdquo;.
                           </div>
                         ) : (
                           localSearchResults.map(renderResultRow)

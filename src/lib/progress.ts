@@ -33,6 +33,171 @@ export function tokenizeSearchWords(text: string): string[] {
     .filter(Boolean);
 }
 
+const STYLIZED_CHAR_MAP: Record<string, string> = {
+  '0': 'o',
+  '1': 'i',
+  '3': 'e',
+  '4': 'a',
+  '5': 's',
+  '7': 't',
+  '8': 'b',
+  '@': 'a',
+  '$': 's',
+};
+
+const STYLIZED_TOKEN_ALIASES: Record<string, string> = {
+  se7en: 'seven',
+  s7ven: 'seven',
+  f0ur: 'four',
+};
+
+/**
+ * Produces normalized stylized variants for mixed alphanumeric tokens (e.g., "Se7en" -> "seven")
+ * without mutating pure numeric tokens such as "007", "1999", or "2011".
+ */
+export function normalizeSearchStylizedText(value: unknown): string {
+  const base = normalizeSearchText(value);
+  if (!base) return '';
+  const words = base
+    .replace(/[^\p{L}\p{N}@$]+/gu, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  const extras: string[] = [];
+  for (const w of words) {
+    if (STYLIZED_TOKEN_ALIASES[w]) {
+      extras.push(STYLIZED_TOKEN_ALIASES[w]);
+      continue;
+    }
+    const hasLetter = /\p{L}/u.test(w);
+    const hasDigitOrSymbol = /[0-9@$]/.test(w);
+    if (hasLetter && hasDigitOrSymbol) {
+      const folded = w
+        .split('')
+        .map((ch) => STYLIZED_CHAR_MAP[ch] ?? ch)
+        .join('');
+      if (folded !== w) extras.push(folded);
+      if (w.includes('7')) {
+        const vFolded = w
+          .split('')
+          .map((ch) => (ch === '7' ? 'v' : STYLIZED_CHAR_MAP[ch] ?? ch))
+          .join('');
+        if (vFolded !== w && vFolded !== folded) extras.push(vFolded);
+      }
+    }
+  }
+  return extras.length ? `${words.join(' ')} ${[...new Set(extras)].join(' ')}` : words.join(' ');
+}
+
+export const BILINGUAL_FRANCHISE_ALIASES: Array<[string, string[]]> = [
+  ['lord of the rings', ['senhor dos aneis', 'sociedade do anel', 'duas torres', 'retorno do rei', 'fellowship of the ring', 'two towers', 'return of the king']],
+  ['senhor dos aneis', ['lord of the rings', 'fellowship of the ring', 'two towers', 'return of the king', 'sociedade do anel', 'duas torres', 'retorno do rei']],
+  ['senhor dos', ['senhor dos aneis', 'lord of the rings']],
+  ['senhor', ['senhor dos aneis', 'lord of the rings']],
+  ['aneis', ['senhor dos aneis', 'lord of the rings']],
+  ['fellowship', ['sociedade do anel', 'lord of the rings']],
+  ['sociedade do anel', ['fellowship of the ring', 'lord of the rings']],
+  ['duas torres', ['two towers', 'lord of the rings']],
+  ['retorno do rei', ['return of the king', 'lord of the rings']],
+  ['silence of the lambs', ['silencio dos inocentes']],
+  ['silencio dos inocentes', ['silence of the lambs']],
+  ['seven', ['se7en', 'sete crimes capitais']],
+  ['se7en', ['seven', 'sete crimes capitais']],
+  ['star wars', ['guerra nas estrelas']],
+  ['guerra nas estrelas', ['star wars']],
+  ['dark knight', ['cavaleiro das trevas', 'batman']],
+  ['cavaleiro das trevas', ['dark knight', 'batman']],
+  ['avengers', ['vingadores']],
+  ['vingadores', ['avengers']],
+  ['godfather', ['poderoso chefao']],
+  ['poderoso chefao', ['godfather']],
+  ['back to the future', ['de volta para o futuro']],
+  ['de volta para o futuro', ['back to the future']],
+  ['terminator', ['exterminador do futuro']],
+  ['exterminador do futuro', ['terminator']],
+  ['spider man', ['homem aranha']],
+  ['homem aranha', ['spider man']],
+  ['housemaid', ['empregada']],
+  ['empregada', ['housemaid']],
+  ['big short', ['grande aposta']],
+  ['grande aposta', ['big short']],
+  ['pirates of the caribbean', ['piratas do caribe']],
+  ['piratas do caribe', ['pirates of the caribbean']],
+  ['hunger games', ['jogos vorazes']],
+  ['jogos vorazes', ['hunger games']],
+  ['planet of the apes', ['planeta dos macacos']],
+  ['planeta dos macacos', ['planet of the apes']],
+];
+
+export function expandSearchQueryVariants(
+  rawQuery: string,
+): Array<{ tokens: string[]; phrase: string; isAlias: boolean; isFranchiseRoot: boolean }> {
+  const baseTokens = tokenizeSearchWords(rawQuery);
+  if (!baseTokens.length) return [];
+  const joined = baseTokens.join(' ');
+  const variants: Array<{ tokens: string[]; phrase: string; isAlias: boolean; isFranchiseRoot: boolean }> = [
+    { tokens: baseTokens, phrase: joined, isAlias: false, isFranchiseRoot: false },
+  ];
+  const seen = new Set<string>([joined]);
+
+  const stylized = normalizeSearchStylizedText(rawQuery);
+  for (const candPhrase of stylized ? [stylized] : []) {
+    const sTokens = tokenizeSearchWords(candPhrase);
+    const tail = sTokens.slice(baseTokens.length);
+    for (const extra of tail) {
+      if (!seen.has(extra)) {
+        seen.add(extra);
+        variants.push({ tokens: [extra], phrase: extra, isAlias: true, isFranchiseRoot: false });
+      }
+    }
+  }
+
+  for (const [needle, alts] of BILINGUAL_FRANCHISE_ALIASES) {
+    const exactOrWordHit =
+      joined === needle ||
+      joined.startsWith(`${needle} `) ||
+      joined.endsWith(` ${needle}`) ||
+      joined.includes(` ${needle} `);
+    if (!exactOrWordHit) continue;
+    for (const alt of alts) {
+      const nextPhrase = joined === needle ? alt : joined.replace(needle, alt);
+      const nextTokens = tokenizeSearchWords(nextPhrase);
+      const norm = nextTokens.join(' ');
+      if (!norm || seen.has(norm)) continue;
+      seen.add(norm);
+      variants.push({
+        tokens: nextTokens,
+        phrase: norm,
+        isAlias: true,
+        isFranchiseRoot:
+          needle === 'senhor dos aneis' ||
+          needle === 'senhor dos' ||
+          needle === 'senhor' ||
+          needle === 'lord of the rings',
+      });
+    }
+  }
+  return variants;
+}
+
+export function haystackMatchesTokens(
+  words: string[],
+  phraseHaystack: string,
+  tokens: string[],
+  phrase: string,
+): { matched: boolean; exactPhrase: boolean; allWordStarts: boolean } {
+  if (!tokens.length) return { matched: false, exactPhrase: false, allWordStarts: false };
+  const exactPhrase = phrase.length >= 2 && ` ${phraseHaystack} `.includes(` ${phrase} `);
+  const allWordStarts = tokens.every((tok) =>
+    words.some((w) => w === tok || (tok.length >= 3 && w.startsWith(tok))),
+  );
+  if (exactPhrase || allWordStarts) {
+    return { matched: true, exactPhrase, allWordStarts };
+  }
+  const fallback = tokens.length === 1 && tokens[0].length >= 5 && phraseHaystack.includes(tokens[0]);
+  return { matched: fallback, exactPhrase: false, allWordStarts: false };
+}
+
 export function matchesSearch(query: unknown, candidates: unknown[]): boolean {
   const needle = normalizeSearchText(query);
   if (!needle) return true;

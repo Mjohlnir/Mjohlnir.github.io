@@ -172,7 +172,7 @@ export function ActivityCharts({
         </p>
       ) : (
         <>
-          <div className="space-y-1.5">
+          <div className={`space-y-1.5 ${compact ? 'max-w-[320px]' : ''}`}>
             {/* Month column headers aligned with real calendar week columns */}
             <div className="grid grid-cols-[26px_minmax(0,1fr)] items-center gap-x-2" aria-hidden="true">
               <span />
@@ -235,7 +235,7 @@ export function ActivityCharts({
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#8d9fb6]">
+          <div className={`flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#8d9fb6] ${compact ? 'max-w-[320px]' : ''}`}>
             <p role="status" className="tabular-nums min-h-[1.25rem] text-[#cbd5e1]">
               {selectedDayText}
             </p>

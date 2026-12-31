@@ -1,11 +1,18 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  ArrowLeft,
   Building2,
   ChevronLeft,
   ChevronRight,
+  ExternalLink,
+  Loader2,
   Search,
   X,
 } from 'lucide-react';
+import {
+  fetchAniListStudioCatalog,
+  type AniListStudioCatalogResult,
+} from '@/src/lib/anilist';
 import {
   buildStudioPortfolioSummary,
   type StudioDossierTarget,
@@ -41,6 +48,7 @@ interface StudioDossierModalProps {
   onOpenAnimeSeries?: (seriesId: string, fromStudio?: StudioDossierTarget) => void;
   onOpenTmdb?: (tmdbId: number, mediaType: TmdbMediaType, fromStudio?: StudioDossierTarget) => void;
   onOpenComic?: (comicId: string, fromStudio?: StudioDossierTarget) => void;
+  variant?: 'modal' | 'page';
 }
 
 const ITEMS_PER_PAGE = 12;
@@ -94,7 +102,12 @@ export default function StudioDossierModal({
   onOpenAnimeSeries,
   onOpenTmdb,
   onOpenComic,
+  variant = 'modal',
 }: StudioDossierModalProps) {
+  const [scopeMode, setScopeMode] = useState<'collection' | 'catalog'>('collection');
+  const [catalogData, setCatalogData] = useState<AniListStudioCatalogResult | null>(null);
+  const [catalogLoading, setCatalogLoading] = useState(false);
+  const [catalogPage, setCatalogPage] = useState(1);
   const [kindFilter, setKindFilter] = useState<KindFilter>('ALL');
   const [sortMode, setSortMode] = useState<ModalSortMode>('recent');
   const [searchQuery, setSearchQuery] = useState('');
@@ -102,11 +115,33 @@ export default function StudioDossierModal({
 
   useEffect(() => {
     if (!studio) return;
+    setScopeMode('collection');
+    setCatalogData(null);
+    setCatalogPage(1);
     setKindFilter('ALL');
     setSortMode('recent');
     setSearchQuery('');
     setPage(0);
   }, [studio?.name, studio?.kind]);
+
+  useEffect(() => {
+    if (!studio || scopeMode !== 'catalog') return;
+    let cancelled = false;
+    setCatalogLoading(true);
+    fetchAniListStudioCatalog(studio.name, catalogPage, 24)
+      .then((res) => {
+        if (!cancelled) setCatalogData(res);
+      })
+      .catch(() => {
+        if (!cancelled) setCatalogData(null);
+      })
+      .finally(() => {
+        if (!cancelled) setCatalogLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [studio, scopeMode, catalogPage]);
 
   useEffect(() => {
     if (!studio) return;
@@ -239,27 +274,47 @@ export default function StudioDossierModal({
     }
   };
 
-  return (
-    <div
-      className="fixed inset-0 z-[92] flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs"
-      role="dialog"
-      aria-modal="true"
-      aria-label={`Catálogo de ${studio.name}`}
-      data-modal="studio-dossier"
-      onClick={onClose}
-    >
+  const innerContent = (
       <div
-        className="relative max-h-[88vh] w-full max-w-4xl overflow-y-auto rounded-xl border border-ink/15 bg-paper shadow-2xl"
+        className={
+          variant === 'page'
+            ? 'relative w-full rounded-2xl border border-ink/15 bg-paper shadow-lg'
+            : 'relative max-h-[88vh] w-full max-w-4xl overflow-y-auto rounded-xl border border-ink/15 bg-paper shadow-2xl'
+        }
         onClick={(e) => e.stopPropagation()}
       >
-        <button
-          type="button"
-          onClick={onClose}
-          aria-label="Fechar janela de estúdio"
-          className="absolute right-4 top-4 z-10 flex h-8 w-8 items-center justify-center rounded-md border border-ink/15 bg-surface text-muted transition hover:border-ink/40 hover:text-ink"
-        >
-          <X className="h-4 w-4" />
-        </button>
+        {variant === 'page' ? (
+          <div className="flex items-center justify-between border-b border-ink/10 px-6 py-3 md:px-8">
+            <button
+              type="button"
+              onClick={onClose}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-ink/15 bg-surface px-3 py-1.5 text-xs font-semibold text-ink transition hover:border-ink/35"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+              Voltar
+            </button>
+            {catalogData?.siteUrl && (
+              <a
+                href={catalogData.siteUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1 text-xs font-medium text-muted hover:text-ink"
+              >
+                AniList
+                <ExternalLink className="h-3 w-3" aria-hidden="true" />
+              </a>
+            )}
+          </div>
+        ) : (
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Fechar janela de estúdio"
+            className="absolute right-4 top-4 z-10 flex h-8 w-8 items-center justify-center rounded-md border border-ink/15 bg-surface text-muted transition hover:border-ink/40 hover:text-ink"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        )}
 
         <div className="p-6 md:p-8">
           <div className="flex flex-col gap-4 sm:flex-row sm:items-start">
@@ -295,21 +350,49 @@ export default function StudioDossierModal({
           </div>
 
           <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-ink/10 pt-4">
-            <div className="flex flex-wrap items-center gap-1.5">
-              {availableKindTabs.map((tab) => (
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="inline-flex rounded-lg border border-ink/15 bg-surface p-0.5" role="tablist" aria-label="Escopo do estúdio">
                 <button
-                  key={tab.key}
                   type="button"
-                  onClick={() => setKindFilter(tab.key)}
-                  className={`rounded-md border px-2.5 py-1 text-xs font-medium transition ${
-                    kindFilter === tab.key
-                      ? 'border-ink bg-ink text-paper'
-                      : 'border-ink/15 bg-surface text-muted hover:border-ink/35 hover:text-ink'
+                  role="tab"
+                  aria-selected={scopeMode === 'collection'}
+                  onClick={() => setScopeMode('collection')}
+                  className={`rounded-md px-2.5 py-1 text-xs font-semibold transition ${
+                    scopeMode === 'collection' ? 'bg-ink text-paper' : 'text-muted hover:text-ink'
                   }`}
                 >
-                  {tab.label}
+                  Na minha coleção ({summary.totalCount})
                 </button>
-              ))}
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={scopeMode === 'catalog'}
+                  onClick={() => setScopeMode('catalog')}
+                  className={`rounded-md px-2.5 py-1 text-xs font-semibold transition ${
+                    scopeMode === 'catalog' ? 'bg-ink text-paper' : 'text-muted hover:text-ink'
+                  }`}
+                >
+                  Catálogo completo{catalogData?.total ? ` (${catalogData.total})` : ''}
+                </button>
+              </div>
+              {scopeMode === 'collection' && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {availableKindTabs.map((tab) => (
+                    <button
+                      key={tab.key}
+                      type="button"
+                      onClick={() => setKindFilter(tab.key)}
+                      className={`rounded-md border px-2.5 py-1 text-xs font-medium transition ${
+                        kindFilter === tab.key
+                          ? 'border-ink bg-ink text-paper'
+                          : 'border-ink/15 bg-surface text-muted hover:border-ink/35 hover:text-ink'
+                      }`}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
@@ -341,6 +424,94 @@ export default function StudioDossierModal({
           </div>
 
           <div className="mt-5">
+            {scopeMode === 'catalog' ? (
+              <div>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-muted">
+                    Catálogo completo (AniList)
+                  </h3>
+                  {(catalogPage > 1 || catalogData?.hasNextPage) && (
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={catalogPage <= 1 || catalogLoading}
+                        onClick={() => setCatalogPage((p) => Math.max(1, p - 1))}
+                        aria-label="Página anterior"
+                        className="flex h-7 w-7 items-center justify-center border border-ink/15 text-ink transition hover:border-ink/40 disabled:cursor-not-allowed disabled:opacity-35"
+                      >
+                        <ChevronLeft className="h-4 w-4" />
+                      </button>
+                      <span className="font-mono text-[10px] text-muted">Pág. {catalogPage}</span>
+                      <button
+                        type="button"
+                        disabled={!catalogData?.hasNextPage || catalogLoading}
+                        onClick={() => setCatalogPage((p) => p + 1)}
+                        aria-label="Próxima página"
+                        className="flex h-7 w-7 items-center justify-center border border-ink/15 text-ink transition hover:border-ink/40 disabled:cursor-not-allowed disabled:opacity-35"
+                      >
+                        <ChevronRight className="h-4 w-4" />
+                      </button>
+                    </div>
+                  )}
+                </div>
+                {catalogLoading ? (
+                  <div className="mt-4 flex items-center gap-2 text-xs text-muted">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    Carregando catálogo completo via AniList…
+                  </div>
+                ) : !catalogData?.items.length ? (
+                  <p className="mt-4 rounded-lg border border-ink/10 bg-surface/60 p-4 text-xs text-muted">
+                    Nenhum resultado encontrado para este estúdio no catálogo completo do AniList.
+                  </p>
+                ) : (
+                  <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
+                    {catalogData.items.map((item) => {
+                      const inCollection = animeEntries.some((e) => e.media.id === item.id);
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          onClick={() => {
+                            if (onOpenAnimeAniList && studio) {
+                              onClose();
+                              onOpenAnimeAniList(item.id, studio);
+                            }
+                          }}
+                          className="group text-left transition hover:opacity-95"
+                        >
+                          <div className="relative aspect-[2/3] w-full overflow-hidden rounded-md border border-ink/10 bg-surface">
+                            {item.coverUrl ? (
+                              <img
+                                src={item.coverUrl}
+                                alt={item.title}
+                                className="h-full w-full object-cover transition duration-300 group-hover:scale-105"
+                                loading="lazy"
+                              />
+                            ) : (
+                              <div className="flex h-full items-center justify-center px-2 text-center font-mono text-[10px] text-muted">
+                                Sem capa
+                              </div>
+                            )}
+                            {inCollection && (
+                              <span className="absolute left-1.5 top-1.5 border border-emerald-500/50 bg-emerald-950/85 px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase tracking-[0.04em] text-emerald-200">
+                                Na coleção
+                              </span>
+                            )}
+                          </div>
+                          <div className="mt-1.5 truncate text-xs font-semibold text-ink">{item.title}</div>
+                          <div className="truncate font-mono text-[10px] text-muted">
+                            {[item.format, item.year, item.averageScore ? `${item.averageScore}%` : null]
+                              .filter(Boolean)
+                              .join(' · ')}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            ) : (
+              <>
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-muted">
                 Obras no seu catálogo ({filteredWorks.length})
@@ -374,8 +545,7 @@ export default function StudioDossierModal({
 
             {visibleWorks.length === 0 ? (
               <p className="mt-4 rounded-lg border border-ink/10 bg-surface/60 p-4 text-xs text-muted">
-                Nenhuma obra deste estúdio encontrada no seu catálogo local com os filtros atuais.
-                Ao abrir mais dossiês de séries, filmes ou animes, os metadados de estúdios e emissoras são preenchidos automaticamente em cache.
+                Nenhum resultado encontrado para este estúdio no seu catálogo local com os filtros atuais.
               </p>
             ) : (
               <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4">
@@ -445,9 +615,31 @@ export default function StudioDossierModal({
                 })}
               </div>
             )}
+              </>
+            )}
           </div>
         </div>
       </div>
+  );
+
+  if (variant === 'page') {
+    return (
+      <div className="w-full" data-page="studio-dossier" aria-label={`Catálogo de ${studio.name}`}>
+        {innerContent}
+      </div>
+    );
+  }
+
+  return (
+    <div
+      className="fixed inset-0 z-[92] flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs"
+      role="dialog"
+      aria-modal="true"
+      aria-label={`Catálogo de ${studio.name}`}
+      data-modal="studio-dossier"
+      onClick={onClose}
+    >
+      {innerContent}
     </div>
   );
 }

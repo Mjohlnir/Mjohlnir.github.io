@@ -17,8 +17,16 @@ import {
   resolveWatchGroupTitle,
   type StudioDossierTarget,
 } from '@/src/lib/mediaHelpers';
-import { normalizeSearchText, publishedAnimeCount, tokenizeSearchWords } from '@/src/lib/progress';
-import { resolvePreferredTmdbTitle } from '@/src/lib/tmdb';
+import {
+  expandSearchQueryVariants,
+  haystackMatchesTokens,
+  normalizeSearchStylizedText,
+  normalizeSearchText,
+  publishedAnimeCount,
+  tokenizeSearchWords,
+} from '@/src/lib/progress';
+import { searchAniListStaff } from '@/src/lib/anilist';
+import { readCachedTmdbPeopleIndex, resolvePreferredTmdbTitle } from '@/src/lib/tmdb';
 import type { PersonDossierTarget } from '@/src/components/PersonDossierModal';
 import type {
   AnimeCoverCacheItem,
@@ -100,92 +108,6 @@ const CATEGORY_ORDER: GlobalSearchCategory[] = [
   'person',
 ];
 
-const BILINGUAL_FRANCHISE_ALIASES: Array<[string, string[]]> = [
-  ['lord of the rings', ['senhor dos aneis', 'sociedade do anel', 'duas torres', 'retorno do rei', 'fellowship of the ring', 'two towers', 'return of the king']],
-  ['senhor dos aneis', ['lord of the rings', 'fellowship of the ring', 'two towers', 'return of the king', 'sociedade do anel', 'duas torres', 'retorno do rei']],
-  ['senhor dos', ['senhor dos aneis', 'lord of the rings']],
-  ['senhor', ['senhor dos aneis', 'lord of the rings']],
-  ['aneis', ['senhor dos aneis', 'lord of the rings']],
-  ['fellowship', ['sociedade do anel', 'lord of the rings']],
-  ['sociedade do anel', ['fellowship of the ring', 'lord of the rings']],
-  ['duas torres', ['two towers', 'lord of the rings']],
-  ['retorno do rei', ['return of the king', 'lord of the rings']],
-  ['star wars', ['guerra nas estrelas']],
-  ['guerra nas estrelas', ['star wars']],
-  ['dark knight', ['cavaleiro das trevas', 'batman']],
-  ['cavaleiro das trevas', ['dark knight', 'batman']],
-  ['avengers', ['vingadores']],
-  ['vingadores', ['avengers']],
-  ['godfather', ['poderoso chefao']],
-  ['poderoso chefao', ['godfather']],
-  ['back to the future', ['de volta para o futuro']],
-  ['de volta para o futuro', ['back to the future']],
-  ['terminator', ['exterminador do futuro']],
-  ['exterminador do futuro', ['terminator']],
-  ['spider man', ['homem aranha']],
-  ['homem aranha', ['spider man']],
-  ['housemaid', ['empregada']],
-  ['empregada', ['housemaid']],
-  ['big short', ['grande aposta']],
-  ['grande aposta', ['big short']],
-  ['pirates of the caribbean', ['piratas do caribe']],
-  ['piratas do caribe', ['pirates of the caribbean']],
-  ['hunger games', ['jogos vorazes']],
-  ['jogos vorazes', ['hunger games']],
-  ['planet of the apes', ['planeta dos macacos']],
-  ['planeta dos macacos', ['planet of the apes']],
-];
-
-function expandSearchQueryVariants(rawQuery: string): Array<{ tokens: string[]; phrase: string; isAlias: boolean; isFranchiseRoot: boolean }> {
-  const baseTokens = tokenizeSearchWords(rawQuery);
-  if (!baseTokens.length) return [];
-  const joined = baseTokens.join(' ');
-  const variants: Array<{ tokens: string[]; phrase: string; isAlias: boolean; isFranchiseRoot: boolean }> = [
-    { tokens: baseTokens, phrase: joined, isAlias: false, isFranchiseRoot: false },
-  ];
-  const seen = new Set<string>([joined]);
-  for (const [needle, alts] of BILINGUAL_FRANCHISE_ALIASES) {
-    const exactOrWordHit =
-      joined === needle ||
-      joined.startsWith(`${needle} `) ||
-      joined.endsWith(` ${needle}`) ||
-      joined.includes(` ${needle} `);
-    if (!exactOrWordHit) continue;
-    for (const alt of alts) {
-      const nextPhrase = joined === needle ? alt : joined.replace(needle, alt);
-      const nextTokens = tokenizeSearchWords(nextPhrase);
-      const norm = nextTokens.join(' ');
-      if (!norm || seen.has(norm)) continue;
-      seen.add(norm);
-      variants.push({
-        tokens: nextTokens,
-        phrase: norm,
-        isAlias: true,
-        isFranchiseRoot:
-          needle === 'senhor dos aneis' ||
-          needle === 'senhor dos' ||
-          needle === 'senhor' ||
-          needle === 'lord of the rings',
-      });
-    }
-  }
-  return variants;
-}
-
-function haystackMatchesTokens(words: string[], phraseHaystack: string, tokens: string[], phrase: string): { matched: boolean; exactPhrase: boolean; allWordStarts: boolean } {
-  if (!tokens.length) return { matched: false, exactPhrase: false, allWordStarts: false };
-  const exactPhrase = phrase.length >= 2 && (` ${phraseHaystack} `.includes(` ${phrase} `));
-  const allWordStarts = tokens.every((tok) =>
-    words.some((w) => w === tok || (tok.length >= 3 && w.startsWith(tok))),
-  );
-  if (exactPhrase || allWordStarts) {
-    return { matched: true, exactPhrase, allWordStarts };
-  }
-  // Allow substring fallback only for long single tokens (>= 5 chars) to prevent "lord" matching unrelated words
-  const fallback = tokens.length === 1 && tokens[0].length >= 5 && phraseHaystack.includes(tokens[0]);
-  return { matched: fallback, exactPhrase: false, allWordStarts: false };
-}
-
 export function GlobalSearchBar({
   mangaEntries,
   animeEntries,
@@ -211,6 +133,7 @@ export function GlobalSearchBar({
   const [open, setOpen] = useState(false);
   const [hasActivated, setHasActivated] = useState(false);
   const [activeIndex, setActiveIndex] = useState(0);
+  const [remotePeople, setRemotePeople] = useState<Array<{ id: number; name: string; role: string; photoUrl: string | null }>>([]);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
@@ -464,7 +387,7 @@ export function GlobalSearchBar({
         (cached && !cached.unmatched && cached.url && isSafeHttpUrl(cached.url) ? cached.url : '') ||
         getGroupLatestThumbnail(g.rows);
       const parts = [year, `${g.uniqueEpisodeCount} ep.`, provLabels.join(' & ')].filter(Boolean);
-      const searchText = normalizeSearchText(
+      const searchText = normalizeSearchStylizedText(
         [
           title,
           g.title,
@@ -482,7 +405,7 @@ export function GlobalSearchBar({
           .filter(Boolean)
           .join(' '),
       );
-      const altTitlesText = normalizeSearchText(
+      const altTitlesText = normalizeSearchStylizedText(
         [g.title, savedMeta?.customTitle, cached?.title, cached?.ptTitle, cached?.originalTitle, cached?.englishTitle]
           .filter(Boolean)
           .join(' '),
@@ -530,7 +453,7 @@ export function GlobalSearchBar({
         (cached && !cached.unmatched && cached.url && isSafeHttpUrl(cached.url) ? cached.url : '') ||
         getGroupLatestThumbnail(g.rows);
       const parts = [year, provLabels.join(' & ')].filter(Boolean);
-      const searchText = normalizeSearchText(
+      const searchText = normalizeSearchStylizedText(
         [
           title,
           g.title,
@@ -548,7 +471,7 @@ export function GlobalSearchBar({
           .filter(Boolean)
           .join(' '),
       );
-      const altTitlesText = normalizeSearchText(
+      const altTitlesText = normalizeSearchStylizedText(
         [g.title, savedMeta?.customTitle, cached?.title, cached?.ptTitle, cached?.originalTitle, cached?.englishTitle]
           .filter(Boolean)
           .join(' '),
@@ -592,7 +515,7 @@ export function GlobalSearchBar({
         (cached?.url && isSafeHttpUrl(cached.url) ? cached.url : '');
       const parts = [year, epText, originLabel].filter(Boolean);
       const category: GlobalSearchCategory = m.mediaType === 'movie' ? 'movie' : 'series';
-      const searchText = normalizeSearchText(
+      const searchText = normalizeSearchStylizedText(
         [
           title,
           m.title,
@@ -610,7 +533,7 @@ export function GlobalSearchBar({
           .filter(Boolean)
           .join(' '),
       );
-      const altTitlesText = normalizeSearchText(
+      const altTitlesText = normalizeSearchStylizedText(
         [m.title, cached?.title, cached?.ptTitle, cached?.originalTitle, cached?.englishTitle]
           .filter(Boolean)
           .join(' '),
@@ -768,9 +691,53 @@ export function GlobalSearchBar({
       });
     }
 
+    // 9) Pessoas já cacheadas no TMDB (atores e diretores, ex.: James Gandolfini, Ryan Gosling)
+    const tmdbPeople = readCachedTmdbPeopleIndex();
+    for (const p of tmdbPeople) {
+      items.push({
+        id: `person:tmdb:${p.id}`,
+        category: 'person',
+        title: p.name,
+        subtitle: `${p.role} · ${p.count} crédito${p.count > 1 ? 's' : ''} em cache`,
+        coverUrl: p.photoUrl || '',
+        searchText: normalizeSearchText(`${p.name} ${p.role} ator atriz diretor elenco pessoa`),
+        onSelect: () =>
+          onOpenPersonRef.current?.({
+            kind: 'tmdb',
+            id: p.id,
+            name: p.name,
+            role: p.role,
+            photoUrl: p.photoUrl,
+          }),
+      });
+    }
+
+    // 10) Resultados remotos leves de pessoas (AniList staff)
+    const seenAlPeople = new Set(peopleAgg.keys());
+    for (const rp of remotePeople) {
+      if (seenAlPeople.has(rp.id)) continue;
+      items.push({
+        id: `person:al:${rp.id}`,
+        category: 'person',
+        title: rp.name,
+        subtitle: `${rp.role} · Catálogo AniList`,
+        coverUrl: rp.photoUrl || '',
+        searchText: normalizeSearchText(`${rp.name} ${rp.role} pessoa criador equipe`),
+        onSelect: () =>
+          onOpenPersonRef.current?.({
+            kind: 'anilist',
+            id: rp.id,
+            name: rp.name,
+            role: rp.role,
+            photoUrl: rp.photoUrl,
+          }),
+      });
+    }
+
     return items;
   }, [
     hasActivated,
+    remotePeople,
     mangaEntries,
     animeEntries,
     comicsEntries,
@@ -783,6 +750,29 @@ export function GlobalSearchBar({
     aliases,
     manualWatchEntries,
   ]);
+
+  // Debounced staff lookup via AniList API when typing a person name (>= 3 chars)
+  useEffect(() => {
+    const clean = query.trim();
+    if (!hasActivated || clean.length < 3) {
+      setRemotePeople([]);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      searchAniListStaff(clean, 6)
+        .then((res) => {
+          if (!cancelled) setRemotePeople(res);
+        })
+        .catch(() => {
+          if (!cancelled) setRemotePeople([]);
+        });
+    }, 320);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [query, hasActivated]);
 
   const { grouped, flatResults, totalMatches } = useMemo(() => {
     const queryVariants = expandSearchQueryVariants(query);
@@ -1001,7 +991,7 @@ export function GlobalSearchBar({
         >
           {flatResults.length === 0 ? (
             <p className="px-3 py-5 text-center text-xs text-[#8d9fb6]">
-              Nenhuma obra encontrada para <strong className="text-white">“{query.trim()}”</strong>.
+              Nenhum resultado encontrado para <strong className="text-white">“{query.trim()}”</strong>.
             </p>
           ) : (
             <div className="space-y-2">
