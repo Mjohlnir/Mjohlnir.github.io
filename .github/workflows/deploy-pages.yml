@@ -32,6 +32,8 @@ jobs:
       - run: npm run lint
       - run: node --test tests/*.test.mjs
       - run: npm run build
+        env:
+          VITE_GOOGLE_BOOKS_API_KEY: ${{ secrets.VITE_GOOGLE_BOOKS_API_KEY }}
       - uses: actions/upload-pages-artifact@v3
         with:
           path: dist
