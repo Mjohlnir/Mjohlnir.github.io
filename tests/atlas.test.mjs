@@ -1555,7 +1555,8 @@ test('matching inteligente de animes, totais publicados em Reproduções recente
       onOpenAnimeAniList: () => {},
     }),
   );
-  assert.match(profileHtml, /Reproduções recentes de animes/);
+  assert.match(profileHtml, /data-section="profile-recent-animes"/);
+  assert.match(profileHtml, /Animes recentes/);
   assert.match(profileHtml, /9\/24 episódios assistidos/);
   assert.doesNotMatch(profileHtml, /sem total publicado/);
   assert.match(profileHtml, /https:\/\/s4\.anilist\.co\/file\/anilistcdn\/media\/anime\/cover\/large\/yomi\.jpg/);
@@ -2512,8 +2513,8 @@ test('TrackingHubView unifica progresso Crunchyroll/Jellyfin (Shangri-La Frontie
     }),
   );
   assert.doesNotMatch(profileHtml, /Minha coleção rápida/);
-  assert.match(profileHtml, /Últimas leituras no AniList/);
-  assert.match(profileHtml, /Reproduções recentes de animes/);
+  assert.match(profileHtml, /data-section="profile-recent-mangas"/);
+  assert.match(profileHtml, /data-section="profile-recent-animes"/);
   assert.match(profileHtml, /Estante de Mangás/);
   assert.match(profileHtml, /Catálogo de Animes/);
 });
@@ -4844,7 +4845,7 @@ test('Mais recentes usa data de finalização (completedAt) em vez da data de re
     }),
   );
   assert.match(profileHtml, /Concl\. 2001/);
-  const histStart = profileHtml.indexOf('Histórico recente do AniList');
+  const histStart = profileHtml.indexOf('data-section="profile-recent-mangas"');
   const histHtml = profileHtml.slice(histStart);
   assert.ok(
     histHtml.indexOf('Witch Hat Atelier') < histHtml.indexOf('Beyblade'),
@@ -10019,7 +10020,7 @@ test('AniList Korean English synonym priority (preserving JP romaji/aliases) and
       onOpenAnimeAniList: () => {},
     }),
   );
-  const histIdx = profileHtml.indexOf('Histórico recente do AniList');
+  const histIdx = profileHtml.indexOf('data-section="profile-recent-mangas"');
   assert.ok(histIdx >= 0);
   const histHtml = profileHtml.slice(histIdx);
   assert.match(histHtml, /The Sword Emperor’s Rise of Namgung/);
@@ -10898,7 +10899,7 @@ test('107. Shared profile catalog parity: get_shared_profile keys/pagination, un
       onNavigateSection: () => {},
     }),
   );
-  const recentSectionStart = profileHtml.indexOf('Reproduções recentes de animes');
+  const recentSectionStart = profileHtml.indexOf('data-section="profile-recent-animes"');
   assert.ok(recentSectionStart > 0);
   const recentSectionEnd = profileHtml.indexOf('</section>', recentSectionStart);
   const recentSectionHtml = profileHtml.slice(recentSectionStart, recentSectionEnd);
@@ -14538,7 +14539,7 @@ test('Bloco 5: paridade Card↔Dossiê, prefixo Temporada N / fallback EN, peso 
 
   const profileSrc = fs.readFileSync('src/components/ProfileView.tsx', 'utf8');
   assert.match(profileSrc, /!\/\\bplans\?\\b\/i\.test/);
-  assert.match(profileSrc, /collapsedFeedActivities\.length \?/);
+  assert.match(profileSrc, /const items = collapsedFeedActivities\.slice\(/);
 
   const searchSrc = fs.readFileSync('src/components/GlobalSearchBar.tsx', 'utf8');
   assert.match(searchSrc, /isAnimeShortOrExtraGroup\(/);
@@ -14749,7 +14750,9 @@ test('Bloco 1D-B: motor de XP/nível e insígnias escalonadas (Bronze/Prata/Ouro
   );
   assert.match(html, /data-section="profile-stats"/);
   assert.match(html, /data-section="profile-xp"/);
-  assert.match(html, /data-section="profile-badges"/);
+  assert.doesNotMatch(html, /data-section="profile-badges"/);
+  assert.match(html, /data-testid="profile-equipped-title"/);
+  assert.match(html, /data-testid="profile-badges-trigger"/);
   assert.match(html, /data-section="profile-recent-series"/);
   assert.match(html, /data-section="profile-recent-movies"/);
   assert.doesNotMatch(html, /Reproduções recentes de animes · streamings/);
@@ -14768,7 +14771,7 @@ test('Bloco 1D-B: motor de XP/nível e insígnias escalonadas (Bronze/Prata/Ouro
     'Filmes',
     'Quadrinhos',
   ]) {
-    assert.ok(html.includes(label), `Rótulo ausente no Perfil SSR: ${label}`);
+    assert.ok(byId[label] || stats.badges.some((b) => b.title === label), `Insígnia ausente em progression: ${label}`);
   }
 
   // Travas intactas
@@ -14899,7 +14902,7 @@ test('Refinamento Perfil/Gamificação: StatsActivityView deduplica animes, Crí
       onUploadFile: async () => {},
     }),
   );
-  assert.match(bannerHtml, /-mx-4/);
+  assert.match(bannerHtml, /w-full rounded-none/);
   assert.match(bannerHtml, /•/);
   assert.match(bannerHtml, /Mestre do Atlas/);
   assert.doesNotMatch(bannerHtml, />Editar capa</);
@@ -14935,11 +14938,468 @@ test('Refinamento Perfil/Gamificação: StatsActivityView deduplica animes, Crí
   assert.equal(mediaHelpers.ANIME_MATCHER_VERSION, 4);
 });
 
+test('Prompt 1: banner full-bleed real, título clicável, subtítulos removidos e faixa de estatísticas enxuta', async () => {
+  const fs = await import('node:fs');
+  const React = require('react');
+  const { renderToStaticMarkup } = require('react-dom/server');
+  const { BannerHeader } = loadTsModule('src/components/BannerHeader.tsx');
+  const { ProfileView } = loadTsModule('src/components/ProfileView.tsx');
+  const { EquippedTitlePill } = loadTsModule('src/components/BadgeEmblem.tsx');
+  const tmdb = loadTsModule('src/lib/tmdb.ts');
+  const mediaHelpers = loadTsModule('src/lib/mediaHelpers.ts');
 
+  // 1. Subtítulo de "Meu Perfil" removido no App.tsx e <main> full-bleed fora do container quando em perfil
+  const appSrc = fs.readFileSync('src/App.tsx', 'utf8');
+  assert.match(appSrc, /perfil:\s*\{[^}]*subtitle:\s*''/);
+  assert.match(appSrc, /!dossierTarget && !globalTagFilter && section === 'perfil'/);
 
+  // 2. BannerHeader full-bleed real sem -mx-4 e com título clicável
+  const bannerHtml = renderToStaticMarkup(
+    React.createElement(BannerHeader, {
+      scope: 'profile',
+      tall: true,
+      fullBleed: true,
+      compactEditButton: true,
+      eyebrow: 'PERFIL',
+      title: 'Mjohlnir',
+      titleBadge: React.createElement(EquippedTitlePill, {
+        badgeId: 'critico',
+        title: 'Mestre do Atlas',
+        tier: 'platinum',
+        tierLabel: 'Platina',
+        onClick: () => {},
+      }),
+      preference: { mode: 'automatic' },
+      options: [],
+      onSavePreference: async () => {},
+      onUploadFile: async () => {},
+    }),
+  );
+  assert.match(bannerHtml, /data-section="profile-banner-fullbleed"/);
+  assert.match(bannerHtml, /w-full rounded-none/);
+  assert.doesNotMatch(bannerHtml, /-mx-4/);
+  assert.match(bannerHtml, /<button[^>]*data-testid="profile-equipped-title"/);
+  assert.match(bannerHtml, /Mestre do Atlas/);
+  assert.doesNotMatch(bannerHtml, />Editar capa</);
 
+  // 3. ProfileView SSR: estatísticas limpas e sem subtextos redundantes
+  const html = renderToStaticMarkup(
+    React.createElement(ProfileView, {
+      username: 'Mjohlnir',
+      currentUserId: 'u1',
+      userRole: 'admin',
+      mangaEntries: [
+        {
+          id: 1,
+          anilist_id: 1,
+          media_type: 'MANGA',
+          status: 'COMPLETED',
+          progress: 120,
+          progressVolumes: 12,
+          score: 9,
+          media: { id: 1, type: 'MANGA', title: { romaji: 'Vagabond' }, chapters: 120, volumes: 12 },
+        },
+      ],
+      animeEntries: [],
+      seriesGroups: [],
+      movieGroups: [],
+      comicsEntries: [],
+      watchEvents: [{ id: 'w1', title: 'Obra', duration_minutes: 60, completed: true, date: '2026-12-20' }],
+      animeGroups: [],
+      animeMetadata: {},
+      aliases: {},
+      activities: [],
+      activityError: '',
+      activityLoading: false,
+      animeLastSync: null,
+      onRefreshActivity: () => {},
+      onSyncAll: () => {},
+      bannerPref: { mode: 'automatic' },
+      onSaveBanner: async () => {},
+      onUploadBanner: async () => {},
+      onOpenManga: () => {},
+      onOpenAnimeSeries: () => {},
+      onOpenAnimeAniList: () => {},
+    }),
+  );
+  assert.match(html, /data-section="profile-stats"/);
+  assert.match(html, /data-section="profile-xp"/);
+  assert.match(html, /data-testid="profile-equipped-title"/);
+  assert.ok(html.includes('Capítulos lidos'));
+  assert.ok(html.includes('12 volumes'));
+  assert.ok(html.includes('Horas confirmadas'));
+  assert.ok(html.includes('Obras concluídas'));
+  assert.doesNotMatch(html, /Média pessoal/);
+  assert.doesNotMatch(html, /com duração/);
+  assert.doesNotMatch(html, /\d+\/11 insígnias/);
+  assert.doesNotMatch(html, /Seleção opcional com até 5 destaques/);
+  assert.doesNotMatch(html, /Progresso real em Bronze, Prata, Ouro e Platina/);
 
+  // 4. Travas intactas
+  const edgeSrc = fs.readFileSync('supabase/functions/atlas-sync/index.ts', 'utf8');
+  assert.doesNotMatch(edgeSrc, /count:\s*'exact'/);
+  assert.equal(tmdb.TMDB_MATCHER_VERSION, 10);
+  assert.equal(mediaHelpers.ANIME_MATCHER_VERSION, 4);
+});
 
+test('Prompt 2: seletor amplo com botão Salvar, títulos curtos e catálogo de protagonistas sem capas textuais', async () => {
+  const fs = await import('node:fs');
+  const {
+    buildAvatarCandidates,
+    formatAvatarShortLabel,
+    isSafeAvatarSrc,
+    shouldSkipCoverInProtagonistPicker,
+  } = loadTsModule('src/lib/avatarCatalog.ts');
+  const tmdb = loadTsModule('src/lib/tmdb.ts');
+  const mediaHelpers = loadTsModule('src/lib/mediaHelpers.ts');
 
+  // 1. Títulos resumidos e claros (sem "007 série" solto)
+  assert.equal(formatAvatarShortLabel('007 série'), '007');
+  assert.equal(formatAvatarShortLabel('Monster (TV)'), 'Monster');
+  assert.equal(formatAvatarShortLabel('Attack on Titan Season 3'), 'Attack on Titan');
+  assert.equal(formatAvatarShortLabel('James Bond - James Bond'), 'James Bond');
+  assert.equal(isSafeAvatarSrc('data:image/png;base64,iVBORw0KGgo='), true);
+  assert.equal(isSafeAvatarSrc('https://s4.anilist.co/file/avatar.jpg'), true);
+  assert.equal(isSafeAvatarSrc('javascript:alert(1)'), false);
 
+  // 2. Capas textuais/logo marcadas para não reciclar no seletor
+  assert.equal(shouldSkipCoverInProtagonistPicker('Monster'), true);
+  assert.equal(shouldSkipCoverInProtagonistPicker('20th Century Boys'), true);
+  assert.equal(shouldSkipCoverInProtagonistPicker('Berserk'), false);
 
+  // 3. Prioriza retratos protagonistas (edges + cache) sobre capas e preserva rótulos curtos
+  const candidates = buildAvatarCandidates({
+    mediaItems: [
+      {
+        id: 1,
+        type: 'MANGA',
+        title: 'Monster',
+        coverUrl: 'https://img.example/monster-logo-cover.jpg',
+        score: 10,
+        characters: {
+          edges: [
+            {
+              role: 'SUPPORTING',
+              node: { id: 102, name: { full: 'Heinrich Lunge' }, image: { medium: 'https://img.example/lunge.jpg' } },
+            },
+            {
+              role: 'MAIN',
+              node: { id: 101, name: { full: 'Kenzo Tenma' }, image: { large: 'https://img.example/tenma.jpg' } },
+            },
+          ],
+        },
+      },
+      {
+        id: 2,
+        type: 'MANGA',
+        title: '20th Century Boys',
+        coverUrl: 'https://img.example/20cb-logo-cover.jpg',
+        score: 9,
+      },
+      {
+        id: 3,
+        type: 'MANGA',
+        title: 'Berserk',
+        coverUrl: 'https://img.example/berserk-cover.jpg',
+        score: 10,
+      },
+    ],
+    cachedPortraits: [
+      {
+        id: 201,
+        name: 'Kenji Endo',
+        imageUrl: 'https://img.example/kenji.jpg',
+        role: 'MAIN',
+        mediaId: 2,
+        mediaType: 'MANGA',
+        mediaTitle: '20th Century Boys',
+      },
+    ],
+    groups: [
+      { id: 's:007', title: '007 série', coverUrl: 'https://img.example/007.jpg', kind: 'series' },
+    ],
+  });
+
+  // Primeiros itens devem ser protagonistas reais
+  assert.equal(candidates[0].category, 'protagonist');
+  assert.equal(candidates[0].title, 'Kenzo Tenma');
+  assert.equal(candidates[0].isTextLogoCover, false);
+  assert.equal(candidates[1].category, 'protagonist');
+  assert.equal(candidates[1].title, 'Kenji Endo');
+  assert.equal(candidates[1].isTextLogoCover, false);
+
+  // Capas de Monster e 20th Century Boys ficam marcadas como text/logo cover
+  const monsterCover = candidates.find((c) => c.url === 'https://img.example/monster-logo-cover.jpg');
+  const boysCover = candidates.find((c) => c.url === 'https://img.example/20cb-logo-cover.jpg');
+  const berserkCover = candidates.find((c) => c.url === 'https://img.example/berserk-cover.jpg');
+  assert.equal(monsterCover?.isTextLogoCover, true);
+  assert.equal(boysCover?.isTextLogoCover, true);
+  assert.equal(berserkCover?.isTextLogoCover, false);
+
+  // "007 série" sai limpo como "007" com subtítulo "Série"
+  const bondCover = candidates.find((c) => c.url === 'https://img.example/007.jpg');
+  assert.equal(bondCover?.title, '007');
+  assert.equal(bondCover?.subtitle, 'Série');
+
+  // 4. Modal amplo e botão explícito Salvar (sem botão "Usar" exclusivo de URL)
+  const profileSrc = fs.readFileSync('src/components/ProfileView.tsx', 'utf8');
+  assert.match(profileSrc, /data-modal="avatar-picker"/);
+  assert.match(profileSrc, /max-w-4xl/);
+  assert.match(profileSrc, /data-testid="avatar-save-button"/);
+  assert.match(profileSrc, /object-cover object-top/);
+  assert.match(profileSrc, /readCachedDossierCharacters/);
+  assert.match(profileSrc, /fetchBatchMainCharacters/);
+  assert.doesNotMatch(profileSrc, />\s*Usar\s*<\/button>/);
+
+  // 5. Travas intactas
+  const edgeSrc = fs.readFileSync('supabase/functions/atlas-sync/index.ts', 'utf8');
+  assert.doesNotMatch(edgeSrc, /count:\s*'exact'/);
+  assert.equal(tmdb.TMDB_MATCHER_VERSION, 10);
+  assert.equal(mediaHelpers.ANIME_MATCHER_VERSION, 4);
+});
+
+test('Prompt 3: Crítico estrito, Maratonista separado, tetos de Platina, acabamento sóbrio e insígnias em pop-up', async () => {
+  const fs = await import('node:fs');
+  const React = require('react');
+  const { renderToStaticMarkup } = require('react-dom/server');
+  const { computeAtlasProgression } = loadTsModule('src/lib/progression.ts');
+  const { BADGE_TIER_META, BadgeEmblem } = loadTsModule('src/components/BadgeEmblem.tsx');
+  const { ProfileView } = loadTsModule('src/components/ProfileView.tsx');
+  const tmdb = loadTsModule('src/lib/tmdb.ts');
+  const mediaHelpers = loadTsModule('src/lib/mediaHelpers.ts');
+
+  // 1. Crítico ignora críticas de outro authorUserId mesmo sem currentUserId e com authorName igual
+  const strictStats = computeAtlasProgression({
+    mangaEntries: [],
+    animeEntries: [],
+    currentUserId: null,
+    currentUsername: 'Mjohlnir',
+    userReviews: [
+      { id: 'r:fake', mediaKey: 'manga:1', authorUserId: 'other-id', authorName: 'Mjohlnir', body: 'Outro', ratingOnly: false },
+      { id: 'r:mine', mediaKey: 'manga:2', authorName: 'Mjohlnir', body: 'Minha', ratingOnly: false },
+    ],
+  });
+  assert.equal(strictStats.metrics.writtenCritiques, 1);
+
+  // 2. Maratonista separado e tetos de Platina (400 / 600 / 450 / 1000)
+  const byId = Object.fromEntries(strictStats.badges.map((b) => [b.id, b]));
+  assert.ok(byId['maratonista-animes']);
+  assert.ok(byId['maratonista-series']);
+  assert.equal(byId.maratonista, undefined);
+  assert.equal(byId['midia-mangas'].tiers[3].threshold, 400);
+  assert.equal(byId['midia-animes'].tiers[3].threshold, 600);
+  assert.equal(byId['midia-series'].tiers[3].threshold, 450);
+  assert.equal(byId['midia-filmes'].tiers[3].threshold, 1000);
+
+  // 3. Platina sóbria e marcante (sem azul/ciano) e distinta de Ouro
+  const plat = BADGE_TIER_META.platinum;
+  const platBundle = JSON.stringify(plat);
+  assert.doesNotMatch(platBundle, /cyan-|sky-|#2563eb|#67e8f9/i);
+  assert.notEqual(plat.emblemBg, BADGE_TIER_META.gold.emblemBg);
+  assert.notEqual(plat.card, BADGE_TIER_META.gold.card);
+
+  const platEmblem = renderToStaticMarkup(
+    React.createElement(BadgeEmblem, { badgeId: 'critico', tier: 'platinum', size: 'lg' }),
+  );
+  assert.match(platEmblem, /atlas-platinum-shimmer/);
+  assert.match(platEmblem, /Selo Platina/);
+  assert.doesNotMatch(platEmblem, /cyan-|sky-|#2563eb/i);
+
+  // 4. Grade fixa gigante removida do corpo do Perfil; acesso via título ou ícone ao lado do nome
+  const html = renderToStaticMarkup(
+    React.createElement(ProfileView, {
+      username: 'Mjohlnir',
+      currentUserId: 'u1',
+      userRole: 'admin',
+      mangaEntries: [],
+      animeEntries: [],
+      seriesGroups: [],
+      movieGroups: [],
+      comicsEntries: [],
+      watchEvents: [],
+      animeGroups: [],
+      animeMetadata: {},
+      aliases: {},
+      activities: [],
+      activityError: '',
+      activityLoading: false,
+      animeLastSync: null,
+      onRefreshActivity: () => {},
+      onSyncAll: () => {},
+      bannerPref: { mode: 'automatic' },
+      onSaveBanner: async () => {},
+      onUploadBanner: async () => {},
+      onOpenManga: () => {},
+      onOpenAnimeSeries: () => {},
+      onOpenAnimeAniList: () => {},
+    }),
+  );
+  assert.doesNotMatch(html, /data-section="profile-badges"/);
+  assert.match(html, /data-testid="profile-equipped-title"/);
+  assert.match(html, /data-testid="profile-badges-trigger"/);
+
+  const profileSrc = fs.readFileSync('src/components/ProfileView.tsx', 'utf8');
+  assert.match(profileSrc, /data-modal="titles-and-badges"/);
+  assert.match(profileSrc, /modal-group-/);
+
+  // 5. Travas intactas
+  const edgeSrc = fs.readFileSync('supabase/functions/atlas-sync/index.ts', 'utf8');
+  assert.doesNotMatch(edgeSrc, /count:\s*'exact'/);
+  assert.equal(tmdb.TMDB_MATCHER_VERSION, 10);
+  assert.equal(mediaHelpers.ANIME_MATCHER_VERSION, 4);
+});
+
+test('Prompt 4: edição modular do Perfil, paridade de recentes, emblemas por tier e escada de insígnias', async () => {
+  const fs = await import('node:fs');
+  const React = require('react');
+  const { renderToStaticMarkup } = require('react-dom/server');
+  const layout = loadTsModule('src/lib/profileLayout.ts');
+  const { BadgeEmblem } = loadTsModule('src/components/BadgeEmblem.tsx');
+  const { ProfileView } = loadTsModule('src/components/ProfileView.tsx');
+  const tmdb = loadTsModule('src/lib/tmdb.ts');
+  const mediaHelpers = loadTsModule('src/lib/mediaHelpers.ts');
+
+  // 1. profileLayout: sanitize/fallback, move, reorder, hide, add, updateConfig
+  const fallback = layout.sanitizeProfileLayout('corrupto');
+  assert.deepEqual(
+    fallback.map((s) => s.id),
+    layout.DEFAULT_PROFILE_LAYOUT.map((s) => s.id),
+  );
+  const movedDown = layout.moveProfileSection(fallback, 'top5', 'down');
+  assert.equal(movedDown[1].id, 'top5');
+  const movedUp = layout.moveProfileSection(movedDown, 'top5', 'up');
+  assert.equal(movedUp[0].id, 'top5');
+  const reordered = layout.reorderProfileSection(fallback, 'recent-movies', 'top5');
+  assert.equal(reordered[0].id, 'recent-movies');
+  const hidden = layout.hideProfileSection(fallback, 'recent-movies');
+  assert.equal(hidden.find((s) => s.id === 'recent-movies')?.visible, false);
+  const readded = layout.addProfileSection(hidden, 'recent-movies', 'top5');
+  assert.equal(readded[1].id, 'recent-movies');
+  assert.equal(readded[1].visible, true);
+  const updated = layout.updateProfileSectionConfig(readded, 'recent-movies', {
+    customTitle: 'Meus filmes favoritos',
+    limit: 99,
+  });
+  assert.equal(updated.find((s) => s.id === 'recent-movies')?.customTitle, 'Meus filmes favoritos');
+  assert.equal(
+    updated.find((s) => s.id === 'recent-movies')?.limit,
+    layout.PROFILE_SECTION_META['recent-movies'].maxLimit,
+  );
+
+  // 2. Emblemas distintos por tier (Bronze, Prata, Ouro, Platina) sem ciano/azul em Platina
+  const bronzeHtml = renderToStaticMarkup(
+    React.createElement(BadgeEmblem, { badgeId: 'critico', tier: 'bronze', size: 'md' }),
+  );
+  const silverHtml = renderToStaticMarkup(
+    React.createElement(BadgeEmblem, { badgeId: 'critico', tier: 'silver', size: 'md' }),
+  );
+  const goldHtml = renderToStaticMarkup(
+    React.createElement(BadgeEmblem, { badgeId: 'critico', tier: 'gold', size: 'md' }),
+  );
+  const platinumHtml = renderToStaticMarkup(
+    React.createElement(BadgeEmblem, { badgeId: 'critico', tier: 'platinum', size: 'md' }),
+  );
+  assert.match(bronzeHtml, /data-tier-emblem="bronze"/);
+  assert.match(silverHtml, /data-tier-emblem="silver"/);
+  assert.match(silverHtml, /Medalha Prata detalhada/);
+  assert.match(goldHtml, /data-tier-emblem="gold"/);
+  assert.match(goldHtml, /Troféu Ouro/);
+  assert.match(platinumHtml, /data-tier-emblem="platinum"/);
+  assert.match(platinumHtml, /Selo Platina/);
+  assert.doesNotMatch(platinumHtml, /cyan-|sky-|#2563eb|#67e8f9/i);
+
+  // 3. ProfileView fora de "Editar perfil": recentes modulares e sem controles de edição expostos
+  const html = renderToStaticMarkup(
+    React.createElement(ProfileView, {
+      username: 'Mjohlnir',
+      currentUserId: 'u1',
+      userRole: 'admin',
+      mangaEntries: [
+        {
+          anilist_id: 1,
+          media_type: 'MANGA',
+          status: 'CURRENT',
+          progress: 12,
+          score: 8,
+          media: { id: 1, title: { romaji: 'Vagabond' }, coverImage: { large: 'https://example.com/v.jpg' } },
+        },
+      ],
+      animeEntries: [
+        {
+          anilist_id: 2,
+          media_type: 'ANIME',
+          status: 'CURRENT',
+          progress: 5,
+          score: 9,
+          media: { id: 2, title: { romaji: 'Monster' }, coverImage: { large: 'https://example.com/m.jpg' } },
+        },
+      ],
+      seriesGroups: [
+        {
+          id: 'series:1',
+          title: 'Severance',
+          kind: 'series',
+          latestDate: '2026-12-01',
+          watchedCount: 4,
+          totalCount: 9,
+          rows: [{ id: 's1', series: 'Severance', episode: 4, completed: true, date: '2026-12-01', source: 'jellyfin' }],
+        },
+      ],
+      movieGroups: [
+        {
+          id: 'movie:1',
+          title: 'Heat',
+          kind: 'movie',
+          latestDate: '2026-12-02',
+          watchedCount: 1,
+          totalCount: 1,
+          rows: [{ id: 'm1', series: 'Heat', completed: true, date: '2026-12-02', source: 'letterboxd' }],
+        },
+      ],
+      comicsEntries: [],
+      watchEvents: [],
+      animeGroups: [],
+      animeMetadata: {},
+      aliases: {},
+      activities: [],
+      activityError: '',
+      activityLoading: false,
+      animeLastSync: null,
+      onRefreshActivity: () => {},
+      onSyncAll: () => {},
+      bannerPref: { mode: 'automatic' },
+      onSaveBanner: async () => {},
+      onUploadBanner: async () => {},
+      onOpenManga: () => {},
+      onOpenAnimeSeries: () => {},
+      onOpenAnimeAniList: () => {},
+    }),
+  );
+  assert.match(html, /data-section="profile-recent-mangas"/);
+  assert.match(html, /data-section="profile-recent-animes"/);
+  assert.match(html, /data-section="profile-recent-series"/);
+  assert.match(html, /data-section="profile-recent-movies"/);
+  assert.doesNotMatch(html, /Reproduções recentes de animes · streamings/);
+  assert.doesNotMatch(html, /data-testid="profile-layout-toolbar"/);
+  assert.doesNotMatch(html, /data-testid="section-controls-/);
+  assert.doesNotMatch(html, /data-testid="add-section-after-/);
+  assert.doesNotMatch(html, /data-section="profile-badges"/);
+
+  // 4. Fiação da edição modular e escada de requisitos no modal
+  const profileSrc = fs.readFileSync('src/components/ProfileView.tsx', 'utf8');
+  assert.match(profileSrc, /data-testid="badge-tier-ladder"/);
+  assert.match(profileSrc, /data-testid="profile-layout-toolbar"/);
+  assert.match(profileSrc, /data-modal="add-profile-section"/);
+  assert.match(profileSrc, /data-modal="edit-profile-section"/);
+  assert.match(profileSrc, /data-testid="profile-layout-save-button"/);
+
+  const appSrc = fs.readFileSync('src/App.tsx', 'utf8');
+  assert.match(appSrc, /data-testid="edit-profile-layout-button"/);
+  assert.match(appSrc, /layoutEditToken=\{profileLayoutEditToken\}/);
+
+  // 5. Travas intactas
+  const edgeSrc = fs.readFileSync('supabase/functions/atlas-sync/index.ts', 'utf8');
+  assert.doesNotMatch(edgeSrc, /count:\s*'exact'/);
+  assert.equal(tmdb.TMDB_MATCHER_VERSION, 10);
+  assert.equal(mediaHelpers.ANIME_MATCHER_VERSION, 4);
+});

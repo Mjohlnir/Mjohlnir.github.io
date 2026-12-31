@@ -1,3 +1,4 @@
+import type { CachedCharacterPortrait } from '@/src/lib/avatarCatalog';
 import { extractAnimeSearchQueries } from '@/src/lib/mediaHelpers';
 import type {
   ActivityItem,
@@ -1737,3 +1738,158 @@ export async function fetchAniListStaffDossier(
     credits,
   };
 }
+
+/**
+ * Lê retratos de personagens já cacheados localmente (dossiês `dossier:v2:*` e
+ * buscas `avatar-portraits:v1:*`) sem disparar nenhuma chamada de rede ou Supabase.
+ */
+export function readCachedDossierCharacters(): CachedCharacterPortrait[] {
+  if (!hasLocalStorage()) return [];
+  const store = readPersistedQueryCache();
+  const out: CachedCharacterPortrait[] = [];
+  const seen = new Set<string>();
+  const now = Date.now();
+
+  const registerMedia = (media: {
+    id?: number | null;
+    type?: string | null;
+    title?: { english?: string | null; romaji?: string | null; native?: string | null } | null;
+    characters?: {
+      edges?: Array<{
+        role?: string | null;
+        node?: {
+          id?: number | null;
+          name?: { full?: string | null } | null;
+          image?: { large?: string | null; medium?: string | null } | null;
+        } | null;
+      } | null> | null;
+    } | null;
+  } | null | undefined) => {
+    if (!media?.id || (media.type !== 'ANIME' && media.type !== 'MANGA')) return;
+    const mediaTitle =
+      media.title?.english?.trim() ||
+      media.title?.romaji?.trim() ||
+      media.title?.native?.trim() ||
+      '';
+    for (const edge of media.characters?.edges || []) {
+      const node = edge?.node;
+      const imageUrl = String(node?.image?.large || node?.image?.medium || '').trim();
+      const name = String(node?.name?.full || '').trim();
+      if (!name || !imageUrl) continue;
+      const key = `${media.type}:${media.id}:${node?.id || name}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({
+        id: node?.id || name,
+        name,
+        imageUrl,
+        role: String(edge?.role || 'SUPPORTING').toUpperCase(),
+        mediaId: media.id,
+        mediaType: media.type,
+        mediaTitle,
+      });
+    }
+  };
+
+  for (const [key, entry] of Object.entries(store)) {
+    if (!entry || typeof entry !== 'object') continue;
+    if (!Number.isFinite(entry.expiresAt) || entry.expiresAt <= now) continue;
+    if (key.startsWith('dossier:v2:')) {
+      const payload = entry.data as { Media?: Parameters<typeof registerMedia>[0] } | null;
+      registerMedia(payload?.Media);
+    } else if (key.startsWith('avatar-portraits:v1:')) {
+      const payload = entry.data as Record<string, Parameters<typeof registerMedia>[0]> | null;
+      if (payload && typeof payload === 'object') {
+        for (const media of Object.values(payload)) {
+          registerMedia(media);
+        }
+      }
+    }
+  }
+
+  return out;
+}
+
+/**
+ * Busca retratos de protagonistas (`MAIN`) em uma única query GraphQL com aliases
+ * (respeitando fila serializada, cooldown 429 e cache local de 7 dias).
+ */
+export async function fetchBatchMainCharacters(
+  items: Array<{ id: number; type: 'ANIME' | 'MANGA' }>,
+): Promise<CachedCharacterPortrait[]> {
+  const unique: Array<{ id: number; type: 'ANIME' | 'MANGA' }> = [];
+  const seen = new Set<string>();
+  for (const item of items) {
+    if (!Number.isFinite(item.id) || item.id <= 0) continue;
+    const k = `${item.type}:${item.id}`;
+    if (seen.has(k)) continue;
+    seen.add(k);
+    unique.push(item);
+    if (unique.length >= 12) break;
+  }
+  if (unique.length === 0) return [];
+
+  const sig = unique
+    .map((x) => `${x.type[0]}${x.id}`)
+    .sort()
+    .join('-');
+
+  const fields = unique
+    .map(
+      (item, idx) =>
+        `m${idx}: Media(id:${Math.trunc(item.id)},type:${item.type}){id type title{english romaji native} characters(perPage:4,sort:[ROLE,FAVOURITES_DESC]){edges{role node{id name{full} image{large medium}}}}}`,
+    )
+    .join('\n');
+
+  const data = await anilistQuery<
+    Record<
+      string,
+      {
+        id?: number;
+        type?: 'ANIME' | 'MANGA';
+        title?: { english?: string | null; romaji?: string | null; native?: string | null } | null;
+        characters?: {
+          edges?: Array<{
+            role?: string | null;
+            node?: {
+              id?: number | null;
+              name?: { full?: string | null } | null;
+              image?: { large?: string | null; medium?: string | null } | null;
+            } | null;
+          } | null> | null;
+        } | null;
+      } | null
+    >
+  >(
+    `query{\n${fields}\n}`,
+    {},
+    { persistKey: `avatar-portraits:v1:${sig}`, ttlMs: 7 * ANILIST_DAILY_TTL_MS },
+  );
+
+  const out: CachedCharacterPortrait[] = [];
+  for (const media of Object.values(data || {})) {
+    if (!media?.id || (media.type !== 'ANIME' && media.type !== 'MANGA')) continue;
+    const mediaTitle =
+      media.title?.english?.trim() ||
+      media.title?.romaji?.trim() ||
+      media.title?.native?.trim() ||
+      '';
+    for (const edge of media.characters?.edges || []) {
+      const node = edge?.node;
+      const imageUrl = String(node?.image?.large || node?.image?.medium || '').trim();
+      const name = String(node?.name?.full || '').trim();
+      if (!name || !imageUrl) continue;
+      out.push({
+        id: node?.id || name,
+        name,
+        imageUrl,
+        role: String(edge?.role || 'SUPPORTING').toUpperCase(),
+        mediaId: media.id,
+        mediaType: media.type,
+        mediaTitle,
+      });
+    }
+  }
+  return out;
+}
+

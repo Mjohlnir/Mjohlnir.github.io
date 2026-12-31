@@ -247,7 +247,7 @@ export function computeAtlasProgression(input: {
       return revUid.length > 0 && revUid === targetUserId;
     }
     if (targetUsername) {
-      return revName.length > 0 && revName === targetUsername;
+      return !revUid && revName.length > 0 && revName === targetUsername;
     }
     // Never count site-wide reviews from unidentified authors
     return false;

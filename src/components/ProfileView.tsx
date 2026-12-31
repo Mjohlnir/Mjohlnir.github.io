@@ -7,8 +7,11 @@ import {
   BookOpen,
   Camera,
   Check,
+  ChevronDown,
+  ChevronUp,
   Clapperboard,
   Film,
+  GripVertical,
   Layers,
   Pencil,
   Plus,
@@ -17,6 +20,7 @@ import {
   Trash2,
   Trophy,
   Tv,
+  Upload,
   X,
 } from 'lucide-react';
 import { ActivityCharts, ScoreHistogram } from '@/src/components/ActivityCharts';
@@ -33,7 +37,30 @@ import {
   dedupeEmptyListActivities,
   formatActivityActionText,
 } from '@/src/lib/analytics';
-import { batchLookupAnimeCovers } from '@/src/lib/anilist';
+import {
+  batchLookupAnimeCovers,
+  fetchBatchMainCharacters,
+  readCachedDossierCharacters,
+} from '@/src/lib/anilist';
+import {
+  buildAvatarCandidates,
+  isSafeAvatarSrc,
+  type CachedCharacterPortrait,
+} from '@/src/lib/avatarCatalog';
+import {
+  addProfileSection,
+  getProfileLayoutStorageKey,
+  hideProfileSection,
+  moveProfileSection,
+  PROFILE_SECTION_META,
+  readStoredProfileLayout,
+  reorderProfileSection,
+  resolveSectionTitle,
+  updateProfileSectionConfig,
+  writeStoredProfileLayout,
+  type ProfileSectionConfig,
+  type ProfileSectionId,
+} from '@/src/lib/profileLayout';
 import {
   ANIME_MATCHER_VERSION,
   ANIME_STATUS_LABELS,
@@ -115,13 +142,6 @@ const TOP5_TABS: Array<{ key: Top5MediaTab; label: string; accent: string }> = [
   { key: 'quadrinhos', label: 'Quadrinhos', accent: 'text-emerald-300' },
 ];
 
-function isSafeAvatarSrc(url?: string | null): boolean {
-  const clean = String(url || '').trim();
-  if (!clean) return false;
-  if (/^data:image\/(?:png|jpeg|jpg|webp|gif);base64,/i.test(clean)) return true;
-  return isSafeHttpUrl(clean);
-}
-
 interface ProfileViewProps {
   username: string;
   currentUserId?: string | null;
@@ -162,6 +182,7 @@ interface ProfileViewProps {
   onOpenTmdb?: (tmdbId: number, mediaType: TmdbMediaType) => void;
   onOpenComic?: (comicId: string) => void;
   onNavigateSection?: (section: NavShortcutSection) => void;
+  layoutEditToken?: number;
   readOnly?: boolean;
 }
 
@@ -201,6 +222,7 @@ export function ProfileView({
   onOpenTmdb,
   onOpenComic,
   onNavigateSection,
+  layoutEditToken = 0,
   readOnly = false,
 }: ProfileViewProps) {
   const [scopeMode, setScopeMode] = useState<'manga' | 'anime' | 'consolidado'>('manga');
@@ -216,6 +238,29 @@ export function ProfileView({
   );
   const avatarStorageKey = `atlas-profile-avatar:${profileStorageKey}`;
   const top5StorageKey = `atlas-profile-top5:${profileStorageKey}`;
+  const layoutStorageKey = getProfileLayoutStorageKey(profileStorageKey);
+
+  const [profileLayout, setProfileLayout] = useState<ProfileSectionConfig[]>(() =>
+    readOnly ? readStoredProfileLayout('__readonly__') : readStoredProfileLayout(layoutStorageKey),
+  );
+  const [editingLayout, setEditingLayout] = useState(false);
+  const [layoutSnapshot, setLayoutSnapshot] = useState<ProfileSectionConfig[] | null>(null);
+  const [draggingSectionId, setDraggingSectionId] = useState<ProfileSectionId | null>(null);
+  const [dragOverSectionId, setDragOverSectionId] = useState<ProfileSectionId | null>(null);
+  const [addSectionAnchorId, setAddSectionAnchorId] = useState<ProfileSectionId | null | undefined>(
+    undefined,
+  );
+  const [editingSectionConfigId, setEditingSectionConfigId] = useState<ProfileSectionId | null>(null);
+  const [sectionTitleDraft, setSectionTitleDraft] = useState('');
+  const [sectionLimitDraft, setSectionLimitDraft] = useState('');
+  const lastLayoutEditTokenRef = useRef(0);
+
+  useEffect(() => {
+    if (readOnly || layoutEditToken <= 0 || layoutEditToken === lastLayoutEditTokenRef.current) return;
+    lastLayoutEditTokenRef.current = layoutEditToken;
+    setLayoutSnapshot(profileLayout.map((item) => ({ ...item })));
+    setEditingLayout(true);
+  }, [readOnly, layoutEditToken, profileLayout]);
 
   const [avatarUrl, setAvatarUrl] = useState<string>(() => {
     if (readOnly || typeof window === 'undefined') return '';
@@ -227,9 +272,18 @@ export function ProfileView({
     }
   });
   const [editingAvatar, setEditingAvatar] = useState(false);
+  const [avatarTab, setAvatarTab] = useState<'portraits' | 'covers'>('portraits');
+  const [avatarDraftSelection, setAvatarDraftSelection] = useState('');
+  const [avatarDraftLabel, setAvatarDraftLabel] = useState('');
   const [avatarDraftUrl, setAvatarDraftUrl] = useState('');
+  const [avatarPendingFileName, setAvatarPendingFileName] = useState('');
   const [avatarQuery, setAvatarQuery] = useState('');
   const [avatarNotice, setAvatarNotice] = useState('');
+  const [avatarError, setAvatarError] = useState('');
+  const [avatarFetchingPortraits, setAvatarFetchingPortraits] = useState(false);
+  const [fetchedPortraits, setFetchedPortraits] = useState<CachedCharacterPortrait[]>([]);
+  const avatarPortraitsFetchSigRef = useRef('');
+  const avatarFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [top5Tab, setTop5Tab] = useState<Top5MediaTab>('mangas');
   const [editingTop5, setEditingTop5] = useState(false);
@@ -299,14 +353,30 @@ export function ProfileView({
     }
   }, [readOnly, equippedTitleStorageKey, equippedTitleBadgeId]);
 
+  const [titlesModalOpen, setTitlesModalOpen] = useState(false);
+
   useEffect(() => {
-    if (!selectedBadge) return;
+    if (
+      !selectedBadge &&
+      !titlesModalOpen &&
+      !editingAvatar &&
+      addSectionAnchorId === undefined &&
+      !editingSectionConfigId
+    ) {
+      return;
+    }
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setSelectedBadge(null);
+      if (e.key === 'Escape') {
+        if (selectedBadge) setSelectedBadge(null);
+        else if (titlesModalOpen) setTitlesModalOpen(false);
+        else if (editingAvatar) setEditingAvatar(false);
+        else if (editingSectionConfigId) setEditingSectionConfigId(null);
+        else if (addSectionAnchorId !== undefined) setAddSectionAnchorId(undefined);
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [selectedBadge]);
+  }, [selectedBadge, titlesModalOpen, editingAvatar, addSectionAnchorId, editingSectionConfigId]);
 
   const progression = useMemo(
     () =>
@@ -858,75 +928,234 @@ export function ProfileView({
   const initials = (username || 'U').trim().slice(0, 2).toUpperCase();
   const safeAvatar = isSafeAvatarSrc(avatarUrl) ? avatarUrl : '';
 
+  const cachedDossierPortraits = useMemo<CachedCharacterPortrait[]>(() => {
+    if (readOnly || typeof window === 'undefined') return [];
+    const base = readCachedDossierCharacters();
+    if (fetchedPortraits.length === 0) return base;
+    return [...fetchedPortraits, ...base];
+  }, [readOnly, fetchedPortraits]);
+
   const avatarCandidates = useMemo(() => {
-    const out: Array<{ id: string; title: string; subtitle: string; url: string; kind: 'manga' | 'anime' | 'series' | 'movie' | 'comic' }> = [];
-    const seenUrls = new Set<string>();
-    const push = (
-      id: string,
-      title: string,
-      subtitle: string,
-      rawUrl: string | null | undefined,
-      kind: 'manga' | 'anime' | 'series' | 'movie' | 'comic',
-    ) => {
-      const clean = String(rawUrl || '').trim();
-      if (!isSafeHttpUrl(clean) || seenUrls.has(clean)) return;
-      seenUrls.add(clean);
-      out.push({ id, title: title.trim() || 'Obra', subtitle, url: clean, kind });
-    };
+    const mediaItems = [...mangaEntries, ...animeEntries].map((e) => ({
+      id: e.media.id,
+      type: (e.media_type === 'ANIME' ? 'ANIME' : 'MANGA') as 'ANIME' | 'MANGA',
+      title: resolveMediaTitle(e.media, aliases),
+      coverUrl: resolveCoverUrl(e.media),
+      score: typeof e.score === 'number' && e.score > 0 ? e.score : null,
+      status: e.status,
+      characters: e.media.characters as {
+        edges?: Array<{
+          role?: string | null;
+          node?: {
+            id?: number;
+            name?: { full?: string | null } | null;
+            image?: { large?: string | null; medium?: string | null } | null;
+          } | null;
+        } | null> | null;
+        nodes?: Array<{
+          id?: number;
+          name?: { full?: string | null } | null;
+          image?: { large?: string | null; medium?: string | null } | null;
+        } | null> | null;
+      } | null,
+    }));
 
-    // Prioritize cached characters when present on AniList media objects
-    for (const e of [...animeEntries, ...mangaEntries]) {
-      const mediaTitle = resolveMediaTitle(e.media, aliases);
-      const chars = (e.media as unknown as { characters?: { nodes?: Array<{ id?: number; name?: { full?: string }; image?: { large?: string; medium?: string } }> } })?.characters?.nodes || [];
-      for (const ch of chars) {
-        const img = ch?.image?.large || ch?.image?.medium;
-        const chName = ch?.name?.full;
-        if (img && chName) {
-          push(`char-${e.media.id}-${ch.id || chName}`, chName, mediaTitle, img, e.media_type === 'ANIME' ? 'anime' : 'manga');
-        }
-      }
-    }
+    const groups = [
+      ...seriesGroups.map((g) => {
+        const cached = tmdbCoverCache[g.id] || coverCache[g.id];
+        return {
+          id: g.id,
+          title: resolveWatchGroupTitle(g, animeMetadata[g.id], null, coverCache[g.id], aliases),
+          coverUrl: (cached?.url && isSafeHttpUrl(cached.url) ? cached.url : '') || getGroupLatestThumbnail(g.rows),
+          kind: 'series' as const,
+        };
+      }),
+      ...movieGroups.map((g) => {
+        const cached = tmdbCoverCache[g.id] || coverCache[g.id];
+        return {
+          id: g.id,
+          title: resolveWatchGroupTitle(g, animeMetadata[g.id], null, coverCache[g.id], aliases),
+          coverUrl: (cached?.url && isSafeHttpUrl(cached.url) ? cached.url : '') || getGroupLatestThumbnail(g.rows),
+          kind: 'movie' as const,
+        };
+      }),
+    ];
 
-    for (const e of mangaEntries) {
-      push(`m-${e.media.id}`, resolveMediaTitle(e.media, aliases), 'Mangá', resolveCoverUrl(e.media), 'manga');
-    }
-    for (const e of animeEntries) {
-      push(`a-${e.media.id}`, resolveMediaTitle(e.media, aliases), 'Anime', resolveCoverUrl(e.media), 'anime');
-    }
-    for (const g of seriesGroups) {
-      const cached = tmdbCoverCache[g.id] || coverCache[g.id];
-      const t = resolveWatchGroupTitle(g, animeMetadata[g.id], null, coverCache[g.id], aliases);
-      push(
-        `s-${g.id}`,
-        t,
-        'Série',
-        (cached?.url && isSafeHttpUrl(cached.url) ? cached.url : '') || getGroupLatestThumbnail(g.rows),
-        'series',
-      );
-    }
-    for (const g of movieGroups) {
-      const cached = tmdbCoverCache[g.id] || coverCache[g.id];
-      const t = resolveWatchGroupTitle(g, animeMetadata[g.id], null, coverCache[g.id], aliases);
-      push(
-        `mv-${g.id}`,
-        t,
-        'Filme',
-        (cached?.url && isSafeHttpUrl(cached.url) ? cached.url : '') || getGroupLatestThumbnail(g.rows),
-        'movie',
-      );
-    }
-    for (const c of comicsEntries) {
-      push(`c-${c.id}`, c.title, 'Quadrinho', c.coverUrl, 'comic');
-    }
-    return out;
-  }, [mangaEntries, animeEntries, seriesGroups, movieGroups, comicsEntries, tmdbCoverCache, coverCache, animeMetadata, aliases]);
+    const comics = comicsEntries.map((c) => ({
+      id: c.id,
+      title: c.title,
+      coverUrl: c.coverUrl,
+    }));
+
+    return buildAvatarCandidates({
+      mediaItems,
+      cachedPortraits: cachedDossierPortraits,
+      groups,
+      comics,
+    });
+  }, [
+    mangaEntries,
+    animeEntries,
+    seriesGroups,
+    movieGroups,
+    comicsEntries,
+    tmdbCoverCache,
+    coverCache,
+    animeMetadata,
+    aliases,
+    cachedDossierPortraits,
+  ]);
+
+  const portraitAvatarCandidates = useMemo(
+    () => avatarCandidates.filter((item) => item.category === 'protagonist' || item.category === 'supporting'),
+    [avatarCandidates],
+  );
+
+  const coverAvatarCandidates = useMemo(
+    () => avatarCandidates.filter((item) => item.category === 'cover' && !item.isTextLogoCover),
+    [avatarCandidates],
+  );
 
   const filteredAvatarCandidates = useMemo(() => {
     const q = avatarQuery.trim().toLowerCase();
-    return avatarCandidates
-      .filter((item) => (!q ? true : item.title.toLowerCase().includes(q) || item.subtitle.toLowerCase().includes(q)))
-      .slice(0, 18);
-  }, [avatarCandidates, avatarQuery]);
+    const pool = avatarTab === 'portraits' ? portraitAvatarCandidates : coverAvatarCandidates;
+    return pool
+      .filter((item) => (!q ? true : item.searchText.includes(q)))
+      .slice(0, 48);
+  }, [avatarTab, portraitAvatarCandidates, coverAvatarCandidates, avatarQuery]);
+
+  // Ao abrir o seletor, busca retratos reais de protagonistas (em 1 única query AniList com cache de 7 dias)
+  useEffect(() => {
+    if (readOnly || !editingAvatar) return;
+    const cachedKeys = new Set(
+      cachedDossierPortraits.map((p) => `${p.mediaType}:${p.mediaId}`),
+    );
+    const rankedMissing = [...mangaEntries, ...animeEntries]
+      .filter((e) => e.media?.id && (e.media_type === 'ANIME' || e.media_type === 'MANGA'))
+      .filter((e) => !cachedKeys.has(`${e.media_type}:${e.media.id}`))
+      .sort((a, b) => {
+        const sa = (typeof a.score === 'number' ? a.score : 0) + (a.status === 'COMPLETED' ? 2 : 0);
+        const sb = (typeof b.score === 'number' ? b.score : 0) + (b.status === 'COMPLETED' ? 2 : 0);
+        if (sb !== sa) return sb - sa;
+        return (b.media.popularity || 0) - (a.media.popularity || 0);
+      })
+      .slice(0, 12)
+      .map((e) => ({
+        id: e.media.id,
+        type: (e.media_type === 'ANIME' ? 'ANIME' : 'MANGA') as 'ANIME' | 'MANGA',
+      }));
+
+    if (rankedMissing.length === 0) return;
+    const sig = rankedMissing.map((x) => `${x.type[0]}${x.id}`).sort().join('-');
+    if (avatarPortraitsFetchSigRef.current === sig) return;
+    avatarPortraitsFetchSigRef.current = sig;
+
+    let cancelled = false;
+    setAvatarFetchingPortraits(true);
+    fetchBatchMainCharacters(rankedMissing)
+      .then((rows) => {
+        if (!cancelled && rows.length > 0) {
+          setFetchedPortraits((prev) => {
+            const seen = new Set(prev.map((p) => `${p.mediaType}:${p.mediaId}:${p.id}`));
+            const merged = [...prev];
+            for (const row of rows) {
+              const k = `${row.mediaType}:${row.mediaId}:${row.id}`;
+              if (!seen.has(k)) {
+                seen.add(k);
+                merged.push(row);
+              }
+            }
+            return merged;
+          });
+        }
+      })
+      .catch(() => {
+        // Silencioso: mantém retratos em cache e capas seguras disponíveis
+      })
+      .finally(() => {
+        if (!cancelled) setAvatarFetchingPortraits(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [readOnly, editingAvatar, mangaEntries, animeEntries, cachedDossierPortraits]);
+
+  function openAvatarPicker() {
+    setAvatarDraftSelection(safeAvatar);
+    setAvatarDraftLabel(safeAvatar ? 'Foto atual' : '');
+    setAvatarDraftUrl(safeAvatar && !safeAvatar.startsWith('data:') ? safeAvatar : '');
+    setAvatarPendingFileName('');
+    setAvatarQuery('');
+    setAvatarNotice('');
+    setAvatarError('');
+    setAvatarTab(portraitAvatarCandidates.length > 0 ? 'portraits' : 'covers');
+    setEditingAvatar(true);
+  }
+
+  function persistAvatarValue(nextValue: string): boolean {
+    if (readOnly || typeof window === 'undefined') return true;
+    try {
+      if (nextValue) window.localStorage.setItem(avatarStorageKey, nextValue);
+      else window.localStorage.removeItem(avatarStorageKey);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function handleSaveAvatar() {
+    const manualUrl = avatarDraftUrl.trim();
+    const resolved = avatarDraftSelection.trim() || manualUrl;
+    if (manualUrl && !avatarDraftSelection.startsWith('data:') && manualUrl !== avatarDraftSelection) {
+      if (!isSafeAvatarSrc(manualUrl)) {
+        setAvatarError('Informe uma URL http(s) válida antes de salvar.');
+        return;
+      }
+      if (!persistAvatarValue(manualUrl)) {
+        setAvatarError('Não foi possível salvar: espaço de armazenamento local excedido.');
+        return;
+      }
+      setAvatarUrl(manualUrl);
+      setAvatarError('');
+      setAvatarNotice('Foto salva.');
+      setEditingAvatar(false);
+      return;
+    }
+
+    if (resolved && !isSafeAvatarSrc(resolved)) {
+      setAvatarError('Imagem ou URL inválida. Use PNG, JPG, WebP, GIF ou um link https://.');
+      return;
+    }
+    if (!persistAvatarValue(resolved)) {
+      setAvatarError('Imagem muito grande para salvar localmente. Tente um arquivo menor.');
+      return;
+    }
+    setAvatarUrl(resolved);
+    setAvatarError('');
+    setAvatarNotice(resolved ? 'Foto salva.' : 'Foto removida.');
+    setEditingAvatar(false);
+  }
+
+  function handleRemoveAvatarDraft() {
+    setAvatarDraftSelection('');
+    setAvatarDraftLabel('');
+    setAvatarDraftUrl('');
+    setAvatarPendingFileName('');
+    setAvatarError('');
+    if (avatarFileInputRef.current) avatarFileInputRef.current.value = '';
+  }
+
+  const avatarHasUnsavedChange =
+    avatarDraftSelection !== safeAvatar ||
+    (Boolean(avatarDraftUrl.trim()) &&
+      avatarDraftUrl.trim() !== safeAvatar &&
+      !avatarDraftSelection.startsWith('data:'));
+  const avatarPreviewSrc = isSafeAvatarSrc(avatarDraftSelection)
+    ? avatarDraftSelection
+    : isSafeAvatarSrc(avatarDraftUrl.trim())
+      ? avatarDraftUrl.trim()
+      : '';
 
   const recentSeries = useMemo(() => {
     return seriesGroups
@@ -978,8 +1207,76 @@ export function ProfileView({
     return formatActivityActionText(a);
   }
 
+  const visibleLayoutSections = useMemo(
+    () => profileLayout.filter((item) => item.visible),
+    [profileLayout],
+  );
+  const hiddenLayoutSections = useMemo(
+    () => profileLayout.filter((item) => !item.visible),
+    [profileLayout],
+  );
+
+  function saveLayoutAndExit() {
+    if (!readOnly) writeStoredProfileLayout(layoutStorageKey, profileLayout);
+    setLayoutSnapshot(null);
+    setAddSectionAnchorId(undefined);
+    setEditingSectionConfigId(null);
+    setDraggingSectionId(null);
+    setDragOverSectionId(null);
+    setEditingLayout(false);
+  }
+
+  function discardLayoutAndExit() {
+    if (layoutSnapshot) {
+      setProfileLayout(layoutSnapshot.map((item) => ({ ...item })));
+    }
+    setLayoutSnapshot(null);
+    setAddSectionAnchorId(undefined);
+    setEditingSectionConfigId(null);
+    setDraggingSectionId(null);
+    setDragOverSectionId(null);
+    setEditingLayout(false);
+  }
+
+  function openSectionConfigEditor(section: ProfileSectionConfig) {
+    if (section.id === 'top5') {
+      setEditingTop5(true);
+      return;
+    }
+    setEditingSectionConfigId(section.id);
+    setSectionTitleDraft(section.customTitle || '');
+    setSectionLimitDraft(
+      section.limit !== undefined
+        ? String(section.limit)
+        : PROFILE_SECTION_META[section.id].defaultLimit !== undefined
+          ? String(PROFILE_SECTION_META[section.id].defaultLimit)
+          : '',
+    );
+  }
+
+  function renderAddSectionDivider(afterId: ProfileSectionId | null, keySuffix: string) {
+    if (readOnly || !editingLayout) return null;
+    return (
+      <div
+        key={`add-div-${keySuffix}`}
+        className="flex items-center justify-center py-1"
+      >
+        <button
+          type="button"
+          data-testid={`add-section-after-${afterId ?? 'start'}`}
+          onClick={() => setAddSectionAnchorId(afterId)}
+          className="inline-flex items-center gap-1.5 rounded-xl border border-dashed border-white/20 bg-[#0b111b]/90 px-3.5 py-1.5 text-xs font-medium text-[#cbd5e1] transition hover:border-[#eab56b]/70 hover:text-[#f4cb8d]"
+        >
+          <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+          Adicionar seção
+          {hiddenLayoutSections.length > 0 ? ` · ${hiddenLayoutSections.length}` : ''}
+        </button>
+      </div>
+    );
+  }
+
   return (
-    <div className="space-y-8">
+    <div>
       <BannerHeader
         scope="profile"
         tall
@@ -989,14 +1286,39 @@ export function ProfileView({
         eyebrow={userRole === 'admin' ? 'PERFIL · ADMIN' : 'PERFIL'}
         title={username || 'Minha Biblioteca'}
         titleBadge={
-          equippedBadge ? (
-            <EquippedTitlePill
-              badgeId={equippedBadge.id}
-              title={equippedBadge.equipTitle}
-              tier={equippedBadge.tier}
-              tierLabel={equippedBadge.tierLabel}
-            />
-          ) : undefined
+          <span className="inline-flex flex-wrap items-center gap-1.5">
+            {equippedBadge ? (
+              <EquippedTitlePill
+                badgeId={equippedBadge.id}
+                title={equippedBadge.equipTitle}
+                tier={equippedBadge.tier}
+                tierLabel={equippedBadge.tierLabel}
+                onClick={() => setTitlesModalOpen(true)}
+              />
+            ) : (
+              <button
+                type="button"
+                data-testid="profile-equipped-title"
+                onClick={() => setTitlesModalOpen(true)}
+                aria-label={`${progression.rankTitle} — abrir títulos e insígnias`}
+                title="Abrir títulos e insígnias"
+                className="inline-flex items-center gap-1.5 rounded-full border border-[#eab56b]/40 bg-[#0d1420]/75 px-3 py-1 text-xs font-semibold text-[#f4cb8d] backdrop-blur transition hover:border-[#eab56b] hover:bg-[#191611]"
+              >
+                <Trophy className="h-3.5 w-3.5 shrink-0 text-[#eab56b]" aria-hidden="true" />
+                <span>{progression.rankTitle}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              data-testid="profile-badges-trigger"
+              onClick={() => setTitlesModalOpen(true)}
+              aria-label="Abrir painel de insígnias e títulos"
+              title={`Insígnias (${progression.unlockedBadgesCount}/${progression.badges.length})`}
+              className="inline-flex h-7 w-7 items-center justify-center rounded-full border border-white/20 bg-[#0d1420]/80 text-[#e8e2f7] backdrop-blur transition hover:border-[#eab56b]/70 hover:text-[#eab56b]"
+            >
+              <Award className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          </span>
         }
         preference={bannerPref}
         options={bannerOptions}
@@ -1009,7 +1331,7 @@ export function ProfileView({
                 <img
                   src={safeAvatar}
                   alt={username || 'Foto de perfil'}
-                  className="h-full w-full object-cover"
+                  className="h-full w-full object-cover object-top"
                 />
               ) : (
                 <span className="font-display text-2xl font-bold text-[#eab56b] sm:text-3xl">
@@ -1022,12 +1344,7 @@ export function ProfileView({
                 type="button"
                 aria-label="Editar foto de perfil"
                 title="Foto de perfil"
-                onClick={() => {
-                  setAvatarDraftUrl(safeAvatar && !safeAvatar.startsWith('data:') ? safeAvatar : '');
-                  setAvatarQuery('');
-                  setAvatarNotice('');
-                  setEditingAvatar((v) => !v);
-                }}
+                onClick={openAvatarPicker}
                 className="absolute bottom-0 right-0 flex h-7 w-7 items-center justify-center rounded-full border border-white/20 bg-[#111824] text-[#eab56b] shadow transition hover:border-[#eab56b]"
               >
                 <Camera className="h-3.5 w-3.5" aria-hidden="true" />
@@ -1035,144 +1352,14 @@ export function ProfileView({
             )}
           </div>
         }
-      >
-        {!readOnly && editingAvatar && (
-          <div className="max-w-lg space-y-3 rounded-xl border border-white/10 bg-[#0d1420]/95 p-4 backdrop-blur">
-            <div className="flex items-center justify-between gap-2">
-              <p className="text-xs font-semibold text-white">Foto de perfil</p>
-              <button
-                type="button"
-                onClick={() => setEditingAvatar(false)}
-                className="text-[#8d9fb6] hover:text-white"
-              >
-                <X className="h-4 w-4" aria-hidden="true" />
-              </button>
-            </div>
+      />
 
-            {avatarCandidates.length > 0 && (
-              <div className="space-y-2">
-                <div className="relative">
-                  <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#6d7f98]" aria-hidden="true" />
-                  <input
-                    type="search"
-                    value={avatarQuery}
-                    onChange={(e) => setAvatarQuery(e.target.value)}
-                    placeholder="Buscar personagem ou obra vista…"
-                    className="w-full rounded-lg border border-white/15 bg-[#090d14] py-1.5 pl-8 pr-3 text-xs text-white placeholder:text-[#6d7f98]"
-                  />
-                </div>
-                <div className="grid max-h-44 grid-cols-3 gap-2 overflow-y-auto pr-1 sm:grid-cols-6">
-                  {filteredAvatarCandidates.map((cand) => {
-                    const selected = safeAvatar === cand.url;
-                    return (
-                      <button
-                        key={cand.id}
-                        type="button"
-                        title={`${cand.title} · ${cand.subtitle}`}
-                        onClick={() => {
-                          setAvatarUrl(cand.url);
-                          setAvatarNotice(`Foto definida: ${cand.title}.`);
-                        }}
-                        className={`group flex flex-col items-center rounded-lg border p-1 text-center transition ${
-                          selected
-                            ? 'border-[#eab56b] bg-[#eab56b]/15'
-                            : 'border-white/10 bg-[#090d14] hover:border-white/30'
-                        }`}
-                      >
-                        <div className="h-11 w-11 overflow-hidden rounded-full border border-white/10 bg-[#111824]">
-                          <img
-                            src={cand.url}
-                            alt={cand.title}
-                            className="h-full w-full object-cover"
-                            loading="lazy"
-                          />
-                        </div>
-                        <span className="mt-1 line-clamp-1 w-full text-[9px] font-medium text-[#cbd5e1] group-hover:text-white">
-                          {cand.title}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-                {filteredAvatarCandidates.length === 0 && (
-                  <p className="text-[11px] text-[#6d7f98]">Nenhuma obra encontrada para esse filtro.</p>
-                )}
-              </div>
-            )}
 
-            <div className="space-y-2 border-t border-white/[0.08] pt-3">
-              <p className="text-[10px] font-semibold uppercase tracking-wider text-[#7f92ab]">
-                Ou envie uma imagem / link
-              </p>
-              <input
-                type="file"
-                accept="image/jpeg,image/png,image/webp,image/gif"
-                onChange={(e) => {
-                  const file = e.target.files?.[0];
-                  if (!file) return;
-                  if (file.size > 1_500_000) {
-                    setAvatarNotice('Use uma imagem de até 1,5 MB.');
-                    return;
-                  }
-                  const reader = new FileReader();
-                  reader.onload = () => {
-                    const res = typeof reader.result === 'string' ? reader.result : '';
-                    if (isSafeAvatarSrc(res)) {
-                      setAvatarUrl(res);
-                      setAvatarNotice('Foto atualizada.');
-                    }
-                  };
-                  reader.readAsDataURL(file);
-                }}
-                className="block w-full text-xs text-[#cbd5e1] file:mr-3 file:rounded-md file:border-0 file:bg-[#eab56b] file:px-3 file:py-1.5 file:text-xs font-bold file:text-[#140e06]"
-              />
-              <div className="flex gap-2">
-                <input
-                  type="url"
-                  value={avatarDraftUrl}
-                  onChange={(e) => setAvatarDraftUrl(e.target.value)}
-                  placeholder="Ou cole uma URL https://…"
-                  className="min-w-0 flex-1 rounded-lg border border-white/15 bg-[#090d14] px-3 py-1.5 text-xs text-white placeholder:text-[#6d7f98]"
-                />
-                <button
-                  type="button"
-                  onClick={() => {
-                    const trimmed = avatarDraftUrl.trim();
-                    if (!trimmed || !isSafeAvatarSrc(trimmed)) {
-                      setAvatarNotice('Informe uma URL http(s) válida.');
-                      return;
-                    }
-                    setAvatarUrl(trimmed);
-                    setAvatarNotice('Foto atualizada.');
-                  }}
-                  className="rounded-lg border border-[#eab56b]/40 bg-[#eab56b]/15 px-3 py-1.5 text-xs font-semibold text-[#eab56b] hover:bg-[#eab56b]/25"
-                >
-                  Usar
-                </button>
-                {safeAvatar && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAvatarUrl('');
-                      setAvatarDraftUrl('');
-                      setAvatarNotice('Foto removida.');
-                    }}
-                    className="rounded-lg border border-rose-500/35 px-2.5 py-1.5 text-xs text-rose-200 hover:bg-rose-500/15"
-                  >
-                    Remover
-                  </button>
-                )}
-              </div>
-            </div>
-            {avatarNotice && <p className="text-[11px] text-[#eab56b]">{avatarNotice}</p>}
-          </div>
-        )}
-      </BannerHeader>
-
+      <div className="mx-auto w-full max-w-[1440px] space-y-8 px-4 py-7 sm:px-6 lg:px-8">
       {/* Clean Stats Row + Compact Level/XP Card */}
       <section
         data-section="profile-stats"
-        className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5"
+        className="grid grid-cols-2 gap-3 lg:grid-cols-4"
       >
         <div className="rounded-2xl border border-white/[0.07] bg-[#111824] px-4 py-3.5">
           <p className="text-[11px] font-medium text-[#8d9fb6]">Capítulos lidos</p>
@@ -1187,26 +1374,11 @@ export function ProfileView({
         </div>
 
         <div className="rounded-2xl border border-white/[0.07] bg-[#111824] px-4 py-3.5">
-          <p className="text-[11px] font-medium text-[#8d9fb6]">Média pessoal</p>
-          <p className="mt-1 tabular-nums text-2xl font-bold text-white">
-            {averagePersonalScore === null ? '—' : averagePersonalScore.toFixed(2)}
-          </p>
-          <p className="mt-0.5 tabular-nums text-[10px] text-[#7c8da5]">
-            {personalScoresList.length} avaliadas
-          </p>
-        </div>
-
-        <div className="rounded-2xl border border-white/[0.07] bg-[#111824] px-4 py-3.5">
           <p className="text-[11px] font-medium text-[#8d9fb6]">Horas confirmadas</p>
           <p className="mt-1 tabular-nums text-2xl font-bold text-[#43c9bf]">
             {watchStats.hoursConfirmed !== null
               ? `${watchStats.hoursConfirmed.toFixed(0)}h`
               : '—'}
-          </p>
-          <p className="mt-0.5 tabular-nums text-[10px] text-[#7c8da5]">
-            {watchStats.timedCount > 0
-              ? `${watchStats.timedCount} com duração`
-              : `${watchEvents.length.toLocaleString('pt-BR')} registros`}
           </p>
         </div>
 
@@ -1215,14 +1387,11 @@ export function ProfileView({
           <p className="mt-1 tabular-nums text-2xl font-bold text-emerald-300">
             {progression.metrics.completedTotal.toLocaleString('pt-BR')}
           </p>
-          <p className="mt-0.5 tabular-nums text-[10px] text-[#7c8da5]">
-            {progression.unlockedBadgesCount}/{progression.badges.length} insígnias
-          </p>
         </div>
 
         <div
           data-section="profile-xp"
-          className="col-span-2 flex flex-col justify-between rounded-2xl border border-[#eab56b]/25 bg-gradient-to-br from-[#191611] via-[#111824] to-[#0f1622] px-4 py-3.5 sm:col-span-1"
+          className="flex flex-col justify-between rounded-2xl border border-[#eab56b]/25 bg-gradient-to-br from-[#191611] via-[#111824] to-[#0f1622] px-4 py-3.5"
         >
           <div className="flex items-center justify-between gap-2">
             <p className="flex items-center gap-1.5 text-[11px] font-semibold text-[#eab56b]">
@@ -1253,891 +1422,1263 @@ export function ProfileView({
         </div>
       </section>
 
-      {/* Editable Optional Top 5 per media */}
-      {(!readOnly || hasAnyTop5) && (
-        <section
-          data-section="profile-top5"
-          className="rounded-2xl border border-white/[0.07] bg-[#111824] p-5"
-        >
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h2 className="font-display text-base font-semibold text-white">
-                Favoritos · Top 5
-              </h2>
-              <p className="text-xs text-[#8d9fb6]">
-                Seleção opcional com até 5 destaques em cada mídia.
-              </p>
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="flex flex-wrap gap-1 rounded-xl border border-white/[0.08] bg-[#0b1019] p-1">
-                {TOP5_TABS.map((t) => {
-                  const count = (top5Map[t.key] || []).length;
-                  const active = top5Tab === t.key;
-                  return (
-                    <button
-                      key={t.key}
-                      type="button"
-                      onClick={() => {
-                        setTop5Tab(t.key);
-                        setTop5Query('');
-                      }}
-                      className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold transition ${
-                        active ? 'bg-[#eab56b] text-[#140e06]' : 'text-[#9eb0c7] hover:text-white'
-                      }`}
-                    >
-                      {t.label}
-                      {count > 0 ? ` (${count})` : ''}
-                    </button>
-                  );
-                })}
-              </div>
-              {!readOnly && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setEditingTop5((v) => !v);
-                    setTop5Query('');
-                  }}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-[#0b1019] px-3 py-1.5 text-xs font-semibold text-[#e2e8f0] transition hover:border-[#eab56b]/50"
-                >
-                  {editingTop5 ? (
-                    <>
-                      <X className="h-3.5 w-3.5" aria-hidden="true" />
-                      Concluir
-                    </>
-                  ) : (
-                    <>
-                      <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
-                      Editar Top 5
-                    </>
-                  )}
-                </button>
-              )}
-            </div>
-          </div>
+      {/* Modular Profile Sections (ordered & configurable inside Editar perfil) */}
+      {(() => {
+        const renderSectionBody = (cfg: ProfileSectionConfig) => {
+          const title = resolveSectionTitle(cfg);
+          const limit = cfg.limit ?? PROFILE_SECTION_META[cfg.id].defaultLimit;
 
-          <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
-            {Array.from({ length: 5 }).map((_, idx) => {
-              const item = activeTop5Selected[idx];
-              if (!item) {
-                return (
-                  <div
-                    key={`empty-${top5Tab}-${idx}`}
-                    className="flex aspect-[2/3] flex-col items-center justify-center rounded-xl border border-dashed border-white/15 bg-[#0b1019]/70 px-3 text-center"
-                  >
-                    <span className="tabular-nums text-xs font-semibold text-[#6d7f98]">
-                      #{idx + 1}
-                    </span>
-                    <span className="mt-1 text-[11px] text-[#6d7f98]">
-                      {readOnly ? 'Sem destaque' : 'Vaga opcional'}
-                    </span>
-                  </div>
-                );
-              }
+          switch (cfg.id) {
+            case 'top5': {
+              if (readOnly && !hasAnyTop5) return null;
               return (
-                <div
-                  key={item.id}
-                  className="group relative flex flex-col overflow-hidden rounded-xl border border-white/[0.08] bg-[#0b1019]"
+                <section
+                  data-section="profile-top5"
+                  className="rounded-2xl border border-white/[0.07] bg-[#111824] p-5"
                 >
-                  <button
-                    type="button"
-                    onClick={item.open}
-                    className="flex flex-1 flex-col text-left"
-                  >
-                    <div className="relative aspect-[2/3] w-full overflow-hidden">
-                      <MediaImage
-                        src={item.coverUrl}
-                        alt={item.title}
-                        title={item.title}
-                        kind={item.kind}
-                        className="transition-transform duration-300 group-hover:scale-[1.03]"
-                      />
-                      <span className="tabular-nums absolute left-2 top-2 rounded bg-[#090d14]/90 px-2 py-0.5 text-[11px] font-bold text-[#eab56b] ring-1 ring-white/15">
-                        #{idx + 1}
-                      </span>
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <h2 className="font-display text-base font-semibold text-white">{title}</h2>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <div className="flex flex-wrap gap-1 rounded-xl border border-white/[0.08] bg-[#0b1019] p-1">
+                        {TOP5_TABS.map((t) => {
+                          const count = (top5Map[t.key] || []).length;
+                          const active = top5Tab === t.key;
+                          return (
+                            <button
+                              key={t.key}
+                              type="button"
+                              onClick={() => {
+                                setTop5Tab(t.key);
+                                setTop5Query('');
+                              }}
+                              className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold transition ${
+                                active ? 'bg-[#eab56b] text-[#140e06]' : 'text-[#9eb0c7] hover:text-white'
+                              }`}
+                            >
+                              {t.label}
+                              {count > 0 ? ` (${count})` : ''}
+                            </button>
+                          );
+                        })}
+                      </div>
+                      {!readOnly && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingTop5((v) => !v);
+                            setTop5Query('');
+                          }}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-[#0b1019] px-3 py-1.5 text-xs font-semibold text-[#e2e8f0] transition hover:border-[#eab56b]/50"
+                        >
+                          {editingTop5 ? (
+                            <>
+                              <X className="h-3.5 w-3.5" aria-hidden="true" />
+                              Concluir
+                            </>
+                          ) : (
+                            <>
+                              <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                              Editar Top 5
+                            </>
+                          )}
+                        </button>
+                      )}
                     </div>
-                    <p className="line-clamp-2 p-2.5 text-xs font-semibold text-white group-hover:text-[#eab56b]">
-                      {item.title}
-                    </p>
-                  </button>
+                  </div>
+
+                  <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
+                    {Array.from({ length: 5 }).map((_, idx) => {
+                      const item = activeTop5Selected[idx];
+                      if (!item) {
+                        return (
+                          <div
+                            key={`empty-${top5Tab}-${idx}`}
+                            className="flex aspect-[2/3] flex-col items-center justify-center rounded-xl border border-dashed border-white/15 bg-[#0b1019]/70 px-3 text-center"
+                          >
+                            <span className="tabular-nums text-xs font-semibold text-[#6d7f98]">
+                              #{idx + 1}
+                            </span>
+                            <span className="mt-1 text-[11px] text-[#6d7f98]">
+                              {readOnly ? 'Sem destaque' : 'Vaga opcional'}
+                            </span>
+                          </div>
+                        );
+                      }
+                      return (
+                        <div
+                          key={item.id}
+                          className="group relative flex flex-col overflow-hidden rounded-xl border border-white/[0.08] bg-[#0b1019]"
+                        >
+                          <button
+                            type="button"
+                            onClick={item.open}
+                            className="flex flex-1 flex-col text-left"
+                          >
+                            <div className="relative aspect-[2/3] w-full overflow-hidden">
+                              <MediaImage
+                                src={item.coverUrl}
+                                alt={item.title}
+                                title={item.title}
+                                kind={item.kind}
+                                className="transition-transform duration-300 group-hover:scale-[1.03]"
+                              />
+                              <span className="tabular-nums absolute left-2 top-2 rounded bg-[#090d14]/90 px-2 py-0.5 text-[11px] font-bold text-[#eab56b] ring-1 ring-white/15">
+                                #{idx + 1}
+                              </span>
+                            </div>
+                            <p className="line-clamp-2 p-2.5 text-xs font-semibold text-white group-hover:text-[#eab56b]">
+                              {item.title}
+                            </p>
+                          </button>
+                          {!readOnly && editingTop5 && (
+                            <div className="flex items-center justify-between gap-1 border-t border-white/[0.06] bg-[#111824] px-2 py-1.5">
+                              <div className="flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  disabled={idx === 0}
+                                  aria-label="Mover para cima"
+                                  onClick={() =>
+                                    setTop5Map((prev) => {
+                                      const next = [...prev[top5Tab]];
+                                      if (idx <= 0) return prev;
+                                      [next[idx - 1], next[idx]] = [next[idx], next[idx - 1]];
+                                      return { ...prev, [top5Tab]: next };
+                                    })
+                                  }
+                                  className="rounded p-1 text-[#9eb0c7] hover:text-white disabled:opacity-30"
+                                >
+                                  <ArrowUp className="h-3.5 w-3.5" aria-hidden="true" />
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={idx >= activeTop5Selected.length - 1}
+                                  aria-label="Mover para baixo"
+                                  onClick={() =>
+                                    setTop5Map((prev) => {
+                                      const next = [...prev[top5Tab]];
+                                      if (idx >= next.length - 1) return prev;
+                                      [next[idx + 1], next[idx]] = [next[idx], next[idx + 1]];
+                                      return { ...prev, [top5Tab]: next };
+                                    })
+                                  }
+                                  className="rounded p-1 text-[#9eb0c7] hover:text-white disabled:opacity-30"
+                                >
+                                  <ArrowDown className="h-3.5 w-3.5" aria-hidden="true" />
+                                </button>
+                              </div>
+                              <button
+                                type="button"
+                                aria-label="Remover do Top 5"
+                                onClick={() =>
+                                  setTop5Map((prev) => ({
+                                    ...prev,
+                                    [top5Tab]: prev[top5Tab].filter((id) => id !== item.id),
+                                  }))
+                                }
+                                className="rounded p-1 text-rose-300 hover:bg-rose-500/15"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+
                   {!readOnly && editingTop5 && (
-                    <div className="flex items-center justify-between gap-1 border-t border-white/[0.06] bg-[#111824] px-2 py-1.5">
-                      <div className="flex items-center gap-1">
+                    <div className="mt-4 space-y-2.5 border-t border-white/[0.06] pt-4">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <input
+                          type="search"
+                          value={top5Query}
+                          onChange={(e) => setTop5Query(e.target.value)}
+                          placeholder={`Buscar em ${TOP5_TABS.find((t) => t.key === top5Tab)?.label || 'biblioteca'} para adicionar…`}
+                          className="min-w-[220px] flex-1 rounded-lg border border-white/15 bg-[#0b1019] px-3 py-2 text-xs text-white placeholder:text-[#6d7f98]"
+                        />
+                        <span className="tabular-nums text-[11px] text-[#8d9fb6]">
+                          {activeTop5Selected.length}/5 selecionados
+                        </span>
+                      </div>
+                      {activeTop5Selected.length >= 5 ? (
+                        <p className="text-[11px] text-[#8d9fb6]">
+                          Limite de 5 obras atingido. Remova um item para adicionar outro.
+                        </p>
+                      ) : top5Suggestions.length > 0 ? (
+                        <div className="flex flex-wrap gap-2">
+                          {top5Suggestions.map((cand) => (
+                            <button
+                              key={cand.id}
+                              type="button"
+                              onClick={() =>
+                                setTop5Map((prev) => {
+                                  if (prev[top5Tab].length >= 5 || prev[top5Tab].includes(cand.id)) {
+                                    return prev;
+                                  }
+                                  return { ...prev, [top5Tab]: [...prev[top5Tab], cand.id] };
+                                })
+                              }
+                              className="inline-flex max-w-full items-center gap-1.5 rounded-lg border border-white/10 bg-[#0b1019] px-2.5 py-1.5 text-[11px] text-[#d7e0ec] transition hover:border-[#eab56b]/50 hover:text-white"
+                            >
+                              <Plus className="h-3 w-3 shrink-0 text-[#eab56b]" aria-hidden="true" />
+                              <span className="truncate">{cand.title}</span>
+                            </button>
+                          ))}
+                        </div>
+                      ) : (
+                        <p className="text-[11px] text-[#6d7f98]">
+                          Nenhuma obra disponível para adicionar com esse filtro.
+                        </p>
+                      )}
+                    </div>
+                  )}
+                </section>
+              );
+            }
+
+            case 'recent-mangas': {
+              const items = collapsedFeedActivities.slice(0, limit ?? 8);
+              const fallbackMangas = mangaEntries.slice(0, limit ?? 6);
+              return (
+                <section
+                  data-section="profile-recent-mangas"
+                  className="rounded-2xl border border-white/[0.07] bg-[#111824] p-5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <h2 className="font-display text-base font-semibold text-white">{title}</h2>
+                    <div className="flex items-center gap-2">
+                      {onNavigateSection && (
+                        <button
+                          type="button"
+                          onClick={() => onNavigateSection('mangas')}
+                          className="text-xs font-medium text-[#eab56b] hover:underline"
+                        >
+                          Ver todos →
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        disabled={readOnly || activityLoading}
+                        onClick={readOnly ? undefined : onRefreshActivity}
+                        title={
+                          readOnly
+                            ? 'Modo somente leitura'
+                            : 'Atualizar atividades do AniList'
+                        }
+                        aria-label={
+                          readOnly
+                            ? 'Feed em modo somente leitura'
+                            : 'Atualizar feed de atividades do AniList'
+                        }
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#172030] px-3 py-1.5 text-xs font-medium text-[#d7e0ec] transition hover:border-[#eab56b]/50 disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        <RefreshCw
+                          className={`h-3 w-3 ${!readOnly && activityLoading ? 'animate-spin' : ''}`}
+                          aria-hidden="true"
+                        />
+                        {readOnly ? 'Somente leitura' : 'Atualizar'}
+                      </button>
+                    </div>
+                  </div>
+
+                  {activityError ? (
+                    <p className="mt-3 text-xs text-[#9eb0c7]">{activityError}</p>
+                  ) : items.length ? (
+                    <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6">
+                      {items.map((a) => {
+                        const richMedia = enrichActivityMedia(a.media);
+                        const actTitle = resolveMediaTitle(richMedia, aliases);
+                        const matchedEntry =
+                          a.media.type === 'ANIME'
+                            ? animeEntries.find((e) => e.media.id === a.media.id)
+                            : mangaEntries.find((e) => e.media.id === a.media.id);
+                        const actYear = new Date(a.createdAt * 1000).getFullYear();
+                        const completedYear = matchedEntry?.completedAt?.year;
+                        const showCompletedYear =
+                          Boolean(completedYear) &&
+                          completedYear !== actYear &&
+                          /conclu/i.test(activityActionText(a));
+                        return (
+                          <button
+                            key={a.id}
+                            type="button"
+                            onClick={() =>
+                              a.media.type === 'ANIME'
+                                ? onOpenAnimeAniList(a.media.id, richMedia)
+                                : onOpenManga(a.media.id, richMedia)
+                            }
+                            className="group text-left focus-visible:outline-2 focus-visible:outline-[#eab56b]"
+                          >
+                            <div className="aspect-[2/3] overflow-hidden rounded-xl border border-white/10 bg-[#0c121c]">
+                              <MediaImage
+                                src={resolveCoverUrl(richMedia)}
+                                alt={actTitle}
+                                title={actTitle}
+                                kind={a.media.type === 'ANIME' ? 'anime' : 'manga'}
+                              />
+                            </div>
+                            <p className="mt-2 truncate text-xs font-semibold text-[#eef2f7] group-hover:text-[#eab56b]">
+                              {actTitle}
+                            </p>
+                            <p className="truncate text-[11px] text-[#9eb0c7]">
+                              {activityActionText(a)}
+                            </p>
+                            <p className="tabular-nums text-[10px] text-[#7c8da5]">
+                              {showCompletedYear
+                                ? `Concl. ${completedYear}`
+                                : new Date(a.createdAt * 1000).toLocaleDateString('pt-BR')}
+                            </p>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : fallbackMangas.length > 0 ? (
+                    <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6">
+                      {fallbackMangas.map((e) => {
+                        const mTitle = resolveMediaTitle(e.media, aliases);
+                        return (
+                          <button
+                            key={e.anilist_id}
+                            type="button"
+                            onClick={() => onOpenManga(e.anilist_id)}
+                            className="group text-left"
+                          >
+                            <div className="aspect-[2/3] overflow-hidden rounded-xl border border-white/10 bg-[#0c121c]">
+                              <MediaImage
+                                src={resolveCoverUrl(e.media)}
+                                alt={mTitle}
+                                title={mTitle}
+                                kind="manga"
+                              />
+                            </div>
+                            <p className="mt-2 truncate text-xs font-semibold text-white group-hover:text-[#eab56b]">
+                              {mTitle}
+                            </p>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <p className="mt-3 text-xs text-[#8d9fb6]">
+                      {activityLoading
+                        ? 'Consultando atividades do AniList…'
+                        : 'Nenhuma atividade recente encontrada.'}
+                    </p>
+                  )}
+                </section>
+              );
+            }
+
+            case 'recent-animes': {
+              const rowsToShow = recentAnimes.slice(0, limit ?? 6);
+              if (rowsToShow.length === 0 && animeEntries.length === 0) return null;
+              return (
+                <section
+                  data-section="profile-recent-animes"
+                  className="rounded-2xl border border-white/[0.07] bg-[#111824] p-5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h2 className="font-display text-base font-semibold text-white">{title}</h2>
+                    {onNavigateSection && (
+                      <button
+                        type="button"
+                        onClick={() => onNavigateSection('animes')}
+                        className="text-xs font-medium text-[#43c9bf] hover:underline"
+                      >
+                        Ver todos →
+                      </button>
+                    )}
+                  </div>
+
+                  {rowsToShow.length > 0 ? (
+                    <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                      {rowsToShow.map(({ row, group, workId }) => {
+                        const seriesId = workId;
+                        const rows = group?.rows || [row];
+                        const matchedEntry = recentAnimeMatches.get(seriesId) ?? null;
+                        const cachedCover = coverCache[seriesId];
+                        const effectiveMeta = resolveEffectiveAnimeMetadata(
+                          rows,
+                          animeMetadata[seriesId],
+                          matchedEntry?.media,
+                          cachedCover,
+                        );
+                        const model = computeAnimeWatchProgress(rows, effectiveMeta);
+                        const seriesTitle = resolveWatchGroupTitle(
+                          group || { id: seriesId, title: row.series || '' },
+                          animeMetadata[seriesId],
+                          matchedEntry?.media,
+                          cachedCover,
+                          aliases,
+                        );
+                        const cardArt =
+                          resolveCoverUrl(matchedEntry?.media) ||
+                          (cachedCover?.url && isSafeHttpUrl(cachedCover.url) ? cachedCover.url : '') ||
+                          (isSafeHttpUrl(row.thumbnail) ? row.thumbnail! : '') ||
+                          getGroupLatestThumbnail(rows);
+                        return (
+                          <button
+                            key={row.id}
+                            type="button"
+                            onClick={() => onOpenAnimeSeries(seriesId)}
+                            className="flex items-center gap-3.5 rounded-xl border border-white/[0.08] bg-[#0c121c] p-3.5 text-left transition hover:border-[#43c9bf]/50"
+                          >
+                            <div className="aspect-[2/3] w-14 shrink-0 overflow-hidden rounded-lg border border-white/10 bg-[#090d14]">
+                              <MediaImage
+                                src={cardArt}
+                                alt={seriesTitle}
+                                title={seriesTitle}
+                                kind="anime"
+                              />
+                            </div>
+                            <div className="min-w-0 flex-1 space-y-2">
+                              <div>
+                                <p className="truncate text-sm font-semibold text-white">
+                                  {seriesTitle}
+                                </p>
+                                <p className="mt-0.5 truncate text-xs text-[#8d9fb6]">
+                                  {formatIsoDate(row.date)} ·{' '}
+                                  {row.episode != null
+                                    ? `Ep. ${row.episode}`
+                                    : 'Episódio não informado'}{' '}
+                                  · {row.completed ? 'Concluída' : 'Parcial'}
+                                </p>
+                              </div>
+                              <ProgressBar model={model} unit="episódios assistidos" compact />
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+                      {animeEntries.slice(0, limit ?? 6).map((e) => (
+                        <button
+                          key={e.anilist_id}
+                          type="button"
+                          onClick={() => onOpenAnimeAniList(e.anilist_id)}
+                          className="group text-left"
+                        >
+                          <div className="aspect-[2/3] overflow-hidden rounded-xl border border-white/10">
+                            <MediaImage
+                              src={resolveCoverUrl(e.media)}
+                              alt={resolveMediaTitle(e.media, aliases)}
+                              kind="anime"
+                            />
+                          </div>
+                          <p className="mt-1.5 truncate text-xs font-medium text-white group-hover:text-[#43c9bf]">
+                            {resolveMediaTitle(e.media, aliases)}
+                          </p>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </section>
+              );
+            }
+
+            case 'recent-series': {
+              const items = recentSeries.slice(0, limit ?? 6);
+              if (items.length === 0) return null;
+              return (
+                <section
+                  data-section="profile-recent-series"
+                  className="rounded-2xl border border-white/[0.07] bg-[#111824] p-5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h2 className="font-display text-base font-semibold text-white">{title}</h2>
+                    {onNavigateSection && (
+                      <button
+                        type="button"
+                        onClick={() => onNavigateSection('series')}
+                        className="text-xs font-medium text-violet-300 hover:underline"
+                      >
+                        Ver todas →
+                      </button>
+                    )}
+                  </div>
+                  <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                    {items.map(({ group, latestRow, latestDate }) => {
+                      const seriesTitle = resolveWatchGroupTitle(
+                        group,
+                        animeMetadata[group.id],
+                        null,
+                        coverCache[group.id],
+                        aliases,
+                      );
+                      const cachedArt = tmdbCoverCache[group.id]?.url || coverCache[group.id]?.url;
+                      const cardArt =
+                        (cachedArt && isSafeHttpUrl(cachedArt) ? cachedArt : '') ||
+                        (latestRow?.thumbnail && isSafeHttpUrl(latestRow.thumbnail) ? latestRow.thumbnail : '') ||
+                        getGroupLatestThumbnail(group.rows);
+                      return (
+                        <button
+                          key={group.id}
+                          type="button"
+                          onClick={() => openWatchGroupOrTmdb(group, 'tv')}
+                          className="flex items-center gap-3.5 rounded-xl border border-white/[0.08] bg-[#0c121c] p-3.5 text-left transition hover:border-violet-400/50"
+                        >
+                          <div className="aspect-[2/3] w-14 shrink-0 overflow-hidden rounded-lg border border-white/10 bg-[#090d14]">
+                            <MediaImage
+                              src={cardArt}
+                              alt={seriesTitle}
+                              title={seriesTitle}
+                              kind="anime"
+                            />
+                          </div>
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <p className="truncate text-sm font-semibold text-white">{seriesTitle}</p>
+                            <p className="truncate text-xs text-[#8d9fb6]">
+                              {latestDate ? formatIsoDate(latestDate) : 'Sem data'}
+                              {latestRow?.episode != null ? ` · Ep. ${latestRow.episode}` : ''}
+                            </p>
+                            <p className="tabular-nums text-[11px] text-violet-300/90">
+                              {group.completeCount || group.rows.length} reg.
+                            </p>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </section>
+              );
+            }
+
+            case 'recent-movies': {
+              const items = recentMovies.slice(0, limit ?? 6);
+              if (items.length === 0) return null;
+              return (
+                <section
+                  data-section="profile-recent-movies"
+                  className="rounded-2xl border border-white/[0.07] bg-[#111824] p-5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h2 className="font-display text-base font-semibold text-white">{title}</h2>
+                    {onNavigateSection && (
+                      <button
+                        type="button"
+                        onClick={() => onNavigateSection('filmes')}
+                        className="text-xs font-medium text-sky-300 hover:underline"
+                      >
+                        Ver todos →
+                      </button>
+                    )}
+                  </div>
+                  <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                    {items.map(({ group, latestRow, latestDate }) => {
+                      const movieTitle = resolveWatchGroupTitle(
+                        group,
+                        animeMetadata[group.id],
+                        null,
+                        coverCache[group.id],
+                        aliases,
+                      );
+                      const cachedArt = tmdbCoverCache[group.id]?.url || coverCache[group.id]?.url;
+                      const cardArt =
+                        (cachedArt && isSafeHttpUrl(cachedArt) ? cachedArt : '') ||
+                        (latestRow?.thumbnail && isSafeHttpUrl(latestRow.thumbnail) ? latestRow.thumbnail : '') ||
+                        getGroupLatestThumbnail(group.rows);
+                      return (
+                        <button
+                          key={group.id}
+                          type="button"
+                          onClick={() => openWatchGroupOrTmdb(group, 'movie')}
+                          className="flex items-center gap-3.5 rounded-xl border border-white/[0.08] bg-[#0c121c] p-3.5 text-left transition hover:border-sky-400/50"
+                        >
+                          <div className="aspect-[2/3] w-14 shrink-0 overflow-hidden rounded-lg border border-white/10 bg-[#090d14]">
+                            <MediaImage
+                              src={cardArt}
+                              alt={movieTitle}
+                              title={movieTitle}
+                              kind="anime"
+                            />
+                          </div>
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <p className="truncate text-sm font-semibold text-white">{movieTitle}</p>
+                            <p className="truncate text-xs text-[#8d9fb6]">
+                              {latestDate ? formatIsoDate(latestDate) : 'Sem data'}
+                            </p>
+                            <p className="text-[11px] text-sky-300/90">
+                              {group.completeCount > 0 || latestRow?.completed ? 'Concluído' : 'Registrado'}
+                            </p>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </section>
+              );
+            }
+
+            case 'genres': {
+              const items = topGenres.slice(0, limit ?? 8);
+              return (
+                <section className="rounded-2xl border border-white/[0.07] bg-[#111824] p-5">
+                  <h2 className="font-display text-base font-semibold text-white">{title}</h2>
+                  <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    {items.length ? (
+                      items.map(([genre, info]) => (
+                        <div key={genre} className="space-y-1">
+                          <div className="flex items-center justify-between text-xs">
+                            <span className="font-medium text-[#e2e8f0]">{translateGenre(genre)}</span>
+                            <span className="tabular-nums text-[#9eb0c7]">
+                              {info.count} · ★{' '}
+                              {info.scores.length ? computeMean(info.scores).toFixed(1) : '—'}
+                            </span>
+                          </div>
+                          <div className="h-1.5 overflow-hidden rounded-full bg-[#1e293b]">
+                            <div
+                              className="h-full rounded-full bg-[#eab56b]"
+                              style={{ width: `${(info.count / maxGenreCount) * 100}%` }}
+                            />
+                          </div>
+                        </div>
+                      ))
+                    ) : (
+                      <p className="text-xs text-[#7c8da5]">
+                        Sincronize o AniList para ver seus gêneros.
+                      </p>
+                    )}
+                  </div>
+                </section>
+              );
+            }
+
+            case 'status':
+              return (
+                <section className="rounded-2xl border border-white/[0.07] bg-[#111824] p-5">
+                  <h2 className="font-display text-base font-semibold text-white">{title}</h2>
+                  <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    {statusCounts.length ? (
+                      statusCounts.map((item) => (
+                        <div key={item.label} className="space-y-1">
+                          <div className="flex items-center justify-between text-xs">
+                            <span className="font-medium text-[#e2e8f0]">{item.label}</span>
+                            <span className="tabular-nums text-[#9eb0c7]">{item.count}</span>
+                          </div>
+                          <div className="h-1.5 overflow-hidden rounded-full bg-[#1e293b]">
+                            <div
+                              className="h-full rounded-full bg-[#43c9bf]"
+                              style={{
+                                width: `${activeCollection.length ? (item.count / activeCollection.length) * 100 : 0}%`,
+                              }}
+                            />
+                          </div>
+                        </div>
+                      ))
+                    ) : (
+                      <p className="text-xs text-[#7c8da5]">Nenhuma obra carregada.</p>
+                    )}
+                  </div>
+                </section>
+              );
+
+            case 'formats':
+              return (
+                <section className="rounded-2xl border border-white/[0.07] bg-[#111824] p-5">
+                  <h2 className="font-display text-base font-semibold text-white">{title}</h2>
+                  <div className="mt-3 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+                    {formatCounts.length ? (
+                      formatCounts.map(([fmt, count]) => (
+                        <div
+                          key={fmt}
+                          className="flex items-center justify-between rounded-lg border border-white/[0.06] bg-[#0b1019] px-3 py-2 text-xs"
+                        >
+                          <span className="truncate text-[#cbd5e1]">{formatMediaFormatLabel(fmt)}</span>
+                          <span className="tabular-nums font-semibold text-[#eab56b]">{count}</span>
+                        </div>
+                      ))
+                    ) : (
+                      <p className="text-xs text-[#7c8da5]">Sem formatos registrados.</p>
+                    )}
+                  </div>
+                </section>
+              );
+
+            case 'activity-charts':
+              return (
+                <section className="rounded-2xl border border-white/[0.07] bg-[#111824] p-5">
+                  <h2 className="mb-3 font-display text-base font-semibold text-white">{title}</h2>
+                  <ActivityCharts
+                    activities={activities}
+                    watchEvents={watchEvents}
+                    activityLoading={activityLoading}
+                    activityError={activityError}
+                    compact
+                  />
+                </section>
+              );
+
+            case 'longest-reads': {
+              const items = longestActiveReads.slice(0, limit ?? 5);
+              return (
+                <section className="rounded-2xl border border-white/[0.07] bg-[#111824] p-5">
+                  <h2 className="font-display text-base font-semibold text-white">{title}</h2>
+                  <div className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+                    {items.length ? (
+                      items.map(({ entry, days }) => {
+                        const name = resolveMediaTitle(entry.media, aliases);
+                        return (
+                          <button
+                            key={entry.media.id}
+                            type="button"
+                            onClick={() => onOpenManga(entry.media.id)}
+                            className="flex items-center gap-3 rounded-lg border border-white/[0.06] bg-[#0b1019] p-2 text-left transition hover:border-[#eab56b]/40"
+                          >
+                            <div className="h-11 w-8 shrink-0 overflow-hidden rounded bg-[#0c121c]">
+                              <MediaImage src={resolveCoverUrl(entry.media)} alt={name} />
+                            </div>
+                            <div className="min-w-0 flex-1">
+                              <p className="truncate text-xs font-semibold text-white">{name}</p>
+                              <p className="tabular-nums text-[11px] text-[#9eb0c7]">
+                                {days.toLocaleString('pt-BR')} dias · desde{' '}
+                                {formatFuzzyDate(entry.startedAt)}
+                              </p>
+                            </div>
+                          </button>
+                        );
+                      })
+                    ) : (
+                      <p className="text-xs text-[#7c8da5]">Datas de início não disponíveis.</p>
+                    )}
+                  </div>
+                </section>
+              );
+            }
+
+            case 'score-histogram':
+              return (
+                <section className="rounded-2xl border border-white/[0.07] bg-[#111824] p-5">
+                  <ScoreHistogram
+                    scores={personalScoresList}
+                    totalCount={activeCollection.length}
+                    title={title}
+                    accent={scopeMode === 'anime' ? 'cyan' : 'gold'}
+                  />
+                </section>
+              );
+          }
+        };
+
+        const rendered = visibleLayoutSections
+          .map((cfg) => ({ cfg, node: renderSectionBody(cfg) }))
+          .filter((entry) => entry.node !== null);
+
+        return (
+          <div className="space-y-6">
+            {/* Scope Toggle + Quick Library Shortcuts */}
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="inline-flex rounded-xl border border-white/[0.08] bg-[#111824] p-1">
+                {(
+                  [
+                    ['manga', `Mangás (${mangaEntries.length})`],
+                    ['anime', `Animes AniList (${animeEntries.length})`],
+                    ['consolidado', `Consolidado (${mangaEntries.length + animeEntries.length})`],
+                  ] as const
+                ).map(([mode, label]) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    onClick={() => setScopeMode(mode)}
+                    className={`rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
+                      scopeMode === mode
+                        ? 'bg-[#eab56b] text-[#140e06]'
+                        : 'text-[#9eb0c7] hover:text-white'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-3">
+                {onNavigateSection && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => onNavigateSection('mangas')}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#111824] px-3 py-1.5 text-xs font-medium text-[#eab56b] transition hover:border-[#eab56b]/40"
+                    >
+                      <BookOpen className="h-3.5 w-3.5" aria-hidden="true" />
+                      Estante de Mangás
+                      <ArrowRight className="h-3 w-3" aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onNavigateSection('animes')}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#111824] px-3 py-1.5 text-xs font-medium text-[#43c9bf] transition hover:border-[#43c9bf]/40"
+                    >
+                      <Film className="h-3.5 w-3.5" aria-hidden="true" />
+                      Catálogo de Animes
+                      <ArrowRight className="h-3 w-3" aria-hidden="true" />
+                    </button>
+                  </div>
+                )}
+                {animeLastSync && (
+                  <p className="tabular-nums text-xs text-[#7c8da5]">
+                    Última sincronização registrada: {new Date(animeLastSync).toLocaleString('pt-BR')}
+                  </p>
+                )}
+              </div>
+            </div>
+
+            {renderAddSectionDivider(null, 'start')}
+
+            {rendered.map(({ cfg, node }, idx) => {
+              const isDragging = draggingSectionId === cfg.id;
+              const isDragOver = dragOverSectionId === cfg.id && draggingSectionId !== cfg.id;
+              return (
+                <div key={cfg.id} className="space-y-4">
+                  <div
+                    data-section-frame={cfg.id}
+                    draggable={!readOnly && editingLayout}
+                    onDragStart={(e) => {
+                      if (!editingLayout) return;
+                      setDraggingSectionId(cfg.id);
+                      e.dataTransfer.effectAllowed = 'move';
+                      e.dataTransfer.setData('text/plain', cfg.id);
+                    }}
+                    onDragOver={(e) => {
+                      if (!editingLayout || !draggingSectionId) return;
+                      e.preventDefault();
+                      if (dragOverSectionId !== cfg.id) setDragOverSectionId(cfg.id);
+                    }}
+                    onDragLeave={() => {
+                      if (dragOverSectionId === cfg.id) setDragOverSectionId(null);
+                    }}
+                    onDrop={(e) => {
+                      if (!editingLayout) return;
+                      e.preventDefault();
+                      const src =
+                        (e.dataTransfer.getData('text/plain') as ProfileSectionId) ||
+                        draggingSectionId;
+                      if (src && src !== cfg.id) {
+                        setProfileLayout((prev) => reorderProfileSection(prev, src, cfg.id));
+                      }
+                      setDraggingSectionId(null);
+                      setDragOverSectionId(null);
+                    }}
+                    onDragEnd={() => {
+                      setDraggingSectionId(null);
+                      setDragOverSectionId(null);
+                    }}
+                    className={`relative rounded-2xl transition ${
+                      !readOnly && editingLayout
+                        ? isDragOver
+                          ? 'ring-2 ring-[#eab56b]'
+                          : isDragging
+                            ? 'opacity-50 ring-1 ring-[#eab56b]/60'
+                            : 'ring-1 ring-[#eab56b]/30'
+                        : ''
+                    }`}
+                  >
+                    {node}
+
+                    {!readOnly && editingLayout && (
+                      <div
+                        data-testid={`section-controls-${cfg.id}`}
+                        className="absolute right-2 top-2 z-20 flex flex-col gap-1 rounded-xl border border-white/15 bg-[#0b1019]/95 p-1 shadow-xl backdrop-blur sm:-right-3 sm:top-3"
+                      >
+                        <button
+                          type="button"
+                          aria-label={`Arrastar ${resolveSectionTitle(cfg)}`}
+                          title="Arrastar para reordenar"
+                          className="cursor-grab rounded-lg p-1.5 text-[#9eb0c7] hover:bg-white/10 hover:text-white active:cursor-grabbing"
+                        >
+                          <GripVertical className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
                         <button
                           type="button"
                           disabled={idx === 0}
-                          aria-label="Mover para cima"
+                          aria-label={`Subir ${resolveSectionTitle(cfg)}`}
+                          title="Subir seção"
                           onClick={() =>
-                            setTop5Map((prev) => {
-                              const next = [...prev[top5Tab]];
-                              if (idx <= 0) return prev;
-                              [next[idx - 1], next[idx]] = [next[idx], next[idx - 1]];
-                              return { ...prev, [top5Tab]: next };
-                            })
+                            setProfileLayout((prev) => moveProfileSection(prev, cfg.id, 'up'))
                           }
-                          className="rounded p-1 text-[#9eb0c7] hover:text-white disabled:opacity-30"
+                          className="rounded-lg p-1.5 text-[#9eb0c7] hover:bg-white/10 hover:text-white disabled:opacity-30"
                         >
-                          <ArrowUp className="h-3.5 w-3.5" aria-hidden="true" />
+                          <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
                         </button>
                         <button
                           type="button"
-                          disabled={idx >= activeTop5Selected.length - 1}
-                          aria-label="Mover para baixo"
+                          disabled={idx === rendered.length - 1}
+                          aria-label={`Descer ${resolveSectionTitle(cfg)}`}
+                          title="Descer seção"
                           onClick={() =>
-                            setTop5Map((prev) => {
-                              const next = [...prev[top5Tab]];
-                              if (idx >= next.length - 1) return prev;
-                              [next[idx + 1], next[idx]] = [next[idx], next[idx + 1]];
-                              return { ...prev, [top5Tab]: next };
-                            })
+                            setProfileLayout((prev) => moveProfileSection(prev, cfg.id, 'down'))
                           }
-                          className="rounded p-1 text-[#9eb0c7] hover:text-white disabled:opacity-30"
+                          className="rounded-lg p-1.5 text-[#9eb0c7] hover:bg-white/10 hover:text-white disabled:opacity-30"
                         >
-                          <ArrowDown className="h-3.5 w-3.5" aria-hidden="true" />
+                          <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                        <button
+                          type="button"
+                          aria-label={`Editar ${resolveSectionTitle(cfg)}`}
+                          title="Editar conteúdo da seção"
+                          onClick={() => openSectionConfigEditor(cfg)}
+                          className="rounded-lg p-1.5 text-[#f4cb8d] hover:bg-[#eab56b]/15"
+                        >
+                          <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                        <button
+                          type="button"
+                          aria-label={`Remover ${resolveSectionTitle(cfg)}`}
+                          title="Remover seção"
+                          onClick={() =>
+                            setProfileLayout((prev) => hideProfileSection(prev, cfg.id))
+                          }
+                          className="rounded-lg p-1.5 text-rose-300 hover:bg-rose-500/15"
+                        >
+                          <X className="h-3.5 w-3.5" aria-hidden="true" />
                         </button>
                       </div>
-                      <button
-                        type="button"
-                        aria-label="Remover do Top 5"
-                        onClick={() =>
-                          setTop5Map((prev) => ({
-                            ...prev,
-                            [top5Tab]: prev[top5Tab].filter((id) => id !== item.id),
-                          }))
-                        }
-                        className="rounded p-1 text-rose-300 hover:bg-rose-500/15"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                      </button>
-                    </div>
-                  )}
+                    )}
+                  </div>
+
+                  {renderAddSectionDivider(cfg.id, cfg.id)}
                 </div>
               );
             })}
-          </div>
 
-          {!readOnly && editingTop5 && (
-            <div className="mt-4 space-y-2.5 border-t border-white/[0.06] pt-4">
-              <div className="flex flex-wrap items-center gap-2">
-                <input
-                  type="search"
-                  value={top5Query}
-                  onChange={(e) => setTop5Query(e.target.value)}
-                  placeholder={`Buscar em ${TOP5_TABS.find((t) => t.key === top5Tab)?.label || 'biblioteca'} para adicionar…`}
-                  className="min-w-[220px] flex-1 rounded-lg border border-white/15 bg-[#0b1019] px-3 py-2 text-xs text-white placeholder:text-[#6d7f98]"
-                />
-                <span className="tabular-nums text-[11px] text-[#8d9fb6]">
-                  {activeTop5Selected.length}/5 selecionados
-                </span>
+            {!readOnly && editingLayout && rendered.length === 0 && (
+              <div className="rounded-2xl border border-dashed border-white/20 bg-[#0b111b] px-6 py-10 text-center">
+                <p className="text-sm text-[#cbd5e1]">Todas as seções foram removidas.</p>
+                <button
+                  type="button"
+                  onClick={() => setAddSectionAnchorId(null)}
+                  className="mt-3 inline-flex items-center gap-1.5 rounded-xl bg-[#eab56b] px-4 py-2 text-xs font-bold text-[#140e06]"
+                >
+                  <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                  Adicionar seção
+                </button>
               </div>
-              {activeTop5Selected.length >= 5 ? (
-                <p className="text-[11px] text-[#8d9fb6]">
-                  Limite de 5 obras atingido. Remova um item para adicionar outro.
-                </p>
-              ) : top5Suggestions.length > 0 ? (
-                <div className="flex flex-wrap gap-2">
-                  {top5Suggestions.map((cand) => (
-                    <button
-                      key={cand.id}
-                      type="button"
-                      onClick={() =>
-                        setTop5Map((prev) => {
-                          if (prev[top5Tab].length >= 5 || prev[top5Tab].includes(cand.id)) {
-                            return prev;
-                          }
-                          return { ...prev, [top5Tab]: [...prev[top5Tab], cand.id] };
-                        })
-                      }
-                      className="inline-flex max-w-full items-center gap-1.5 rounded-lg border border-white/10 bg-[#0b1019] px-2.5 py-1.5 text-[11px] text-[#d7e0ec] transition hover:border-[#eab56b]/50 hover:text-white"
-                    >
-                      <Plus className="h-3 w-3 shrink-0 text-[#eab56b]" aria-hidden="true" />
-                      <span className="truncate">{cand.title}</span>
-                    </button>
-                  ))}
-                </div>
-              ) : (
-                <p className="text-[11px] text-[#6d7f98]">
-                  Nenhuma obra disponível para adicionar com esse filtro.
-                </p>
-              )}
-            </div>
-          )}
-        </section>
+            )}
+          </div>
+        );
+      })()}
+      </div>
+
+      {/* Floating Bottom Bar (only in Editar perfil modular layout mode) */}
+      {!readOnly && editingLayout && (
+        <div
+          data-testid="profile-layout-toolbar"
+          className="fixed bottom-5 left-1/2 z-40 flex -translate-x-1/2 items-center gap-2 rounded-2xl border border-white/15 bg-[#0f1623]/95 px-3 py-2.5 shadow-2xl backdrop-blur"
+        >
+          <button
+            type="button"
+            onClick={() => setTitlesModalOpen(true)}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-white/15 bg-white/[0.04] px-3.5 py-2 text-xs font-semibold text-[#e8e2f7] transition hover:border-[#eab56b]/50 hover:text-[#f4cb8d]"
+          >
+            <Award className="h-3.5 w-3.5" aria-hidden="true" />
+            Insígnias
+          </button>
+          <button
+            type="button"
+            onClick={discardLayoutAndExit}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-white/15 px-3.5 py-2 text-xs font-semibold text-[#cbd5e1] transition hover:bg-white/[0.06] hover:text-white"
+          >
+            <X className="h-3.5 w-3.5" aria-hidden="true" />
+            Descartar
+          </button>
+          <button
+            type="button"
+            data-testid="profile-layout-save-button"
+            onClick={saveLayoutAndExit}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-[#eab56b] px-4 py-2 text-xs font-bold text-[#140e06] shadow-lg shadow-[#eab56b]/20 transition hover:brightness-105"
+          >
+            <Check className="h-3.5 w-3.5" aria-hidden="true" />
+            Concluído
+          </button>
+        </div>
       )}
 
-      {/* Tiered Badges (Bronze, Prata, Ouro, Platina) */}
-      <section
-        data-section="profile-badges"
-        className="rounded-2xl border border-white/[0.07] bg-[#111824] p-5"
-      >
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h2 className="font-display text-base font-semibold text-white">Insígnias</h2>
-            <p className="text-xs text-[#8d9fb6]">
-              Progresso real em Bronze, Prata, Ouro e Platina · clique em uma insígnia para equipar o título ou ver os marcos.
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            {!readOnly && unlockedBadges.length > 0 && (
-              <label className="inline-flex items-center gap-2 rounded-lg border border-white/10 bg-[#0b1019] px-2.5 py-1 text-[11px] text-[#9eb0c7]">
-                <span className="shrink-0 font-medium">Título:</span>
-                <select
-                  aria-label="Escolher título equipado do Perfil"
-                  value={equippedBadge?.id || ''}
-                  onChange={(e) => setEquippedTitleBadgeId(e.target.value)}
-                  className="bg-transparent text-xs font-semibold text-white outline-none"
-                >
-                  <option value="" className="bg-[#0b1019] text-[#9eb0c7]">
-                    Nenhum
-                  </option>
-                  {unlockedBadges.map((b) => (
-                    <option key={b.id} value={b.id} className="bg-[#0b1019] text-white">
-                      {b.equipTitle} ({b.tierLabel})
-                    </option>
-                  ))}
-                </select>
-              </label>
-            )}
-            <span className="tabular-nums rounded-lg border border-white/10 bg-[#0b1019] px-3 py-1.5 text-xs font-semibold text-[#eab56b]">
-              {progression.unlockedBadgesCount}/{progression.badges.length} desbloqueadas
-            </span>
-          </div>
-        </div>
-
-        {(
-          [
-            ['Comportamento', behaviorBadges],
-            ['Marcos por mídia', mediaBadges],
-          ] as const
-        ).map(([groupLabel, items]) => (
-          <div key={groupLabel} className="mt-4 space-y-2.5">
-            <h3 className="text-[11px] font-semibold uppercase tracking-[0.08em] text-[#7f92ab]">
-              {groupLabel}
-            </h3>
-            <div
-              className={`grid grid-cols-1 gap-3 sm:grid-cols-2 ${
-                items.length === 6 ? 'lg:grid-cols-3' : 'lg:grid-cols-5'
-              }`}
-            >
-              {items.map((badge) => {
-                const st = BADGE_TIER_META[badge.tier];
-                const isEquipped = equippedBadge?.id === badge.id;
+      {/* Add Section Picker Modal */}
+      {!readOnly && editingLayout && addSectionAnchorId !== undefined && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Adicionar seção ao Perfil"
+          data-modal="add-profile-section"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+          onClick={() => setAddSectionAnchorId(undefined)}
+        >
+          <div
+            className="w-full max-w-lg rounded-2xl border border-white/15 bg-[#0f1623] p-5 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2 border-b border-white/[0.08] pb-3">
+              <h3 className="font-display text-base font-bold text-white">Adicionar seção</h3>
+              <button
+                type="button"
+                aria-label="Fechar seletor de seções"
+                onClick={() => setAddSectionAnchorId(undefined)}
+                className="rounded-lg p-1 text-[#8d9fb6] hover:bg-white/10 hover:text-white"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
+            <div className="mt-4 max-h-80 space-y-2 overflow-y-auto pr-1">
+              {profileLayout.map((sec) => {
+                const meta = PROFILE_SECTION_META[sec.id];
                 return (
                   <button
-                    key={badge.id}
+                    key={`picker-${sec.id}`}
                     type="button"
-                    onClick={() => setSelectedBadge(badge)}
-                    className={`group flex flex-col justify-between rounded-xl border p-3.5 text-left transition ${st.card} ${
-                      isEquipped ? 'ring-1 ring-[#eab56b]/70' : ''
-                    }`}
+                    onClick={() => {
+                      setProfileLayout((prev) =>
+                        addProfileSection(prev, sec.id, addSectionAnchorId ?? null),
+                      );
+                      setAddSectionAnchorId(undefined);
+                    }}
+                    className="flex w-full items-center justify-between gap-3 rounded-xl border border-white/10 bg-[#0b1019] px-3.5 py-2.5 text-left transition hover:border-[#eab56b]/60"
                   >
-                    <div>
-                      <div className="flex items-start justify-between gap-2">
-                        <BadgeEmblem badgeId={badge.id} tier={badge.tier} size="md" />
-                        <span
-                          className={`rounded-md border px-2 py-0.5 text-[10px] font-semibold ${st.pill}`}
-                        >
-                          {badge.tierLabel}
-                        </span>
-                      </div>
-                      <p className="mt-3 text-xs font-semibold text-white group-hover:text-[#eab56b]">
-                        {badge.title}
+                    <div className="min-w-0">
+                      <p className="truncate text-xs font-semibold text-white">
+                        {resolveSectionTitle(sec)}
                       </p>
-                      <p className={`mt-0.5 truncate text-[10px] font-medium ${st.titleText}`}>
-                        {isEquipped ? '✓ Título equipado' : badge.equipTitle}
-                      </p>
+                      <p className="truncate text-[11px] text-[#8d9fb6]">{meta.description}</p>
                     </div>
-                    <div className="mt-3 space-y-1.5">
-                      <div className="flex items-center justify-between gap-2 text-[11px]">
-                        <span className="text-[#8d9fb6]">
-                          {badge.nextTierLabel ? `Próx: ${badge.nextTierLabel}` : 'Tier máximo'}
-                        </span>
-                        <span className="tabular-nums font-semibold text-[#e2e8f0]">
-                          {badge.progressLabel}
-                        </span>
-                      </div>
-                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/[0.08]">
-                        <div
-                          className={`h-full rounded-full transition-all duration-500 ${st.bar}`}
-                          style={{ width: `${badge.progressPct}%` }}
-                        />
-                      </div>
-                    </div>
+                    <span className="shrink-0 rounded-md border border-white/10 bg-white/[0.04] px-2 py-0.5 text-[10px] font-semibold text-[#eab56b]">
+                      {sec.visible ? 'Mover aqui' : 'Adicionar'}
+                    </span>
                   </button>
                 );
               })}
             </div>
           </div>
-        ))}
-      </section>
-
-      {/* Scope Toggle + Quick Library Shortcuts */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="inline-flex rounded-xl border border-white/[0.08] bg-[#111824] p-1">
-          {(
-            [
-              ['manga', `Mangás (${mangaEntries.length})`],
-              ['anime', `Animes AniList (${animeEntries.length})`],
-              ['consolidado', `Consolidado (${mangaEntries.length + animeEntries.length})`],
-            ] as const
-          ).map(([mode, label]) => (
-            <button
-              key={mode}
-              type="button"
-              onClick={() => setScopeMode(mode)}
-              className={`rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
-                scopeMode === mode
-                  ? 'bg-[#eab56b] text-[#140e06]'
-                  : 'text-[#9eb0c7] hover:text-white'
-              }`}
-            >
-              {label}
-            </button>
-          ))}
         </div>
+      )}
 
-        <div className="flex flex-wrap items-center gap-3">
-          {onNavigateSection && (
-            <div className="flex flex-wrap items-center gap-2">
+      {/* Section Content Editor Modal */}
+      {!readOnly && editingLayout && editingSectionConfigId && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Configurar seção"
+          data-modal="edit-profile-section"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+          onClick={() => setEditingSectionConfigId(null)}
+        >
+          <div
+            className="w-full max-w-md space-y-4 rounded-2xl border border-white/15 bg-[#0f1623] p-5 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="font-display text-base font-bold text-white">
+                Editar seção · {PROFILE_SECTION_META[editingSectionConfigId].defaultTitle}
+              </h3>
               <button
                 type="button"
-                onClick={() => onNavigateSection('mangas')}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#111824] px-3 py-1.5 text-xs font-medium text-[#eab56b] transition hover:border-[#eab56b]/40"
+                aria-label="Fechar editor da seção"
+                onClick={() => setEditingSectionConfigId(null)}
+                className="rounded-lg p-1 text-[#8d9fb6] hover:bg-white/10 hover:text-white"
               >
-                <BookOpen className="h-3.5 w-3.5" aria-hidden="true" />
-                Estante de Mangás
-                <ArrowRight className="h-3 w-3" aria-hidden="true" />
-              </button>
-              <button
-                type="button"
-                onClick={() => onNavigateSection('animes')}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#111824] px-3 py-1.5 text-xs font-medium text-[#43c9bf] transition hover:border-[#43c9bf]/40"
-              >
-                <Film className="h-3.5 w-3.5" aria-hidden="true" />
-                Catálogo de Animes
-                <ArrowRight className="h-3 w-3" aria-hidden="true" />
+                <X className="h-4 w-4" aria-hidden="true" />
               </button>
             </div>
-          )}
-          {animeLastSync && (
-            <p className="tabular-nums text-xs text-[#7c8da5]">
-              Última sincronização registrada: {new Date(animeLastSync).toLocaleString('pt-BR')}
-            </p>
-          )}
-        </div>
-      </div>
-
-      {/* 3-column Identity & Recent Activity Overview */}
-      <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-        {/* Left sidebar: Genres + Status distribution + Formats */}
-        <aside className="space-y-6 lg:col-span-3">
-          <section className="rounded-2xl border border-white/[0.07] bg-[#111824] p-5">
-            <h2 className="font-display text-base font-semibold text-white">Gêneros favoritos</h2>
-            <div className="mt-4 space-y-3">
-              {topGenres.length ? (
-                topGenres.map(([genre, info]) => (
-                  <div key={genre} className="space-y-1">
-                    <div className="flex items-center justify-between text-xs">
-                      <span className="font-medium text-[#e2e8f0]">{translateGenre(genre)}</span>
-                      <span className="tabular-nums text-[#9eb0c7]">
-                        {info.count} · ★{' '}
-                        {info.scores.length ? computeMean(info.scores).toFixed(1) : '—'}
-                      </span>
-                    </div>
-                    <div className="h-1.5 overflow-hidden rounded-full bg-[#1e293b]">
-                      <div
-                        className="h-full rounded-full bg-[#eab56b]"
-                        style={{ width: `${(info.count / maxGenreCount) * 100}%` }}
-                      />
-                    </div>
-                  </div>
-                ))
-              ) : (
-                <p className="text-xs text-[#7c8da5]">
-                  Sincronize o AniList para ver seus gêneros.
-                </p>
-              )}
-            </div>
-          </section>
-
-          <section className="rounded-2xl border border-white/[0.07] bg-[#111824] p-5">
-            <h2 className="font-display text-base font-semibold text-white">
-              Distribuição por status
-            </h2>
-            <div className="mt-4 space-y-3">
-              {statusCounts.length ? (
-                statusCounts.map((item) => (
-                  <div key={item.label} className="space-y-1">
-                    <div className="flex items-center justify-between text-xs">
-                      <span className="font-medium text-[#e2e8f0]">{item.label}</span>
-                      <span className="tabular-nums text-[#9eb0c7]">{item.count}</span>
-                    </div>
-                    <div className="h-1.5 overflow-hidden rounded-full bg-[#1e293b]">
-                      <div
-                        className="h-full rounded-full bg-[#43c9bf]"
-                        style={{
-                          width: `${activeCollection.length ? (item.count / activeCollection.length) * 100 : 0}%`,
-                        }}
-                      />
-                    </div>
-                  </div>
-                ))
-              ) : (
-                <p className="text-xs text-[#7c8da5]">Nenhuma obra carregada.</p>
-              )}
-            </div>
-          </section>
-
-          <section className="rounded-2xl border border-white/[0.07] bg-[#111824] p-5">
-            <h2 className="font-display text-base font-semibold text-white">Formatos na seleção</h2>
-            <div className="mt-3 space-y-2.5">
-              {formatCounts.length ? (
-                formatCounts.map(([fmt, count]) => (
-                  <div key={fmt} className="flex items-center justify-between text-xs">
-                    <span className="text-[#cbd5e1]">{formatMediaFormatLabel(fmt)}</span>
-                    <span className="tabular-nums font-semibold text-[#eab56b]">{count}</span>
-                  </div>
-                ))
-              ) : (
-                <p className="text-xs text-[#7c8da5]">Sem formatos registrados.</p>
-              )}
-            </div>
-          </section>
-        </aside>
-
-        {/* Center column: Recent AniList feed + Recent Anime watches */}
-        <div className="space-y-6 lg:col-span-6">
-          <section className="rounded-2xl border border-white/[0.07] bg-[#111824] p-5">
-            <div className="flex items-center justify-between gap-3">
-              <h2 className="font-display text-base font-semibold text-white">
-                Últimas leituras no AniList
-              </h2>
-              <button
-                type="button"
-                disabled={readOnly || activityLoading}
-                onClick={readOnly ? undefined : onRefreshActivity}
-                title={
-                  readOnly
-                    ? 'Modo somente leitura: apenas o dono pode atualizar o feed'
-                    : 'Atualizar atividades do AniList'
-                }
-                aria-label={
-                  readOnly
-                    ? 'Feed em modo somente leitura'
-                    : 'Atualizar feed de atividades do AniList'
-                }
-                className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#172030] px-3 py-1.5 text-xs font-medium text-[#d7e0ec] transition hover:border-[#eab56b]/50 disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                <RefreshCw
-                  className={`h-3 w-3 ${!readOnly && activityLoading ? 'animate-spin' : ''}`}
-                  aria-hidden="true"
+            <label className="block text-xs font-semibold text-[#cbd5e1]">
+              Título personalizado
+              <input
+                type="text"
+                value={sectionTitleDraft}
+                onChange={(e) => setSectionTitleDraft(e.target.value)}
+                placeholder={PROFILE_SECTION_META[editingSectionConfigId].defaultTitle}
+                className="mt-1.5 w-full rounded-xl border border-white/15 bg-[#090d14] px-3 py-2 text-sm text-white placeholder:text-[#6d7f98] focus:border-[#eab56b]/60 focus:outline-none"
+              />
+            </label>
+            {PROFILE_SECTION_META[editingSectionConfigId].defaultLimit !== undefined && (
+              <label className="block text-xs font-semibold text-[#cbd5e1]">
+                Quantidade de itens ({PROFILE_SECTION_META[editingSectionConfigId].minLimit}–{PROFILE_SECTION_META[editingSectionConfigId].maxLimit})
+                <input
+                  type="number"
+                  min={PROFILE_SECTION_META[editingSectionConfigId].minLimit}
+                  max={PROFILE_SECTION_META[editingSectionConfigId].maxLimit}
+                  value={sectionLimitDraft}
+                  onChange={(e) => setSectionLimitDraft(e.target.value)}
+                  className="mt-1.5 w-full rounded-xl border border-white/15 bg-[#090d14] px-3 py-2 text-sm text-white focus:border-[#eab56b]/60 focus:outline-none"
                 />
-                {readOnly ? 'Somente leitura' : 'Atualizar feed'}
+              </label>
+            )}
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setEditingSectionConfigId(null)}
+                className="rounded-xl border border-white/15 px-3.5 py-2 text-xs font-semibold text-[#cbd5e1] hover:bg-white/[0.06]"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const limitNum = sectionLimitDraft ? Number(sectionLimitDraft) : undefined;
+                  setProfileLayout((prev) =>
+                    updateProfileSectionConfig(prev, editingSectionConfigId, {
+                      customTitle: sectionTitleDraft,
+                      ...(limitNum !== undefined ? { limit: limitNum } : {}),
+                    }),
+                  );
+                  setEditingSectionConfigId(null);
+                }}
+                className="rounded-xl bg-[#eab56b] px-4 py-2 text-xs font-bold text-[#140e06]"
+              >
+                Aplicar
               </button>
             </div>
+          </div>
+        </div>
+      )}
 
-            {activityError ? (
-              <p className="mt-3 text-xs text-[#9eb0c7]">{activityError}</p>
-            ) : collapsedFeedActivities.length ? (
-              <>
-                <div className="mt-4 flex gap-3 overflow-x-auto pb-2">
-                  {collapsedFeedActivities.map((a) => {
-                    const richMedia = enrichActivityMedia(a.media);
-                    const actTitle = resolveMediaTitle(richMedia, aliases);
-                    const matchedEntry =
-                      a.media.type === 'ANIME'
-                        ? animeEntries.find((e) => e.media.id === a.media.id)
-                        : mangaEntries.find((e) => e.media.id === a.media.id);
-                    const actYear = new Date(a.createdAt * 1000).getFullYear();
-                    const completedYear = matchedEntry?.completedAt?.year;
-                    const showCompletedYear =
-                      Boolean(completedYear) &&
-                      completedYear !== actYear &&
-                      /conclu/i.test(activityActionText(a));
-                    return (
-                      <button
-                        key={a.id}
-                        type="button"
-                        onClick={() =>
-                          a.media.type === 'ANIME'
-                            ? onOpenAnimeAniList(a.media.id, richMedia)
-                            : onOpenManga(a.media.id, richMedia)
-                        }
-                        className="group w-28 shrink-0 text-left focus-visible:outline-2 focus-visible:outline-[#eab56b]"
-                      >
-                        <div className="aspect-[2/3] overflow-hidden rounded-lg border border-white/10 bg-[#0c121c]">
-                          <MediaImage
-                            src={resolveCoverUrl(richMedia)}
-                            alt={actTitle}
-                            title={actTitle}
-                            kind={a.media.type === 'ANIME' ? 'anime' : 'manga'}
-                          />
-                        </div>
-                        <p className="mt-2 truncate text-xs font-semibold text-[#eef2f7] group-hover:text-[#eab56b]">
-                          {actTitle}
-                        </p>
-                        <p className="truncate text-[11px] text-[#9eb0c7]">
-                          {activityActionText(a)}
-                        </p>
-                        <p className="tabular-nums text-[10px] text-[#7c8da5]">
-                          {showCompletedYear
-                            ? `Concl. ${completedYear}`
-                            : new Date(a.createdAt * 1000).toLocaleDateString('pt-BR')}
-                        </p>
-                      </button>
-                    );
-                  })}
-                </div>
+      {titlesModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="titles-modal-title"
+          data-modal="titles-and-badges"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+          onClick={() => setTitlesModalOpen(false)}
+        >
+          <div
+            className="flex max-h-[86vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-white/15 bg-[#0f1622] shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.08] px-5 py-4">
+              <div className="flex items-center gap-2.5">
+                <Trophy className="h-5 w-5 text-[#eab56b]" aria-hidden="true" />
+                <h3 id="titles-modal-title" className="font-display text-base font-bold text-white">
+                  Títulos e Insígnias
+                </h3>
+                <span className="tabular-nums rounded-lg border border-white/10 bg-[#0b1019] px-2.5 py-1 text-[11px] font-semibold text-[#eab56b]">
+                  {progression.unlockedBadgesCount}/{progression.badges.length} desbloqueadas
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                {!readOnly && equippedBadge && (
+                  <button
+                    type="button"
+                    onClick={() => setEquippedTitleBadgeId('')}
+                    className="rounded-lg border border-white/15 bg-white/[0.05] px-2.5 py-1 text-[11px] font-semibold text-[#dce5f1] hover:bg-white/10"
+                  >
+                    Remover título
+                  </button>
+                )}
+                <button
+                  type="button"
+                  aria-label="Fechar títulos e insígnias"
+                  onClick={() => setTitlesModalOpen(false)}
+                  className="rounded-lg p-1 text-[#8d9fb6] hover:bg-white/[0.06] hover:text-white"
+                >
+                  <X className="h-4 w-4" aria-hidden="true" />
+                </button>
+              </div>
+            </div>
 
-                <div className="mt-4 border-t border-white/[0.06] pt-4">
-                  <h3 className="text-xs font-semibold text-[#cbd5e1]">
-                    Histórico recente do AniList
-                  </h3>
-                  <div className="mt-2.5 max-h-64 divide-y divide-white/[0.05] overflow-y-auto">
-                    {readingFeedActivities.slice(0, 15).map((a) => {
-                      const richMedia = enrichActivityMedia(a.media);
-                      const actTitle = resolveMediaTitle(richMedia, aliases);
-                      const matchedEntry =
-                        a.media.type === 'ANIME'
-                          ? animeEntries.find((e) => e.media.id === a.media.id)
-                          : mangaEntries.find((e) => e.media.id === a.media.id);
-                      const actYear = new Date(a.createdAt * 1000).getFullYear();
-                      const completedYear = matchedEntry?.completedAt?.year;
-                      const showCompletedYear =
-                        Boolean(completedYear) &&
-                        completedYear !== actYear &&
-                        /conclu/i.test(activityActionText(a));
+            <div className="space-y-5 overflow-y-auto p-5">
+              {(
+                [
+                  ['Comportamento', behaviorBadges],
+                  ['Marcos por mídia', mediaBadges],
+                ] as const
+              ).map(([groupLabel, items]) => (
+                <div key={`modal-group-${groupLabel}`} className="space-y-2.5">
+                  <h4 className="text-[11px] font-semibold uppercase tracking-[0.08em] text-[#7f92ab]">
+                    {groupLabel}
+                  </h4>
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                    {items.map((badge) => {
+                      const st = BADGE_TIER_META[badge.tier];
+                      const isEquipped = equippedBadge?.id === badge.id;
+                      const unlocked = badge.tier !== 'none';
                       return (
-                        <button
-                          key={`hist-${a.id}`}
-                          type="button"
-                          onClick={() =>
-                            a.media.type === 'ANIME'
-                              ? onOpenAnimeAniList(a.media.id, richMedia)
-                              : onOpenManga(a.media.id, richMedia)
-                          }
-                          className="flex w-full items-center gap-3 py-2 text-left transition hover:bg-white/[0.03]"
+                        <div
+                          key={`modal-${badge.id}`}
+                          className={`flex flex-col justify-between gap-3 rounded-xl border p-3.5 transition ${st.card} ${
+                            isEquipped ? 'ring-1 ring-[#eab56b]/70' : ''
+                          }`}
                         >
-                          <div className="h-10 w-7 shrink-0 overflow-hidden rounded bg-[#0c121c]">
-                            <MediaImage
-                              src={resolveCoverUrl(richMedia)}
-                              alt={actTitle}
-                              kind={a.media.type === 'ANIME' ? 'anime' : 'manga'}
-                            />
-                          </div>
-                          <div className="min-w-0 flex-1">
-                            <p className="truncate text-xs font-semibold text-white">{actTitle}</p>
-                            <p className="truncate text-[11px] text-[#8d9fb6]">
-                              {activityActionText(a)}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setTitlesModalOpen(false);
+                              setSelectedBadge(badge);
+                            }}
+                            className="flex w-full flex-col text-left"
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <BadgeEmblem badgeId={badge.id} tier={badge.tier} size="md" />
+                              <span
+                                className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-semibold ${st.pill}`}
+                              >
+                                {badge.tierLabel}
+                              </span>
+                            </div>
+                            <p className="mt-2.5 text-xs font-bold text-white">{badge.title}</p>
+                            <p className={`truncate text-[11px] font-medium ${st.titleText}`}>
+                              {badge.equipTitle}
                             </p>
-                          </div>
-                          <time className="tabular-nums shrink-0 text-[11px] text-[#7c8da5]">
-                            {showCompletedYear
-                              ? `Concl. ${completedYear} · reg. ${new Date(a.createdAt * 1000).toLocaleDateString('pt-BR')}`
-                              : new Date(a.createdAt * 1000).toLocaleDateString('pt-BR')}
-                          </time>
-                        </button>
+                            <div className="mt-2.5 space-y-1">
+                              <div className="flex items-center justify-between gap-2 text-[10px]">
+                                <span className="text-[#8d9fb6]">
+                                  {badge.nextTierLabel ? `Próx: ${badge.nextTierLabel}` : 'Tier máximo'}
+                                </span>
+                                <span className="tabular-nums font-semibold text-[#e2e8f0]">
+                                  {badge.progressLabel}
+                                </span>
+                              </div>
+                              <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/[0.08]">
+                                <div
+                                  className={`h-full rounded-full transition-all duration-500 ${st.bar}`}
+                                  style={{ width: `${badge.progressPct}%` }}
+                                />
+                              </div>
+                            </div>
+                            <div
+                              data-testid="badge-tier-ladder"
+                              className="mt-2.5 grid grid-cols-4 gap-1"
+                            >
+                              {badge.tiers.map((step) => {
+                                const isNext = badge.nextTier === step.tier;
+                                return (
+                                  <span
+                                    key={`${badge.id}-${step.tier}`}
+                                    className={`truncate rounded border px-1 py-0.5 text-center text-[9px] font-semibold tabular-nums ${
+                                      step.unlocked
+                                        ? BADGE_TIER_META[step.tier].pill
+                                        : isNext
+                                          ? 'border-[#eab56b]/45 bg-[#eab56b]/10 text-[#f4cb8d]'
+                                          : 'border-white/[0.07] bg-white/[0.02] text-[#64748b]'
+                                    }`}
+                                    title={`${step.label}: ${step.threshold}`}
+                                  >
+                                    {step.unlocked ? '✓ ' : ''}
+                                    {step.threshold}
+                                  </span>
+                                );
+                              })}
+                            </div>
+                          </button>
+                          {!readOnly && unlocked && (
+                            <button
+                              type="button"
+                              onClick={() => setEquippedTitleBadgeId(isEquipped ? '' : badge.id)}
+                              className={`w-full rounded-lg px-2.5 py-1.5 text-[10px] font-bold transition ${
+                                isEquipped
+                                  ? 'border border-white/15 bg-white/[0.08] text-white hover:bg-white/15'
+                                  : 'bg-[#eab56b] text-[#140e06] hover:brightness-105'
+                              }`}
+                            >
+                              {isEquipped ? 'Equipado' : 'Equipar título'}
+                            </button>
+                          )}
+                        </div>
                       );
                     })}
                   </div>
                 </div>
-              </>
-            ) : (
-              <p className="mt-3 text-xs text-[#8d9fb6]">
-                {activityLoading
-                  ? 'Consultando atividades do AniList…'
-                  : 'Nenhuma atividade recente encontrada.'}
-              </p>
-            )}
-          </section>
-
-          {(recentAnimes.length > 0 || animeEntries.length > 0) && (
-            <section className="rounded-2xl border border-white/[0.07] bg-[#111824] p-5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <h2 className="font-display text-base font-semibold text-white">
-                  Reproduções recentes de animes
-                </h2>
-                {onNavigateSection && (
-                  <button
-                    type="button"
-                    onClick={() => onNavigateSection('animes')}
-                    className="text-xs font-medium text-[#43c9bf] hover:underline"
-                  >
-                    Ver todos →
-                  </button>
-                )}
-              </div>
-
-              {recentAnimes.length > 0 ? (
-                <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  {recentAnimes.map(({ row, group, workId }) => {
-                    const seriesId = workId;
-                    const rows = group?.rows || [row];
-                    const matchedEntry = recentAnimeMatches.get(seriesId) ?? null;
-                    const cachedCover = coverCache[seriesId];
-                    const effectiveMeta = resolveEffectiveAnimeMetadata(
-                      rows,
-                      animeMetadata[seriesId],
-                      matchedEntry?.media,
-                      cachedCover,
-                    );
-                    const model = computeAnimeWatchProgress(rows, effectiveMeta);
-                    const seriesTitle = resolveWatchGroupTitle(
-                      group || { id: seriesId, title: row.series || '' },
-                      animeMetadata[seriesId],
-                      matchedEntry?.media,
-                      cachedCover,
-                      aliases,
-                    );
-                    const cardArt =
-                      resolveCoverUrl(matchedEntry?.media) ||
-                      (cachedCover?.url && isSafeHttpUrl(cachedCover.url) ? cachedCover.url : '') ||
-                      (isSafeHttpUrl(row.thumbnail) ? row.thumbnail! : '') ||
-                      getGroupLatestThumbnail(rows);
-                    return (
-                      <button
-                        key={row.id}
-                        type="button"
-                        onClick={() => onOpenAnimeSeries(seriesId)}
-                        className="flex items-center gap-3.5 rounded-xl border border-white/[0.08] bg-[#0c121c] p-3.5 text-left transition hover:border-[#43c9bf]/50"
-                      >
-                        <div className="aspect-[2/3] w-14 shrink-0 overflow-hidden rounded-lg border border-white/10 bg-[#090d14]">
-                          <MediaImage
-                            src={cardArt}
-                            alt={seriesTitle}
-                            title={seriesTitle}
-                            kind="anime"
-                          />
-                        </div>
-                        <div className="min-w-0 flex-1 space-y-2">
-                          <div>
-                            <p className="truncate text-sm font-semibold text-white">
-                              {seriesTitle}
-                            </p>
-                            <p className="mt-0.5 truncate text-xs text-[#8d9fb6]">
-                              {formatIsoDate(row.date)} ·{' '}
-                              {row.episode != null
-                                ? `Ep. ${row.episode}`
-                                : 'Episódio não informado'}{' '}
-                              · {row.completed ? 'Concluída' : 'Parcial'}
-                            </p>
-                          </div>
-                          <ProgressBar model={model} unit="episódios assistidos" compact />
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
-              ) : (
-                <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3">
-                  {animeEntries.slice(0, 6).map((e) => (
-                    <button
-                      key={e.anilist_id}
-                      type="button"
-                      onClick={() => onOpenAnimeAniList(e.anilist_id)}
-                      className="text-left"
-                    >
-                      <div className="aspect-[2/3] overflow-hidden rounded-lg border border-white/10">
-                        <MediaImage
-                          src={resolveCoverUrl(e.media)}
-                          alt={resolveMediaTitle(e.media, aliases)}
-                          kind="anime"
-                        />
-                      </div>
-                      <p className="mt-1.5 truncate text-xs font-medium text-white">
-                        {resolveMediaTitle(e.media, aliases)}
-                      </p>
-                    </button>
-                  ))}
-                </div>
-              )}
-            </section>
-          )}
-
-          {recentSeries.length > 0 && (
-            <section
-              data-section="profile-recent-series"
-              className="rounded-2xl border border-white/[0.07] bg-[#111824] p-5"
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <h2 className="font-display text-base font-semibold text-white">
-                  Séries assistidas recentemente
-                </h2>
-                {onNavigateSection && (
-                  <button
-                    type="button"
-                    onClick={() => onNavigateSection('series')}
-                    className="text-xs font-medium text-violet-300 hover:underline"
-                  >
-                    Ver todas →
-                  </button>
-                )}
-              </div>
-              <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
-                {recentSeries.map(({ group, latestRow, latestDate }) => {
-                  const seriesTitle = resolveWatchGroupTitle(
-                    group,
-                    animeMetadata[group.id],
-                    null,
-                    coverCache[group.id],
-                    aliases,
-                  );
-                  const cachedArt = tmdbCoverCache[group.id]?.url || coverCache[group.id]?.url;
-                  const cardArt =
-                    (cachedArt && isSafeHttpUrl(cachedArt) ? cachedArt : '') ||
-                    (latestRow?.thumbnail && isSafeHttpUrl(latestRow.thumbnail) ? latestRow.thumbnail : '') ||
-                    getGroupLatestThumbnail(group.rows);
-                  return (
-                    <button
-                      key={group.id}
-                      type="button"
-                      onClick={() => openWatchGroupOrTmdb(group, 'tv')}
-                      className="flex items-center gap-3.5 rounded-xl border border-white/[0.08] bg-[#0c121c] p-3.5 text-left transition hover:border-violet-400/50"
-                    >
-                      <div className="aspect-[2/3] w-14 shrink-0 overflow-hidden rounded-lg border border-white/10 bg-[#090d14]">
-                        <MediaImage
-                          src={cardArt}
-                          alt={seriesTitle}
-                          title={seriesTitle}
-                          kind="anime"
-                        />
-                      </div>
-                      <div className="min-w-0 flex-1 space-y-1">
-                        <p className="truncate text-sm font-semibold text-white">{seriesTitle}</p>
-                        <p className="truncate text-xs text-[#8d9fb6]">
-                          {latestDate ? formatIsoDate(latestDate) : 'Sem data'}
-                          {latestRow?.episode != null ? ` · Ep. ${latestRow.episode}` : ''}
-                        </p>
-                        <p className="tabular-nums text-[11px] text-violet-300/90">
-                          {group.completeCount || group.rows.length} reg.
-                        </p>
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            </section>
-          )}
-
-          {recentMovies.length > 0 && (
-            <section
-              data-section="profile-recent-movies"
-              className="rounded-2xl border border-white/[0.07] bg-[#111824] p-5"
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <h2 className="font-display text-base font-semibold text-white">
-                  Filmes assistidos recentemente
-                </h2>
-                {onNavigateSection && (
-                  <button
-                    type="button"
-                    onClick={() => onNavigateSection('filmes')}
-                    className="text-xs font-medium text-sky-300 hover:underline"
-                  >
-                    Ver todos →
-                  </button>
-                )}
-              </div>
-              <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
-                {recentMovies.map(({ group, latestRow, latestDate }) => {
-                  const movieTitle = resolveWatchGroupTitle(
-                    group,
-                    animeMetadata[group.id],
-                    null,
-                    coverCache[group.id],
-                    aliases,
-                  );
-                  const cachedArt = tmdbCoverCache[group.id]?.url || coverCache[group.id]?.url;
-                  const cardArt =
-                    (cachedArt && isSafeHttpUrl(cachedArt) ? cachedArt : '') ||
-                    (latestRow?.thumbnail && isSafeHttpUrl(latestRow.thumbnail) ? latestRow.thumbnail : '') ||
-                    getGroupLatestThumbnail(group.rows);
-                  return (
-                    <button
-                      key={group.id}
-                      type="button"
-                      onClick={() => openWatchGroupOrTmdb(group, 'movie')}
-                      className="flex items-center gap-3.5 rounded-xl border border-white/[0.08] bg-[#0c121c] p-3.5 text-left transition hover:border-sky-400/50"
-                    >
-                      <div className="aspect-[2/3] w-14 shrink-0 overflow-hidden rounded-lg border border-white/10 bg-[#090d14]">
-                        <MediaImage
-                          src={cardArt}
-                          alt={movieTitle}
-                          title={movieTitle}
-                          kind="anime"
-                        />
-                      </div>
-                      <div className="min-w-0 flex-1 space-y-1">
-                        <p className="truncate text-sm font-semibold text-white">{movieTitle}</p>
-                        <p className="truncate text-xs text-[#8d9fb6]">
-                          {latestDate ? formatIsoDate(latestDate) : 'Sem data'}
-                        </p>
-                        <p className="text-[11px] text-sky-300/90">
-                          {group.completeCount > 0 || latestRow?.completed ? 'Concluído' : 'Registrado'}
-                        </p>
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            </section>
-          )}
-        </div>
-
-        {/* Right sidebar: Heatmap + Weekday/Hour charts + Longest reads + Score distribution */}
-        <aside className="space-y-6 lg:col-span-3">
-          <section className="rounded-2xl border border-white/[0.07] bg-[#111824] p-5">
-            <ActivityCharts
-              activities={activities}
-              watchEvents={watchEvents}
-              activityLoading={activityLoading}
-              activityError={activityError}
-              compact
-            />
-          </section>
-
-          <section className="rounded-2xl border border-white/[0.07] bg-[#111824] p-5">
-            <h2 className="font-display text-base font-semibold text-white">Leituras mais longas</h2>
-            <div className="mt-3 space-y-2.5">
-              {longestActiveReads.length ? (
-                longestActiveReads.map(({ entry, days }) => {
-                  const name = resolveMediaTitle(entry.media, aliases);
-                  return (
-                    <button
-                      key={entry.media.id}
-                      type="button"
-                      onClick={() => onOpenManga(entry.media.id)}
-                      className="flex w-full items-center gap-3 rounded-lg p-1.5 text-left transition hover:bg-white/[0.04]"
-                    >
-                      <div className="h-11 w-8 shrink-0 overflow-hidden rounded bg-[#0c121c]">
-                        <MediaImage src={resolveCoverUrl(entry.media)} alt={name} />
-                      </div>
-                      <div className="min-w-0 flex-1">
-                        <p className="truncate text-xs font-semibold text-white">{name}</p>
-                        <p className="tabular-nums text-[11px] text-[#9eb0c7]">
-                          {days.toLocaleString('pt-BR')} dias · desde{' '}
-                          {formatFuzzyDate(entry.startedAt)}
-                        </p>
-                      </div>
-                    </button>
-                  );
-                })
-              ) : (
-                <p className="text-xs text-[#7c8da5]">Datas de início não disponíveis.</p>
-              )}
+              ))}
             </div>
-          </section>
-
-          <section className="rounded-2xl border border-white/[0.07] bg-[#111824] p-5">
-            <ScoreHistogram
-              scores={personalScoresList}
-              totalCount={activeCollection.length}
-              title="Notas pessoais"
-              accent={scopeMode === 'anime' ? 'cyan' : 'gold'}
-            />
-          </section>
-        </aside>
-      </div>
+          </div>
+        </div>
+      )}
 
       {selectedBadge && (
         <div
@@ -2289,6 +2830,302 @@ export function ProfileView({
                     {progression.breakdown.consistencyXp.toLocaleString('pt-BR')} XP
                   </p>
                 </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {!readOnly && editingAvatar && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-3 backdrop-blur-sm sm:p-5"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Foto de perfil"
+          data-modal="avatar-picker"
+          onClick={() => setEditingAvatar(false)}
+        >
+          <div
+            className="flex max-h-[90vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-white/15 bg-[#0f1623] shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* Header + Preview */}
+            <div className="flex flex-wrap items-center justify-between gap-4 border-b border-white/[0.08] px-5 py-4 sm:px-6">
+              <div className="flex min-w-0 items-center gap-4">
+                <div className="flex h-16 w-16 shrink-0 items-center justify-center overflow-hidden rounded-full border-2 border-[#eab56b]/70 bg-[#090d14] shadow-lg sm:h-[72px] sm:w-[72px]">
+                  {avatarPreviewSrc ? (
+                    <img
+                      src={avatarPreviewSrc}
+                      alt="Prévia da foto de perfil"
+                      className="h-full w-full object-cover object-top"
+                    />
+                  ) : (
+                    <span className="font-display text-xl font-bold text-[#eab56b]">{initials}</span>
+                  )}
+                </div>
+                <div className="min-w-0">
+                  <h2 className="font-display text-lg font-bold text-white sm:text-xl">
+                    Foto de perfil
+                  </h2>
+                  <p className="mt-0.5 truncate text-xs text-[#9eb0c7]">
+                    {avatarDraftLabel
+                      ? `Selecionado: ${avatarDraftLabel}`
+                      : avatarPendingFileName
+                        ? `Arquivo: ${avatarPendingFileName}`
+                        : avatarPreviewSrc
+                          ? 'Prévia pronta para salvar'
+                          : 'Escolha um protagonista, envie uma imagem ou cole um link'}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                aria-label="Fechar seletor de foto de perfil"
+                onClick={() => setEditingAvatar(false)}
+                className="rounded-lg p-2 text-[#8d9fb6] transition hover:bg-white/[0.06] hover:text-white"
+              >
+                <X className="h-5 w-5" aria-hidden="true" />
+              </button>
+            </div>
+
+            {/* Search + Category Tabs */}
+            <div className="flex flex-wrap items-center gap-3 border-b border-white/[0.07] px-5 py-3 sm:px-6">
+              <div className="relative min-w-[220px] flex-1">
+                <Search
+                  className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#6d7f98]"
+                  aria-hidden="true"
+                />
+                <input
+                  type="search"
+                  value={avatarQuery}
+                  onChange={(e) => setAvatarQuery(e.target.value)}
+                  placeholder="Buscar protagonista, personagem ou obra…"
+                  className="w-full rounded-xl border border-white/15 bg-[#090d14] py-2 pl-9 pr-3 text-sm text-white placeholder:text-[#6d7f98] focus:border-[#eab56b]/60 focus:outline-none"
+                />
+              </div>
+              <div className="inline-flex rounded-xl border border-white/10 bg-[#090d14] p-1">
+                <button
+                  type="button"
+                  data-tab="avatar-portraits"
+                  onClick={() => setAvatarTab('portraits')}
+                  className={`rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
+                    avatarTab === 'portraits'
+                      ? 'bg-[#eab56b] text-[#140e06]'
+                      : 'text-[#9eb0c7] hover:text-white'
+                  }`}
+                >
+                  Protagonistas ({portraitAvatarCandidates.length})
+                </button>
+                <button
+                  type="button"
+                  data-tab="avatar-covers"
+                  onClick={() => setAvatarTab('covers')}
+                  className={`rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
+                    avatarTab === 'covers'
+                      ? 'bg-[#eab56b] text-[#140e06]'
+                      : 'text-[#9eb0c7] hover:text-white'
+                  }`}
+                >
+                  Capas ({coverAvatarCandidates.length})
+                </button>
+              </div>
+            </div>
+
+            {/* Candidate Grid */}
+            <div className="flex-1 overflow-y-auto px-5 py-4 sm:px-6">
+              {avatarFetchingPortraits && avatarTab === 'portraits' && (
+                <p className="mb-3 text-xs text-[#8d9fb6]">
+                  Buscando retratos de protagonistas…
+                </p>
+              )}
+
+              {filteredAvatarCandidates.length > 0 ? (
+                <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
+                  {filteredAvatarCandidates.map((cand) => {
+                    const selected = avatarDraftSelection === cand.url;
+                    return (
+                      <button
+                        key={cand.id}
+                        type="button"
+                        onClick={() => {
+                          setAvatarDraftSelection(cand.url);
+                          setAvatarDraftLabel(`${cand.title} · ${cand.subtitle}`);
+                          setAvatarDraftUrl('');
+                          setAvatarPendingFileName('');
+                          setAvatarError('');
+                        }}
+                        className={`relative flex flex-col items-center rounded-2xl border p-3 text-center transition ${
+                          selected
+                            ? 'border-[#eab56b] bg-[#eab56b]/15 shadow-lg shadow-[#eab56b]/10'
+                            : 'border-white/10 bg-[#0b111b] hover:border-white/30 hover:bg-[#111a28]'
+                        }`}
+                      >
+                        {selected && (
+                          <span className="absolute right-2.5 top-2.5 flex h-5 w-5 items-center justify-center rounded-full bg-[#eab56b] text-[#140e06]">
+                            <Check className="h-3 w-3" aria-hidden="true" />
+                          </span>
+                        )}
+                        <div className="h-24 w-24 overflow-hidden rounded-full border border-white/15 bg-[#111824] shadow-md">
+                          <img
+                            src={cand.url}
+                            alt={cand.title}
+                            className="h-full w-full object-cover object-top"
+                            loading="lazy"
+                          />
+                        </div>
+                        <span className="mt-2.5 line-clamp-2 w-full text-xs font-semibold leading-snug text-white">
+                          {cand.title}
+                        </span>
+                        <span className="mt-0.5 line-clamp-1 w-full text-[11px] text-[#8d9fb6]">
+                          {cand.subtitle}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-white/15 bg-[#0b111b] px-6 py-10 text-center">
+                  <p className="text-sm font-medium text-[#cbd5e1]">
+                    {avatarTab === 'portraits'
+                      ? avatarQuery.trim()
+                        ? 'Nenhum personagem encontrado para essa busca.'
+                        : avatarFetchingPortraits
+                          ? 'Carregando retratos protagonistas da sua biblioteca…'
+                          : 'Nenhum retrato protagonista em cache ainda.'
+                      : 'Nenhuma capa encontrada para esse filtro.'}
+                  </p>
+                  {avatarTab === 'portraits' && !avatarFetchingPortraits && coverAvatarCandidates.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setAvatarTab('covers')}
+                      className="mt-3 rounded-lg border border-white/15 bg-white/[0.04] px-3.5 py-1.5 text-xs font-semibold text-[#eab56b] hover:border-[#eab56b]/50"
+                    >
+                      Ver capas disponíveis ({coverAvatarCandidates.length})
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {/* Upload & URL Section */}
+              <div className="mt-5 grid gap-3 rounded-2xl border border-white/[0.08] bg-[#0b111b] p-4 md:grid-cols-[auto_1fr] md:items-center">
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <input
+                    ref={avatarFileInputRef}
+                    type="file"
+                    accept="image/jpeg,image/png,image/webp,image/gif"
+                    className="sr-only"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      if (!file) return;
+                      if (file.size > 1_500_000) {
+                        setAvatarError('Use uma imagem de até 1,5 MB.');
+                        return;
+                      }
+                      const reader = new FileReader();
+                      reader.onload = () => {
+                        const res = typeof reader.result === 'string' ? reader.result : '';
+                        if (isSafeAvatarSrc(res)) {
+                          setAvatarDraftSelection(res);
+                          setAvatarDraftLabel(file.name);
+                          setAvatarDraftUrl('');
+                          setAvatarPendingFileName(file.name);
+                          setAvatarError('');
+                        } else {
+                          setAvatarError('Formato de imagem não suportado.');
+                        }
+                      };
+                      reader.onerror = () => {
+                        setAvatarError('Não foi possível ler o arquivo selecionado.');
+                      };
+                      reader.readAsDataURL(file);
+                    }}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => avatarFileInputRef.current?.click()}
+                    className="inline-flex items-center gap-2 rounded-xl border border-[#eab56b]/40 bg-[#eab56b]/15 px-3.5 py-2 text-xs font-semibold text-[#f4cb8d] transition hover:bg-[#eab56b]/25"
+                  >
+                    <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                    Enviar arquivo
+                  </button>
+                  {avatarPendingFileName && (
+                    <span className="max-w-[180px] truncate text-xs text-[#cbd5e1]">
+                      {avatarPendingFileName}
+                    </span>
+                  )}
+                </div>
+
+                <input
+                  type="url"
+                  value={avatarDraftUrl}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    setAvatarDraftUrl(next);
+                    setAvatarError('');
+                    const trimmed = next.trim();
+                    if (!trimmed) {
+                      if (!avatarPendingFileName && avatarDraftSelection && !avatarDraftSelection.startsWith('data:')) {
+                        setAvatarDraftSelection('');
+                        setAvatarDraftLabel('');
+                      }
+                    } else if (isSafeAvatarSrc(trimmed)) {
+                      setAvatarDraftSelection(trimmed);
+                      setAvatarDraftLabel('URL personalizada');
+                      setAvatarPendingFileName('');
+                    }
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      handleSaveAvatar();
+                    }
+                  }}
+                  placeholder="Ou cole uma URL https://… e clique em Salvar"
+                  className="min-w-0 w-full rounded-xl border border-white/15 bg-[#090d14] px-3.5 py-2 text-sm text-white placeholder:text-[#6d7f98] focus:border-[#eab56b]/60 focus:outline-none"
+                />
+              </div>
+            </div>
+
+            {/* Sticky Footer */}
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/[0.08] bg-[#0c121d] px-5 py-3.5 sm:px-6">
+              <div className="flex min-w-0 items-center gap-3">
+                {(avatarPreviewSrc || safeAvatar) && (
+                  <button
+                    type="button"
+                    onClick={handleRemoveAvatarDraft}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/35 px-3 py-1.5 text-xs font-medium text-rose-200 transition hover:bg-rose-500/15"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    Remover foto
+                  </button>
+                )}
+                {avatarError ? (
+                  <p className="text-xs font-medium text-rose-300">{avatarError}</p>
+                ) : avatarNotice ? (
+                  <p className="text-xs text-[#eab56b]">{avatarNotice}</p>
+                ) : null}
+              </div>
+
+              <div className="flex items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setEditingAvatar(false)}
+                  className="rounded-xl border border-white/15 px-4 py-2 text-xs font-semibold text-[#cbd5e1] transition hover:bg-white/[0.06] hover:text-white"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  data-testid="avatar-save-button"
+                  onClick={handleSaveAvatar}
+                  className={`rounded-xl px-5 py-2 text-xs font-bold transition ${
+                    avatarHasUnsavedChange
+                      ? 'bg-[#eab56b] text-[#140e06] shadow-lg shadow-[#eab56b]/20 hover:brightness-105'
+                      : 'bg-[#eab56b]/85 text-[#140e06] hover:bg-[#eab56b]'
+                  }`}
+                >
+                  Salvar
+                </button>
               </div>
             </div>
           </div>

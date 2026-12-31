@@ -241,7 +241,7 @@ function getDossierDisplayLabel(
 const SECTION_META: Record<MainSection, { title: string; subtitle: string }> = {
   perfil: {
     title: 'Meu Perfil',
-    subtitle: 'Painel consolidado de leitura, atividade temporal e estatísticas',
+    subtitle: '',
   },
   acompanhamento: {
     title: 'Central de Acompanhamento',
@@ -529,6 +529,7 @@ export default function App() {
 
   // Profile quick-edit & share modals
   const [profileEditOpen, setProfileEditOpen] = useState(false);
+  const [profileLayoutEditToken, setProfileLayoutEditToken] = useState(0);
   const [shareModalOpen, setShareModalOpen] = useState(false);
   const [profileNameDraft, setProfileNameDraft] = useState('');
   const [savingProfileEdit, setSavingProfileEdit] = useState(false);
@@ -3614,7 +3615,13 @@ export default function App() {
               }
             />
 
-            <main className="mx-auto w-full max-w-[1440px] flex-1 px-4 py-7 sm:px-6 lg:px-8">
+            <main
+              className={
+                !sharedDossierTarget && !sharedTagFilter && effectiveSection === 'perfil'
+                  ? 'w-full flex-1'
+                  : 'mx-auto w-full max-w-[1440px] flex-1 px-4 py-7 sm:px-6 lg:px-8'
+              }
+            >
               {sharedDossierTarget ? (
                 <MediaDossier
                   target={sharedDossierTarget}
@@ -4063,7 +4070,13 @@ export default function App() {
           }
         />
 
-        <main className="mx-auto w-full max-w-[1440px] flex-1 px-4 py-7 sm:px-6 lg:px-8">
+        <main
+          className={
+            !dossierTarget && !globalTagFilter && section === 'perfil'
+              ? 'w-full flex-1'
+              : 'mx-auto w-full max-w-[1440px] flex-1 px-4 py-7 sm:px-6 lg:px-8'
+          }
+        >
           {dossierTarget ? (
             <MediaDossier
               target={dossierTarget}
@@ -4216,6 +4229,7 @@ export default function App() {
                 setGlobalTagFilter(null);
                 setSection(next);
               }}
+              layoutEditToken={profileLayoutEditToken}
             />
           ) : section === 'acompanhamento' ? (
             <TrackingHubView
@@ -4795,15 +4809,17 @@ export default function App() {
             <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
               <button
                 type="button"
+                data-testid="edit-profile-layout-button"
                 onClick={() => {
                   setProfileEditOpen(false);
                   clearMainDossierStack();
                   setDossierTarget(null);
                   setSection('perfil');
+                  setProfileLayoutEditToken((n) => n + 1);
                 }}
-                className="rounded-lg border border-white/10 px-3 py-2 text-xs font-medium text-[#cbd5e1] hover:bg-white/[0.05]"
+                className="rounded-lg border border-[#eab56b]/40 bg-[#eab56b]/15 px-3 py-2 text-xs font-semibold text-[#f4cb8d] hover:bg-[#eab56b]/25"
               >
-                Ir para capa do perfil
+                Editar layout do Perfil
               </button>
 
               <button

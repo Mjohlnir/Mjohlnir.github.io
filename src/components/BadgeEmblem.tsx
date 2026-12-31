@@ -11,6 +11,8 @@ import {
   Tv,
   Video,
   Award,
+  Medal,
+  Trophy,
 } from 'lucide-react';
 import type { BadgeTier } from '@/src/lib/progression';
 
@@ -73,16 +75,16 @@ export const BADGE_TIER_META: Record<
     glow: 'shadow-[0_0_22px_-3px_rgba(234,181,107,0.55)]',
   },
   platinum: {
-    card: 'border-cyan-300/60 bg-gradient-to-br from-[#0e2230] via-[#0c1925] to-[#09121a] hover:border-cyan-200/90',
-    pill: 'border-cyan-200/65 bg-cyan-300/20 text-cyan-100',
-    bar: 'bg-gradient-to-r from-sky-400 via-cyan-200 to-indigo-200',
-    titleText: 'text-cyan-100',
+    card: 'border-[#d6cfe8]/45 bg-gradient-to-br from-[#1b1826] via-[#13111c] to-[#0c0b12] hover:border-[#ece8f8]/75',
+    pill: 'border-[#d8d1eb]/50 bg-[#2a243b]/85 text-[#f0ecfb]',
+    bar: 'bg-gradient-to-r from-[#7667a3] via-[#cfc8e3] to-[#f7f5fc]',
+    titleText: 'text-[#e8e2f7]',
     titleChip:
-      'atlas-platinum-shimmer border-cyan-200/65 bg-gradient-to-r from-[#0e3144]/95 via-[#133d57]/95 to-[#172f52]/95 text-cyan-50 shadow-[0_0_16px_-4px_rgba(103,232,249,0.55)]',
-    ring: 'border-cyan-100/80',
-    emblemBg: 'bg-gradient-to-br from-[#e0f2fe] via-[#67e8f9] to-[#2563eb]',
-    iconColor: 'text-[#082032]',
-    glow: 'shadow-[0_0_26px_-2px_rgba(103,232,249,0.62)]',
+      'atlas-platinum-shimmer border-[#dcd5ee]/60 bg-gradient-to-r from-[#221e2f]/95 via-[#2e2840]/95 to-[#1b1826]/95 text-[#f4f1fc] shadow-[0_0_16px_-4px_rgba(214,207,232,0.44)]',
+    ring: 'border-[#e6e0f5]/75',
+    emblemBg: 'bg-gradient-to-br from-[#f5f3fb] via-[#b8b0cc] to-[#4a4263]',
+    iconColor: 'text-[#181326]',
+    glow: 'shadow-[0_0_24px_-4px_rgba(205,196,232,0.5)]',
     shimmer: true,
   },
 };
@@ -123,30 +125,77 @@ interface BadgeEmblemProps {
   size?: 'sm' | 'md' | 'lg';
 }
 
+export function renderTierEmblem(
+  tier: BadgeTier,
+  badgeId: string,
+  className: string,
+) {
+  switch (tier) {
+    case 'bronze':
+      return <Medal className={className} strokeWidth={2} aria-hidden="true" />;
+    case 'silver':
+      return <Medal className={className} strokeWidth={2.25} aria-hidden="true" />;
+    case 'gold':
+      return <Trophy className={className} strokeWidth={2.15} aria-hidden="true" />;
+    case 'platinum':
+      return <Trophy className={className} strokeWidth={2.3} aria-hidden="true" />;
+    default:
+      return renderBadgeIcon(badgeId, className);
+  }
+}
+
 export function BadgeEmblem({ badgeId, tier, size = 'md' }: BadgeEmblemProps) {
   const meta = BADGE_TIER_META[tier];
   const dims =
     size === 'lg'
-      ? { box: 'h-14 w-14 rounded-2xl', inner: 'h-12 w-12 rounded-xl', icon: 'h-6 w-6', seal: 'h-5 w-5 -right-1.5 -bottom-1.5', sealIcon: 'h-3.5 w-3.5' }
+      ? { box: 'h-14 w-14 rounded-2xl', inner: 'h-12 w-12 rounded-xl', icon: 'h-7 w-7', seal: 'h-5 w-5 -right-1.5 -bottom-1.5', sealIcon: 'h-3.5 w-3.5', accent: 'h-3.5 w-3.5 -left-1 -top-1' }
       : size === 'sm'
-        ? { box: 'h-8 w-8 rounded-lg', inner: 'h-7 w-7 rounded-md', icon: 'h-3.5 w-3.5', seal: 'h-3.5 w-3.5 -right-1 -bottom-1', sealIcon: 'h-2.5 w-2.5' }
-        : { box: 'h-11 w-11 rounded-xl', inner: 'h-9 w-9 rounded-lg', icon: 'h-4 w-4', seal: 'h-4 w-4 -right-1 -bottom-1', sealIcon: 'h-3 w-3' };
+        ? { box: 'h-8 w-8 rounded-lg', inner: 'h-7 w-7 rounded-md', icon: 'h-4 w-4', seal: 'h-3.5 w-3.5 -right-1 -bottom-1', sealIcon: 'h-2.5 w-2.5', accent: 'h-2.5 w-2.5 -left-0.5 -top-0.5' }
+        : { box: 'h-11 w-11 rounded-xl', inner: 'h-9 w-9 rounded-lg', icon: 'h-5 w-5', seal: 'h-4 w-4 -right-1 -bottom-1', sealIcon: 'h-3 w-3', accent: 'h-3 w-3 -left-1 -top-1' };
 
   return (
     <div
+      data-tier-emblem={tier}
       className={`relative inline-flex shrink-0 items-center justify-center border ${dims.box} ${meta.ring} ${meta.glow || ''} ${
         meta.shimmer ? 'atlas-platinum-shimmer' : ''
       } ${meta.emblemBg}`}
     >
       <div
-        className={`flex items-center justify-center border border-white/25 bg-black/10 ${dims.inner}`}
+        className={`flex items-center justify-center ${
+          tier === 'silver'
+            ? 'border-2 border-white/45 bg-black/15 ring-1 ring-inset ring-slate-100/35'
+            : tier === 'gold'
+              ? 'border border-[#fff4cc]/60 bg-black/10 ring-1 ring-inset ring-[#fde68a]/40'
+              : tier === 'platinum'
+                ? 'border border-[#f5f3ff]/70 bg-[#151120]/25 ring-1 ring-inset ring-white/40'
+                : 'border border-white/25 bg-black/10'
+        } ${dims.inner}`}
       >
-        {renderBadgeIcon(badgeId, `${dims.icon} ${meta.iconColor}`)}
+        {renderTierEmblem(tier, badgeId, `${dims.icon} ${meta.iconColor}`)}
       </div>
+
+      {tier === 'silver' && (
+        <span
+          aria-label="Medalha Prata detalhada"
+          className={`pointer-events-none absolute rounded-full border border-slate-100/80 bg-[#1e293b] text-slate-100 shadow ${dims.seal} flex items-center justify-center`}
+        >
+          <Sparkles className={dims.sealIcon} aria-hidden="true" />
+        </span>
+      )}
+
+      {tier === 'gold' && (
+        <span
+          aria-label="Troféu Ouro"
+          className={`pointer-events-none absolute rounded-full border border-[#fef08a] bg-[#452c08] text-[#fde047] shadow ${dims.accent} flex items-center justify-center`}
+        >
+          <Sparkles className={dims.sealIcon} aria-hidden="true" />
+        </span>
+      )}
+
       {tier === 'platinum' && (
         <span
           aria-label="Selo Platina"
-          className={`absolute flex items-center justify-center rounded-full border border-cyan-100 bg-[#0b2a3c] text-cyan-200 shadow-md ${dims.seal}`}
+          className={`absolute flex items-center justify-center rounded-full border border-[#e6e0f5] bg-[#1b1726] text-[#f0ecfb] shadow-md ${dims.seal}`}
         >
           <BadgeCheck className={dims.sealIcon} aria-hidden="true" />
         </span>
@@ -160,24 +209,55 @@ interface EquippedTitlePillProps {
   title: string;
   tier: BadgeTier;
   tierLabel: string;
+  onClick?: () => void;
+  ariaLabel?: string;
 }
 
-export function EquippedTitlePill({ badgeId, title, tier, tierLabel }: EquippedTitlePillProps) {
+export function EquippedTitlePill({
+  badgeId,
+  title,
+  tier,
+  tierLabel,
+  onClick,
+  ariaLabel,
+}: EquippedTitlePillProps) {
   const meta = BADGE_TIER_META[tier];
-  return (
-    <span
-      data-testid="profile-equipped-title"
-      title={`Título equipado · ${tierLabel}`}
-      className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-semibold backdrop-blur ${meta.titleChip}`}
-    >
-      {renderBadgeIcon(badgeId, 'h-3.5 w-3.5 shrink-0')}
+  const baseClass = `inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-semibold backdrop-blur transition ${meta.titleChip}`;
+  const content = (
+    <>
+      {renderTierEmblem(tier, badgeId, 'h-3.5 w-3.5 shrink-0')}
       <span>{title}</span>
       {tier === 'platinum' && (
-        <BadgeCheck className="h-3.5 w-3.5 shrink-0 text-cyan-200" aria-hidden="true" />
+        <BadgeCheck className="h-3.5 w-3.5 shrink-0 text-[#e8e2f7]" aria-hidden="true" />
       )}
       <span className="rounded bg-black/25 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider opacity-90">
         {tierLabel}
       </span>
+    </>
+  );
+
+  if (onClick) {
+    return (
+      <button
+        type="button"
+        onClick={onClick}
+        data-testid="profile-equipped-title"
+        aria-label={ariaLabel || `${title} (${tierLabel}) — abrir títulos e insígnias`}
+        title="Clique para trocar o título ou ver insígnias"
+        className={`${baseClass} hover:brightness-110 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#eab56b]`}
+      >
+        {content}
+      </button>
+    );
+  }
+
+  return (
+    <span
+      data-testid="profile-equipped-title"
+      title={`Título equipado · ${tierLabel}`}
+      className={baseClass}
+    >
+      {content}
     </span>
   );
 }
