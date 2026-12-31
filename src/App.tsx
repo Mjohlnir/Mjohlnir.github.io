@@ -5,6 +5,7 @@ import { AdminUsersView } from '@/src/components/AdminUsersView';
 import { AnimeWorkspace } from '@/src/components/AnimeWorkspace';
 import { AuthGate, PENDING_INVITE_STORAGE_KEY } from '@/src/components/AuthGate';
 import BooksView from '@/src/components/BooksView';
+import { BOOKS_UPDATED_EVENT, readBooksStore, type BookEntry } from '@/src/lib/books';
 import { ComicsWorkspace } from '@/src/components/ComicsWorkspace';
 import { DataAuditView } from '@/src/components/DataAuditView';
 import { DiscoverView } from '@/src/components/DiscoverView';
@@ -614,7 +615,25 @@ export default function App() {
   const [workspaceStudio, setWorkspaceStudio] = useState<StudioDossierTarget | null>(null);
   const [workspacePerson, setWorkspacePerson] = useState<PersonDossierTarget | null>(null);
   const [pendingComicId, setPendingComicId] = useState<string | null>(null);
+  const [pendingBookId, setPendingBookId] = useState<string | null>(null);
+  const [ownerBooks, setOwnerBooks] = useState<BookEntry[]>([]);
   const [globalTagFilter, setGlobalTagFilter] = useState<string | null>(null);
+
+  useEffect(() => {
+    const activeUid = user?.id;
+    if (!activeUid) {
+      setOwnerBooks([]);
+      return;
+    }
+    const syncBooks = () => setOwnerBooks(readBooksStore(activeUid).books);
+    syncBooks();
+    window.addEventListener(BOOKS_UPDATED_EVENT, syncBooks);
+    window.addEventListener('storage', syncBooks);
+    return () => {
+      window.removeEventListener(BOOKS_UPDATED_EVENT, syncBooks);
+      window.removeEventListener('storage', syncBooks);
+    };
+  }, [user?.id]);
 
   const toastCounter = useRef(0);
   const loadedUserId = useRef('');
@@ -3151,6 +3170,14 @@ export default function App() {
     setSection('quadrinhos');
   }
 
+  function openBookDossier(bookId: string) {
+    clearMainDossierStack();
+    setDossierTarget(null);
+    setGlobalTagFilter(null);
+    setPendingBookId(bookId);
+    setSection('livros');
+  }
+
   function openMangaDossier(id: number, discoverMedia?: AniListMedia) {
     const existing = mangaEntries.find((e) => e.media.id === id);
     if (existing) {
@@ -4154,6 +4181,7 @@ export default function App() {
           series: watchGroupClassification.seriesGroups.length,
           filmes: watchGroupClassification.movieGroups.length,
           quadrinhos: comics.length,
+          livros: ownerBooks.length,
           ongoingPending: ongoingPendingCount,
           auditIssues: auditIssues.length,
         }}
@@ -4427,6 +4455,8 @@ export default function App() {
               onOpenAnimeAniList={(id, discoverMedia) => openAnimeAniListDossier(id, discoverMedia)}
               onOpenTmdb={(id, mt) => openTmdbDossier(id, mt)}
               onOpenComic={(id) => openComicDossier(id)}
+              booksEntries={ownerBooks}
+              onOpenBook={(id) => openBookDossier(id)}
               onNavigateSection={(next) => {
                 setGlobalTagFilter(null);
                 setSection(next);
@@ -4576,7 +4606,28 @@ export default function App() {
               onNotify={pushToast}
             />
           ) : section === 'livros' ? (
-            <BooksView userId={user.id} onNotify={pushToast} />
+            <BooksView
+              userId={user.id}
+              initialBookId={pendingBookId}
+              onConsumeInitialBookId={() => setPendingBookId(null)}
+              collectionContext={{
+                mangaEntries,
+                animeEntries,
+                seriesGroups: watchGroupClassification.seriesGroups,
+                movieGroups: watchGroupClassification.movieGroups,
+                comicsEntries: comics,
+                animeMetadata,
+                animeCoverCache,
+                tmdbCoverCache,
+                aliases,
+              }}
+              onOpenManga={(id, discoverMedia) => openMangaDossier(id, discoverMedia)}
+              onOpenAnimeAniList={(id, discoverMedia) => openAnimeAniListDossier(id, discoverMedia)}
+              onOpenAnimeSeries={openAnimeSeriesDossier}
+              onOpenTmdb={(id, mt) => openTmdbDossier(id, mt)}
+              onOpenComic={(id) => openComicDossier(id)}
+              onNotify={pushToast}
+            />
           ) : section === 'criticas' ? (
             <ReviewsHubView
               currentUserId={user.id}

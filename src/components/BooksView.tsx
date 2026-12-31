@@ -1,25 +1,38 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookOpen,
   CheckCircle2,
   Clock,
   FileUp,
   Highlighter,
+  Loader2,
   Pause,
   Play,
   Plus,
   Search,
+  Sparkles,
   Square,
   Trash2,
 } from 'lucide-react';
+import BookDossierView from '@/src/components/BookDossierView';
+import { MediaImage } from '@/src/components/MediaImage';
 import {
+  applyEnrichedMetadataToBook,
+  enqueueBookEnrichmentBatch,
+  enrichBookMetadata,
+} from '@/src/lib/bookEnrichment';
+import type { BookLocalCollectionContext } from '@/src/lib/bookRelations';
+import {
+  BOOKS_UPDATED_EVENT,
   buildSessionFromTimer,
   getBookTimerElapsedMs,
   makeBookId,
   mergeImportedBooks,
   mergeImportedHighlights,
+  normBookKey,
   parseCalibreOrGoodreadsCsv,
   parseKindleClippings,
+  parseSkoobJson,
   pauseBookTimer,
   readBooksStore,
   readBookTimer,
@@ -33,9 +46,19 @@ import {
   type BookStatus,
   type BookTimerState,
 } from '@/src/lib/books';
+import { isSafeHttpUrl } from '@/src/lib/mediaHelpers';
+import type { AniListMedia, TmdbMediaType } from '@/src/types/atlas';
 
 interface BooksViewProps {
   userId?: string | null;
+  initialBookId?: string | null;
+  onConsumeInitialBookId?: () => void;
+  collectionContext?: BookLocalCollectionContext;
+  onOpenManga?: (id: number, discoverMedia?: AniListMedia) => void;
+  onOpenAnimeAniList?: (id: number, discoverMedia?: AniListMedia) => void;
+  onOpenAnimeSeries?: (seriesId: string) => void;
+  onOpenTmdb?: (tmdbId: number, mediaType: TmdbMediaType) => void;
+  onOpenComic?: (comicId: string) => void;
   onNotify?: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }
 
@@ -43,6 +66,14 @@ const STATUS_LABELS: Record<BookStatus, string> = {
   READING: 'Lendo',
   COMPLETED: 'Concluído',
   PLANNING: 'Quero ler',
+};
+
+const SOURCE_LABELS: Record<BookEntry['source'], string> = {
+  manual: 'Manual',
+  skoob: 'Skoob',
+  goodreads: 'Goodreads',
+  calibre: 'Calibre',
+  kindle: 'Kindle',
 };
 
 function formatDurationClock(ms: number): string {
@@ -54,13 +85,29 @@ function formatDurationClock(ms: number): string {
   return h > 0 ? `${pad(h)}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
 }
 
-export default function BooksView({ userId, onNotify }: BooksViewProps) {
+export default function BooksView({
+  userId,
+  initialBookId = null,
+  onConsumeInitialBookId,
+  collectionContext,
+  onOpenManga,
+  onOpenAnimeAniList,
+  onOpenAnimeSeries,
+  onOpenTmdb,
+  onOpenComic,
+  onNotify,
+}: BooksViewProps) {
   const [store, setStore] = useState<BooksStore>(() => readBooksStore(userId));
   const [timer, setTimer] = useState<BookTimerState | null>(() => readBookTimer(userId));
+  const storeRef = useRef<BooksStore>(store);
+  const timerRef = useRef<BookTimerState | null>(timer);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [selectedTimerBookId, setSelectedTimerBookId] = useState('');
   const [timerPagesRead, setTimerPagesRead] = useState('');
   const [timerNote, setTimerNote] = useState('');
+
+  // Active dossier
+  const [selectedBookId, setSelectedBookId] = useState<string | null>(initialBookId);
 
   // Filters & manual book form
   const [searchQuery, setSearchQuery] = useState('');
@@ -69,7 +116,9 @@ export default function BooksView({ userId, onNotify }: BooksViewProps) {
   const [newTitle, setNewTitle] = useState('');
   const [newAuthor, setNewAuthor] = useState('');
   const [newPages, setNewPages] = useState('');
+  const [newIsbn, setNewIsbn] = useState('');
   const [newStatus, setNewStatus] = useState<BookStatus>('READING');
+  const [addingEnrich, setAddingEnrich] = useState(false);
 
   // Manual reading session form
   const [manualBookId, setManualBookId] = useState('');
@@ -78,39 +127,144 @@ export default function BooksView({ userId, onNotify }: BooksViewProps) {
   const [manualDate, setManualDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [manualNote, setManualNote] = useState('');
 
-  // Import state
+  // Import & enrichment state
   const [importStatus, setImportStatus] = useState('');
+  const [enrichProgress, setEnrichProgress] = useState<{ done: number; total: number } | null>(null);
   const [expandedBookId, setExpandedBookId] = useState<string | null>(null);
   const csvInputRef = useRef<HTMLInputElement | null>(null);
+  const skoobJsonInputRef = useRef<HTMLInputElement | null>(null);
   const kindleInputRef = useRef<HTMLInputElement | null>(null);
 
+  // Keep refs synchronized and reload only when userId actually switches
+  const prevUserIdRef = useRef(userId);
   useEffect(() => {
-    setStore(readBooksStore(userId));
-    setTimer(readBookTimer(userId));
+    if (prevUserIdRef.current === userId) return;
+    prevUserIdRef.current = userId;
+    const loadedStore = readBooksStore(userId);
+    const loadedTimer = readBookTimer(userId);
+    storeRef.current = loadedStore;
+    timerRef.current = loadedTimer;
+    setStore(loadedStore);
+    setTimer(loadedTimer);
+    setNowMs(Date.now());
   }, [userId]);
 
+  // Listen to cross-tab storage updates
+  useEffect(() => {
+    const syncFromStorage = () => {
+      const loadedStore = readBooksStore(userId);
+      const loadedTimer = readBookTimer(userId);
+      storeRef.current = loadedStore;
+      timerRef.current = loadedTimer;
+      setStore(loadedStore);
+      setTimer(loadedTimer);
+      setNowMs(Date.now());
+    };
+    const onStorage = (e: StorageEvent) => {
+      if (!e.key || e.key.startsWith('atlas-books-')) syncFromStorage();
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') setNowMs(Date.now());
+    };
+    window.addEventListener('storage', onStorage);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('storage', onStorage);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [userId]);
+
+  // Consume external deep-link from Profile (Top 5 / Livros recentes)
+  useEffect(() => {
+    if (!initialBookId) return;
+    setSelectedBookId(initialBookId);
+    onConsumeInitialBookId?.();
+  }, [initialBookId, onConsumeInitialBookId]);
+
+  // Live timer tick
   useEffect(() => {
     if (!timer?.running) return;
+    setNowMs(Date.now());
     const id = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(id);
-  }, [timer?.running]);
+  }, [timer?.running, timer?.startedAt]);
 
-  const persistStore = (updater: (prev: BooksStore) => BooksStore) => {
-    setStore((prev) => {
-      const next = updater(prev);
-      writeBooksStore(next, userId);
+  // Synchronous persist helpers (outside React setState updaters for StrictMode safety)
+  const commitStore = useCallback(
+    (updater: (prev: BooksStore) => BooksStore): BooksStore => {
+      const next = updater(storeRef.current);
+      storeRef.current = next;
+      const saved = writeBooksStore(next, userId);
+      setStore(next);
+      if (!saved) {
+        onNotify?.('Armazenamento local cheio: não foi possível salvar os livros.', 'error');
+      }
       return next;
-    });
-  };
+    },
+    [userId, onNotify],
+  );
 
-  const persistTimer = (next: BookTimerState | null) => {
-    setTimer(next);
-    writeBookTimer(next, userId);
-  };
+  const commitTimer = useCallback(
+    (next: BookTimerState | null) => {
+      timerRef.current = next;
+      const saved = writeBookTimer(next, userId);
+      setTimer(next);
+      if (!saved) {
+        onNotify?.('Não foi possível persistir o estado do timer localmente.', 'error');
+      }
+    },
+    [userId, onNotify],
+  );
+
+  const runBatchEnrichment = useCallback(
+    (books: BookEntry[]) => {
+      const pending = books.filter(
+        (b) =>
+          !b.coverUrl ||
+          !b.synopsis ||
+          !b.isbn ||
+          !b.year ||
+          !b.pages ||
+          b.author === 'Autor desconhecido',
+      );
+      if (!pending.length) return;
+      const total = Math.min(pending.length, 30);
+      setEnrichProgress({ done: 0, total });
+      enqueueBookEnrichmentBatch(
+        pending,
+        (bookId, meta) => {
+          commitStore((prev) => ({
+            ...prev,
+            books: prev.books.map((b) =>
+              b.id === bookId ? applyEnrichedMetadataToBook(b, meta) : b,
+            ),
+          }));
+        },
+        {
+          delayMs: 260,
+          maxItems: 30,
+          onProgress: (done, t) => setEnrichProgress({ done, total: t }),
+          onComplete: (enrichedCount) => {
+            setEnrichProgress(null);
+            if (enrichedCount > 0) {
+              onNotify?.(
+                `${enrichedCount} livro(s) enriquecidos via Google Books / Open Library.`,
+                'success',
+              );
+            }
+          },
+        },
+      );
+    },
+    [commitStore, onNotify],
+  );
 
   const activeBookId = timer?.bookId || selectedTimerBookId || store.books[0]?.id || '';
   const activeBook = store.books.find((b) => b.id === activeBookId) || null;
   const elapsedMs = getBookTimerElapsedMs(timer, nowMs);
+  const selectedBook = selectedBookId
+    ? store.books.find((b) => b.id === selectedBookId) || null
+    : null;
 
   const filteredBooks = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -121,6 +275,8 @@ export default function BooksView({ userId, onNotify }: BooksViewProps) {
           ? true
           : b.title.toLowerCase().includes(q) ||
             b.author.toLowerCase().includes(q) ||
+            (b.illustrator || '').toLowerCase().includes(q) ||
+            (b.isbn || '').toLowerCase().includes(q) ||
             (b.tags || []).some((t) => t.toLowerCase().includes(q)),
       )
       .sort((a, b) => b.updatedAt - a.updatedAt);
@@ -134,31 +290,39 @@ export default function BooksView({ userId, onNotify }: BooksViewProps) {
     () => store.books.filter((b) => b.status === 'COMPLETED').length,
     [store.books],
   );
+  const missingMetaCount = useMemo(
+    () =>
+      store.books.filter(
+        (b) => !b.coverUrl || !b.synopsis || !b.isbn || !b.year || !b.pages,
+      ).length,
+    [store.books],
+  );
 
-  const handleStartTimer = () => {
-    const target = activeBook;
+  const handleStartTimerFor = (target: BookEntry | null) => {
     if (!target) {
       onNotify?.('Adicione ou importe um livro para iniciar o timer.', 'info');
       return;
     }
     const now = Date.now();
     setNowMs(now);
-    persistTimer(startBookTimer(target.id, target.title, now));
+    commitTimer(startBookTimer(target.id, target.title, now));
   };
 
   const handlePauseOrResume = () => {
-    if (!timer) return;
+    const current = timerRef.current;
+    if (!current) return;
     const now = Date.now();
     setNowMs(now);
-    persistTimer(timer.running ? pauseBookTimer(timer, now) : resumeBookTimer(timer, now));
+    commitTimer(current.running ? pauseBookTimer(current, now) : resumeBookTimer(current, now));
   };
 
   const handleFinishTimer = () => {
-    if (!timer) return;
+    const current = timerRef.current;
+    if (!current) return;
     const now = Date.now();
     const pagesNum = Number(timerPagesRead) || 0;
-    const session = buildSessionFromTimer(timer, pagesNum, timerNote, now);
-    persistStore((prev) => ({
+    const session = buildSessionFromTimer(current, pagesNum, timerNote, now);
+    commitStore((prev) => ({
       ...prev,
       sessions: [session, ...prev.sessions],
       books: prev.books.map((b) =>
@@ -171,47 +335,91 @@ export default function BooksView({ userId, onNotify }: BooksViewProps) {
           : b,
       ),
     }));
-    persistTimer(null);
+    commitTimer(null);
     setTimerPagesRead('');
     setTimerNote('');
     onNotify?.(`Sessão salva: ${session.minutes} min em ${session.bookTitle}.`, 'success');
   };
 
-  const handleAddBook = (e: React.FormEvent) => {
+  const handleUpdateBook = useCallback(
+    (bookId: string, patch: Partial<BookEntry>) => {
+      const now = Date.now();
+      commitStore((prev) => ({
+        ...prev,
+        books: prev.books.map((b) =>
+          b.id === bookId ? { ...b, ...patch, updatedAt: now } : b,
+        ),
+      }));
+    },
+    [commitStore],
+  );
+
+  const handleReplaceBook = useCallback(
+    (updated: BookEntry) => {
+      commitStore((prev) => ({
+        ...prev,
+        books: prev.books.map((b) => (b.id === updated.id ? updated : b)),
+      }));
+    },
+    [commitStore],
+  );
+
+  const handleAddBook = async (e: React.FormEvent) => {
     e.preventDefault();
     const title = newTitle.trim();
     if (!title) return;
     const author = newAuthor.trim() || 'Autor desconhecido';
     const pages = Number(newPages) > 0 ? Math.trunc(Number(newPages)) : null;
+    const isbn = newIsbn.trim() || null;
     const now = Date.now();
-    const entry: BookEntry = {
+    const baseEntry: BookEntry = {
       id: makeBookId(title, author),
       title,
       author,
       pages,
       pagesRead: newStatus === 'COMPLETED' && pages ? pages : 0,
       status: newStatus,
+      isbn,
       source: 'manual',
       createdAt: now,
       updatedAt: now,
     };
-    persistStore((prev) => {
-      const merged = mergeImportedBooks(prev.books, [entry]);
+
+    // Persist immediately so book survives instant navigation/F5
+    commitStore((prev) => {
+      const merged = mergeImportedBooks(prev.books, [baseEntry]);
       return { ...prev, books: merged.books };
     });
-    setSelectedTimerBookId(entry.id);
-    setManualBookId(entry.id);
+    setSelectedTimerBookId(baseEntry.id);
+    setManualBookId(baseEntry.id);
     setNewTitle('');
     setNewAuthor('');
     setNewPages('');
+    setNewIsbn('');
     setShowAddBook(false);
-    onNotify?.(`Livro adicionado: ${entry.title}.`, 'success');
+    onNotify?.(`Livro adicionado: ${baseEntry.title}. Buscando dados...`, 'success');
+
+    // Enrich asynchronously via Google Books + Open Library
+    setAddingEnrich(true);
+    try {
+      const meta = await enrichBookMetadata(baseEntry, { delayMs: 120 });
+      if (meta) {
+        commitStore((prev) => ({
+          ...prev,
+          books: prev.books.map((b) =>
+            b.id === baseEntry.id ? applyEnrichedMetadataToBook(b, meta) : b,
+          ),
+        }));
+      }
+    } finally {
+      setAddingEnrich(false);
+    }
   };
 
   const handleAddManualSession = (e: React.FormEvent) => {
     e.preventDefault();
-    const targetId = manualBookId || store.books[0]?.id;
-    const book = store.books.find((b) => b.id === targetId);
+    const targetId = manualBookId || storeRef.current.books[0]?.id;
+    const book = storeRef.current.books.find((b) => b.id === targetId);
     const minutes = Math.max(1, Math.trunc(Number(manualMinutes) || 0));
     if (!book || !minutes) return;
     const pagesRead = Math.max(0, Math.trunc(Number(manualPages) || 0));
@@ -227,7 +435,7 @@ export default function BooksView({ userId, onNotify }: BooksViewProps) {
       origin: 'manual',
       createdAt: now,
     };
-    persistStore((prev) => ({
+    commitStore((prev) => ({
       ...prev,
       sessions: [session, ...prev.sessions],
       books: prev.books.map((b) =>
@@ -253,19 +461,47 @@ export default function BooksView({ userId, onNotify }: BooksViewProps) {
       const text = await file.text();
       const parsed = parseCalibreOrGoodreadsCsv(text);
       if (!parsed.books.length) {
-        setImportStatus('Nenhum livro encontrado no CSV. Verifique as colunas (Title/Author).');
+        setImportStatus('Nenhum livro encontrado no CSV. Verifique as colunas (Title/Author ou Título/Autor).');
         return;
       }
-      persistStore((prev) => {
-        const merged = mergeImportedBooks(prev.books, parsed.books);
-        setImportStatus(
-          `CSV (${parsed.format}) importado: ${merged.added} novos, ${merged.updated} atualizados.`,
-        );
-        return { ...prev, books: merged.books };
-      });
+      const merged = mergeImportedBooks(storeRef.current.books, parsed.books);
+      commitStore((prev) => ({
+        ...prev,
+        books: mergeImportedBooks(prev.books, parsed.books).books,
+      }));
+      setImportStatus(
+        `CSV (${parsed.format}) importado: ${merged.added} novos, ${merged.updated} atualizados.`,
+      );
       onNotify?.(`${parsed.books.length} livro(s) lidos do CSV (${parsed.format}).`, 'success');
+      runBatchEnrichment(parsed.books);
     } catch {
       setImportStatus('Falha ao ler o arquivo CSV.');
+    }
+  };
+
+  const handleSkoobJsonFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = parseSkoobJson(text);
+      if (!parsed.books.length) {
+        setImportStatus('Nenhum livro válido encontrado no JSON do Skoob (title/author/rating/status).');
+        return;
+      }
+      const merged = mergeImportedBooks(storeRef.current.books, parsed.books);
+      commitStore((prev) => ({
+        ...prev,
+        books: mergeImportedBooks(prev.books, parsed.books).books,
+      }));
+      setImportStatus(
+        `Skoob JSON importado: ${merged.added} novos, ${merged.updated} atualizados.`,
+      );
+      onNotify?.(`${parsed.books.length} livro(s) lidos do Skoob JSON.`, 'success');
+      runBatchEnrichment(parsed.books);
+    } catch {
+      setImportStatus('Falha ao ler o arquivo JSON do Skoob.');
     }
   };
 
@@ -280,58 +516,81 @@ export default function BooksView({ userId, onNotify }: BooksViewProps) {
         setImportStatus('Nenhum destaque válido encontrado no arquivo My Clippings.txt.');
         return;
       }
-      persistStore((prev) => {
-        const mergedBooks = mergeImportedBooks(prev.books, parsed.books);
-        const mergedHighlights = mergeImportedHighlights(prev.highlights, parsed.highlights);
-        setImportStatus(
-          `Kindle importado: ${mergedBooks.added} livros novos e ${mergedHighlights.added} destaques adicionados.`,
-        );
-        return {
-          ...prev,
-          books: mergedBooks.books,
-          highlights: mergedHighlights.highlights,
-        };
-      });
+      const mergedBooks = mergeImportedBooks(storeRef.current.books, parsed.books);
+      const mergedHighlights = mergeImportedHighlights(storeRef.current.highlights, parsed.highlights);
+      commitStore((prev) => ({
+        ...prev,
+        books: mergeImportedBooks(prev.books, parsed.books).books,
+        highlights: mergeImportedHighlights(prev.highlights, parsed.highlights).highlights,
+      }));
+      setImportStatus(
+        `Kindle importado: ${mergedBooks.added} livros novos e ${mergedHighlights.added} destaques adicionados.`,
+      );
       onNotify?.(`${parsed.highlights.length} destaque(s) Kindle processados.`, 'success');
+      runBatchEnrichment(parsed.books);
     } catch {
       setImportStatus('Falha ao ler o arquivo My Clippings.txt.');
     }
   };
 
   const handleStatusChange = (bookId: string, status: BookStatus) => {
-    persistStore((prev) => ({
-      ...prev,
-      books: prev.books.map((b) =>
-        b.id === bookId
-          ? {
-              ...b,
-              status,
-              pagesRead: status === 'COMPLETED' && b.pages ? b.pages : b.pagesRead,
-              updatedAt: Date.now(),
-            }
-          : b,
-      ),
-    }));
+    handleUpdateBook(bookId, {
+      status,
+      ...(status === 'COMPLETED'
+        ? (() => {
+            const b = storeRef.current.books.find((x) => x.id === bookId);
+            return b?.pages ? { pagesRead: b.pages } : {};
+          })()
+        : {}),
+    });
   };
 
   const handleDeleteBook = (bookId: string) => {
-    persistStore((prev) => ({
+    commitStore((prev) => ({
       ...prev,
       books: prev.books.filter((b) => b.id !== bookId),
       sessions: prev.sessions.filter((s) => s.bookId !== bookId),
     }));
-    if (timer?.bookId === bookId) persistTimer(null);
+    if (timerRef.current?.bookId === bookId) commitTimer(null);
+    if (selectedBookId === bookId) setSelectedBookId(null);
   };
 
   const handleDeleteSession = (sessionId: string) => {
-    persistStore((prev) => ({
+    commitStore((prev) => ({
       ...prev,
       sessions: prev.sessions.filter((s) => s.id !== sessionId),
     }));
   };
 
+  // Dedicated Book Dossier page
+  if (selectedBook) {
+    return (
+      <BookDossierView
+        book={selectedBook}
+        sessions={store.sessions}
+        highlights={store.highlights}
+        timer={timer}
+        nowMs={nowMs}
+        collectionContext={collectionContext}
+        onBack={() => setSelectedBookId(null)}
+        onUpdateBook={handleUpdateBook}
+        onReplaceBook={handleReplaceBook}
+        onDeleteBook={handleDeleteBook}
+        onStartTimer={handleStartTimerFor}
+        onPauseOrResumeTimer={handlePauseOrResume}
+        onFinishTimer={handleFinishTimer}
+        onOpenManga={onOpenManga}
+        onOpenAnimeAniList={onOpenAnimeAniList}
+        onOpenAnimeSeries={onOpenAnimeSeries}
+        onOpenTmdb={onOpenTmdb}
+        onOpenComic={onOpenComic}
+        onNotify={onNotify}
+      />
+    );
+  }
+
   return (
-    <div className="space-y-6" data-section="books-workspace">
+    <div className="space-y-6" data-section="books-workspace" data-persistence-event={BOOKS_UPDATED_EVENT}>
       {/* KPI Strip */}
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
         <div className="rounded-xl border border-white/[0.08] bg-[#111824] p-4">
@@ -418,7 +677,7 @@ export default function BooksView({ userId, onNotify }: BooksViewProps) {
             {!timer ? (
               <button
                 type="button"
-                onClick={handleStartTimer}
+                onClick={() => handleStartTimerFor(activeBook)}
                 disabled={!activeBook}
                 className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-[#eab56b] px-3 py-2 text-xs font-semibold text-[#0b1019] transition hover:bg-[#f2c583] disabled:opacity-45"
               >
@@ -536,7 +795,7 @@ export default function BooksView({ userId, onNotify }: BooksViewProps) {
             <FileUp className="h-4 w-4 text-sky-300" aria-hidden="true" />
             Importar localmente
           </h2>
-          <div className="mt-3 space-y-2.5">
+          <div className="mt-3 space-y-2">
             <input
               ref={csvInputRef}
               type="file"
@@ -547,10 +806,26 @@ export default function BooksView({ userId, onNotify }: BooksViewProps) {
             <button
               type="button"
               onClick={() => csvInputRef.current?.click()}
-              className="flex w-full items-center justify-between rounded-lg border border-white/12 bg-[#0b1019] px-3 py-2.5 text-left text-xs text-white transition hover:border-sky-400/50"
+              className="flex w-full items-center justify-between rounded-lg border border-white/12 bg-[#0b1019] px-3 py-2 text-left text-xs text-white transition hover:border-sky-400/50"
             >
-              <span className="font-semibold">CSV (Calibre / Goodreads)</span>
+              <span className="font-semibold">CSV (Skoob / Calibre / Goodreads)</span>
               <span className="text-[11px] text-[#8d9fb6]">.csv</span>
+            </button>
+
+            <input
+              ref={skoobJsonInputRef}
+              type="file"
+              accept=".json,application/json"
+              className="sr-only"
+              onChange={handleSkoobJsonFile}
+            />
+            <button
+              type="button"
+              onClick={() => skoobJsonInputRef.current?.click()}
+              className="flex w-full items-center justify-between rounded-lg border border-white/12 bg-[#0b1019] px-3 py-2 text-left text-xs text-white transition hover:border-violet-400/50"
+            >
+              <span className="font-semibold">JSON do Skoob</span>
+              <span className="text-[11px] text-[#8d9fb6]">.json</span>
             </button>
 
             <input
@@ -563,11 +838,32 @@ export default function BooksView({ userId, onNotify }: BooksViewProps) {
             <button
               type="button"
               onClick={() => kindleInputRef.current?.click()}
-              className="flex w-full items-center justify-between rounded-lg border border-white/12 bg-[#0b1019] px-3 py-2.5 text-left text-xs text-white transition hover:border-amber-400/50"
+              className="flex w-full items-center justify-between rounded-lg border border-white/12 bg-[#0b1019] px-3 py-2 text-left text-xs text-white transition hover:border-amber-400/50"
             >
               <span className="font-semibold">My Clippings.txt (Kindle)</span>
               <span className="text-[11px] text-[#8d9fb6]">.txt</span>
             </button>
+
+            {missingMetaCount > 0 && (
+              <button
+                type="button"
+                disabled={Boolean(enrichProgress)}
+                onClick={() => runBatchEnrichment(store.books)}
+                className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-sky-400/35 bg-sky-500/10 px-3 py-2 text-xs font-semibold text-sky-200 transition hover:bg-sky-500/20 disabled:opacity-60"
+              >
+                {enrichProgress ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                    Enriquecendo {enrichProgress.done}/{enrichProgress.total}...
+                  </>
+                ) : (
+                  <>
+                    <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                    Enriquecer {missingMetaCount} livro(s) via API
+                  </>
+                )}
+              </button>
+            )}
 
             {importStatus && (
               <p className="rounded-lg border border-emerald-400/25 bg-emerald-500/10 px-3 py-2 text-[11px] text-emerald-200">
@@ -607,8 +903,8 @@ export default function BooksView({ userId, onNotify }: BooksViewProps) {
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Buscar livro ou autor..."
-                className="w-48 rounded-lg border border-white/12 bg-[#0b1019] py-1.5 pl-8 pr-2.5 text-xs text-white outline-none placeholder:text-[#6f8096] focus:border-white/30"
+                placeholder="Buscar livro, autor ou ISBN..."
+                className="w-52 rounded-lg border border-white/12 bg-[#0b1019] py-1.5 pl-8 pr-2.5 text-xs text-white outline-none placeholder:text-[#6f8096] focus:border-white/30"
               />
             </div>
             <button
@@ -623,7 +919,7 @@ export default function BooksView({ userId, onNotify }: BooksViewProps) {
         </div>
 
         {showAddBook && (
-          <form onSubmit={handleAddBook} className="mt-4 grid grid-cols-1 gap-2 rounded-xl border border-white/10 bg-[#0b1019] p-3 sm:grid-cols-5">
+          <form onSubmit={handleAddBook} className="mt-4 grid grid-cols-1 gap-2 rounded-xl border border-white/10 bg-[#0b1019] p-3 sm:grid-cols-6">
             <input
               type="text"
               required
@@ -638,6 +934,13 @@ export default function BooksView({ userId, onNotify }: BooksViewProps) {
               value={newAuthor}
               onChange={(e) => setNewAuthor(e.target.value)}
               className="rounded-lg border border-white/12 bg-[#111824] px-2.5 py-1.5 text-xs text-white outline-none"
+            />
+            <input
+              type="text"
+              placeholder="ISBN (opcional)"
+              value={newIsbn}
+              onChange={(e) => setNewIsbn(e.target.value)}
+              className="rounded-lg border border-white/12 bg-[#111824] px-2.5 py-1.5 text-xs font-mono text-white outline-none"
             />
             <input
               type="number"
@@ -659,7 +962,8 @@ export default function BooksView({ userId, onNotify }: BooksViewProps) {
               </select>
               <button
                 type="submit"
-                className="rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-[#04130d] hover:bg-emerald-400"
+                disabled={addingEnrich}
+                className="rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-[#04130d] hover:bg-emerald-400 disabled:opacity-60"
               >
                 Salvar
               </button>
@@ -675,46 +979,98 @@ export default function BooksView({ userId, onNotify }: BooksViewProps) {
           <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-2">
             {filteredBooks.map((book) => {
               const bookHighlights = store.highlights.filter(
-                (h) => h.bookTitle.toLowerCase() === book.title.toLowerCase(),
+                (h) => normBookKey(h.bookTitle) === normBookKey(book.title),
               );
               const isExpanded = expandedBookId === book.id;
+              const safeCover = book.coverUrl && isSafeHttpUrl(book.coverUrl) ? book.coverUrl : '';
               return (
                 <div
                   key={book.id}
-                  className="rounded-xl border border-white/[0.08] bg-[#0b1019] p-4"
+                  data-book-card={book.id}
+                  className="rounded-xl border border-white/[0.08] bg-[#0b1019] p-3.5 transition hover:border-white/20"
                 >
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0">
-                      <h3 className="truncate text-sm font-semibold text-white">{book.title}</h3>
-                      <p className="truncate text-xs text-[#8d9fb6]">
-                        {book.author}
-                        {book.pages ? ` · ${book.pagesRead || 0}/${book.pages} pág.` : ''}
-                        {book.rating ? ` · ★ ${book.rating.toFixed(1)}` : ''}
-                      </p>
-                    </div>
-                    <div className="flex shrink-0 items-center gap-1.5">
-                      <select
-                        aria-label={`Status de ${book.title}`}
-                        value={book.status}
-                        onChange={(e) => handleStatusChange(book.id, e.target.value as BookStatus)}
-                        className="rounded-md border border-white/12 bg-[#111824] px-2 py-1 text-[11px] text-white outline-none"
-                      >
-                        <option value="READING">Lendo</option>
-                        <option value="COMPLETED">Concluído</option>
-                        <option value="PLANNING">Quero ler</option>
-                      </select>
-                      <button
-                        type="button"
-                        aria-label={`Remover ${book.title}`}
-                        onClick={() => handleDeleteBook(book.id)}
-                        className="rounded-md border border-white/10 p-1 text-[#8d9fb6] hover:border-rose-400/40 hover:text-rose-300"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                      </button>
+                  <div className="flex items-start gap-3">
+                    <button
+                      type="button"
+                      onClick={() => setSelectedBookId(book.id)}
+                      className="aspect-[2/3] w-14 shrink-0 overflow-hidden rounded-lg border border-white/10 bg-[#090d14]"
+                      aria-label={`Abrir dossiê de ${book.title}`}
+                    >
+                      <MediaImage
+                        src={safeCover}
+                        alt={book.title}
+                        title={book.title}
+                        kind="manga"
+                      />
+                    </button>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-start justify-between gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setSelectedBookId(book.id)}
+                          className="min-w-0 text-left"
+                        >
+                          <h3 className="truncate text-sm font-semibold text-white hover:text-[#eab56b]">
+                            {book.title}
+                          </h3>
+                          <p className="truncate text-xs text-[#8d9fb6]">
+                            {book.author}
+                            {book.year ? ` · ${book.year}` : ''}
+                            {book.pages ? ` · ${book.pagesRead || 0}/${book.pages} pág.` : ''}
+                            {book.rating ? ` · ★ ${book.rating.toFixed(1)}` : ''}
+                          </p>
+                        </button>
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          <select
+                            aria-label={`Status de ${book.title}`}
+                            value={book.status}
+                            onChange={(e) => handleStatusChange(book.id, e.target.value as BookStatus)}
+                            className="rounded-md border border-white/12 bg-[#111824] px-2 py-1 text-[11px] text-white outline-none"
+                          >
+                            <option value="READING">Lendo</option>
+                            <option value="COMPLETED">Concluído</option>
+                            <option value="PLANNING">Quero ler</option>
+                          </select>
+                          <button
+                            type="button"
+                            aria-label={`Remover ${book.title}`}
+                            onClick={() => handleDeleteBook(book.id)}
+                            className="rounded-md border border-white/10 p-1 text-[#8d9fb6] hover:border-rose-400/40 hover:text-rose-300"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                        <span className="rounded border border-white/10 bg-white/[0.04] px-1.5 py-0.5 text-[10px] text-[#9eb0c7]">
+                          {SOURCE_LABELS[book.source]}
+                        </span>
+                        {(book.enrichedSources || []).map((src) => (
+                          <span
+                            key={src}
+                            className="rounded border border-sky-400/25 bg-sky-500/10 px-1.5 py-0.5 text-[10px] text-sky-200"
+                          >
+                            {src === 'google-books' ? 'Google Books' : 'Open Library'}
+                          </span>
+                        ))}
+                        {book.notes?.trim() && (
+                          <span className="rounded border border-amber-400/25 bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-200">
+                            Com notas
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setSelectedBookId(book.id)}
+                          className="ml-auto text-[11px] font-medium text-[#eab56b] hover:underline"
+                        >
+                          Abrir dossiê →
+                        </button>
+                      </div>
                     </div>
                   </div>
                   {bookHighlights.length > 0 && (
-                    <div className="mt-2">
+                    <div className="mt-2.5">
                       <button
                         type="button"
                         onClick={() => setExpandedBookId(isExpanded ? null : book.id)}

@@ -49,6 +49,11 @@ import {
   type CachedCharacterPortrait,
 } from '@/src/lib/avatarCatalog';
 import {
+  BOOKS_UPDATED_EVENT,
+  readBooksStore,
+  type BookEntry,
+} from '@/src/lib/books';
+import {
   addProfileSection,
   getProfileLayoutStorageKey,
   hideProfileSection,
@@ -129,10 +134,11 @@ type NavShortcutSection =
   | 'series'
   | 'filmes'
   | 'quadrinhos'
+  | 'livros'
   | 'acompanhamento'
   | 'retrospectiva';
 
-type Top5MediaTab = 'mangas' | 'animes' | 'series' | 'filmes' | 'quadrinhos';
+type Top5MediaTab = 'mangas' | 'animes' | 'series' | 'filmes' | 'quadrinhos' | 'livros';
 
 type Top5Map = Record<Top5MediaTab, string[]>;
 
@@ -142,6 +148,7 @@ const EMPTY_TOP5: Top5Map = {
   series: [],
   filmes: [],
   quadrinhos: [],
+  livros: [],
 };
 
 const TOP5_TABS: Array<{ key: Top5MediaTab; label: string; accent: string }> = [
@@ -150,6 +157,7 @@ const TOP5_TABS: Array<{ key: Top5MediaTab; label: string; accent: string }> = [
   { key: 'series', label: 'Séries', accent: 'text-violet-300' },
   { key: 'filmes', label: 'Filmes', accent: 'text-sky-300' },
   { key: 'quadrinhos', label: 'Quadrinhos', accent: 'text-emerald-300' },
+  { key: 'livros', label: 'Livros', accent: 'text-amber-300' },
 ];
 
 interface ProfileViewProps {
@@ -161,6 +169,7 @@ interface ProfileViewProps {
   seriesGroups?: AnimeSeriesGroup[];
   movieGroups?: AnimeSeriesGroup[];
   comicsEntries?: ComicEntry[];
+  booksEntries?: BookEntry[];
   watchEvents: WatchEvent[];
   animeGroups: AnimeSeriesGroup[];
   animeMetadata: Record<string, AnimeSeriesMetadata>;
@@ -192,6 +201,7 @@ interface ProfileViewProps {
   onOpenAnimeAniList: (id: number, discoverMedia?: AniListMedia) => void;
   onOpenTmdb?: (tmdbId: number, mediaType: TmdbMediaType) => void;
   onOpenComic?: (comicId: string) => void;
+  onOpenBook?: (bookId: string) => void;
   onNavigateSection?: (section: NavShortcutSection) => void;
   layoutEditToken?: number;
   readOnly?: boolean;
@@ -206,6 +216,7 @@ export function ProfileView({
   seriesGroups = [],
   movieGroups = [],
   comicsEntries = [],
+  booksEntries: booksEntriesProp,
   watchEvents,
   animeGroups,
   animeMetadata,
@@ -233,6 +244,7 @@ export function ProfileView({
   onOpenAnimeAniList,
   onOpenTmdb,
   onOpenComic,
+  onOpenBook,
   onNavigateSection,
   layoutEditToken = 0,
   readOnly = false,
@@ -243,6 +255,22 @@ export function ProfileView({
   );
   const coverCache = syncedCoverCache ?? (readOnly ? {} : localCoverCache);
   const recentBatchLookupSigRef = useRef('');
+
+  const [localBooksStore, setLocalBooksStore] = useState<BookEntry[]>(() =>
+    readOnly || booksEntriesProp !== undefined ? [] : readBooksStore(currentUserId).books,
+  );
+  useEffect(() => {
+    if (readOnly || booksEntriesProp !== undefined) return;
+    const syncBooks = () => setLocalBooksStore(readBooksStore(currentUserId).books);
+    syncBooks();
+    window.addEventListener(BOOKS_UPDATED_EVENT, syncBooks);
+    window.addEventListener('storage', syncBooks);
+    return () => {
+      window.removeEventListener(BOOKS_UPDATED_EVENT, syncBooks);
+      window.removeEventListener('storage', syncBooks);
+    };
+  }, [readOnly, booksEntriesProp, currentUserId]);
+  const effectiveBooksEntries = booksEntriesProp ?? localBooksStore;
 
   const profileStorageKey = useMemo(
     () => (username || 'default').trim().toLowerCase().replace(/[^a-z0-9_-]/g, '_') || 'default',
@@ -313,6 +341,7 @@ export function ProfileView({
         series: Array.isArray(parsed.series) ? parsed.series.map(String).slice(0, 5) : [],
         filmes: Array.isArray(parsed.filmes) ? parsed.filmes.map(String).slice(0, 5) : [],
         quadrinhos: Array.isArray(parsed.quadrinhos) ? parsed.quadrinhos.map(String).slice(0, 5) : [],
+        livros: Array.isArray(parsed.livros) ? parsed.livros.map(String).slice(0, 5) : [],
       };
     } catch {
       return EMPTY_TOP5;
@@ -1124,12 +1153,34 @@ export function ProfileView({
       };
     });
 
+    const livros: Candidate[] = effectiveBooksEntries.map((b) => {
+      const sText = normalizeSearchStylizedText(
+        [b.title, b.author, b.illustrator, b.isbn, ...(b.tags || [])].filter(Boolean).join(' '),
+      );
+      return {
+        id: `book:${b.id}`,
+        title: b.title,
+        baseTitle: stripSub(b.title),
+        year: b.year ?? null,
+        format: 'BOOK',
+        popularity: b.pages || 0,
+        score: b.rating || 0,
+        coverUrl: b.coverUrl && isSafeHttpUrl(b.coverUrl) ? b.coverUrl : '',
+        searchText: sText,
+        altTitlesText: sText,
+        collectionText: '',
+        kind: 'manga',
+        open: () => onOpenBook?.(b.id),
+      };
+    });
+
     return {
       mangas,
       animes: withHomonymYears(animesRaw),
       series: withHomonymYears(seriesRaw),
       filmes: withHomonymYears(filmesRaw),
       quadrinhos,
+      livros,
     };
   }, [
     mangaEntries,
@@ -1138,6 +1189,7 @@ export function ProfileView({
     seriesGroups,
     movieGroups,
     comicsEntries,
+    effectiveBooksEntries,
     manualWatchEntries,
     animeMetadata,
     coverCache,
@@ -1148,6 +1200,7 @@ export function ProfileView({
     onOpenAnimeSeries,
     onOpenTmdb,
     onOpenComic,
+    onOpenBook,
   ]);
 
   const activeTop5Pool = top5PoolByTab[top5Tab];
@@ -1494,6 +1547,13 @@ export function ProfileView({
       .sort((a, b) => b.latestDate.localeCompare(a.latestDate))
       .slice(0, 6);
   }, [movieGroups]);
+
+  const recentBooks = useMemo(() => {
+    return effectiveBooksEntries
+      .slice()
+      .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+      .slice(0, 12);
+  }, [effectiveBooksEntries]);
 
   function openWatchGroupOrTmdb(group: AnimeSeriesGroup, fallbackType: TmdbMediaType) {
     const saved = animeMetadata[group.id];
@@ -2367,6 +2427,69 @@ export function ProfileView({
                             </p>
                             <p className="text-[11px] text-sky-300/90">
                               {group.completeCount > 0 || latestRow?.completed ? 'Concluído' : 'Registrado'}
+                            </p>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </section>
+              );
+            }
+
+            case 'recent-books': {
+              const items = recentBooks.slice(0, limit ?? 6);
+              if (items.length === 0) return null;
+              return (
+                <section
+                  data-section="profile-recent-books"
+                  className="rounded-2xl border border-white/[0.07] bg-[#111824] p-5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h2 className="font-display text-base font-semibold text-white">{title}</h2>
+                    {onNavigateSection && (
+                      <button
+                        type="button"
+                        onClick={() => onNavigateSection('livros')}
+                        className="text-xs font-medium text-amber-300 hover:underline"
+                      >
+                        Ver todos →
+                      </button>
+                    )}
+                  </div>
+                  <div className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                    {items.map((book) => {
+                      const cardArt = book.coverUrl && isSafeHttpUrl(book.coverUrl) ? book.coverUrl : '';
+                      const statusLabel =
+                        book.status === 'COMPLETED'
+                          ? 'Concluído'
+                          : book.status === 'READING'
+                            ? 'Lendo'
+                            : 'Quero ler';
+                      return (
+                        <button
+                          key={book.id}
+                          type="button"
+                          onClick={() => onOpenBook?.(book.id)}
+                          className="flex items-center gap-3.5 rounded-xl border border-white/[0.08] bg-[#0c121c] p-3.5 text-left transition hover:border-amber-400/50"
+                        >
+                          <div className="aspect-[2/3] w-14 shrink-0 overflow-hidden rounded-lg border border-white/10 bg-[#090d14]">
+                            <MediaImage
+                              src={cardArt}
+                              alt={book.title}
+                              title={book.title}
+                              kind="manga"
+                            />
+                          </div>
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <p className="truncate text-sm font-semibold text-white">{book.title}</p>
+                            <p className="truncate text-xs text-[#8d9fb6]">
+                              {book.author}
+                              {book.year ? ` · ${book.year}` : ''}
+                            </p>
+                            <p className="text-[11px] text-amber-300/90">
+                              {statusLabel}
+                              {book.pages ? ` · ${book.pagesRead || 0}/${book.pages} pág.` : ''}
                             </p>
                           </div>
                         </button>

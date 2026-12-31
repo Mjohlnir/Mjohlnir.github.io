@@ -4,6 +4,7 @@ export type ProfileSectionId =
   | 'recent-animes'
   | 'recent-series'
   | 'recent-movies'
+  | 'recent-books'
   | 'genres'
   | 'status'
   | 'formats'
@@ -71,6 +72,15 @@ export const PROFILE_SECTION_META: Record<ProfileSectionId, ProfileSectionMeta> 
     minLimit: 2,
     maxLimit: 12,
   },
+  'recent-books': {
+    id: 'recent-books',
+    defaultTitle: 'Livros recentes',
+    description: 'Últimos livros lidos ou atualizados na sua estante.',
+    column: 'center',
+    defaultLimit: 6,
+    minLimit: 2,
+    maxLimit: 12,
+  },
   genres: {
     id: 'genres',
     defaultTitle: 'Gêneros favoritos',
@@ -124,6 +134,7 @@ export const DEFAULT_PROFILE_LAYOUT: ProfileSectionConfig[] = [
   { id: 'recent-animes', visible: true, limit: 6 },
   { id: 'recent-series', visible: true, limit: 6 },
   { id: 'recent-movies', visible: true, limit: 6 },
+  { id: 'recent-books', visible: true, limit: 6 },
   { id: 'activity-charts', visible: true },
   { id: 'longest-reads', visible: true, limit: 5 },
   { id: 'score-histogram', visible: true },

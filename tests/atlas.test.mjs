@@ -15629,7 +15629,7 @@ test('135. Prompt 6: páginas dedicadas de Estúdios e Pessoas, busca de pessoas
   assert.match(appSrc, /<StudioDossierModal\s+variant="page"/);
   assert.match(appSrc, /<PersonDossierModal\s+variant="page"/);
   assert.match(appSrc, /section === 'livros'/);
-  assert.match(appSrc, /<BooksView userId=\{user\.id\}/);
+  assert.match(appSrc, /<BooksView\s+userId=\{user\.id\}/);
   assert.match(fs.readFileSync('src/components/SidebarNav.tsx', 'utf8'), /id: 'livros'/);
   assert.match(fs.readFileSync('src/types/atlas.ts', 'utf8'), /\| 'livros'/);
 
@@ -15732,4 +15732,236 @@ test('135. Prompt 6: páginas dedicadas de Estúdios e Pessoas, busca de pessoas
   assert.doesNotMatch(appSrc, /count:\s*'exact'/);
 });
 
+test('136. Onda 1: persistência real de Livros/timer, enriquecimento Google Books + Open Library, Skoob JSON/CSV, dossiê com Obras associadas e Top 5/recentes no Perfil', async () => {
+  const fs = require('node:fs');
+  const books = loadTsModule('src/lib/books.ts');
+  const enrich = loadTsModule('src/lib/bookEnrichment.ts');
+  const rel = loadTsModule('src/lib/bookRelations.ts');
+  const layout = loadTsModule('src/lib/profileLayout.ts');
+  const tmdb = loadTsModule('src/lib/tmdb.ts');
+  const mediaHelpers = loadTsModule('src/lib/mediaHelpers.ts');
 
+  // 1. Persistência real em localStorage (livros, status, notas e timer ativo sobrevivem a reload)
+  const mem = new Map();
+  const prevLS = globalThis.localStorage;
+  globalThis.localStorage = {
+    getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => mem.set(k, String(v)),
+    removeItem: (k) => mem.delete(k),
+    clear: () => mem.clear(),
+  };
+  try {
+    const t0 = 1_700_000_000_000;
+    const savedOk = books.writeBooksStore(
+      {
+        books: [
+          {
+            id: 'book:o-hobbit:j-r-r-tolkien',
+            title: 'O Hobbit',
+            author: 'J. R. R. Tolkien',
+            status: 'READING',
+            pages: 336,
+            pagesRead: 120,
+            notes: 'Anotação persistente de leitura.',
+            source: 'manual',
+            createdAt: t0,
+            updatedAt: t0,
+          },
+        ],
+        sessions: [],
+        highlights: [],
+      },
+      'user-abc',
+    );
+    assert.equal(savedOk, true);
+    const reloaded = books.readBooksStore('user-abc');
+    assert.equal(reloaded.books.length, 1);
+    assert.equal(reloaded.books[0].title, 'O Hobbit');
+    assert.equal(reloaded.books[0].status, 'READING');
+    assert.equal(reloaded.books[0].notes, 'Anotação persistente de leitura.');
+
+    const timerSaved = books.writeBookTimer(
+      books.startBookTimer('book:o-hobbit:j-r-r-tolkien', 'O Hobbit', t0),
+      'user-abc',
+    );
+    assert.equal(timerSaved, true);
+    const timerReloaded = books.readBookTimer('user-abc');
+    assert.equal(timerReloaded?.running, true);
+    assert.equal(books.getBookTimerElapsedMs(timerReloaded, t0 + 95_000), 95_000);
+
+    // Isolamento por userId
+    assert.equal(books.readBooksStore('other-user').books.length, 0);
+    assert.equal(books.readBookTimer('other-user'), null);
+  } finally {
+    globalThis.localStorage = prevLS;
+  }
+
+  // 2. Importadores Skoob JSON e CSV (ponto e vírgula)
+  const skoobJson = JSON.stringify({
+    livros: [
+      {
+        title: 'O Senhor dos Anéis: A Sociedade do Anel',
+        author: 'J. R. R. Tolkien',
+        rating: 5,
+        status: 'lido',
+        pages: 576,
+        isbn: '9788595084759',
+      },
+    ],
+  });
+  const sj = books.parseSkoobJson(skoobJson, 100);
+  assert.equal(sj.format, 'skoob');
+  assert.equal(sj.books.length, 1);
+  assert.equal(sj.books[0].status, 'COMPLETED');
+  assert.equal(sj.books[0].rating, 10);
+  assert.equal(sj.books[0].source, 'skoob');
+
+  const skoobCsv = [
+    'titulo;autor;nota;estante;paginas',
+    '"Duna";"Frank Herbert";4.5;"lendo";688',
+  ].join('\n');
+  const sc = books.parseCalibreOrGoodreadsCsv(skoobCsv, 100);
+  assert.equal(sc.format, 'skoob');
+  assert.equal(sc.books.length, 1);
+  assert.equal(sc.books[0].status, 'READING');
+  assert.equal(sc.books[0].rating, 9);
+
+  // 3. Enriquecimento duplo (Google Books + Open Library fallback)
+  const mockFetch = async (url) => {
+    const s = String(url);
+    if (s.includes('googleapis.com/books/v1/volumes')) {
+      return {
+        ok: true,
+        json: async () => ({
+          items: [
+            {
+              id: 'gb-1',
+              volumeInfo: {
+                title: 'O Hobbit',
+                authors: ['J. R. R. Tolkien'],
+                publishedDate: '1937',
+                pageCount: 336,
+                imageLinks: { thumbnail: 'http://books.google.com/thumb.jpg&edge=curl' },
+                industryIdentifiers: [{ type: 'ISBN_13', identifier: '9788595084742' }],
+              },
+            },
+          ],
+        }),
+      };
+    }
+    if (s.includes('openlibrary.org/search.json')) {
+      return {
+        ok: true,
+        json: async () => ({
+          docs: [
+            {
+              key: '/works/OL262758W',
+              title: 'The Hobbit',
+              author_name: ['J. R. R. Tolkien'],
+              first_publish_year: 1937,
+              contributor: ['Alan Lee (Illustrator)'],
+            },
+          ],
+        }),
+      };
+    }
+    if (s.includes('openlibrary.org/works/OL262758W.json')) {
+      return {
+        ok: true,
+        json: async () => ({
+          description: 'Bilbo Bolseiro parte em uma jornada inesperada.',
+        }),
+      };
+    }
+    return { ok: false, json: async () => ({}) };
+  };
+  const enriched = await enrich.enrichBookMetadata(
+    { title: 'O Hobbit', author: 'J. R. R. Tolkien' },
+    { force: true, fetchImpl: mockFetch, delayMs: 0 },
+  );
+  assert.ok(enriched);
+  assert.deepEqual(enriched.sources.sort(), ['google-books', 'open-library']);
+  assert.equal(enriched.coverUrl, 'https://books.google.com/thumb.jpg');
+  assert.equal(enriched.synopsis, 'Bilbo Bolseiro parte em uma jornada inesperada.');
+  assert.equal(enriched.illustrator, 'Alan Lee (Illustrator)');
+  assert.equal(enriched.isbn, '9788595084742');
+  assert.equal(enriched.year, 1937);
+
+  const mergedBook = enrich.applyEnrichedMetadataToBook(
+    {
+      id: 'book:o-hobbit:tolkien',
+      title: 'O Hobbit',
+      author: 'J. R. R. Tolkien',
+      status: 'READING',
+      notes: 'Minha nota não pode sumir',
+      rating: 9.5,
+      source: 'manual',
+      createdAt: 1,
+      updatedAt: 1,
+    },
+    enriched,
+    2,
+  );
+  assert.equal(mergedBook.notes, 'Minha nota não pode sumir');
+  assert.equal(mergedBook.rating, 9.5);
+  assert.equal(mergedBook.status, 'READING');
+  assert.equal(mergedBook.coverUrl, 'https://books.google.com/thumb.jpg');
+
+  // 4. Obras associadas locais cruzando franquia e autor
+  const localWorks = rel.findLocalAssociatedWorksForBook(
+    { title: 'O Senhor dos Anéis: A Sociedade do Anel', author: 'J. R. R. Tolkien' },
+    {
+      movieGroups: [
+        {
+          id: 'movie:lotr1',
+          title: 'The Lord of the Rings: The Fellowship of the Ring',
+          rows: [{ id: 'r1', series: 'The Lord of the Rings', completed: true, date: '2026-01-01', production_year: 2001 }],
+          completeCount: 1,
+        },
+        {
+          id: 'movie:unrelated',
+          title: 'Parasite',
+          rows: [{ id: 'r2', series: 'Parasite', completed: true, date: '2026-01-01', production_year: 2019 }],
+          completeCount: 1,
+        },
+      ],
+      tmdbCoverCache: {
+        'movie:lotr1': { id: 120, title: 'O Senhor dos Anéis: A Sociedade do Anel', url: 'https://image.tmdb.org/t/p/w500/lotr.jpg' },
+      },
+    },
+  );
+  assert.ok(localWorks.some((w) => w.tmdbId === 120 && w.kind === 'movie'));
+  assert.ok(!localWorks.some((w) => w.title === 'Parasite'));
+
+  // 5. Dossiê de Livro, Top 5 com Livros e seção modular recent-books
+  assert.ok(layout.PROFILE_SECTION_META['recent-books']);
+  assert.ok(layout.DEFAULT_PROFILE_LAYOUT.some((s) => s.id === 'recent-books'));
+
+  const dossierSrc = fs.readFileSync('src/components/BookDossierView.tsx', 'utf8');
+  assert.match(dossierSrc, /data-page="book-dossier"/);
+  assert.match(dossierSrc, /data-section="book-associated-works"/);
+  assert.match(dossierSrc, /Obras associadas/);
+
+  const profileSrc = fs.readFileSync('src/components/ProfileView.tsx', 'utf8');
+  assert.match(profileSrc, /key:\s*'livros',\s*label:\s*'Livros'/);
+  assert.match(profileSrc, /case 'recent-books':/);
+  assert.match(profileSrc, /data-section="profile-recent-books"/);
+
+  const booksViewSrc = fs.readFileSync('src/components/BooksView.tsx', 'utf8');
+  assert.match(booksViewSrc, /storeRef\.current/);
+  assert.match(booksViewSrc, /visibilitychange/);
+  assert.match(booksViewSrc, /JSON do Skoob/);
+  assert.match(booksViewSrc, /BookDossierView/);
+
+  const appSrc = fs.readFileSync('src/App.tsx', 'utf8');
+  assert.match(appSrc, /openBookDossier/);
+  assert.match(appSrc, /booksEntries=\{ownerBooks\}/);
+  assert.match(appSrc, /livros:\s*ownerBooks\.length/);
+
+  // 6. Travas intactas
+  const edgeSrc = fs.readFileSync('supabase/functions/atlas-sync/index.ts', 'utf8');
+  assert.doesNotMatch(edgeSrc, /count:\s*'exact'/);
+  assert.doesNotMatch(appSrc, /count:\s*'exact'/);
+  assert.equal(tmdb.TMDB_MATCHER_VERSION, 10);
+  assert.equal(mediaHelpers.ANIME_MATCHER_VERSION, 4);
+});
