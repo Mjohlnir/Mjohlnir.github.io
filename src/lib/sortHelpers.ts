@@ -112,6 +112,38 @@ export function computeWeightedRating(
   return (v / (v + m)) * rating + (m / (v + m)) * priorMean;
 }
 
+/**
+ * Deterministic comparator for Bayesian-ranked movie/series lists.
+ * Prioritizes valid weighted scores descending, breaks ties by voteCount descending,
+ * then by canonical Portuguese title ascending.
+ */
+export function compareBayesianDesc(
+  scoreA: number | null | undefined,
+  votesA: number | null | undefined,
+  scoreB: number | null | undefined,
+  votesB: number | null | undefined,
+  titleA = '',
+  titleB = '',
+  minVotes = 0,
+): number {
+  const validA = typeof scoreA === 'number' && Number.isFinite(scoreA) && scoreA > 0;
+  const validB = typeof scoreB === 'number' && Number.isFinite(scoreB) && scoreB > 0;
+  if (validA !== validB) return validA ? -1 : 1;
+  if (validA && validB) {
+    const vA = typeof votesA === 'number' && Number.isFinite(votesA) && votesA > 0 ? votesA : 0;
+    const vB = typeof votesB === 'number' && Number.isFinite(votesB) && votesB > 0 ? votesB : 0;
+    const meetsA = minVotes <= 0 || vA >= minVotes;
+    const meetsB = minVotes <= 0 || vB >= minVotes;
+    if (meetsA !== meetsB && (vA > 0 || vB > 0)) {
+      return meetsA ? -1 : 1;
+    }
+    const diff = scoreB! - scoreA!;
+    if (Math.abs(diff) > 1e-6) return diff;
+    if (vB !== vA) return vB - vA;
+  }
+  return titleA || titleB ? collator.compare(titleA, titleB) : 0;
+}
+
 export const SORT_OPTION_LABELS = {
   manga: {
     recent: 'Lidos recentemente',

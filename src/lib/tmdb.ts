@@ -578,7 +578,7 @@ const THEMATIC_KEYWORD_RULES: Array<{ label: string; re: RegExp }> = [
   { label: 'Espionagem', re: /\b(?:espion|spy|spies|secret agent|agente secreto|espi[aã]o?|miss[aã]o secreta|cold war|guerra fria|intelligence agency|cia|mi6|kgb|mossad)\b/i },
   { label: 'Máfia / Crime organizado', re: /\b(?:m[aá]fia|mafia|yakuza|cartel|mobster|gangster|sindicate|sindicato do crime|fam[ií]lia criminosa|organized crime|crime organizado|tr[ií]ade|triad)\b/i },
   { label: 'Cyberpunk', re: /\b(?:cyberpunk|cyber\s*punk|megacorpora|netrunner|implante cibern|neon dystop|high tech low life|transhuman|androide?|android|replicante?|replicant)\b/i },
-  { label: 'Investigação criminal', re: /\b(?:detetiv|detective|investig|forens|polic[ií]|serial killer|homic[ií]di|assassinat|murder|per[ií]cia|cold case)\b/i },
+  { label: 'Investigação criminal', re: /\b(?:detetives?|detectives?|investig[a-zçãõ]*|forenses?|pol[ií]cia[a-z]*|serial killer|homic[ií]dios?|assassinatos?|murders?|per[ií]cia|cold case)\b/i },
   { label: 'Política', re: /\b(?:pol[ií]tic|politic|empire|imp[eé]rio|throne|trono|governo|government|conspira[cç]|senado|senate|diplom|golpe de estado|coup|monarqu|reino|kingdom)\b/i },
   { label: 'Espaço', re: /\b(?:espa[cç]o|space|astronaut|galaxy|gal[aá]xia|alien|planet|planeta|starship|nave espacial|orbital|col[oô]nia espacial)\b/i },
   { label: 'Tecnologia / IA', re: /\b(?:hacker|intelig[eê]ncia artificial|artificial intelligence|robot|rob[oô]|virtual reality|realidade virtual|simulac|singularity|algoritm)\b/i },
@@ -771,14 +771,10 @@ export function findCrossMediaAnimeMangaMatches({
     }
 
     const specificCount = matchedGenres.filter((g) => !BROAD_CROSS_MEDIA_GENRES.has(g)).length;
-    const targetHasSpecificOrKw =
-      targetKeywords.length > 0 ||
-      targetGenres.some((g) => !BROAD_CROSS_MEDIA_GENRES.has(g));
     if (
       matchedKeywords.length === 0 &&
       titleAffinity === 0 &&
-      specificCount === 0 &&
-      targetHasSpecificOrKw
+      (specificCount === 0 || matchedGenres.length < 2)
     ) {
       continue;
     }
@@ -992,14 +988,10 @@ export function findCrossMediaTmdbMatches({
     }
 
     const specificCount = matchedGenres.filter((g) => !BROAD_CROSS_MEDIA_GENRES.has(g)).length;
-    const targetHasSpecificOrKw =
-      targetKeywords.length > 0 ||
-      targetGenres.some((g) => !BROAD_CROSS_MEDIA_GENRES.has(g));
     if (
       matchedKeywords.length === 0 &&
       titleAffinity === 0 &&
-      specificCount === 0 &&
-      targetHasSpecificOrKw
+      (specificCount === 0 || matchedGenres.length < 2)
     ) {
       continue;
     }
@@ -1758,56 +1750,126 @@ export interface CachedTmdbPersonIndexEntry {
   role: string;
   photoUrl: string | null;
   count: number;
+  workTitles?: string[];
+  roles?: string[];
 }
 
 /**
- * Reads cast/crew and full person profiles already cached in localStorage
- * so GlobalSearchBar can match actors/directors (e.g., James Gandolfini, Ryan Gosling)
- * immediately without extra backend calls.
+ * Indexes cast, crew, and person profiles across memory caches AND localStorage
+ * dossier/person caches so GlobalSearchBar matches actors/directors organically
+ * with normalized tokens/prefixes and zero manual name exception lists.
  */
 export function readCachedTmdbPeopleIndex(): CachedTmdbPersonIndexEntry[] {
-  if (typeof window === 'undefined') return [];
-  const agg = new Map<number, CachedTmdbPersonIndexEntry>();
-  const add = (id: number, name: string, role: string, photoUrl?: string | null) => {
+  const agg = new Map<
+    number,
+    {
+      id: number;
+      name: string;
+      role: string;
+      photoUrl: string | null;
+      count: number;
+      worksSet: Set<string>;
+      rolesSet: Set<string>;
+    }
+  >();
+  const add = (
+    id: number,
+    name: string,
+    role: string,
+    photoUrl?: string | null,
+    workTitle?: string | null,
+  ) => {
     const cleanName = (name || '').trim();
     if (!Number.isFinite(id) || id <= 0 || !cleanName) return;
+    const cleanRole = (role || '').trim();
+    const cleanWork = (workTitle || '').trim();
     const prev = agg.get(id);
     if (prev) {
       prev.count += 1;
       if (!prev.photoUrl && photoUrl) prev.photoUrl = photoUrl;
+      if (cleanRole) prev.rolesSet.add(cleanRole);
+      if (cleanWork) prev.worksSet.add(cleanWork);
       return;
     }
-    agg.set(id, { id: Math.trunc(id), name: cleanName, role: role || 'Elenco / Equipe', photoUrl: photoUrl || null, count: 1 });
+    const worksSet = new Set<string>();
+    const rolesSet = new Set<string>();
+    if (cleanWork) worksSet.add(cleanWork);
+    if (cleanRole) rolesSet.add(cleanRole);
+    agg.set(id, {
+      id: Math.trunc(id),
+      name: cleanName,
+      role: cleanRole || 'Elenco / Equipe',
+      photoUrl: photoUrl || null,
+      count: 1,
+      worksSet,
+      rolesSet,
+    });
   };
-  try {
-    const personStore = getParsedTmdbPersonStore();
-    for (const entry of Object.values(personStore || {})) {
-      const p = entry?.person;
-      if (!p?.id || !p?.name) continue;
-      add(p.id, p.name, p.knownForDepartment || 'Elenco / Equipe', p.profileUrl || null);
+
+  const scanPerson = (p?: TmdbPersonDossier | null) => {
+    if (!p?.id || !p?.name) return;
+    add(p.id, p.name, p.knownForDepartment || 'Elenco / Equipe', p.profileUrl || null);
+    for (const c of [...(p.castCredits || []), ...(p.crewCredits || [])]) {
+      const creditWork = c.title || c.originalTitle || '';
+      if (creditWork) add(p.id, p.name, c.role || p.knownForDepartment || 'Elenco', p.profileUrl || null, creditWork);
     }
-  } catch {
-    // ignore
-  }
-  try {
-    const rawDossiers = JSON.parse(localStorage.getItem(TMDB_DOSSIER_CACHE_KEY) || '{}') as Record<
-      string,
-      { dossier?: TmdbDossier }
-    >;
-    for (const entry of Object.values(rawDossiers || {})) {
-      const d = entry?.dossier;
-      if (!d) continue;
-      for (const c of d.cast || []) {
-        if (c?.id && c?.name) add(c.id, c.name, c.character ? `Atuação (${c.character})` : 'Atuação', c.profileUrl || null);
-      }
-      for (const c of d.crew || []) {
-        if (c?.id && c?.name) add(c.id, c.name, c.job || c.department || 'Equipe', c.profileUrl || null);
+  };
+
+  const scanDossier = (d?: TmdbDossier | null) => {
+    if (!d) return;
+    const workTitle = d.ptTitle || d.title || d.englishTitle || d.originalTitle || '';
+    for (const c of d.cast || []) {
+      if (c?.id && c?.name) {
+        add(c.id, c.name, c.character ? `Atuação (${c.character})` : 'Atuação', c.profileUrl || null, workTitle);
       }
     }
-  } catch {
-    // ignore
+    for (const c of d.crew || []) {
+      if (c?.id && c?.name) {
+        add(c.id, c.name, c.job || c.department || 'Equipe', c.profileUrl || null, workTitle);
+      }
+    }
+  };
+
+  // 1) In-memory caches (covers active session even if localStorage quota is tight)
+  for (const entry of tmdbPersonMemoryCache.values()) {
+    scanPerson(entry?.person);
   }
-  return [...agg.values()];
+  for (const entry of tmdbDossierMemoryCache.values()) {
+    scanDossier(entry?.dossier);
+  }
+
+  // 2) Persistent localStorage caches
+  if (typeof window !== 'undefined') {
+    try {
+      const personStore = getParsedTmdbPersonStore();
+      for (const entry of Object.values(personStore || {})) {
+        scanPerson(entry?.person);
+      }
+    } catch {
+      // ignore
+    }
+    try {
+      const rawDossiers = JSON.parse(localStorage.getItem(TMDB_DOSSIER_CACHE_KEY) || '{}') as Record<
+        string,
+        { dossier?: TmdbDossier }
+      >;
+      for (const entry of Object.values(rawDossiers || {})) {
+        scanDossier(entry?.dossier);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  return [...agg.values()].map((item) => ({
+    id: item.id,
+    name: item.name,
+    role: item.role,
+    photoUrl: item.photoUrl,
+    count: Math.max(item.count, item.worksSet.size || 1),
+    workTitles: [...item.worksSet].slice(0, 12),
+    roles: [...item.rolesSet].slice(0, 8),
+  }));
 }
 
 export function readCachedTmdbPerson(personId: number): TmdbPersonDossier | null {

@@ -215,15 +215,15 @@ export default function UpcomingReleasesView({
           </button>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="relative">
+        <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
+          <div className="relative min-w-0 flex-1 sm:w-48 sm:flex-none">
             <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#8d9fb6]" />
             <input
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="Filtrar título ou estúdio..."
-              className="w-48 rounded-lg border border-white/12 bg-[#0b1019] py-1.5 pl-8 pr-2.5 text-xs text-white outline-none placeholder:text-[#6f8096] focus:border-white/30"
+              className="w-full rounded-lg border border-white/12 bg-[#0b1019] py-2 pl-8 pr-2.5 text-xs text-white outline-none placeholder:text-[#6f8096] focus:border-white/30 sm:py-1.5"
             />
           </div>
           {queue.length > 0 && (
@@ -235,7 +235,8 @@ export default function UpcomingReleasesView({
             type="button"
             disabled={loading}
             onClick={() => void loadSeason(season, year, 1, true)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-white/12 bg-[#0b1019] px-2.5 py-1.5 text-xs font-medium text-[#cbd5e1] transition hover:border-white/30 disabled:opacity-50"
+            aria-label="Recarregar lançamentos"
+            className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-white/12 bg-[#0b1019] text-xs font-medium text-[#cbd5e1] transition hover:border-white/30 disabled:opacity-50 sm:h-8 sm:w-8"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} aria-hidden="true" />
           </button>

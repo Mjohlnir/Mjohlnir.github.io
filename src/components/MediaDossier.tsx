@@ -1704,7 +1704,7 @@ export function MediaDossier({
       keywords,
       animeEntries: allAnimeEntries,
       mangaEntries: allMangaEntries,
-      comicsEntries,
+      comicsEntries: [],
       aliases,
       limit: 36,
     });
@@ -1735,7 +1735,7 @@ export function MediaDossier({
       ]),
     ];
     const overview = details?.description || baseEntry?.description || null;
-    const tmdbHits = findCrossMediaTmdbMatches({
+    return findCrossMediaTmdbMatches({
       genres: baseGenres,
       title: pageTitle,
       overview,
@@ -1743,21 +1743,9 @@ export function MediaDossier({
       seriesGroups,
       movieGroups,
       tmdbCoverCache,
-      limit: 18,
+      limit: 24,
     });
-    const comicHits = findCrossMediaAnimeMangaMatches({
-      genres: baseGenres,
-      title: pageTitle,
-      overview,
-      keywords: baseTags,
-      animeEntries: [],
-      mangaEntries: [],
-      comicsEntries,
-      aliases,
-      limit: 12,
-    });
-    return [...tmdbHits, ...comicHits].sort((a, b) => b.score - a.score).slice(0, 24);
-  }, [isTmdbMode, target, details, primaryMedia, pageTitle, seriesGroups, movieGroups, tmdbCoverCache, comicsEntries, aliases]);
+  }, [isTmdbMode, target, details, primaryMedia, pageTitle, seriesGroups, movieGroups, tmdbCoverCache]);
 
   const tmdbWatchGroupsByKey = useMemo(() => {
     const map = new Map<
@@ -5238,16 +5226,11 @@ export function MediaDossier({
           (safePage + 1) * RELATED_PER_PAGE,
         );
         return (
-          <section className="rounded-2xl border border-white/[0.07] bg-[#111824] p-6" data-section="temas-semelhantes">
+          <section className="rounded-2xl border border-white/[0.07] bg-[#111824] p-4 sm:p-6" data-section="temas-semelhantes">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h2 className="font-display text-lg font-semibold text-white">
-                  Animes e mangás com temas semelhantes na sua coleção
-                </h2>
-                <p className="mt-1 text-xs text-[#8d9fb6]">
-                  Conexões temáticas cruzadas entre esta obra e sua biblioteca (inclui quadrinhos).
-                </p>
-              </div>
+              <h2 className="font-display text-base font-semibold text-white sm:text-lg">
+                Animes e mangás semelhantes na sua coleção
+              </h2>
               <div className="flex items-center gap-2">
                 <span className="tabular-nums text-xs text-[#8d9fb6]">
                   {crossMediaAnimeManga.length} correspondências
@@ -5530,16 +5513,11 @@ export function MediaDossier({
           (safePage + 1) * RELATED_PER_PAGE,
         );
         return (
-          <section className="rounded-2xl border border-white/[0.07] bg-[#111824] p-6" data-section="temas-semelhantes">
+          <section className="rounded-2xl border border-white/[0.07] bg-[#111824] p-4 sm:p-6" data-section="temas-semelhantes">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h2 className="font-display text-lg font-semibold text-white">
-                  Séries, filmes e quadrinhos com temas semelhantes na sua coleção
-                </h2>
-                <p className="mt-1 text-xs text-[#8d9fb6]">
-                  Conexões temáticas cruzadas entre esta obra e sua biblioteca.
-                </p>
-              </div>
+              <h2 className="font-display text-base font-semibold text-white sm:text-lg">
+                Séries e filmes semelhantes na sua coleção
+              </h2>
               <div className="flex items-center gap-2">
                 <span className="tabular-nums text-xs text-[#8d9fb6]">
                   {crossMediaForAniList.length} correspondências

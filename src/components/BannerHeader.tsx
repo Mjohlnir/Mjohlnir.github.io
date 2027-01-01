@@ -146,18 +146,18 @@ export function BannerHeader({
       <div
         className={`relative z-10 flex flex-col justify-end ${
           fullBleed
-            ? 'mx-auto min-h-[210px] w-full max-w-[1440px] gap-4 px-4 pb-6 pt-10 sm:min-h-[250px] sm:px-6 lg:px-8'
+            ? 'mx-auto min-h-[195px] w-full max-w-[1440px] gap-3 px-3.5 pb-5 pt-9 sm:min-h-[250px] sm:gap-4 sm:px-6 sm:pb-6 sm:pt-10 lg:px-8'
             : discreet
-              ? 'min-h-[112px] gap-3 px-5 py-4 sm:min-h-[132px] sm:px-6'
+              ? 'min-h-[104px] gap-2.5 px-4 py-3.5 sm:min-h-[132px] sm:gap-3 sm:px-6 sm:py-4'
               : tall
-                ? 'min-h-[240px] gap-6 px-5 pb-6 pt-12 sm:min-h-[300px] sm:px-8 sm:pb-8'
-                : 'gap-6 p-6 sm:p-8'
+                ? 'min-h-[220px] gap-5 px-4 pb-5 pt-10 sm:min-h-[300px] sm:gap-6 sm:px-8 sm:pb-8 sm:pt-12'
+                : 'gap-5 p-4 sm:gap-6 sm:p-8'
         }`}
       >
-        <div className="flex flex-wrap items-end justify-between gap-4">
-          <div className="flex min-w-0 items-center gap-4 sm:gap-5">
+        <div className="flex flex-wrap items-end justify-between gap-3 sm:gap-4">
+          <div className="flex min-w-0 max-w-full flex-wrap items-center gap-3 sm:flex-nowrap sm:gap-5">
             {avatar ? <div className="shrink-0">{avatar}</div> : null}
-            <div className="min-w-0">
+            <div className="min-w-0 max-w-full">
               <p className="text-xs font-semibold tracking-[0.18em] text-[#eab56b]">{eyebrow}</p>
               <div className="mt-1 flex flex-wrap items-center gap-2.5">
                 <h1 className="font-display text-2xl font-bold tracking-tight text-white drop-shadow-[0_2px_8px_rgba(0,0,0,0.65)] sm:text-4xl">

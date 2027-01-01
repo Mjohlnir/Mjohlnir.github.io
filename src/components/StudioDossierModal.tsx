@@ -294,7 +294,7 @@ export default function StudioDossierModal({
         onClick={(e) => e.stopPropagation()}
       >
         {variant === 'page' ? (
-          <div className="flex items-center justify-between border-b border-white/[0.08] px-6 py-3 md:px-8">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.08] px-4 py-3 sm:px-6 md:px-8">
             <button
               type="button"
               onClick={onClose}
@@ -659,7 +659,7 @@ export default function StudioDossierModal({
 
   return (
     <div
-      className="fixed inset-0 z-[92] flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs"
+      className="fixed inset-0 z-[92] flex items-center justify-center bg-black/75 p-2 backdrop-blur-xs sm:p-4"
       role="dialog"
       aria-modal="true"
       aria-label={`Catálogo de ${studio.name}`}

@@ -683,15 +683,15 @@ export default function BookDossierView({
 
       {/* Synopsis + Personal Notes */}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)]">
-        <section className="rounded-2xl border border-white/[0.08] bg-[#111824] p-5">
+        <section className="rounded-2xl border border-white/[0.08] bg-[#111824] p-4 sm:p-5">
           <h2 className="font-display text-sm font-semibold text-white">Sinopse</h2>
           <p className="mt-2.5 whitespace-pre-line text-sm leading-relaxed text-[#cbd5e1]">
             {book.synopsis || 'Nenhuma sinopse cadastrada ainda. Clique em "Atualizar dados" para buscar no Google Books e Open Library.'}
           </p>
         </section>
 
-        <section className="rounded-2xl border border-white/[0.08] bg-[#111824] p-5">
-          <div className="flex items-center justify-between">
+        <section className="rounded-2xl border border-white/[0.08] bg-[#111824] p-4 sm:p-5">
+          <div className="flex items-center justify-between gap-2">
             <h2 className="font-display text-sm font-semibold text-white">Notas pessoais</h2>
             <span className="text-[11px] text-[#7c8da5]">Salvo automaticamente</span>
           </div>
@@ -712,7 +712,7 @@ export default function BookDossierView({
       {/* Associated Works */}
       <section
         data-section="book-associated-works"
-        className="rounded-2xl border border-white/[0.08] bg-[#111824] p-5"
+        className="rounded-2xl border border-white/[0.08] bg-[#111824] p-4 sm:p-5"
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="flex items-center gap-2 font-display text-base font-semibold text-white">

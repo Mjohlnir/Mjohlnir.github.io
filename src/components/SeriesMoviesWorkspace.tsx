@@ -64,6 +64,7 @@ import {
 } from '@/src/lib/progress';
 import { doesReviewMatchMedia } from '@/src/lib/reviews';
 import {
+  compareBayesianDesc,
   compareOptionalNumberDesc,
   computeBayesianPriorMean,
   computeWeightedRating,
@@ -655,11 +656,14 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
           );
         }
         if (sort === 'public') {
-          return compareOptionalNumberDesc(
+          return compareBayesianDesc(
             bayesianStats.scoreByGroupId.get(a.group.id) ?? null,
+            a.voteCount,
             bayesianStats.scoreByGroupId.get(b.group.id) ?? null,
+            b.voteCount,
             a.displayTitle,
             b.displayTitle,
+            bayesianStats.minVotes,
           );
         }
         if (sort === 'popular') {

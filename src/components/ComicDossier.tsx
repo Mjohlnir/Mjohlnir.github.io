@@ -29,7 +29,7 @@ import type {
 import { inferComicPublicationStatus, stripComicHtml } from '@/src/lib/comicsApi';
 import { fetchComicDetailCloud } from '@/src/lib/cloud';
 import { isSafeHttpUrl, resolveCoverUrl, resolveTrailerEmbedUrl } from '@/src/lib/mediaHelpers';
-import { findCrossMediaAnimeMangaMatches, findCrossMediaTmdbMatches } from '@/src/lib/tmdb';
+import { findCrossMediaAnimeMangaMatches } from '@/src/lib/tmdb';
 import { MediaImage } from '@/src/components/MediaImage';
 import { ProgressBar } from '@/src/components/ProgressBar';
 import { CommunityReviewsPanel } from '@/src/components/CommunityReviewsPanel';
@@ -125,29 +125,19 @@ export const ComicDossier: React.FC<ComicDossierProps> = ({
   const [recsPage, setRecsPage] = useState(0);
   const crossMediaRecs = useMemo(() => {
     const terms = [...(comic.genres || []), ...(comic.concepts || [])];
-    const animeMangaComics = findCrossMediaAnimeMangaMatches({
+    const similarComics = findCrossMediaAnimeMangaMatches({
       genres: terms,
       title: comic.title,
       overview: comic.description || comic.deck || null,
       keywords: terms,
-      animeEntries: allAnimeEntries,
-      mangaEntries: allMangaEntries,
+      animeEntries: [],
+      mangaEntries: [],
       comicsEntries: comicsEntries.filter((c) => c.id !== comic.id),
       aliases,
-      limit: 18,
+      limit: 24,
     });
-    const tmdbHits = findCrossMediaTmdbMatches({
-      genres: terms,
-      title: comic.title,
-      overview: comic.description || comic.deck || null,
-      keywords: terms,
-      seriesGroups,
-      movieGroups,
-      tmdbCoverCache,
-      limit: 12,
-    });
-    return [...animeMangaComics, ...tmdbHits].sort((a, b) => b.score - a.score).slice(0, 24);
-  }, [comic, allAnimeEntries, allMangaEntries, comicsEntries, seriesGroups, movieGroups, tmdbCoverCache, aliases]);
+    return similarComics.sort((a, b) => b.score - a.score).slice(0, 24);
+  }, [comic, comicsEntries, aliases]);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [openReviewSignal, setOpenReviewSignal] = useState(0);
@@ -877,10 +867,10 @@ export const ComicDossier: React.FC<ComicDossierProps> = ({
         const safePage = Math.min(recsPage, totalPages - 1);
         const visible = crossMediaRecs.slice(safePage * PER_PAGE, (safePage + 1) * PER_PAGE);
         return (
-          <section className="rounded-2xl border border-white/[0.07] bg-[#111824] p-6" data-section="comic-recomendacoes">
+          <section className="rounded-2xl border border-white/[0.07] bg-[#111824] p-4 sm:p-6" data-section="comic-recomendacoes">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <h2 className="font-display text-lg font-semibold text-white">
-                Recomendações e semelhantes ({crossMediaRecs.length})
+              <h2 className="font-display text-base font-semibold text-white sm:text-lg">
+                Quadrinhos semelhantes ({crossMediaRecs.length})
               </h2>
               {totalPages > 1 && (
                 <div className="flex items-center gap-1.5">

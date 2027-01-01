@@ -505,24 +505,24 @@ export function SidebarNav({
           </div>
 
           {!readOnly && (
-            <div className="flex shrink-0 items-center gap-2">
+            <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
               <button
                 type="button"
                 disabled={syncing}
                 onClick={onSyncAniList}
                 aria-label="Sincronizar tudo (AniList, feed, Jellyfin e Plex)"
                 title="Sincroniza mangás, animes, feed de atividades e bibliotecas conectadas (Jellyfin e Plex)"
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[#eab56b] px-3 py-1.5 text-xs font-bold text-[#140e06] disabled:opacity-60"
+                className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#eab56b] px-2.5 text-xs font-bold text-[#140e06] disabled:opacity-60 min-[400px]:px-3"
               >
-                <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} aria-hidden="true" />
-                <span>{syncing ? (syncStatusLabel || 'Sync…') : 'Sincronizar'}</span>
+                <RefreshCw className={`h-3.5 w-3.5 shrink-0 ${syncing ? 'animate-spin' : ''}`} aria-hidden="true" />
+                <span className="hidden min-[400px]:inline">{syncing ? (syncStatusLabel || 'Sync…') : 'Sincronizar'}</span>
               </button>
               {onShareProfile && (
                 <button
                   type="button"
                   onClick={onShareProfile}
                   aria-label="Compartilhar perfil"
-                  className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-white/10 bg-[#111824] text-[#eab56b]"
+                  className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-white/10 bg-[#111824] text-[#eab56b]"
                 >
                   <Share2 className="h-4 w-4" aria-hidden="true" />
                 </button>
@@ -531,7 +531,7 @@ export function SidebarNav({
                 type="button"
                 onClick={onEditProfile}
                 aria-label="Editar perfil"
-                className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-white/10 bg-[#111824] text-[#cbd5e1]"
+                className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-white/10 bg-[#111824] text-[#cbd5e1]"
               >
                 <UserCog className="h-4 w-4" aria-hidden="true" />
               </button>

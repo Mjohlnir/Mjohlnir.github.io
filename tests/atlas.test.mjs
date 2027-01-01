@@ -2908,7 +2908,7 @@ test('TMDB SSR: SeriesMoviesWorkspace enriquece capas/gêneros e MediaDossier re
     title: 'O Senhor dos Anéis: A Sociedade do Anel',
     originalTitle: 'The Lord of the Rings: The Fellowship of the Ring',
     tagline: 'Um anel para a todos governar.',
-    overview: 'Em uma terra fantástica, um jovem hobbit recebe a missão de destruir o Um Anel.',
+    overview: 'Em uma terra fantástica, um jovem hobbit recebe a missão de proteger o reino e destruir o Um Anel.',
     posterUrl: 'https://image.tmdb.org/t/p/w500/lotr1-poster.jpg',
     backdropUrl: 'https://image.tmdb.org/t/p/w1280/lotr1-backdrop.jpg',
     genres: ['Aventura', 'Fantasia', 'Ação'],
@@ -3043,6 +3043,7 @@ test('TMDB SSR: SeriesMoviesWorkspace enriquece capas/gêneros e MediaDossier re
             id: 30002,
             title: { romaji: 'Berserk', english: 'Berserk' },
             genres: ['Action', 'Adventure', 'Fantasy'],
+            tags: [{ name: 'Kingdom', rank: 90 }],
             averageScore: 93,
           },
         },
@@ -3073,7 +3074,7 @@ test('TMDB SSR: SeriesMoviesWorkspace enriquece capas/gêneros e MediaDossier re
   assert.match(dossierHtml, /O Senhor dos Anéis \(Coleção\)/);
   assert.match(dossierHtml, /As Duas Torres/);
   assert.match(dossierHtml, /O Hobbit: Uma Jornada Inesperada/);
-  assert.match(dossierHtml, /Animes e mangás com temas semelhantes na sua coleção/);
+  assert.match(dossierHtml, /Animes e mangás semelhantes na sua coleção/);
   assert.match(dossierHtml, /Berserk/);
   assert.match(dossierHtml, /tt0120737/);
   assert.match(dossierHtml, /New Line Cinema/);
@@ -12008,7 +12009,7 @@ test('Prompt 10 Etapa 2: colisão movie/tv TMDB ID, fim de Episódio ?, Ψ→psi
     title: 'Série Teste',
     originalTitle: 'Test Series',
     year: 2022,
-    overview: 'Sinopse principal da série.',
+    overview: 'Sinopse principal da série sobre um detetive em busca de pistas.',
     genres: ['Sci-Fi & Fantasy', 'Action & Adventure'],
     tmdbUrl: 'https://www.themoviedb.org/tv/1892',
     imdbId: 'tt1234567',
@@ -12030,7 +12031,24 @@ test('Prompt 10 Etapa 2: colisão movie/tv TMDB ID, fim de Episódio ?, Ψ→psi
     React.createElement(MediaDossier, {
       target: { kind: 'tmdb', mediaType: 'tv', tmdbId: 1892 },
       initialTmdbDossier: sampleTmdbDossier,
-      allMangaEntries: [],
+      allMangaEntries: [
+        {
+          id: 501,
+          anilist_id: 501,
+          media_type: 'MANGA',
+          status: 'COMPLETED',
+          progress: 12,
+          score: 9,
+          media: {
+            id: 501,
+            title: { romaji: 'Mangá Investigação', english: 'Detective Manga' },
+            genres: ['Mystery'],
+            description: 'A detective solves a cold case mystery.',
+            averageScore: 84,
+            status: 'FINISHED',
+          },
+        },
+      ],
       allAnimeEntries: [],
       comicsEntries: [
         {
@@ -12089,8 +12107,9 @@ test('Prompt 10 Etapa 2: colisão movie/tv TMDB ID, fim de Episódio ?, Ψ→psi
   assert.match(tmdbHtml, /1\/2/);
   assert.match(tmdbHtml, /Relacionado 12/);
   assert.doesNotMatch(tmdbHtml, /Relacionado 13/);
-  // Comic cross-media match rendered
-  assert.match(tmdbHtml, /Quadrinho Fantasia/);
+  // Domain isolation: TMDB dossier shows anime/manga match and does NOT mix comics
+  assert.match(tmdbHtml, /Detective Manga/);
+  assert.doesNotMatch(tmdbHtml, /Quadrinho Fantasia/);
 
   // Manual watch button hidden in readOnly mode
   const readOnlyHtml = renderToStaticMarkup(
@@ -12129,12 +12148,14 @@ test('Prompt 10 Etapa 2: colisão movie/tv TMDB ID, fim de Episódio ?, Ψ→psi
       type: 'ANIME',
       title: { romaji: `Fantasy Anime ${i}` },
       genres: ['Fantasy', 'Adventure'],
+      tags: [{ name: 'Kingdom', rank: 90 }],
       averageScore: 80,
     },
   }));
   const crossMatches = tmdb.findCrossMediaAnimeMangaMatches({
     genres: ['Sci-Fi & Fantasy', 'Action & Adventure'],
     title: 'Teste',
+    overview: 'Uma jornada pelo reino.',
     animeEntries: manyAnime,
     mangaEntries: [],
     comicsEntries: [
@@ -12151,7 +12172,7 @@ test('Prompt 10 Etapa 2: colisão movie/tv TMDB ID, fim de Episódio ?, Ψ→psi
         writers: ['Autor'],
         artists: [],
         genres: ['Fantasy'],
-        description: null,
+        description: 'A saga about a fallen kingdom.',
         externalId: null,
         source: 'manual',
         notes: null,
@@ -14333,7 +14354,7 @@ test('Bloco 3: separação de curtas/shorts em Animes e paridade de recomendaç�
   assert.match(dossierSrc, /rawTmdbCacheEntry\?\.genres/);
   assert.match(dossierSrc, /rawTmdbCacheEntry\?\.overview/);
   assert.match(dossierSrc, /const sourceMedia = details \|\| baseEntry;/);
-  assert.match(dossierSrc, /Séries, filmes e quadrinhos com temas semelhantes na sua coleção/);
+  assert.match(dossierSrc, /Séries e filmes semelhantes na sua coleção/);
   assert.match(dossierSrc, /similarLocal\.length > 0 \|\| crossMediaForAniList\.length > 0/);
 
   // 4. Travas intactas
@@ -14687,15 +14708,13 @@ test('Bloco 1D-B: motor de XP/nível e insígnias escalonadas (Bronze/Prata/Ouro
   assert.equal(stats.metrics.writtenCritiques, 3); // 2 próprias + 1 nota de HQ (ignora other-user)
   assert.equal(stats.metrics.ratingsCount, 3);
 
-  // Todas as 11 insígnias esperadas (Maratonista separado em Animes e Séries)
+  // 9 insígnias esperadas (categorias obsoletas de maratonista de episódio removidas na Onda 4)
   const byId = Object.fromEntries(stats.badges.map((b) => [b.id, b]));
   for (const id of [
     'critico',
     'mestre-sequencia',
     'completista',
     'cinefilo',
-    'maratonista-animes',
-    'maratonista-series',
     'midia-mangas',
     'midia-animes',
     'midia-series',
@@ -14706,6 +14725,8 @@ test('Bloco 1D-B: motor de XP/nível e insígnias escalonadas (Bronze/Prata/Ouro
     assert.equal(byId[id].tiers.length, 4);
     assert.match(byId[id].progressLabel, /^\d+\/\d+/);
   }
+  assert.equal(byId['maratonista-animes'], undefined);
+  assert.equal(byId['maratonista-series'], undefined);
   assert.equal(BADGE_TIER_LABELS.bronze, 'Bronze');
   assert.equal(BADGE_TIER_LABELS.silver, 'Prata');
   assert.equal(BADGE_TIER_LABELS.gold, 'Ouro');
@@ -14713,8 +14734,7 @@ test('Bloco 1D-B: motor de XP/nível e insígnias escalonadas (Bronze/Prata/Ouro
   assert.equal(byId.critico.tier, 'bronze'); // 6 >= 5 (exclui r:3 de outro usuário)
   assert.equal(byId.critico.progressLabel, '6/15');
   assert.equal(byId['mestre-sequencia'].tier, 'bronze'); // 4 >= 3
-  assert.equal(byId['maratonista-animes'].progressLabel, '42/50');
-  assert.equal(byId['maratonista-series'].progressLabel, '10/30');
+  assert.equal(byId.completista.tiers[3].threshold, 400);
   assert.equal(byId['midia-mangas'].tiers[3].threshold, 400);
   assert.equal(byId['midia-animes'].tiers[3].threshold, 600);
   assert.equal(byId['midia-series'].tiers[3].threshold, 450);
@@ -14765,8 +14785,6 @@ test('Bloco 1D-B: motor de XP/nível e insígnias escalonadas (Bronze/Prata/Ouro
     'Mestre da Sequência',
     'Completista',
     'Cinéfilo',
-    'Maratonista de Animes',
-    'Maratonista de Séries',
     'Mangás',
     'Animes',
     'Séries',
@@ -15183,29 +15201,30 @@ test('Prompt 3: Crítico estrito, Maratonista separado, tetos de Platina, acabam
   });
   assert.equal(strictStats.metrics.writtenCritiques, 1);
 
-  // 2. Maratonista separado e tetos de Platina (400 / 600 / 450 / 1000)
+  // 2. Categorias obsoletas de maratonista removidas e tetos de Platina (400 / 600 / 450 / 1000)
   const byId = Object.fromEntries(strictStats.badges.map((b) => [b.id, b]));
-  assert.ok(byId['maratonista-animes']);
-  assert.ok(byId['maratonista-series']);
+  assert.equal(byId['maratonista-animes'], undefined);
+  assert.equal(byId['maratonista-series'], undefined);
   assert.equal(byId.maratonista, undefined);
+  assert.equal(byId.completista.tiers[3].threshold, 400);
   assert.equal(byId['midia-mangas'].tiers[3].threshold, 400);
   assert.equal(byId['midia-animes'].tiers[3].threshold, 600);
   assert.equal(byId['midia-series'].tiers[3].threshold, 450);
   assert.equal(byId['midia-filmes'].tiers[3].threshold, 1000);
 
-  // 3. Platina sóbria e marcante (sem azul/ciano) e distinta de Ouro
+  // 3. Platina com identidade própria via tokens dedicados (distinta de Prata e Ouro)
   const plat = BADGE_TIER_META.platinum;
-  const platBundle = JSON.stringify(plat);
-  assert.doesNotMatch(platBundle, /cyan-|sky-|#2563eb|#67e8f9/i);
+  assert.match(plat.card, /atlas-platinum-trophy/);
   assert.notEqual(plat.emblemBg, BADGE_TIER_META.gold.emblemBg);
+  assert.notEqual(plat.emblemBg, BADGE_TIER_META.silver.emblemBg);
   assert.notEqual(plat.card, BADGE_TIER_META.gold.card);
+  assert.notEqual(plat.card, BADGE_TIER_META.silver.card);
 
   const platEmblem = renderToStaticMarkup(
     React.createElement(BadgeEmblem, { badgeId: 'critico', tier: 'platinum', size: 'lg' }),
   );
   assert.match(platEmblem, /atlas-platinum-shimmer/);
   assert.match(platEmblem, /Selo Platina/);
-  assert.doesNotMatch(platEmblem, /cyan-|sky-|#2563eb/i);
 
   // 4. Grade fixa gigante removida do corpo do Perfil; acesso via título ou ícone ao lado do nome
   const html = renderToStaticMarkup(
@@ -15288,7 +15307,7 @@ test('Prompt 4: edição modular do Perfil, paridade de recentes, emblemas por t
     layout.PROFILE_SECTION_META['recent-movies'].maxLimit,
   );
 
-  // 2. Emblemas distintos por tier (Bronze, Prata, Ouro, Platina) sem ciano/azul em Platina
+  // 2. Emblemas distintos por tier (Bronze, Prata, Ouro, Platina) com identidade própria de Platina (Onda 4)
   const bronzeHtml = renderToStaticMarkup(
     React.createElement(BadgeEmblem, { badgeId: 'critico', tier: 'bronze', size: 'md' }),
   );
@@ -15308,7 +15327,10 @@ test('Prompt 4: edição modular do Perfil, paridade de recentes, emblemas por t
   assert.match(goldHtml, /Troféu Ouro/);
   assert.match(platinumHtml, /data-tier-emblem="platinum"/);
   assert.match(platinumHtml, /Selo Platina/);
-  assert.doesNotMatch(platinumHtml, /cyan-|sky-|#2563eb|#67e8f9/i);
+  assert.match(platinumHtml, /atlas-platinum-shimmer/);
+  assert.match(platinumHtml, /#38bdf8|#67e8f9|#7dd3fc/i);
+  assert.notEqual(platinumHtml, silverHtml);
+  assert.notEqual(platinumHtml, goldHtml);
 
   // 3. ProfileView fora de "Editar perfil": recentes modulares e sem controles de edição expostos
   const html = renderToStaticMarkup(
@@ -16189,13 +16211,113 @@ test('Onda 3: sanitização de livros/PT-BR, menu lateral modular, banners discr
   assert.match(studioSrc, /useState<[^>]+>\('completed'\)/);
   assert.match(studioSrc, /Concluídos primeiro/);
 
-  // 8. GlobalSearchBar inclui resolução para Ryan Gosling, James Gandolfini e Harrison Ford
+  // 8. GlobalSearchBar indexa pessoas a partir do acervo/cache sem lista manual de exceções (Onda 4)
   const searchSrc = fs.readFileSync('src/components/GlobalSearchBar.tsx', 'utf8');
-  assert.match(searchSrc, /Ryan Gosling/);
-  assert.match(searchSrc, /James Gandolfini/);
-  assert.match(searchSrc, /Harrison Ford/);
+  assert.doesNotMatch(searchSrc, /SIGNATURE_TMDB_PEOPLE/);
+  assert.match(searchSrc, /readCachedTmdbPeopleIndex/);
+  assert.match(searchSrc, /comicCreatorsAgg/);
 
   // 9. Travas intactas
+  const edgeSrc = fs.readFileSync('supabase/functions/atlas-sync/index.ts', 'utf8');
+  assert.doesNotMatch(edgeSrc, /count:\s*'exact'/);
+  assert.equal(tmdb.TMDB_MATCHER_VERSION, 10);
+  assert.equal(mediaHelpers.ANIME_MATCHER_VERSION, 4);
+});
+
+test('Onda 4: busca orgânica de elenco, PT/EN canônico, ordenação bayesiana determinística, insígnias dedup/Platina, recomendações isoladas e responsividade mobile', async () => {
+  const fs = await import('node:fs');
+  const tmdb = loadTsModule('src/lib/tmdb.ts');
+  const progress = loadTsModule('src/lib/progress.ts');
+  const sortHelpers = loadTsModule('src/lib/sortHelpers.ts');
+  const progression = loadTsModule('src/lib/progression.ts');
+  const mediaHelpers = loadTsModule('src/lib/mediaHelpers.ts');
+
+  // 1. Busca global sem listas manuais de exceção + dicionário PT/EN ampliado
+  const searchSrc = fs.readFileSync('src/components/GlobalSearchBar.tsx', 'utf8');
+  assert.doesNotMatch(searchSrc, /SIGNATURE_TMDB_PEOPLE/);
+  assert.doesNotMatch(searchSrc, /resolveSignatureTmdbPerson/);
+  assert.match(searchSrc, /readCachedTmdbPeopleIndex/);
+  assert.match(searchSrc, /comicCreatorsAgg/);
+
+  const tmdbSrc = fs.readFileSync('src/lib/tmdb.ts', 'utf8');
+  assert.match(tmdbSrc, /tmdbDossierMemoryCache\.values\(\)/);
+  assert.match(tmdbSrc, /tmdbPersonMemoryCache\.values\(\)/);
+
+  const fightVariants = progress.expandSearchQueryVariants('Clube da Luta').map((v) => v.phrase);
+  assert.ok(fightVariants.includes('fight club'));
+  const sopranosVariants = progress.expandSearchQueryVariants('Familia Soprano').map((v) => v.phrase);
+  assert.ok(sopranosVariants.includes('the sopranos'));
+
+  // 2. Ordenação bayesiana determinística com piso de votos e desempate
+  const cmpLowVsHigh = sortHelpers.compareBayesianDesc(8.9, 120, 8.6, 5000, 'Filme Indie', 'Clássico', 1000);
+  assert.ok(cmpLowVsHigh > 0, 'Obra que cumpre piso mínimo de votos deve vencer outlier de baixa contagem');
+  const cmpTie = sortHelpers.compareBayesianDesc(8.5, 2000, 8.5, 4500, 'Alpha', 'Beta', 1000);
+  assert.ok(cmpTie > 0, 'Empate de nota deve desempatar por maior voteCount');
+  const cmpAlpha = sortHelpers.compareBayesianDesc(8.5, 3000, 8.5, 3000, 'Alpha', 'Beta', 1000);
+  assert.ok(cmpAlpha < 0, 'Empate completo deve desempatar alfabeticamente');
+  const seriesWsSrc = fs.readFileSync('src/components/SeriesMoviesWorkspace.tsx', 'utf8');
+  assert.match(seriesWsSrc, /compareBayesianDesc/);
+
+  // 3. Insígnias: deduplicação na origem, teto Completista ajustado e remoção de maratonista de episódio
+  const dupManga = {
+    id: 1,
+    media_type: 'MANGA',
+    status: 'COMPLETED',
+    progress: 100,
+    score: 9,
+    media: { id: 100, type: 'MANGA', title: { romaji: 'Monster' }, genres: ['Thriller'] },
+  };
+  const dedupStats = progression.computeAtlasProgression({
+    mangaEntries: [dupManga, { ...dupManga, id: 2 }],
+    animeEntries: [],
+    seriesGroups: [
+      { id: 's1', title: 'Série A', rows: [{ completed: true }], completeCount: 10 },
+      { id: 's1', title: 'Série A', rows: [{ completed: true }], completeCount: 10 },
+    ],
+    movieGroups: [],
+    comicsEntries: [],
+    currentUserId: 'u1',
+  });
+  assert.equal(dedupStats.metrics.completedMangas, 1, 'duplicata de mangá não deve contar duas vezes');
+  assert.equal(dedupStats.metrics.completedSeries, 1, 'duplicata de série não deve contar duas vezes');
+  assert.equal(dedupStats.metrics.completedTotal, 2);
+  const byId = Object.fromEntries(dedupStats.badges.map((b) => [b.id, b]));
+  assert.equal(byId.completista.tiers[3].threshold, 400);
+  assert.equal(byId['maratonista-animes'], undefined);
+  assert.equal(byId['maratonista-series'], undefined);
+
+  // Tokens dedicados de Platina em index.css + BadgeEmblem.tsx
+  const cssSrc = fs.readFileSync('src/index.css', 'utf8');
+  assert.match(cssSrc, /--atlas-platinum-core:/);
+  assert.match(cssSrc, /--atlas-platinum-bg:/);
+  assert.match(cssSrc, /\.atlas-platinum-trophy/);
+  assert.match(cssSrc, /overflow-x:\s*clip/);
+
+  // 4. Recomendações cruzadas isoladas por domínio + sem subtítulos redundantes
+  const dossierSrc = fs.readFileSync('src/components/MediaDossier.tsx', 'utf8');
+  assert.match(dossierSrc, /comicsEntries:\s*\[\]/);
+  assert.doesNotMatch(dossierSrc, /Conexões temáticas cruzadas/);
+  assert.match(dossierSrc, /Animes e mangás semelhantes na sua coleção/);
+  assert.match(dossierSrc, /Séries e filmes semelhantes na sua coleção/);
+
+  const comicDossierSrc = fs.readFileSync('src/components/ComicDossier.tsx', 'utf8');
+  assert.match(comicDossierSrc, /animeEntries:\s*\[\]/);
+  assert.match(comicDossierSrc, /mangaEntries:\s*\[\]/);
+  assert.match(comicDossierSrc, /Quadrinhos semelhantes/);
+
+  // 5. Responsividade mobile nos painéis principais
+  const profileSrc = fs.readFileSync('src/components/ProfileView.tsx', 'utf8');
+  assert.match(profileSrc, /max-w-\[calc\(100vw-1\.5rem\)\]/);
+  assert.match(profileSrc, /flex-row gap-1[\s\S]{0,120}sm:flex-col/);
+  assert.match(profileSrc, /min-\[400px\]:grid-cols-2/);
+  const sidebarSrc = fs.readFileSync('src/components/SidebarNav.tsx', 'utf8');
+  assert.match(sidebarSrc, /hidden min-\[400px\]:inline/);
+  const booksSrc = fs.readFileSync('src/components/BooksView.tsx', 'utf8');
+  assert.match(booksSrc, /min-\[400px\]:grid-cols-3/);
+  const upcomingSrc = fs.readFileSync('src/components/UpcomingReleasesView.tsx', 'utf8');
+  assert.match(upcomingSrc, /w-full rounded-lg[\s\S]{0,160}sm:py-1\.5/);
+
+  // 6. Travas intactas
   const edgeSrc = fs.readFileSync('supabase/functions/atlas-sync/index.ts', 'utf8');
   assert.doesNotMatch(edgeSrc, /count:\s*'exact'/);
   assert.equal(tmdb.TMDB_MATCHER_VERSION, 10);

@@ -1734,7 +1734,7 @@ export function ProfileView({
                 aria-label="Editar foto de perfil"
                 title="Foto de perfil"
                 onClick={openAvatarPicker}
-                className="absolute bottom-0 right-0 flex h-7 w-7 items-center justify-center rounded-full border border-white/20 bg-[#111824] text-[#eab56b] shadow transition hover:border-[#eab56b]"
+                className="absolute bottom-0 right-0 flex h-8 w-8 items-center justify-center rounded-full border border-white/20 bg-[#111824] text-[#eab56b] shadow transition hover:border-[#eab56b] sm:h-7 sm:w-7"
               >
                 <Camera className="h-3.5 w-3.5" aria-hidden="true" />
               </button>
@@ -1744,11 +1744,11 @@ export function ProfileView({
       />
 
 
-      <div className="mx-auto w-full max-w-[1440px] space-y-8 px-4 py-7 sm:px-6 lg:px-8">
+      <div className="mx-auto w-full max-w-[1440px] space-y-6 px-3.5 py-5 sm:space-y-8 sm:px-6 sm:py-7 lg:px-8">
       {/* Clean Stats Row + Compact Level/XP Card */}
       <section
         data-section="profile-stats"
-        className="grid grid-cols-2 gap-3 lg:grid-cols-4"
+        className="grid grid-cols-1 gap-3 min-[400px]:grid-cols-2 lg:grid-cols-4"
       >
         <div className="rounded-2xl border border-white/[0.07] bg-[#111824] px-4 py-3.5">
           <p className="text-[11px] font-medium text-[#8d9fb6]">Capítulos lidos</p>
@@ -2016,7 +2016,7 @@ export function ProfileView({
                           value={top5Query}
                           onChange={(e) => setTop5Query(e.target.value)}
                           placeholder={`Buscar em ${TOP5_TABS.find((t) => t.key === top5Tab)?.label || 'biblioteca'} para adicionar…`}
-                          className="min-w-[220px] flex-1 rounded-lg border border-white/15 bg-[#0b1019] px-3 py-2 text-xs text-white placeholder:text-[#6d7f98]"
+                          className="w-full min-w-0 flex-1 rounded-lg border border-white/15 bg-[#0b1019] px-3 py-2 text-xs text-white placeholder:text-[#6d7f98] sm:min-w-[220px]"
                         />
                         <span className="tabular-nums text-[11px] text-[#8d9fb6]">
                           {activeTop5Selected.length}/5 selecionados
@@ -2762,7 +2762,7 @@ export function ProfileView({
                 {!readOnly && editingLayout && (
                   <div
                     data-testid={`section-controls-${cfg.id}`}
-                    className="absolute right-2 top-2 z-20 flex flex-col gap-1 rounded-xl border border-white/15 bg-[#0b1019]/95 p-1 shadow-xl backdrop-blur sm:-right-3 sm:top-3"
+                    className="absolute right-2 top-2 z-20 flex flex-row gap-1 rounded-xl border border-white/15 bg-[#0b1019]/95 p-1 shadow-xl backdrop-blur sm:-right-3 sm:top-3 sm:flex-col"
                   >
                     <div
                       role="button"
@@ -2843,7 +2843,7 @@ export function ProfileView({
           <div className="space-y-6">
             {/* Scope Toggle + Quick Library Shortcuts */}
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="inline-flex rounded-xl border border-white/[0.08] bg-[#111824] p-1">
+              <div className="flex max-w-full flex-wrap rounded-xl border border-white/[0.08] bg-[#111824] p-1">
                 {(
                   [
                     ['manga', `Mangás (${mangaEntries.length})`],
@@ -2946,7 +2946,7 @@ export function ProfileView({
       {!readOnly && editingLayout && (
         <div
           data-testid="profile-layout-toolbar"
-          className="fixed bottom-5 left-1/2 z-40 flex -translate-x-1/2 items-center gap-2 rounded-2xl border border-white/15 bg-[#0f1623]/95 px-3 py-2.5 shadow-2xl backdrop-blur"
+          className="fixed bottom-4 left-1/2 z-40 flex max-w-[calc(100vw-1.5rem)] -translate-x-1/2 flex-wrap items-center justify-center gap-2 rounded-2xl border border-white/15 bg-[#0f1623]/95 px-3 py-2.5 shadow-2xl backdrop-blur sm:bottom-5 sm:flex-nowrap"
         >
           <button
             type="button"
@@ -3000,7 +3000,7 @@ export function ProfileView({
           onClick={() => setSidebarMenuModalOpen(false)}
         >
           <div
-            className="w-full max-w-lg rounded-2xl border border-white/15 bg-[#0f1623] p-5 shadow-2xl"
+            className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-2xl border border-white/15 bg-[#0f1623] p-4 shadow-2xl sm:p-5"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between gap-2 border-b border-white/[0.08] pb-3">
@@ -3658,7 +3658,7 @@ export function ProfileView({
 
             {/* Search + Category Tabs */}
             <div className="flex flex-wrap items-center gap-3 border-b border-white/[0.07] px-5 py-3 sm:px-6">
-              <div className="relative min-w-[220px] flex-1">
+              <div className="relative w-full min-w-0 flex-1 sm:min-w-[220px]">
                 <Search
                   className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#6d7f98]"
                   aria-hidden="true"

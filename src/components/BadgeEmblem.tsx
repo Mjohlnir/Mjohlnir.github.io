@@ -8,7 +8,6 @@ import {
   Layers,
   PenTool,
   Sparkles,
-  Tv,
   Video,
   Award,
   Medal,
@@ -75,16 +74,16 @@ export const BADGE_TIER_META: Record<
     glow: 'shadow-[0_0_22px_-3px_rgba(234,181,107,0.55)]',
   },
   platinum: {
-    card: 'border-[#d6cfe8]/45 bg-gradient-to-br from-[#1b1826] via-[#13111c] to-[#0c0b12] hover:border-[#ece8f8]/75',
-    pill: 'border-[#d8d1eb]/50 bg-[#2a243b]/85 text-[#f0ecfb]',
-    bar: 'bg-gradient-to-r from-[#7667a3] via-[#cfc8e3] to-[#f7f5fc]',
-    titleText: 'text-[#e8e2f7]',
+    card: 'atlas-platinum-trophy border-[#67e8f9]/65 bg-gradient-to-br from-[#0b1f30] via-[#1c1538] to-[#0a1b2b] hover:border-[#a5f3fc]',
+    pill: 'border-[#67e8f9]/70 bg-gradient-to-r from-[#0e3a52]/90 to-[#31205e]/90 text-[#ecfeff]',
+    bar: 'bg-gradient-to-r from-[#22d3ee] via-[#a78bfa] to-[#ecfeff]',
+    titleText: 'text-[#cffafe]',
     titleChip:
-      'atlas-platinum-shimmer border-[#dcd5ee]/60 bg-gradient-to-r from-[#221e2f]/95 via-[#2e2840]/95 to-[#1b1826]/95 text-[#f4f1fc] shadow-[0_0_16px_-4px_rgba(214,207,232,0.44)]',
-    ring: 'border-[#e6e0f5]/75',
-    emblemBg: 'bg-gradient-to-br from-[#f5f3fb] via-[#b8b0cc] to-[#4a4263]',
-    iconColor: 'text-[#181326]',
-    glow: 'shadow-[0_0_24px_-4px_rgba(205,196,232,0.5)]',
+      'atlas-platinum-shimmer atlas-platinum-trophy border-[#67e8f9]/75 text-[#f0fdfa]',
+    ring: 'border-[#7dd3fc]/85',
+    emblemBg: 'bg-gradient-to-br from-[#ecfeff] via-[#38bdf8] to-[#6d28d9]',
+    iconColor: 'text-[#082f49]',
+    glow: 'shadow-[0_0_26px_-3px_rgba(56,189,248,0.65),0_0_14px_-4px_rgba(167,139,250,0.6)]',
     shimmer: true,
   },
 };
@@ -99,11 +98,6 @@ export function renderBadgeIcon(badgeId: string, className: string) {
       return <CheckCircle2 className={className} aria-hidden="true" />;
     case 'cinefilo':
       return <Film className={className} aria-hidden="true" />;
-    case 'maratonista':
-    case 'maratonista-animes':
-      return <Tv className={className} aria-hidden="true" />;
-    case 'maratonista-series':
-      return <Clapperboard className={className} aria-hidden="true" />;
     case 'midia-mangas':
       return <BookOpen className={className} aria-hidden="true" />;
     case 'midia-animes':
@@ -167,7 +161,7 @@ export function BadgeEmblem({ badgeId, tier, size = 'md' }: BadgeEmblemProps) {
             : tier === 'gold'
               ? 'border border-[#fff4cc]/60 bg-black/10 ring-1 ring-inset ring-[#fde68a]/40'
               : tier === 'platinum'
-                ? 'border border-[#f5f3ff]/70 bg-[#151120]/25 ring-1 ring-inset ring-white/40'
+                ? 'border border-[#e0f2fe]/85 bg-gradient-to-br from-[#0e324a]/35 to-[#3b1d78]/35 ring-1 ring-inset ring-[#67e8f9]/65'
                 : 'border border-white/25 bg-black/10'
         } ${dims.inner}`}
       >
@@ -195,7 +189,7 @@ export function BadgeEmblem({ badgeId, tier, size = 'md' }: BadgeEmblemProps) {
       {tier === 'platinum' && (
         <span
           aria-label="Selo Platina"
-          className={`absolute flex items-center justify-center rounded-full border border-[#e6e0f5] bg-[#1b1726] text-[#f0ecfb] shadow-md ${dims.seal}`}
+          className={`absolute flex items-center justify-center rounded-full border border-[#a5f3fc] bg-gradient-to-br from-[#0c4a6e] to-[#4c1d95] text-[#ecfeff] shadow-md ${dims.seal}`}
         >
           <BadgeCheck className={dims.sealIcon} aria-hidden="true" />
         </span>
@@ -228,7 +222,7 @@ export function EquippedTitlePill({
       {renderTierEmblem(tier, badgeId, 'h-3.5 w-3.5 shrink-0')}
       <span>{title}</span>
       {tier === 'platinum' && (
-        <BadgeCheck className="h-3.5 w-3.5 shrink-0 text-[#e8e2f7]" aria-hidden="true" />
+        <BadgeCheck className="h-3.5 w-3.5 shrink-0 text-[#67e8f9]" aria-hidden="true" />
       )}
       <span className="rounded bg-black/25 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider opacity-90">
         {tierLabel}
