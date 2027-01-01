@@ -4661,6 +4661,8 @@ export default function App() {
               onOpenAnimeSeries={openAnimeSeriesDossier}
               onOpenTmdb={(id, mt) => openTmdbDossier(id, mt)}
               onOpenComic={(id) => openComicDossier(id)}
+              onOpenReviews={() => setSection('criticas')}
+              onNavigateToImport={() => setSection('importar')}
               onNotify={pushToast}
             />
           ) : section === 'lancamentos' ? (
@@ -4825,13 +4827,16 @@ export default function App() {
             />
           ) : (
             <ImportView
+              userId={user.id}
               savedUsername={username}
               googleEmail={user.email ?? ''}
               googleProviderToken={googleProviderToken}
               existingCrunchyrollCount={existingCrunchyrollCount}
               existingJellyfinCount={existingJellyfinCount}
               existingPlexCount={existingPlexCount}
+              existingBooksCount={ownerBooks.length}
               existingStreamingCounts={existingStreamingCounts}
+              onOpenBooks={() => setSection('livros')}
               onSyncAniList={async (name, mediaType) => {
                 await handleSyncAniList(name, mediaType);
               }}

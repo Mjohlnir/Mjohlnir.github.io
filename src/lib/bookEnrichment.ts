@@ -11,6 +11,8 @@ import {
 import {
   getMemoryEnrichmentEntry,
   hasIndexedDB,
+  idbClearEnrichmentCache,
+  idbDeleteEnrichmentEntry,
   idbHydrateAllEnrichment,
   idbReadEnrichmentEntry,
   idbWriteEnrichmentEntry,
@@ -129,6 +131,14 @@ export function writeBookEnrichmentCache(cache: Record<string, CacheRecord>): vo
   }
 }
 
+export async function invalidateBookEnrichmentCache(key?: string): Promise<void> {
+  if (key) {
+    await idbDeleteEnrichmentEntry(key);
+  } else {
+    await idbClearEnrichmentCache();
+  }
+}
+
 function stripHtmlTags(raw?: string | null): string {
   if (!raw) return '';
   return decodeEscapedText(
@@ -191,9 +201,67 @@ function isPortugueseLanguage(lang?: string | null): boolean {
   return clean === 'pt' || clean.startsWith('pt-') || clean === 'por' || clean === 'portuguese';
 }
 
+const PT_STOPWORDS = new Set([
+  'o', 'a', 'os', 'as', 'de', 'do', 'da', 'dos', 'das', 'em', 'no', 'na', 'nos', 'nas',
+  'um', 'uma', 'uns', 'umas', 'que', 'para', 'com', 'nao', 'não', 'por', 'se', 'mais',
+  'como', 'sua', 'seu', 'suas', 'seus', 'sobre', 'entre', 'apos', 'após', 'tambem',
+  'também', 'muito', 'ela', 'ele', 'eles', 'elas', 'foi', 'sao', 'são', 'esta', 'está',
+  'este', 'esse', 'essa', 'uma', 'pelo', 'pela', 'mas', 'quando', 'onde', 'todo', 'toda',
+]);
+
+const EN_STOPWORDS = new Set([
+  'the', 'and', 'of', 'to', 'in', 'that', 'is', 'with', 'for', 'as', 'on', 'are',
+  'was', 'were', 'his', 'her', 'from', 'by', 'this', 'which', 'an', 'has', 'have',
+  'been', 'will', 'their', 'who', 'when', 'into', 'about', 'after', 'before', 'through',
+  'between', 'would', 'could', 'should', 'they', 'them', 'your', 'our', 'not', 'but',
+  'one', 'two', 'only', 'first', 'world', 'story', 'novel', 'book', 'life', 'years',
+]);
+
+export function isLikelyPortugueseText(text: string): boolean {
+  const clean = String(text || '').trim();
+  if (!clean) return false;
+  const words = clean
+    .toLowerCase()
+    .replace(/[^a-zà-ÿ]+/g, ' ')
+    .split(/\s+/)
+    .filter((w) => w.length >= 2 || w === 'o' || w === 'a' || w === 'e');
+  if (words.length < 3) return true;
+
+  let ptHits = 0;
+  let enHits = 0;
+  for (const w of words) {
+    if (PT_STOPWORDS.has(w)) ptHits++;
+    if (EN_STOPWORDS.has(w)) enHits++;
+  }
+  const hasPtDiacritics = /[ãõçêâôáéíóú]/i.test(clean);
+  if (enHits >= 2 && enHits > ptHits) return false;
+  if (enHits >= 1 && ptHits === 0 && !hasPtDiacritics) return false;
+  return ptHits > 0 || hasPtDiacritics || enHits === 0;
+}
+
+/**
+ * Strict PT-BR synopsis gate: never accepts English or clearly non-Portuguese synopses.
+ */
+export function isPortugueseSynopsisAcceptable(
+  synopsis?: string | null,
+  lang?: string | null,
+): boolean {
+  const clean = String(synopsis || '').trim();
+  if (!clean) return false;
+  const cleanLang = String(lang || '').trim().toLowerCase();
+  if (cleanLang) {
+    if (!isPortugueseLanguage(cleanLang)) {
+      return false;
+    }
+    return isLikelyPortugueseText(clean);
+  }
+  return isLikelyPortugueseText(clean);
+}
+
 export async function fetchGoogleBooksMetadata(
   input: { title: string; author?: string | null; isbn?: string | null },
   fetchImpl: typeof fetch = fetch,
+  options?: { signal?: AbortSignal; onNetworkError?: (msg: string) => void },
 ): Promise<BookEnrichedMetadata | null> {
   const isbn = parseBookIsbn(input.isbn);
   const cleanTitle = decodeEscapedText(input.title).trim();
@@ -202,12 +270,13 @@ export async function fetchGoogleBooksMetadata(
       ? normalizeAuthorName(input.author)
       : '';
 
-  const q = isbn
-    ? `isbn:${isbn}`
-    : cleanAuthor
+  const isbnQuery = isbn ? `isbn:${isbn}` : '';
+  const titleQuery = cleanTitle
+    ? cleanAuthor
       ? `intitle:${cleanTitle} inauthor:${cleanAuthor}`
-      : `intitle:${cleanTitle}`;
-  if (!q) return null;
+      : `intitle:${cleanTitle}`
+    : '';
+  if (!isbnQuery && !titleQuery) return null;
 
   const apiKey = getGoogleBooksApiKey();
 
@@ -234,20 +303,32 @@ export async function fetchGoogleBooksMetadata(
     };
   };
 
-  const queryOnce = async (preferPt: boolean): Promise<GbItem[]> => {
+  const queryOnce = async (query: string, preferPt: boolean): Promise<GbItem[]> => {
     const params = new URLSearchParams({
-      q,
+      q: query,
       maxResults: '8',
       printType: 'books',
     });
-    if (preferPt && !isbn) params.set('langRestrict', 'pt');
+    if (preferPt) params.set('langRestrict', 'pt');
     if (apiKey) params.set('key', apiKey);
     try {
-      const res = await fetchImpl(`https://www.googleapis.com/books/v1/volumes?${params.toString()}`);
-      if (!res.ok) return [];
+      const res = await fetchImpl(
+        `https://www.googleapis.com/books/v1/volumes?${params.toString()}`,
+        options?.signal ? { signal: options.signal } : undefined,
+      );
+      if (!res.ok) {
+        if (res.status === 429) {
+          options?.onNetworkError?.('Limite temporário do Google Books (HTTP 429). Tente novamente em instantes.');
+        } else if (res.status >= 500) {
+          options?.onNetworkError?.(`Google Books indisponível (HTTP ${res.status}).`);
+        }
+        return [];
+      }
       const json = (await res.json()) as { items?: GbItem[] };
       return Array.isArray(json?.items) ? json.items : [];
-    } catch {
+    } catch (err) {
+      if ((err as { name?: string })?.name === 'AbortError') throw err;
+      options?.onNetworkError?.('Falha de conexão com Google Books.');
       return [];
     }
   };
@@ -257,7 +338,11 @@ export async function fetchGoogleBooksMetadata(
     const ids = Array.isArray(vi.industryIdentifiers) ? vi.industryIdentifiers : [];
     const isbn13 = ids.find((i) => i.type === 'ISBN_13')?.identifier;
     const isbn10 = ids.find((i) => i.type === 'ISBN_10')?.identifier;
-    const synopsis = stripHtmlTags(vi.description);
+    const rawSynopsis = stripHtmlTags(vi.description);
+    // Strict PT-BR rule: never persist English or non-Portuguese synopses
+    const synopsis = isPortugueseSynopsisAcceptable(rawSynopsis, vi.language)
+      ? rawSynopsis.slice(0, 2000)
+      : '';
     const imgLinks = vi.imageLinks || {};
     const coverUrl = normalizeCoverUrl(
       imgLinks.large || imgLinks.medium || imgLinks.thumbnail || imgLinks.smallThumbnail || imgLinks.extraLarge,
@@ -265,7 +350,7 @@ export async function fetchGoogleBooksMetadata(
     const authors = Array.isArray(vi.authors)
       ? vi.authors.map((a) => normalizeAuthorName(a)).filter(Boolean)
       : [];
-    const illustrator = extractIllustratorHint(synopsis);
+    const illustrator = extractIllustratorHint(rawSynopsis);
     const pages = sanitizeBookPages(vi.pageCount);
 
     return {
@@ -273,7 +358,7 @@ export async function fetchGoogleBooksMetadata(
       ...(authors.length ? { author: authors.join(', ') } : {}),
       ...(illustrator ? { illustrator: normalizeAuthorName(illustrator) } : {}),
       ...(coverUrl ? { coverUrl } : {}),
-      ...(synopsis ? { synopsis: synopsis.slice(0, 2000) } : {}),
+      ...(synopsis ? { synopsis } : {}),
       ...(parseBookIsbn(isbn13 || isbn10) ? { isbn: parseBookIsbn(isbn13 || isbn10) } : {}),
       ...(parseBookYear(vi.publishedDate) ? { year: parseBookYear(vi.publishedDate) } : {}),
       ...(pages ? { pages } : {}),
@@ -288,47 +373,57 @@ export async function fetchGoogleBooksMetadata(
     };
   };
 
-  const rankItems = (items: GbItem[]) =>
+  const rankItems = (items: GbItem[], isIsbnQuery: boolean) =>
     items
       .map((item) => {
         const vi = item.volumeInfo || {};
         const fullTitle = vi.title || '';
         const authors = Array.isArray(vi.authors) ? vi.authors : [];
-        let s = isbn ? 120 : scoreTitleMatch(cleanTitle, fullTitle, cleanAuthor, authors);
-        if (isPortugueseLanguage(vi.language)) s += 45;
+        let s = isIsbnQuery ? 120 : scoreTitleMatch(cleanTitle, fullTitle, cleanAuthor, authors);
+        if (isPortugueseLanguage(vi.language)) s += 55;
         if (vi.imageLinks?.thumbnail || vi.imageLinks?.large || vi.imageLinks?.medium) s += 16;
-        if (vi.description) s += 8;
+        if (vi.description && isPortugueseSynopsisAcceptable(stripHtmlTags(vi.description), vi.language)) s += 18;
         if (sanitizeBookPages(vi.pageCount)) s += 4;
         return { item, score: s };
       })
       .sort((a, b) => b.score - a.score);
 
   try {
-    // 1) Prefer Portuguese / PT-BR editions first when searching by title/author
-    const ptItems = await queryOnce(true);
-    const rankedPt = rankItems(ptItems);
-    const bestPt =
-      rankedPt[0]?.item && (isbn || rankedPt[0].score >= 25) ? mapItem(rankedPt[0].item) : null;
-
-    if (bestPt?.coverUrl && bestPt.synopsis && bestPt.pages) {
-      return bestPt;
+    let bestIsbn: BookEnrichedMetadata | null = null;
+    // 1) ISBN-first lookup when ISBN/ISBN13 is available
+    if (isbnQuery) {
+      const isbnItems = await queryOnce(isbnQuery, false);
+      const rankedIsbn = rankItems(isbnItems, true);
+      bestIsbn = rankedIsbn[0]?.item ? mapItem(rankedIsbn[0].item) : null;
+      if (bestIsbn?.coverUrl && bestIsbn.synopsis && bestIsbn.pages && isPortugueseLanguage(bestIsbn.language)) {
+        return bestIsbn;
+      }
     }
 
-    // 2) Fallback to unrestricted search if PT-BR returned no result or lacked cover/metadata
-    if (isbn) {
-      return bestPt;
+    // 2) PT-BR edition search by title/author to obtain PT-BR cover and synopsis
+    let bestPt: BookEnrichedMetadata | null = null;
+    if (titleQuery) {
+      const ptItems = await queryOnce(titleQuery, true);
+      const rankedPt = rankItems(ptItems, false);
+      bestPt = rankedPt[0]?.item && rankedPt[0].score >= 25 ? mapItem(rankedPt[0].item) : null;
     }
-    const allItems = await queryOnce(false);
-    const rankedAll = rankItems(allItems);
+
+    const combined = mergeEnrichmentMetadata(bestIsbn, bestPt);
+    if (combined?.coverUrl && combined.synopsis && combined.pages) {
+      return combined;
+    }
+
+    // 3) Unrestricted fallback ONLY for non-synopsis metadata (cover/pages/year/isbn)
+    if (!titleQuery || (isbnQuery && combined?.coverUrl && combined?.pages)) {
+      return combined;
+    }
+    const allItems = await queryOnce(titleQuery, false);
+    const rankedAll = rankItems(allItems, false);
     const bestAll =
       rankedAll[0]?.item && rankedAll[0].score >= 25 ? mapItem(rankedAll[0].item) : null;
-
-    if (bestPt && bestAll) {
-      // Keep PT-BR metadata/cover first, complement missing fields from global result
-      return mergeEnrichmentMetadata(bestPt, bestAll);
-    }
-    return bestPt || bestAll;
-  } catch {
+    return mergeEnrichmentMetadata(combined, bestAll);
+  } catch (err) {
+    if ((err as { name?: string })?.name === 'AbortError') throw err;
     return null;
   }
 }
@@ -336,7 +431,7 @@ export async function fetchGoogleBooksMetadata(
 export async function fetchOpenLibraryMetadata(
   input: { title: string; author?: string | null; isbn?: string | null },
   fetchImpl: typeof fetch = fetch,
-  options: { fetchWorkDescription?: boolean } = {},
+  options: { fetchWorkDescription?: boolean; signal?: AbortSignal; onNetworkError?: (msg: string) => void } = {},
 ): Promise<BookEnrichedMetadata | null> {
   const isbn = parseBookIsbn(input.isbn);
   const cleanTitle = decodeEscapedText(input.title).trim();
@@ -345,7 +440,7 @@ export async function fetchOpenLibraryMetadata(
       ? decodeEscapedText(input.author).trim()
       : '';
 
-  const params = new URLSearchParams({ limit: '5' });
+  const params = new URLSearchParams({ limit: '6' });
   if (isbn) {
     params.set('isbn', isbn);
   } else {
@@ -354,8 +449,18 @@ export async function fetchOpenLibraryMetadata(
   }
 
   try {
-    const res = await fetchImpl(`https://openlibrary.org/search.json?${params.toString()}`);
-    if (!res.ok) return null;
+    const res = await fetchImpl(
+      `https://openlibrary.org/search.json?${params.toString()}`,
+      options.signal ? { signal: options.signal } : undefined,
+    );
+    if (!res.ok) {
+      if (res.status === 429) {
+        options.onNetworkError?.('Limite temporário da Open Library (HTTP 429).');
+      } else if (res.status >= 500) {
+        options.onNetworkError?.(`Open Library indisponível (HTTP ${res.status}).`);
+      }
+      return null;
+    }
     const json = (await res.json()) as {
       docs?: Array<{
         key?: string;
@@ -379,7 +484,7 @@ export async function fetchOpenLibraryMetadata(
         const authors = Array.isArray(doc.author_name) ? doc.author_name : [];
         let s = isbn ? 120 : scoreTitleMatch(cleanTitle, doc.title || '', cleanAuthor, authors);
         const langs = Array.isArray(doc.language) ? doc.language : [];
-        if (langs.some((l) => isPortugueseLanguage(l))) s += 40;
+        if (langs.some((l) => isPortugueseLanguage(l))) s += 45;
         if (doc.cover_i) s += 16;
         if (sanitizeBookPages(doc.number_of_pages_median)) s += 4;
         if (doc.first_publish_year) s += 4;
@@ -399,10 +504,16 @@ export async function fetchOpenLibraryMetadata(
         ? `https://covers.openlibrary.org/b/isbn/${foundIsbn}-L.jpg`
         : null;
 
+    const langs = Array.isArray(best.language) ? best.language.map((l) => l.trim().toLowerCase()) : [];
+    const preferredLang = langs.find((l) => isPortugueseLanguage(l)) || langs[0];
+
     let synopsis: string | null = null;
     if (options.fetchWorkDescription && best.key && /^\/works\/OL\d+W$/i.test(best.key)) {
       try {
-        const workRes = await fetchImpl(`https://openlibrary.org${best.key}.json`);
+        const workRes = await fetchImpl(
+          `https://openlibrary.org${best.key}.json`,
+          options.signal ? { signal: options.signal } : undefined,
+        );
         if (workRes.ok) {
           const workJson = (await workRes.json()) as {
             description?: string | { value?: string };
@@ -412,10 +523,13 @@ export async function fetchOpenLibraryMetadata(
               ? workJson.description
               : workJson?.description?.value || '';
           const cleaned = stripHtmlTags(descRaw);
-          if (cleaned) synopsis = cleaned.slice(0, 2000);
+          // Strict PT-BR rule: never persist English Open Library work descriptions
+          if (cleaned && isPortugueseSynopsisAcceptable(cleaned, preferredLang)) {
+            synopsis = cleaned.slice(0, 2000);
+          }
         }
-      } catch {
-        // optional work description fallback
+      } catch (err) {
+        if ((err as { name?: string })?.name === 'AbortError') throw err;
       }
     }
 
@@ -423,8 +537,6 @@ export async function fetchOpenLibraryMetadata(
     const illustratorFromContrib = contributorList.find((c) => /illus|artist|desenh/i.test(c)) || null;
     const illustrator = illustratorFromContrib || extractIllustratorHint(synopsis);
     const olPages = sanitizeBookPages(best.number_of_pages_median);
-    const langs = Array.isArray(best.language) ? best.language.map((l) => l.trim().toLowerCase()) : [];
-    const preferredLang = langs.find((l) => isPortugueseLanguage(l)) || langs[0];
 
     return {
       ...(best.title ? { title: decodeEscapedText(best.title).trim() } : {}),
@@ -448,7 +560,9 @@ export async function fetchOpenLibraryMetadata(
       sources: ['open-library'],
       fetchedAt: Date.now(),
     };
-  } catch {
+  } catch (err) {
+    if ((err as { name?: string })?.name === 'AbortError') throw err;
+    options.onNetworkError?.('Falha de conexão com Open Library.');
     return null;
   }
 }
@@ -549,11 +663,17 @@ export async function enrichBookMetadata(
     force?: boolean;
     fetchImpl?: typeof fetch;
     delayMs?: number;
+    signal?: AbortSignal;
+    onNetworkError?: (msg: string) => void;
   } = {},
 ): Promise<BookEnrichedMetadata | null> {
   const fetchImpl = options.fetchImpl || fetch;
   const cacheKey = buildBookEnrichmentCacheKey(book);
   const now = Date.now();
+
+  if (options.force && !options.fetchImpl) {
+    await invalidateBookEnrichmentCache(cacheKey);
+  }
 
   if (!options.force && !options.fetchImpl) {
     const cached = hasIndexedDB()
@@ -565,12 +685,15 @@ export async function enrichBookMetadata(
   }
 
   const inflightKey = `${cacheKey}:${options.force ? 'force' : 'cached'}`;
-  const existingPromise = inFlightRequests.get(inflightKey);
+  const existingPromise = !options.signal ? inFlightRequests.get(inflightKey) : undefined;
   if (existingPromise) return existingPromise;
 
   const task = (async () => {
     try {
-      const google = await fetchGoogleBooksMetadata(book, fetchImpl);
+      const google = await fetchGoogleBooksMetadata(book, fetchImpl, {
+        signal: options.signal,
+        onNetworkError: options.onNetworkError,
+      });
       const needsFallback =
         !google ||
         !google.coverUrl ||
@@ -586,6 +709,8 @@ export async function enrichBookMetadata(
         if (options.delayMs) await delay(Math.min(180, options.delayMs));
         openLib = await fetchOpenLibraryMetadata(book, fetchImpl, {
           fetchWorkDescription: !google?.synopsis,
+          signal: options.signal,
+          onNetworkError: options.onNetworkError,
         });
       }
 
@@ -607,7 +732,9 @@ export async function enrichBookMetadata(
     }
   })();
 
-  inFlightRequests.set(inflightKey, task);
+  if (!options.signal) {
+    inFlightRequests.set(inflightKey, task);
+  }
   return task;
 }
 
@@ -617,19 +744,29 @@ export function enqueueBookEnrichmentBatch(
   options: {
     delayMs?: number;
     maxItems?: number;
-    onProgress?: (done: number, total: number) => void;
-    onComplete?: (enrichedCount: number, failedCount: number) => void;
+    force?: boolean;
+    signal?: AbortSignal;
+    fetchImpl?: typeof fetch;
+    onProgress?: (done: number, total: number, currentTitle?: string) => void;
+    onComplete?: (
+      enrichedCount: number,
+      failedCount: number,
+      details?: { cancelled: boolean; lastError?: string },
+    ) => void;
     onErrorOnce?: (message: string) => void;
   } = {},
 ): void {
-  const delayMs = options.delayMs ?? 260;
+  const delayMs = options.delayMs ?? 240;
   const now = Date.now();
-  // Deduplicate by enrichment cache key (ISBN or title+author) and skip recently enriched items to avoid loops
+  // Deduplicate by enrichment cache key (ISBN or title+author)
   const seenKeys = new Set<string>();
   const targets: BookEntry[] = [];
   for (const b of books) {
-    if (b.enrichedAt && now - b.enrichedAt < CACHE_HIT_TTL_MS && b.coverUrl) continue;
+    if (!options.force && b.enrichedAt && now - b.enrichedAt < CACHE_HIT_TTL_MS && b.coverUrl && b.synopsis) {
+      continue;
+    }
     const needsEnrich =
+      options.force ||
       !b.coverUrl ||
       !b.synopsis ||
       !b.isbn ||
@@ -641,11 +778,11 @@ export function enqueueBookEnrichmentBatch(
     if (seenKeys.has(key)) continue;
     seenKeys.add(key);
     targets.push(b);
-    if (targets.length >= (options.maxItems ?? 30)) break;
+    if (targets.length >= (options.maxItems ?? 50)) break;
   }
 
   if (!targets.length) {
-    options.onComplete?.(0, 0);
+    options.onComplete?.(0, 0, { cancelled: false });
     return;
   }
 
@@ -654,29 +791,61 @@ export function enqueueBookEnrichmentBatch(
       let enrichedCount = 0;
       let failedCount = 0;
       let errorNotified = false;
+      let lastError: string | undefined;
+      let cancelled = false;
+
+      const recordError = (msg: string) => {
+        lastError = msg;
+        if (!errorNotified) {
+          errorNotified = true;
+          options.onErrorOnce?.(msg);
+        }
+      };
+
       for (let i = 0; i < targets.length; i++) {
+        if (options.signal?.aborted) {
+          cancelled = true;
+          break;
+        }
         const book = targets[i];
+        options.onProgress?.(i, targets.length, book.title);
         try {
-          const meta = await enrichBookMetadata(book, { delayMs: 120 });
+          const meta = await enrichBookMetadata(book, {
+            force: Boolean(options.force),
+            delayMs: 120,
+            signal: options.signal,
+            fetchImpl: options.fetchImpl,
+            onNetworkError: recordError,
+          });
+          if (options.signal?.aborted) {
+            cancelled = true;
+            break;
+          }
           if (meta) {
             onBookEnriched(book.id, meta);
             enrichedCount++;
+          } else {
+            failedCount++;
           }
-        } catch {
+        } catch (err) {
+          if ((err as { name?: string })?.name === 'AbortError' || options.signal?.aborted) {
+            cancelled = true;
+            break;
+          }
           failedCount++;
-          if (!errorNotified) {
-            errorNotified = true;
-            options.onErrorOnce?.('Alguns livros não puderam ser enriquecidos agora. Os dados locais foram preservados.');
-          }
+          recordError('Alguns livros não puderam ser enriquecidos agora. Os dados locais foram preservados.');
         }
-        options.onProgress?.(i + 1, targets.length);
+        options.onProgress?.(i + 1, targets.length, book.title);
         if (i < targets.length - 1 && delayMs > 0) {
           await delay(delayMs);
         }
       }
-      options.onComplete?.(enrichedCount, failedCount);
+      options.onComplete?.(enrichedCount, failedCount, { cancelled, lastError });
     })
     .catch(() => {
-      options.onComplete?.(0, 1);
+      options.onComplete?.(0, 1, {
+        cancelled: Boolean(options.signal?.aborted),
+        lastError: 'Falha inesperada ao processar a fila de enriquecimento.',
+      });
     });
 }

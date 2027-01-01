@@ -1,15 +1,18 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  BookOpen,
   CheckCircle2,
   Cloud,
   Download,
   ExternalLink,
   Film,
+  Loader2,
   Mail,
   RefreshCw,
   Server,
   ShieldCheck,
+  Sparkles,
   Upload,
   X,
 } from 'lucide-react';
@@ -62,16 +65,36 @@ import {
   type StreamingImportPreview,
   type StreamingPlatformId,
 } from '@/src/lib/streamingImport';
+import {
+  applyEnrichedMetadataToBook,
+  enqueueBookEnrichmentBatch,
+} from '@/src/lib/bookEnrichment';
+import {
+  dedupeBooks,
+  hydrateBooksStore,
+  mergeImportedBooks,
+  mergeImportedHighlights,
+  parseCalibreOrGoodreadsCsv,
+  parseKindleClippings,
+  parseSkoobJson,
+  readBooksStore,
+  writeBooksStore,
+  type BookEntry,
+  type BookStatus,
+} from '@/src/lib/books';
 import type { BackupPreview, MediaType } from '@/src/types/atlas';
 
 interface ImportViewProps {
+  userId?: string | null;
   savedUsername: string;
   googleEmail?: string;
   googleProviderToken?: string | null;
   existingCrunchyrollCount?: number;
   existingJellyfinCount?: number;
   existingPlexCount?: number;
+  existingBooksCount?: number;
   existingStreamingCounts?: Partial<Record<StreamingPlatformId, number>>;
+  onOpenBooks?: () => void;
   onSyncAniList: (username: string, mediaType: MediaType) => Promise<void>;
   onSyncMyAnimeList?: (username: string, mediaType: MediaType) => Promise<void>;
   onImportAniListFile: (file: File) => Promise<void>;
@@ -177,13 +200,16 @@ const STREAMING_EXPORT_GUIDES: Record<
 };
 
 export function ImportView({
+  userId,
   savedUsername,
   googleEmail = '',
   googleProviderToken = null,
   existingCrunchyrollCount = 0,
   existingJellyfinCount = 0,
   existingPlexCount = 0,
+  existingBooksCount = 0,
   existingStreamingCounts = {},
+  onOpenBooks,
   onSyncAniList,
   onSyncMyAnimeList,
   onImportAniListFile,
@@ -283,6 +309,204 @@ export function ImportView({
   const [driveFiles, setDriveFiles] = useState<GoogleDriveBackupFile[] | null>(null);
   const [emailModalOpen, setEmailModalOpen] = useState(false);
   const [emailRecipient, setEmailRecipient] = useState(googleEmail);
+
+  // Unified Books import (CSV Skoob/Calibre/Goodreads/Livrim, Skoob JSON, Kindle My Clippings.txt)
+  const booksCsvRef = useRef<HTMLInputElement | null>(null);
+  const booksJsonRef = useRef<HTMLInputElement | null>(null);
+  const booksKindleRef = useRef<HTMLInputElement | null>(null);
+  const booksEnrichAbortRef = useRef<AbortController | null>(null);
+  const [booksStatus, setBooksStatus] = useState<{
+    text: string;
+    tone: 'info' | 'error' | 'success';
+  } | null>(null);
+  const [booksBreakdown, setBooksBreakdown] = useState<Record<BookStatus, number> | null>(null);
+  const [booksEnrichProgress, setBooksEnrichProgress] = useState<{
+    done: number;
+    total: number;
+    currentTitle?: string;
+  } | null>(null);
+  const [booksEnrichError, setBooksEnrichError] = useState('');
+
+  useEffect(() => {
+    return () => {
+      booksEnrichAbortRef.current?.abort();
+    };
+  }, []);
+
+  function summarizeBookStatuses(books: BookEntry[]): Record<BookStatus, number> {
+    const counts: Record<BookStatus, number> = {
+      READING: 0,
+      COMPLETED: 0,
+      PLANNING: 0,
+      DROPPED: 0,
+    };
+    for (const b of books) counts[b.status] = (counts[b.status] || 0) + 1;
+    return counts;
+  }
+
+  function startBooksEnrichment(incoming: BookEntry[]) {
+    booksEnrichAbortRef.current?.abort();
+    const controller = new AbortController();
+    booksEnrichAbortRef.current = controller;
+    setBooksEnrichError('');
+    const targets = dedupeBooks(incoming);
+    if (!targets.length) return;
+    setBooksEnrichProgress({
+      done: 0,
+      total: Math.min(targets.length, 50),
+      currentTitle: targets[0]?.title,
+    });
+    enqueueBookEnrichmentBatch(
+      targets,
+      (bookId, meta) => {
+        const current = readBooksStore(userId);
+        writeBooksStore(
+          {
+            ...current,
+            books: current.books.map((b) =>
+              b.id === bookId ? applyEnrichedMetadataToBook(b, meta) : b,
+            ),
+          },
+          userId,
+        );
+      },
+      {
+        delayMs: 220,
+        maxItems: 50,
+        force: true,
+        signal: controller.signal,
+        onProgress: (done, total, currentTitle) =>
+          setBooksEnrichProgress({ done, total, currentTitle }),
+        onErrorOnce: (msg) => setBooksEnrichError(msg),
+        onComplete: (enrichedCount, failedCount, details) => {
+          if (booksEnrichAbortRef.current === controller) {
+            booksEnrichAbortRef.current = null;
+          }
+          setBooksEnrichProgress(null);
+          if (details?.cancelled) {
+            setBooksStatus({
+              text: `Enriquecimento cancelado (${enrichedCount} atualizado(s) antes de parar).`,
+              tone: 'info',
+            });
+            return;
+          }
+          if (details?.lastError && enrichedCount === 0) {
+            setBooksEnrichError(details.lastError);
+          }
+          setBooksStatus({
+            text:
+              enrichedCount > 0
+                ? `${enrichedCount} livro(s) enriquecido(s) via ISBN / PT-BR${
+                    failedCount > 0 ? ` · ${failedCount} sem correspondência` : ''
+                  }.`
+                : 'Importação concluída. Nenhum metadado adicional em português foi retornado pelas APIs.',
+            tone: enrichedCount > 0 ? 'success' : 'info',
+          });
+        },
+      },
+    );
+  }
+
+  async function handleBooksCsvImport(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setBooksEnrichError('');
+    try {
+      const text = await file.text();
+      const parsed = parseCalibreOrGoodreadsCsv(text);
+      if (!parsed.books.length) {
+        setBooksBreakdown(null);
+        setBooksStatus({
+          text: 'Nenhum livro encontrado no CSV. Verifique colunas como Title/Author ou Título/Autor.',
+          tone: 'error',
+        });
+        return;
+      }
+      const existing = await hydrateBooksStore(userId);
+      const dedupedIncoming = dedupeBooks(parsed.books);
+      const merged = mergeImportedBooks(existing.books, dedupedIncoming);
+      writeBooksStore({ ...existing, books: merged.books }, userId);
+      setBooksBreakdown(summarizeBookStatuses(dedupedIncoming));
+      setBooksStatus({
+        text: `CSV (${parsed.format}) importado: ${merged.added} novos, ${merged.updated} atualizados.`,
+        tone: 'success',
+      });
+      startBooksEnrichment(dedupedIncoming);
+    } catch {
+      setBooksStatus({ text: 'Falha ao ler o arquivo CSV de livros.', tone: 'error' });
+    }
+  }
+
+  async function handleBooksJsonImport(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setBooksEnrichError('');
+    try {
+      const text = await file.text();
+      const parsed = parseSkoobJson(text);
+      if (!parsed.books.length) {
+        setBooksBreakdown(null);
+        setBooksStatus({
+          text: 'Nenhum livro válido encontrado no JSON do Skoob (title/author/rating/status).',
+          tone: 'error',
+        });
+        return;
+      }
+      const existing = await hydrateBooksStore(userId);
+      const dedupedIncoming = dedupeBooks(parsed.books);
+      const merged = mergeImportedBooks(existing.books, dedupedIncoming);
+      writeBooksStore({ ...existing, books: merged.books }, userId);
+      setBooksBreakdown(summarizeBookStatuses(dedupedIncoming));
+      setBooksStatus({
+        text: `JSON do Skoob importado: ${merged.added} novos, ${merged.updated} atualizados.`,
+        tone: 'success',
+      });
+      startBooksEnrichment(dedupedIncoming);
+    } catch {
+      setBooksStatus({ text: 'Falha ao ler o arquivo JSON do Skoob.', tone: 'error' });
+    }
+  }
+
+  async function handleBooksKindleImport(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setBooksEnrichError('');
+    try {
+      const text = await file.text();
+      const parsed = parseKindleClippings(text);
+      if (!parsed.highlights.length && !parsed.books.length) {
+        setBooksBreakdown(null);
+        setBooksStatus({
+          text: 'Nenhum destaque válido encontrado no arquivo My Clippings.txt.',
+          tone: 'error',
+        });
+        return;
+      }
+      const existing = await hydrateBooksStore(userId);
+      const dedupedIncoming = dedupeBooks(parsed.books);
+      const mergedBooks = mergeImportedBooks(existing.books, dedupedIncoming);
+      const mergedHighlights = mergeImportedHighlights(existing.highlights, parsed.highlights);
+      writeBooksStore(
+        {
+          ...existing,
+          books: mergedBooks.books,
+          highlights: mergedHighlights.highlights,
+        },
+        userId,
+      );
+      setBooksBreakdown(summarizeBookStatuses(dedupedIncoming));
+      setBooksStatus({
+        text: `Kindle importado: ${mergedBooks.added} livros novos e ${mergedHighlights.added} destaques adicionados.`,
+        tone: 'success',
+      });
+      startBooksEnrichment(dedupedIncoming);
+    } catch {
+      setBooksStatus({ text: 'Falha ao ler o arquivo My Clippings.txt.', tone: 'error' });
+    }
+  }
 
   useEffect(() => {
     setUsername(savedUsername);
@@ -2153,6 +2377,165 @@ export function ImportView({
             </div>
           )}
         </div>
+      </section>
+
+      {/* Books Unified Import Card (Skoob / Calibre / Goodreads / Livrim / Kindle) */}
+      <section
+        data-section="import-books"
+        className="space-y-4 rounded-2xl border border-white/[0.08] bg-[#111824] p-6"
+      >
+        <div className="flex flex-wrap items-start justify-between gap-3 border-b border-white/[0.07] pb-4">
+          <div className="flex items-start gap-3">
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-[#eab56b]/30 bg-[#eab56b]/10">
+              <BookOpen className="h-5 w-5 text-[#eab56b]" aria-hidden="true" />
+            </div>
+            <div>
+              <h2 className="font-display text-base font-semibold text-white">
+                Livros (Skoob, Calibre, Goodreads, Livrim e Kindle)
+              </h2>
+              <p className="mt-1 text-xs text-[#9eb0c7]">
+                Importação local com preservação de status (Status Atlas, Exclusive Shelf, Shelves,
+                Bookshelves), decodificação de escapes e enriquecimento ISBN-first em PT-BR.
+                {existingBooksCount > 0 ? ` (${existingBooksCount} na estante)` : ''}
+              </p>
+            </div>
+          </div>
+
+          {onOpenBooks && (
+            <button
+              type="button"
+              onClick={onOpenBooks}
+              className="rounded-lg border border-white/15 bg-[#0b1019] px-3 py-1.5 text-xs font-medium text-[#cbd5e1] transition hover:border-[#eab56b]/55 hover:text-white"
+            >
+              Abrir estante →
+            </button>
+          )}
+        </div>
+
+        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+          <input
+            ref={booksCsvRef}
+            type="file"
+            accept=".csv,text/csv"
+            className="sr-only"
+            onChange={(e) => void handleBooksCsvImport(e)}
+          />
+          <button
+            type="button"
+            onClick={() => booksCsvRef.current?.click()}
+            className="flex items-center justify-between rounded-xl border border-white/12 bg-[#0b1019] px-3.5 py-2.5 text-left text-xs text-white transition hover:border-sky-400/55"
+          >
+            <span className="font-semibold">CSV (Skoob / Calibre / Goodreads / Livrim)</span>
+            <span className="ml-2 shrink-0 text-[11px] text-[#8d9fb6]">.csv</span>
+          </button>
+
+          <input
+            ref={booksJsonRef}
+            type="file"
+            accept=".json,application/json"
+            className="sr-only"
+            onChange={(e) => void handleBooksJsonImport(e)}
+          />
+          <button
+            type="button"
+            onClick={() => booksJsonRef.current?.click()}
+            className="flex items-center justify-between rounded-xl border border-white/12 bg-[#0b1019] px-3.5 py-2.5 text-left text-xs text-white transition hover:border-violet-400/55"
+          >
+            <span className="font-semibold">JSON do Skoob</span>
+            <span className="ml-2 shrink-0 text-[11px] text-[#8d9fb6]">.json</span>
+          </button>
+
+          <input
+            ref={booksKindleRef}
+            type="file"
+            accept=".txt,text/plain"
+            className="sr-only"
+            onChange={(e) => void handleBooksKindleImport(e)}
+          />
+          <button
+            type="button"
+            onClick={() => booksKindleRef.current?.click()}
+            className="flex items-center justify-between rounded-xl border border-white/12 bg-[#0b1019] px-3.5 py-2.5 text-left text-xs text-white transition hover:border-amber-400/55"
+          >
+            <span className="font-semibold">My Clippings.txt (Kindle)</span>
+            <span className="ml-2 shrink-0 text-[11px] text-[#8d9fb6]">.txt</span>
+          </button>
+        </div>
+
+        {booksEnrichProgress && (
+          <div className="space-y-1.5 rounded-xl border border-sky-400/25 bg-sky-500/10 p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-sky-100">
+              <span className="inline-flex items-center gap-2 font-semibold">
+                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                Enriquecendo {booksEnrichProgress.done}/{booksEnrichProgress.total}
+                {booksEnrichProgress.currentTitle ? ` · ${booksEnrichProgress.currentTitle}` : ''}
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  booksEnrichAbortRef.current?.abort();
+                  booksEnrichAbortRef.current = null;
+                }}
+                className="rounded-md border border-rose-400/40 bg-rose-500/15 px-2.5 py-1 text-[11px] font-semibold text-rose-200 hover:bg-rose-500/25"
+              >
+                Cancelar
+              </button>
+            </div>
+            <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/10">
+              <div
+                className="h-full rounded-full bg-sky-400 transition-all"
+                style={{
+                  width: `${Math.min(
+                    100,
+                    Math.round(
+                      (booksEnrichProgress.done / Math.max(1, booksEnrichProgress.total)) * 100,
+                    ),
+                  )}%`,
+                }}
+              />
+            </div>
+          </div>
+        )}
+
+        {booksBreakdown && (
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+            {[
+              ['Lendo', booksBreakdown.READING, 'text-sky-200'],
+              ['Concluídos', booksBreakdown.COMPLETED, 'text-emerald-200'],
+              ['Planejados', booksBreakdown.PLANNING, 'text-amber-200'],
+              ['Abandonados', booksBreakdown.DROPPED, 'text-rose-200'],
+            ].map(([label, count, color]) => (
+              <div
+                key={String(label)}
+                className="rounded-lg border border-white/[0.06] bg-[#0b1019] px-3 py-2"
+              >
+                <p className="text-[11px] text-[#8d9fb6]">{label}</p>
+                <p className={`tabular-nums text-base font-bold ${String(color)}`}>{count}</p>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {booksEnrichError && (
+          <p className="rounded-lg border border-rose-400/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200" role="alert">
+            {booksEnrichError}
+          </p>
+        )}
+
+        {booksStatus && (
+          <p
+            className={`rounded-lg border px-3 py-2 text-xs ${
+              booksStatus.tone === 'error'
+                ? 'border-rose-400/30 bg-rose-500/10 text-rose-200'
+                : booksStatus.tone === 'success'
+                  ? 'border-emerald-400/30 bg-emerald-500/10 text-emerald-200'
+                  : 'border-sky-400/30 bg-sky-500/10 text-sky-200'
+            }`}
+          >
+            <Sparkles className="mr-1.5 inline h-3.5 w-3.5" aria-hidden="true" />
+            {booksStatus.text}
+          </p>
+        )}
       </section>
 
       {/* Full Backup Export & Validated Restore */}

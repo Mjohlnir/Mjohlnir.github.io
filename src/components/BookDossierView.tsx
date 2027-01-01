@@ -9,6 +9,7 @@ import {
   Highlighter,
   Layers,
   Loader2,
+  MessageSquareQuote,
   Pause,
   Pencil,
   Play,
@@ -52,6 +53,7 @@ const SOURCE_LABELS: Record<BookEntry['source'], string> = {
   goodreads: 'Goodreads',
   calibre: 'Calibre',
   kindle: 'Kindle',
+  livrim: 'Livrim',
 };
 
 const KIND_LABELS: Record<BookAssociatedWork['kind'], string> = {
@@ -96,6 +98,7 @@ export interface BookDossierViewProps {
   onOpenAnimeSeries?: (seriesId: string) => void;
   onOpenTmdb?: (tmdbId: number, mediaType: TmdbMediaType) => void;
   onOpenComic?: (comicId: string) => void;
+  onOpenReviews?: () => void;
   onNotify?: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }
 
@@ -118,17 +121,19 @@ export default function BookDossierView({
   onOpenAnimeSeries,
   onOpenTmdb,
   onOpenComic,
+  onOpenReviews,
   onNotify,
 }: BookDossierViewProps) {
   const [enriching, setEnriching] = useState(false);
   const [editing, setEditing] = useState(false);
-  const [notesDraft, setNotesDraft] = useState(book.notes || '');
   const [pagesReadDraft, setPagesReadDraft] = useState(String(book.pagesRead ?? 0));
   const [ratingDraft, setRatingDraft] = useState(book.rating ? String(book.rating) : '');
 
-  // Editable ficha fields
+  // Editable ficha fields (manual override for title, author, ISBN, cover, series, synopsis)
+  const [editTitle, setEditTitle] = useState(book.title);
   const [editAuthor, setEditAuthor] = useState(book.author);
   const [editIllustrator, setEditIllustrator] = useState(book.illustrator || '');
+  const [editSeries, setEditSeries] = useState(book.series || '');
   const [editYear, setEditYear] = useState(book.year ? String(book.year) : '');
   const [editPages, setEditPages] = useState(book.pages ? String(book.pages) : '');
   const [editIsbn, setEditIsbn] = useState(book.isbn || '');
@@ -142,18 +147,33 @@ export default function BookDossierView({
   const [relatedLoadedKey, setRelatedLoadedKey] = useState('');
 
   useEffect(() => {
-    setNotesDraft(book.notes || '');
     setPagesReadDraft(String(book.pagesRead ?? 0));
     setRatingDraft(book.rating ? String(book.rating) : '');
+    setEditTitle(book.title);
     setEditAuthor(book.author);
     setEditIllustrator(book.illustrator || '');
+    setEditSeries(book.series || '');
     setEditYear(book.year ? String(book.year) : '');
     setEditPages(book.pages ? String(book.pages) : '');
     setEditIsbn(book.isbn || '');
     setEditPublisher(book.publisher || '');
     setEditCoverUrl(book.coverUrl || '');
     setEditSynopsis(book.synopsis || '');
-  }, [book.id, book.notes, book.pagesRead, book.rating, book.author, book.illustrator, book.year, book.pages, book.isbn, book.publisher, book.coverUrl, book.synopsis]);
+  }, [
+    book.id,
+    book.title,
+    book.pagesRead,
+    book.rating,
+    book.author,
+    book.illustrator,
+    book.series,
+    book.year,
+    book.pages,
+    book.isbn,
+    book.publisher,
+    book.coverUrl,
+    book.synopsis,
+  ]);
 
   const bookSessions = useMemo(
     () => sessions.filter((s) => s.bookId === book.id).sort((a, b) => b.createdAt - a.createdAt),
@@ -247,17 +267,23 @@ export default function BookDossierView({
     e.preventDefault();
     const pagesNum = Number(editPages);
     const yearNum = Number(editYear);
+    const trimmedTitle = editTitle.trim();
+    const trimmedCover = editCoverUrl.trim();
+    const trimmedSynopsis = editSynopsis.trim();
     onUpdateBook(book.id, {
+      ...(trimmedTitle ? { title: trimmedTitle } : {}),
       author: editAuthor.trim() || 'Autor desconhecido',
       illustrator: editIllustrator.trim() || undefined,
+      series: editSeries.trim() || undefined,
       year: Number.isFinite(yearNum) && yearNum >= 1000 && yearNum <= 2100 ? Math.trunc(yearNum) : undefined,
       pages: Number.isFinite(pagesNum) && pagesNum > 0 ? Math.trunc(pagesNum) : null,
       isbn: editIsbn.trim() || null,
       publisher: editPublisher.trim() || undefined,
-      coverUrl: editCoverUrl.trim() && /^https?:\/\//i.test(editCoverUrl.trim())
-        ? editCoverUrl.trim().replace(/^http:\/\//i, 'https://')
-        : undefined,
-      synopsis: editSynopsis.trim() || undefined,
+      coverUrl:
+        trimmedCover && /^https?:\/\//i.test(trimmedCover)
+          ? trimmedCover.replace(/^http:\/\//i, 'https://')
+          : undefined,
+      synopsis: trimmedSynopsis || undefined,
     });
     setEditing(false);
     onNotify?.('Ficha do livro salva.', 'success');
@@ -361,12 +387,16 @@ export default function BookDossierView({
 
             <div className="min-w-0 flex-1 space-y-4">
               <div>
-                <h1 className="font-display text-2xl font-bold tracking-tight text-white sm:text-3xl">
+                <p className="text-[10px] font-semibold uppercase tracking-[0.2em] text-[#eab56b]">
+                  Dossiê de Livro
+                </p>
+                <h1 className="mt-1 font-display text-2xl font-bold tracking-tight text-white sm:text-3xl">
                   {book.title}
                 </h1>
                 <p className="mt-1 text-sm text-[#cbd5e1]">
                   {book.author}
                   {book.illustrator ? ` · Arte: ${book.illustrator}` : ''}
+                  {book.series ? ` · Série: ${book.series}` : ''}
                 </p>
               </div>
 
@@ -584,6 +614,26 @@ export default function BookDossierView({
             </button>
           </div>
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <label className="space-y-1 sm:col-span-2">
+              <span className="block text-[11px] text-[#8d9fb6]">Título</span>
+              <input
+                type="text"
+                required
+                value={editTitle}
+                onChange={(e) => setEditTitle(e.target.value)}
+                className="w-full rounded-lg border border-white/12 bg-[#0b1019] px-3 py-1.5 text-xs text-white outline-none"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="block text-[11px] text-[#8d9fb6]">Série / Coleção</span>
+              <input
+                type="text"
+                value={editSeries}
+                onChange={(e) => setEditSeries(e.target.value)}
+                placeholder="Ex.: Crônicas de Gelo e Fogo"
+                className="w-full rounded-lg border border-white/12 bg-[#0b1019] px-3 py-1.5 text-xs text-white outline-none"
+              />
+            </label>
             <label className="space-y-1">
               <span className="block text-[11px] text-[#8d9fb6]">Autor(a)</span>
               <input
@@ -630,11 +680,12 @@ export default function BookDossierView({
               />
             </label>
             <label className="space-y-1">
-              <span className="block text-[11px] text-[#8d9fb6]">ISBN</span>
+              <span className="block text-[11px] text-[#8d9fb6]">ISBN / ISBN-13</span>
               <input
                 type="text"
                 value={editIsbn}
                 onChange={(e) => setEditIsbn(e.target.value)}
+                placeholder="978..."
                 className="w-full rounded-lg border border-white/12 bg-[#0b1019] px-3 py-1.5 text-xs font-mono text-white outline-none"
               />
             </label>
@@ -681,31 +732,61 @@ export default function BookDossierView({
         </form>
       )}
 
-      {/* Synopsis + Personal Notes */}
+      {/* Sinopse PT-BR + Críticas */}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)]">
         <section className="rounded-2xl border border-white/[0.08] bg-[#111824] p-4 sm:p-5">
-          <h2 className="font-display text-sm font-semibold text-white">Sinopse</h2>
-          <p className="mt-2.5 whitespace-pre-line text-sm leading-relaxed text-[#cbd5e1]">
-            {book.synopsis || 'Nenhuma sinopse cadastrada ainda. Clique em "Atualizar dados" para buscar no Google Books e Open Library.'}
-          </p>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="font-display text-sm font-semibold text-white">Sinopse</h2>
+            {!book.synopsis && (
+              <button
+                type="button"
+                onClick={() => setEditing(true)}
+                className="text-[11px] font-medium text-[#eab56b] hover:underline"
+              >
+                Adicionar manualmente
+              </button>
+            )}
+          </div>
+          {book.synopsis ? (
+            <p className="mt-2.5 whitespace-pre-line text-sm leading-relaxed text-[#cbd5e1]">
+              {book.synopsis}
+            </p>
+          ) : (
+            <p className="mt-2.5 rounded-xl border border-dashed border-white/10 bg-[#0b1019] px-3.5 py-4 text-xs leading-relaxed text-[#8d9fb6]">
+              Nenhuma sinopse em português disponível ainda. Edite a ficha manualmente ou clique em &quot;Atualizar dados&quot;.
+            </p>
+          )}
         </section>
 
-        <section className="rounded-2xl border border-white/[0.08] bg-[#111824] p-4 sm:p-5">
-          <div className="flex items-center justify-between gap-2">
-            <h2 className="font-display text-sm font-semibold text-white">Notas pessoais</h2>
-            <span className="text-[11px] text-[#7c8da5]">Salvo automaticamente</span>
+        <section
+          data-section="book-reviews-link"
+          className="flex flex-col justify-between gap-3 rounded-2xl border border-white/[0.08] bg-[#111824] p-4 sm:p-5"
+        >
+          <div className="space-y-2">
+            <h2 className="flex items-center gap-2 font-display text-sm font-semibold text-white">
+              <MessageSquareQuote className="h-4 w-4 text-[#eab56b]" aria-hidden="true" />
+              Críticas
+            </h2>
+            {book.notes?.trim() ? (
+              <blockquote className="rounded-xl border-l-2 border-[#eab56b]/60 bg-[#0b1019] px-3 py-2 text-xs leading-relaxed text-[#cbd5e1]">
+                {book.notes}
+              </blockquote>
+            ) : (
+              <p className="text-xs leading-relaxed text-[#8d9fb6]">
+                Registre e gerencie suas avaliações e resenhas completas na central de Críticas do Atlas.
+              </p>
+            )}
           </div>
-          <textarea
-            rows={5}
-            value={notesDraft}
-            onChange={(e) => {
-              const val = e.target.value;
-              setNotesDraft(val);
-              onUpdateBook(book.id, { notes: val });
-            }}
-            placeholder="Suas anotações, impressões ou citações deste livro..."
-            className="mt-2.5 w-full rounded-xl border border-white/12 bg-[#0b1019] px-3 py-2.5 text-xs leading-relaxed text-white outline-none placeholder:text-[#6f8096] focus:border-[#eab56b]/50"
-          />
+          {onOpenReviews && (
+            <button
+              type="button"
+              onClick={onOpenReviews}
+              className="inline-flex w-fit items-center gap-1.5 rounded-xl border border-[#eab56b]/40 bg-[#eab56b]/10 px-3.5 py-2 text-xs font-semibold text-[#eab56b] transition hover:bg-[#eab56b]/20"
+            >
+              <MessageSquareQuote className="h-3.5 w-3.5" aria-hidden="true" />
+              Abrir Críticas
+            </button>
+          )}
         </section>
       </div>
 

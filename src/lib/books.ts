@@ -9,7 +9,7 @@ import {
 } from './booksIdb';
 
 export type BookStatus = 'READING' | 'COMPLETED' | 'PLANNING' | 'DROPPED';
-export type BookSource = 'manual' | 'goodreads' | 'calibre' | 'kindle' | 'skoob';
+export type BookSource = 'manual' | 'goodreads' | 'calibre' | 'kindle' | 'skoob' | 'livrim';
 export type BookEnrichmentSource = 'google-books' | 'open-library';
 export type BookViewMode = 'grid' | 'list';
 
@@ -43,6 +43,7 @@ export interface BookEntry {
   rating?: number | null;
   isbn?: string | null;
   dateRead?: string | null;
+  series?: string | null;
   tags?: string[];
   notes?: string | null;
   googleBooksId?: string | null;
@@ -327,7 +328,8 @@ function sanitizeBookEntry(raw: unknown): BookEntry | null {
     obj.source === 'goodreads' ||
     obj.source === 'calibre' ||
     obj.source === 'kindle' ||
-    obj.source === 'skoob'
+    obj.source === 'skoob' ||
+    obj.source === 'livrim'
       ? obj.source
       : 'manual';
   const now = Date.now();
@@ -357,6 +359,7 @@ function sanitizeBookEntry(raw: unknown): BookEntry | null {
     : undefined;
   const illustrator = normalizeAuthorName(obj.illustrator);
   const publisher = cleanTextField(obj.publisher);
+  const series = cleanTextField(obj.series);
   const synopsis = typeof obj.synopsis === 'string' ? decodeEscapedText(obj.synopsis).trim() : '';
   const notes = typeof obj.notes === 'string' ? decodeEscapedText(obj.notes) : null;
 
@@ -380,6 +383,7 @@ function sanitizeBookEntry(raw: unknown): BookEntry | null {
     rating,
     isbn: typeof obj.isbn === 'string' && obj.isbn.trim() ? obj.isbn.trim() : null,
     dateRead: typeof obj.dateRead === 'string' && obj.dateRead.trim() ? obj.dateRead.trim() : null,
+    ...(series ? { series } : {}),
     ...(tags?.length ? { tags } : {}),
     notes,
     ...(typeof obj.googleBooksId === 'string' && obj.googleBooksId.trim()
@@ -697,18 +701,71 @@ export function makeBookId(title: string, author = ''): string {
   return `book:${normBookKey(title).replace(/\s+/g, '-')}:${normBookKey(author).replace(/\s+/g, '-').slice(0, 24) || 'anon'}`;
 }
 
-export function normalizeBookStatus(rawStatus: unknown, fallbackDateRead?: string | null): BookStatus {
-  const shelfRaw = decodeEscapedText(rawStatus)
+export function matchBookStatusToken(rawToken: string): BookStatus | null {
+  const clean = decodeEscapedText(rawToken)
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase()
+    .replace(/[_/]+/g, ' ')
+    .replace(/\s+/g, ' ')
     .trim();
-  if (/abandon|dropped|desist|largu|parado/.test(shelfRaw)) return 'DROPPED';
-  if (/currently[- _]?reading|\blendo\b|\breading\b|em andamento/.test(shelfRaw)) return 'READING';
-  if (/to[- _]?read|quero ler|planejad|planning|want|vou ler|desejado|favorit/.test(shelfRaw) && !/\blido\b/.test(shelfRaw)) {
+  if (!clean) return null;
+
+  // Explicit dropped / abandoned
+  if (
+    /\b(?:abandon\w*|dropped|desist\w*|largu\w*|parado|dnf|did not finish|nao terminei|pausad\w*)\b/.test(
+      clean,
+    )
+  ) {
+    return 'DROPPED';
+  }
+  // Explicit currently reading (must run before generic "read")
+  if (
+    /\b(?:currently[- ]?reading|lendo|reading|em andamento|in progress|lendo agora|reading now)\b/.test(
+      clean,
+    )
+  ) {
+    return 'READING';
+  }
+  // Explicit want / to-read / unread (must run before generic "read"/"lido")
+  if (
+    /\b(?:to[- ]?read|unread|nao lido|nao-lido|quero ler|planejad\w*|planning|want to read|want|vou ler|desejad\w*|wishlist|tbr|para ler)\b/.test(
+      clean,
+    )
+  ) {
     return 'PLANNING';
   }
-  if (/\bread\b|\blido\b|conclu|finished|completed|finaliz/.test(shelfRaw)) return 'COMPLETED';
+  // Explicit completed / read
+  if (
+    /^(?:read|lido|lidos|concluido|concluida|completed|finished|finalizado|finalizada|relido|re-read|reread|sim|true)$/.test(
+      clean,
+    ) ||
+    /\b(?:read|lido|lidos|conclu\w*|finished|completed|finaliz\w*|relido|re-?read)\b/.test(clean)
+  ) {
+    return 'COMPLETED';
+  }
+  return null;
+}
+
+export function normalizeBookStatus(rawStatus: unknown, fallbackDateRead?: string | null): BookStatus {
+  const rawStr = decodeEscapedText(rawStatus).trim();
+  if (rawStr) {
+    // Handle multi-shelf values like "favorites, read" or "sci-fi; currently-reading"
+    const parts = rawStr.split(/[,;|]+/).map((p) => p.trim()).filter(Boolean);
+    const matchedStatuses: BookStatus[] = [];
+    for (const part of parts) {
+      const st = matchBookStatusToken(part);
+      if (st) matchedStatuses.push(st);
+    }
+    if (matchedStatuses.includes('DROPPED')) return 'DROPPED';
+    if (matchedStatuses.includes('READING')) return 'READING';
+    if (matchedStatuses.includes('COMPLETED')) return 'COMPLETED';
+    if (matchedStatuses.includes('PLANNING')) return 'PLANNING';
+
+    // Single string fallback check
+    const wholeMatch = matchBookStatusToken(rawStr);
+    if (wholeMatch) return wholeMatch;
+  }
   if (fallbackDateRead && String(fallbackDateRead).trim()) return 'COMPLETED';
   return 'PLANNING';
 }
@@ -765,6 +822,7 @@ function mergeTwoBooks(prev: BookEntry, item: BookEntry): BookEntry {
     rating: prev.rating ?? item.rating,
     isbn: item.isbn ?? prev.isbn,
     dateRead: item.dateRead ?? prev.dateRead,
+    series: cleanTextField(prev.series || item.series) || undefined,
     // Always preserve user's manual notes when already present
     notes: prev.notes?.trim() ? prev.notes : item.notes ?? prev.notes,
     tags: item.tags?.length
@@ -876,7 +934,7 @@ export function parseCsvRows(text: string, delimiter?: ',' | ';'): string[][] {
 export function parseCalibreOrGoodreadsCsv(
   csvText: string,
   now = Date.now(),
-): { format: 'goodreads' | 'calibre' | 'skoob' | 'generic'; books: BookEntry[] } {
+): { format: 'goodreads' | 'calibre' | 'skoob' | 'livrim' | 'generic'; books: BookEntry[] } {
   const rows = parseCsvRows(csvText);
   if (rows.length < 2) return { format: 'generic', books: [] };
 
@@ -897,36 +955,66 @@ export function parseCalibreOrGoodreadsCsv(
     }
     return -1;
   };
+  const allIdxs = (...candidates: string[]) => {
+    const out: number[] = [];
+    for (const c of candidates) {
+      const key = c
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase();
+      const found = headers.indexOf(key);
+      if (found >= 0 && !out.includes(found)) out.push(found);
+    }
+    return out;
+  };
 
-  const isGoodreads = idx('exclusive shelf', 'goodreads id', 'book id') >= 0;
-  const isCalibre = idx('author_sort', 'title_sort', 'uuid') >= 0 && !isGoodreads;
+  const isLivrim = idx('status atlas', 'status_atlas', 'livrim id', 'livrim_id') >= 0;
+  const isGoodreads = idx('exclusive shelf', 'goodreads id', 'book id') >= 0 && !isLivrim;
+  const isCalibre = idx('author_sort', 'title_sort', 'uuid') >= 0 && !isGoodreads && !isLivrim;
   const isSkoob =
     !isGoodreads &&
     !isCalibre &&
+    !isLivrim &&
     (idx('estante', 'skoob_id', 'skoob id', 'data_leitura', 'meu status', 'resenha') >= 0 ||
       (idx('titulo', 'title') >= 0 && idx('autor', 'author') >= 0 && idx('nota', 'rating') >= 0));
-  const format: 'goodreads' | 'calibre' | 'skoob' | 'generic' = isGoodreads
-    ? 'goodreads'
-    : isCalibre
-      ? 'calibre'
-      : isSkoob
-        ? 'skoob'
-        : 'generic';
+  const format: 'goodreads' | 'calibre' | 'skoob' | 'livrim' | 'generic' = isLivrim
+    ? 'livrim'
+    : isGoodreads
+      ? 'goodreads'
+      : isCalibre
+        ? 'calibre'
+        : isSkoob
+          ? 'skoob'
+          : 'generic';
 
   const titleCol = idx('title', 'titulo', 'nome', 'book', 'livro');
   const authorCol = idx('author', 'authors', 'autor', 'autores', 'escritor');
   const illustratorCol = idx('illustrator', 'ilustrador', 'artista', 'artist');
+  const seriesCol = idx('series', 'serie', 'colecao', 'collection');
   const pagesCol = idx('number of pages', 'pages', 'paginas', 'num_pages', 'total_paginas');
   const pagesReadCol = idx('pages_read', 'paginas_lidas', 'progresso');
   const ratingCol = idx('my rating', 'rating', 'nota', 'avaliacao', 'my_rating');
-  const shelfCol = idx('exclusive shelf', 'bookshelves', 'status', 'shelf', 'estante', 'meu status', 'lido');
+  // Priority list of status/shelf columns (row-level fallback ensures non-empty match)
+  const statusCols = allIdxs(
+    'status atlas',
+    'status_atlas',
+    'exclusive shelf',
+    'status',
+    'meu status',
+    'estante',
+    'shelf',
+    'shelves',
+    'bookshelves',
+    'lido',
+  );
   const dateReadCol = idx('date read', 'data de leitura', 'data_leitura', 'finished_at');
   const yearCol = idx('year', 'ano', 'year published', 'original publication year', 'pubdate');
-  const isbnCol = idx('isbn13', 'isbn_13', 'isbn', 'isbn10');
+  const isbn13Col = idx('isbn13', 'isbn_13');
+  const isbn10Col = idx('isbn', 'isbn10', 'isbn_10');
   const coverCol = idx('cover', 'coverurl', 'cover_url', 'capa', 'image', 'imagem');
   const synopsisCol = idx('synopsis', 'sinopse', 'description', 'descricao');
   const publisherCol = idx('publisher', 'editora');
-  const tagsCol = idx('tags', 'bookshelves', 'generos', 'genero', 'categorias');
+  const tagsCol = idx('tags', 'generos', 'genero', 'categorias', 'bookshelves', 'shelves');
   const notesCol = idx('my review', 'comments', 'notas', 'resenha', 'review', 'notes');
 
   if (titleCol < 0) return { format, books: [] };
@@ -938,14 +1026,44 @@ export function parseCalibreOrGoodreadsCsv(
     if (!title) continue;
     const author = authorCol >= 0 ? normalizeAuthorName(r[authorCol]) : '';
     const illustrator = illustratorCol >= 0 ? normalizeAuthorName(r[illustratorCol]) || null : null;
+    const series = seriesCol >= 0 ? cleanTextField(r[seriesCol]) || null : null;
     const pagesSanitized = pagesCol >= 0 ? sanitizeBookPages(r[pagesCol]) : null;
     const pagesReadRaw = pagesReadCol >= 0 ? Number(String(r[pagesReadCol] || '').replace(/[^\d]/g, '')) : 0;
     const dateRead =
       dateReadCol >= 0 && r[dateReadCol]
         ? String(r[dateReadCol]).replace(/\//g, '-').slice(0, 10)
         : null;
-    const status = normalizeBookStatus(shelfCol >= 0 ? r[shelfCol] : '', dateRead);
-    const isbn = isbnCol >= 0 ? parseBookIsbn(r[isbnCol]) : null;
+
+    // Resolve status deterministically across prioritized columns (never silently drop valid shelves)
+    let resolvedStatus: BookStatus | null = null;
+    for (const col of statusCols) {
+      const cell = r[col];
+      if (!cell || !cell.trim()) continue;
+      const parts = decodeEscapedText(cell).split(/[,;|]+/).map((p) => p.trim()).filter(Boolean);
+      const hits = parts.map(matchBookStatusToken).filter((x): x is BookStatus => x !== null);
+      if (hits.includes('DROPPED')) {
+        resolvedStatus = 'DROPPED';
+        break;
+      }
+      if (hits.includes('READING')) {
+        resolvedStatus = 'READING';
+        break;
+      }
+      if (hits.includes('COMPLETED')) {
+        resolvedStatus = 'COMPLETED';
+        break;
+      }
+      if (hits.includes('PLANNING')) {
+        resolvedStatus = 'PLANNING';
+        break;
+      }
+    }
+    const status = resolvedStatus ?? normalizeBookStatus('', dateRead);
+
+    // Prefer ISBN-13 when valid, falling back to ISBN-10 (common in Goodreads CSV where ISBN13 may be blank)
+    const isbn =
+      (isbn13Col >= 0 ? parseBookIsbn(r[isbn13Col]) : null) ||
+      (isbn10Col >= 0 ? parseBookIsbn(r[isbn10Col]) : null);
     const year = yearCol >= 0 ? parseBookYear(r[yearCol]) : null;
     const coverRaw = coverCol >= 0 ? decodeEscapedText(r[coverCol]).trim() : '';
     const coverUrl = /^https?:\/\//i.test(coverRaw)
@@ -973,6 +1091,7 @@ export function parseCalibreOrGoodreadsCsv(
       title,
       author: author || 'Autor desconhecido',
       ...(illustrator ? { illustrator } : {}),
+      ...(series ? { series } : {}),
       ...(coverUrl ? { coverUrl } : {}),
       ...(synopsis ? { synopsis } : {}),
       ...(year ? { year } : {}),
@@ -1057,12 +1176,29 @@ export function parseSkoobJson(
     const coverUrl = /^https?:\/\//i.test(coverRaw) ? coverRaw.replace(/^http:\/\//i, 'https://') : null;
     const synopsis = pickString(obj, ['synopsis', 'sinopse', 'description', 'descricao', 'descrição']) || null;
     const publisher = cleanTextField(pickString(obj, ['publisher', 'editora'])) || null;
+    const series = cleanTextField(pickString(obj, ['series', 'serie', 'série', 'colecao', 'coleção', 'collection'])) || null;
     const isbn = parseBookIsbn(obj.isbn13 ?? obj.isbn_13 ?? obj.isbn ?? obj.isbn10);
     const year = parseBookYear(obj.year ?? obj.ano ?? obj.pubdate ?? obj.publishedDate);
     const pages = sanitizeBookPages(obj.pages ?? obj.paginas ?? obj['páginas'] ?? obj.num_pages);
     const dateReadRaw = pickString(obj, ['dateRead', 'date_read', 'data_leitura', 'dataLeitura', 'finishedAt']);
     const dateRead = dateReadRaw ? dateReadRaw.replace(/\//g, '-').slice(0, 10) : null;
-    const statusRaw = obj.status ?? obj.estante ?? obj.shelf ?? obj.lido ?? obj.exclusive_shelf;
+    const statusRaw =
+      obj['Status Atlas'] ??
+      obj.statusAtlas ??
+      obj.status_atlas ??
+      obj['Exclusive Shelf'] ??
+      obj.exclusiveShelf ??
+      obj.exclusive_shelf ??
+      obj.status ??
+      obj.meuStatus ??
+      obj.meu_status ??
+      obj.estante ??
+      obj.shelf ??
+      obj.Shelves ??
+      obj.shelves ??
+      obj.Bookshelves ??
+      obj.bookshelves ??
+      obj.lido;
     const status = normalizeBookStatus(statusRaw, dateRead);
     const rating = normalizeBookRating(obj.rating ?? obj.nota ?? obj.avaliacao ?? obj['avaliação'] ?? obj.my_rating);
     const notes = pickString(obj, ['notes', 'notas', 'resenha', 'review', 'my_review']) || null;
@@ -1078,6 +1214,7 @@ export function parseSkoobJson(
       title,
       author,
       ...(illustrator ? { illustrator } : {}),
+      ...(series ? { series } : {}),
       ...(coverUrl ? { coverUrl } : {}),
       ...(synopsis ? { synopsis: synopsis.slice(0, 2000) } : {}),
       ...(year ? { year } : {}),

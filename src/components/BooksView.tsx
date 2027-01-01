@@ -25,6 +25,7 @@ import {
   enqueueBookEnrichmentBatch,
   enrichBookMetadata,
   hydrateBookEnrichmentCache,
+  invalidateBookEnrichmentCache,
 } from '@/src/lib/bookEnrichment';
 import type { BookLocalCollectionContext } from '@/src/lib/bookRelations';
 import {
@@ -37,11 +38,7 @@ import {
   hydrateBooksStore,
   makeBookId,
   mergeImportedBooks,
-  mergeImportedHighlights,
   normBookKey,
-  parseCalibreOrGoodreadsCsv,
-  parseKindleClippings,
-  parseSkoobJson,
   pauseBookTimer,
   readBookPrefs,
   readBooksStore,
@@ -74,6 +71,8 @@ interface BooksViewProps {
   onOpenAnimeSeries?: (seriesId: string) => void;
   onOpenTmdb?: (tmdbId: number, mediaType: TmdbMediaType) => void;
   onOpenComic?: (comicId: string) => void;
+  onOpenReviews?: () => void;
+  onNavigateToImport?: () => void;
   onNotify?: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }
 
@@ -83,6 +82,7 @@ const SOURCE_LABELS: Record<BookEntry['source'], string> = {
   goodreads: 'Goodreads',
   calibre: 'Calibre',
   kindle: 'Kindle',
+  livrim: 'Livrim',
 };
 
 const ALL_STATUSES: BookStatus[] = ['READING', 'COMPLETED', 'PLANNING', 'DROPPED'];
@@ -109,6 +109,8 @@ export default function BooksView({
   onOpenAnimeSeries,
   onOpenTmdb,
   onOpenComic,
+  onOpenReviews,
+  onNavigateToImport,
   onNotify,
 }: BooksViewProps) {
   const [store, setStore] = useState<BooksStore>(() => readBooksStore(userId));
@@ -144,13 +146,16 @@ export default function BooksView({
   const [manualDate, setManualDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [manualNote, setManualNote] = useState('');
 
-  // Import & enrichment state
-  const [importStatus, setImportStatus] = useState('');
-  const [enrichProgress, setEnrichProgress] = useState<{ done: number; total: number } | null>(null);
+  // Batch enrichment state (with cancellation, invalidatable cache, and visible error)
+  const [enrichProgress, setEnrichProgress] = useState<{
+    done: number;
+    total: number;
+    currentTitle?: string;
+  } | null>(null);
+  const [enrichError, setEnrichError] = useState('');
+  const [enrichSummary, setEnrichSummary] = useState('');
+  const enrichAbortRef = useRef<AbortController | null>(null);
   const [expandedBookId, setExpandedBookId] = useState<string | null>(null);
-  const csvInputRef = useRef<HTMLInputElement | null>(null);
-  const skoobJsonInputRef = useRef<HTMLInputElement | null>(null);
-  const kindleInputRef = useRef<HTMLInputElement | null>(null);
 
   // Hydrate full library + enrichment cache from IndexedDB on mount / user switch
   useEffect(() => {
@@ -263,11 +268,27 @@ export default function BooksView({
     writeBookPrefs({ viewMode: mode }, userId);
   };
 
+  const handleCancelEnrichment = useCallback(() => {
+    enrichAbortRef.current?.abort();
+    enrichAbortRef.current = null;
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      enrichAbortRef.current?.abort();
+    };
+  }, []);
+
   const runBatchEnrichment = useCallback(
-    (books: BookEntry[]) => {
+    async (books: BookEntry[], options: { force?: boolean; clearCache?: boolean } = {}) => {
+      enrichAbortRef.current?.abort();
+      const controller = new AbortController();
+      enrichAbortRef.current = controller;
+
       const deduped = dedupeBooks(books);
       const pending = deduped.filter(
         (b) =>
+          options.force ||
           !b.coverUrl ||
           !b.synopsis ||
           !b.isbn ||
@@ -275,10 +296,18 @@ export default function BooksView({
           !b.pages ||
           b.author === 'Autor desconhecido',
       );
-      if (!pending.length) return;
+      if (!pending.length) {
+        setEnrichSummary('Todos os livros já possuem metadados básicos preenchidos.');
+        return;
+      }
+      if (options.clearCache) {
+        await invalidateBookEnrichmentCache();
+      }
       storageErrorShownRef.current = false;
-      const total = Math.min(pending.length, 30);
-      setEnrichProgress({ done: 0, total });
+      setEnrichError('');
+      setEnrichSummary('');
+      const total = Math.min(pending.length, 50);
+      setEnrichProgress({ done: 0, total, currentTitle: pending[0]?.title });
       enqueueBookEnrichmentBatch(
         pending,
         (bookId, meta) => {
@@ -290,16 +319,39 @@ export default function BooksView({
           }));
         },
         {
-          delayMs: 260,
-          maxItems: 30,
-          onProgress: (done, t) => setEnrichProgress({ done, total: t }),
-          onErrorOnce: (msg) => onNotify?.(msg, 'error'),
-          onComplete: (enrichedCount) => {
+          delayMs: 220,
+          maxItems: 50,
+          force: Boolean(options.force),
+          signal: controller.signal,
+          onProgress: (done, t, currentTitle) =>
+            setEnrichProgress({ done, total: t, currentTitle }),
+          onErrorOnce: (msg) => {
+            setEnrichError(msg);
+            onNotify?.(msg, 'error');
+          },
+          onComplete: (enrichedCount, failedCount, details) => {
+            if (enrichAbortRef.current === controller) {
+              enrichAbortRef.current = null;
+            }
             setEnrichProgress(null);
+            if (details?.cancelled) {
+              setEnrichSummary(
+                `Enriquecimento cancelado (${enrichedCount} atualizado(s) antes de parar).`,
+              );
+              return;
+            }
+            if (details?.lastError && enrichedCount === 0) {
+              setEnrichError(details.lastError);
+            }
             if (enrichedCount > 0) {
-              onNotify?.(
-                `${enrichedCount} livro(s) enriquecidos via Google Books / Open Library.`,
-                'success',
+              const summary = `${enrichedCount} livro(s) enriquecidos via ISBN / PT-BR${
+                failedCount > 0 ? ` · ${failedCount} sem correspondência` : ''
+              }.`;
+              setEnrichSummary(summary);
+              onNotify?.(summary, 'success');
+            } else if (failedCount > 0) {
+              setEnrichSummary(
+                `${failedCount} livro(s) sem novos dados em português nas APIs.`,
               );
             }
           },
@@ -501,92 +553,6 @@ export default function BooksView({
     onNotify?.(`Sessão manual registrada (${minutes} min).`, 'success');
   };
 
-  const handleCsvFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-    storageErrorShownRef.current = false;
-    try {
-      const text = await file.text();
-      const parsed = parseCalibreOrGoodreadsCsv(text);
-      if (!parsed.books.length) {
-        setImportStatus('Nenhum livro encontrado no CSV. Verifique as colunas (Title/Author ou Título/Autor).');
-        return;
-      }
-      const dedupedIncoming = dedupeBooks(parsed.books);
-      const merged = mergeImportedBooks(storeRef.current.books, dedupedIncoming);
-      commitStore((prev) => ({
-        ...prev,
-        books: mergeImportedBooks(prev.books, dedupedIncoming).books,
-      }));
-      setImportStatus(
-        `CSV (${parsed.format}) importado: ${merged.added} novos, ${merged.updated} atualizados.`,
-      );
-      onNotify?.(`${dedupedIncoming.length} livro(s) lidos do CSV (${parsed.format}).`, 'success');
-      runBatchEnrichment(dedupedIncoming);
-    } catch {
-      setImportStatus('Falha ao ler o arquivo CSV.');
-    }
-  };
-
-  const handleSkoobJsonFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-    storageErrorShownRef.current = false;
-    try {
-      const text = await file.text();
-      const parsed = parseSkoobJson(text);
-      if (!parsed.books.length) {
-        setImportStatus('Nenhum livro válido encontrado no JSON do Skoob (title/author/rating/status).');
-        return;
-      }
-      const dedupedIncoming = dedupeBooks(parsed.books);
-      const merged = mergeImportedBooks(storeRef.current.books, dedupedIncoming);
-      commitStore((prev) => ({
-        ...prev,
-        books: mergeImportedBooks(prev.books, dedupedIncoming).books,
-      }));
-      setImportStatus(
-        `Skoob JSON importado: ${merged.added} novos, ${merged.updated} atualizados.`,
-      );
-      onNotify?.(`${dedupedIncoming.length} livro(s) lidos do Skoob JSON.`, 'success');
-      runBatchEnrichment(dedupedIncoming);
-    } catch {
-      setImportStatus('Falha ao ler o arquivo JSON do Skoob.');
-    }
-  };
-
-  const handleKindleFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-    storageErrorShownRef.current = false;
-    try {
-      const text = await file.text();
-      const parsed = parseKindleClippings(text);
-      if (!parsed.highlights.length && !parsed.books.length) {
-        setImportStatus('Nenhum destaque válido encontrado no arquivo My Clippings.txt.');
-        return;
-      }
-      const dedupedIncoming = dedupeBooks(parsed.books);
-      const mergedBooks = mergeImportedBooks(storeRef.current.books, dedupedIncoming);
-      const mergedHighlights = mergeImportedHighlights(storeRef.current.highlights, parsed.highlights);
-      commitStore((prev) => ({
-        ...prev,
-        books: mergeImportedBooks(prev.books, dedupedIncoming).books,
-        highlights: mergeImportedHighlights(prev.highlights, parsed.highlights).highlights,
-      }));
-      setImportStatus(
-        `Kindle importado: ${mergedBooks.added} livros novos e ${mergedHighlights.added} destaques adicionados.`,
-      );
-      onNotify?.(`${parsed.highlights.length} destaque(s) Kindle processados.`, 'success');
-      runBatchEnrichment(dedupedIncoming);
-    } catch {
-      setImportStatus('Falha ao ler o arquivo My Clippings.txt.');
-    }
-  };
-
   const handleStatusChange = (bookId: string, status: BookStatus) => {
     handleUpdateBook(bookId, {
       status,
@@ -653,6 +619,7 @@ export default function BooksView({
         onOpenAnimeSeries={onOpenAnimeSeries}
         onOpenTmdb={onOpenTmdb}
         onOpenComic={onOpenComic}
+        onOpenReviews={onOpenReviews}
         onNotify={onNotify}
       />
     );
@@ -695,8 +662,8 @@ export default function BooksView({
         </div>
       </div>
 
-      {/* Timer + Manual session + Importers */}
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
+      {/* Timer + Manual session (importação unificada em Importar e Backup) */}
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         {/* Persistent Timer */}
         <section className="rounded-2xl border border-white/[0.08] bg-[#111824] p-5" data-section="books-timer">
           <div className="flex items-center justify-between gap-2">
@@ -871,90 +838,88 @@ export default function BooksView({
           </form>
         </section>
 
-        {/* Local Importers */}
-        <section className="rounded-2xl border border-white/[0.08] bg-[#111824] p-5" data-section="books-importers">
-          <h2 className="flex items-center gap-2 text-sm font-semibold text-white">
-            <FileUp className="h-4 w-4 text-sky-300" aria-hidden="true" />
-            Importar localmente
-          </h2>
-          <div className="mt-3 space-y-2">
-            <input
-              ref={csvInputRef}
-              type="file"
-              accept=".csv,text/csv"
-              className="sr-only"
-              onChange={handleCsvFile}
-            />
-            <button
-              type="button"
-              onClick={() => csvInputRef.current?.click()}
-              className="flex w-full items-center justify-between rounded-lg border border-white/12 bg-[#0b1019] px-3 py-2 text-left text-xs text-white transition hover:border-sky-400/50"
-            >
-              <span className="font-semibold">CSV (Skoob / Calibre / Goodreads)</span>
-              <span className="text-[11px] text-[#8d9fb6]">.csv</span>
-            </button>
+      </div>
 
-            <input
-              ref={skoobJsonInputRef}
-              type="file"
-              accept=".json,application/json"
-              className="sr-only"
-              onChange={handleSkoobJsonFile}
-            />
-            <button
-              type="button"
-              onClick={() => skoobJsonInputRef.current?.click()}
-              className="flex w-full items-center justify-between rounded-lg border border-white/12 bg-[#0b1019] px-3 py-2 text-left text-xs text-white transition hover:border-violet-400/50"
-            >
-              <span className="font-semibold">JSON do Skoob</span>
-              <span className="text-[11px] text-[#8d9fb6]">.json</span>
-            </button>
-
-            <input
-              ref={kindleInputRef}
-              type="file"
-              accept=".txt,text/plain"
-              className="sr-only"
-              onChange={handleKindleFile}
-            />
-            <button
-              type="button"
-              onClick={() => kindleInputRef.current?.click()}
-              className="flex w-full items-center justify-between rounded-lg border border-white/12 bg-[#0b1019] px-3 py-2 text-left text-xs text-white transition hover:border-amber-400/50"
-            >
-              <span className="font-semibold">My Clippings.txt (Kindle)</span>
-              <span className="text-[11px] text-[#8d9fb6]">.txt</span>
-            </button>
-
-            {missingMetaCount > 0 && (
-              <button
-                type="button"
-                disabled={Boolean(enrichProgress)}
-                onClick={() => runBatchEnrichment(store.books)}
-                className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-sky-400/35 bg-sky-500/10 px-3 py-2 text-xs font-semibold text-sky-200 transition hover:bg-sky-500/20 disabled:opacity-60"
-              >
-                {enrichProgress ? (
-                  <>
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                    Enriquecendo {enrichProgress.done}/{enrichProgress.total}...
-                  </>
-                ) : (
-                  <>
-                    <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
-                    Enriquecer {missingMetaCount} livro(s) via API
-                  </>
-                )}
-              </button>
-            )}
-
-            {importStatus && (
-              <p className="rounded-lg border border-emerald-400/25 bg-emerald-500/10 px-3 py-2 text-[11px] text-emerald-200">
-                {importStatus}
+      {/* Discrete shortcut & batch enrichment bar */}
+      {(missingMetaCount > 0 || enrichProgress || enrichError || enrichSummary) && (
+        <div
+          data-section="books-enrichment-bar"
+          className="flex flex-col gap-2 rounded-2xl border border-white/[0.08] bg-[#111824] p-3.5 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between"
+        >
+          <div className="min-w-0 flex-1 space-y-1">
+            {enrichProgress ? (
+              <div className="space-y-1.5">
+                <div className="flex flex-wrap items-center gap-2 text-xs text-sky-200">
+                  <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" aria-hidden="true" />
+                  <span className="font-semibold">
+                    Enriquecendo {enrichProgress.done}/{enrichProgress.total}
+                  </span>
+                  {enrichProgress.currentTitle && (
+                    <span className="truncate text-[#9eb0c7]">· {enrichProgress.currentTitle}</span>
+                  )}
+                </div>
+                <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/[0.08]">
+                  <div
+                    className="h-full rounded-full bg-sky-400 transition-all"
+                    style={{
+                      width: `${Math.min(
+                        100,
+                        Math.round((enrichProgress.done / Math.max(1, enrichProgress.total)) * 100),
+                      )}%`,
+                    }}
+                  />
+                </div>
+              </div>
+            ) : (
+              <p className="text-xs text-[#9eb0c7]">
+                {missingMetaCount > 0
+                  ? `${missingMetaCount} livro(s) sem capa, sinopse em português, ISBN ou páginas.`
+                  : 'Metadados básicos preenchidos.'}
               </p>
             )}
+            {enrichError && (
+              <p className="text-[11px] font-medium text-rose-300" role="alert">
+                {enrichError}
+              </p>
+            )}
+            {enrichSummary && !enrichProgress && (
+              <p className="text-[11px] text-emerald-300">{enrichSummary}</p>
+            )}
           </div>
-        </section>
-      </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {enrichProgress ? (
+              <button
+                type="button"
+                onClick={handleCancelEnrichment}
+                className="rounded-lg border border-rose-400/40 bg-rose-500/10 px-3 py-1.5 text-xs font-semibold text-rose-200 transition hover:bg-rose-500/20"
+              >
+                Cancelar
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={() => void runBatchEnrichment(store.books, { force: true })}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-sky-400/35 bg-sky-500/10 px-3 py-1.5 text-xs font-semibold text-sky-200 transition hover:bg-sky-500/20"
+                >
+                  <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                  Enriquecer pendentes (PT-BR)
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void runBatchEnrichment(store.books, { force: true, clearCache: true })
+                  }
+                  className="rounded-lg border border-white/12 bg-[#0b1019] px-2.5 py-1.5 text-[11px] font-medium text-[#cbd5e1] transition hover:border-white/30"
+                >
+                  Limpar cache e atualizar
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Books Library (Grade / Lista parity) */}
       <section className="rounded-2xl border border-white/[0.08] bg-[#111824] p-4 sm:p-5" data-section="books-library">
@@ -1024,6 +989,18 @@ export default function BooksView({
                 Lista
               </button>
             </div>
+
+            {onNavigateToImport && (
+              <button
+                type="button"
+                data-testid="books-import-shortcut"
+                onClick={onNavigateToImport}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-white/12 bg-[#0b1019] px-2.5 py-1.5 text-[11px] font-medium text-[#cbd5e1] transition hover:border-sky-400/50 hover:text-white"
+              >
+                <FileUp className="h-3.5 w-3.5 text-sky-300" aria-hidden="true" />
+                Importar
+              </button>
+            )}
 
             <button
               type="button"

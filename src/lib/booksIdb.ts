@@ -235,3 +235,38 @@ export async function idbHydrateAllEnrichment(): Promise<Record<string, Enrichme
     }
   });
 }
+
+export async function idbDeleteEnrichmentEntry(key: string): Promise<boolean> {
+  memoryEnrichment.delete(key);
+  const db = await openBooksDb();
+  if (!db) return true;
+  return new Promise<boolean>((resolve) => {
+    try {
+      const tx = db.transaction(STORE_ENRICHMENT, 'readwrite');
+      tx.objectStore(STORE_ENRICHMENT).delete(key);
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => resolve(false);
+      tx.onabort = () => resolve(false);
+    } catch {
+      resolve(false);
+    }
+  });
+}
+
+export async function idbClearEnrichmentCache(): Promise<boolean> {
+  memoryEnrichment.clear();
+  const db = await openBooksDb();
+  if (!db) return true;
+  return new Promise<boolean>((resolve) => {
+    try {
+      const tx = db.transaction(STORE_ENRICHMENT, 'readwrite');
+      tx.objectStore(STORE_ENRICHMENT).clear();
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => resolve(false);
+      tx.onabort = () => resolve(false);
+    } catch {
+      resolve(false);
+    }
+  });
+}
+

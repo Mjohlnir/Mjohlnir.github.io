@@ -15972,8 +15972,11 @@ test('136. Onda 1: persistência real de Livros/timer, enriquecimento Google Boo
   const booksViewSrc = fs.readFileSync('src/components/BooksView.tsx', 'utf8');
   assert.match(booksViewSrc, /storeRef\.current/);
   assert.match(booksViewSrc, /visibilitychange/);
-  assert.match(booksViewSrc, /JSON do Skoob/);
+  assert.match(booksViewSrc, /books-import-shortcut/);
   assert.match(booksViewSrc, /BookDossierView/);
+  const importViewSrc = fs.readFileSync('src/components/ImportView.tsx', 'utf8');
+  assert.match(importViewSrc, /JSON do Skoob/);
+  assert.match(importViewSrc, /data-section="import-books"/);
 
   const appSrc = fs.readFileSync('src/App.tsx', 'utf8');
   assert.match(appSrc, /openBookDossier/);
@@ -16323,3 +16326,215 @@ test('Onda 4: busca orgânica de elenco, PT/EN canônico, ordenação bayesiana 
   assert.equal(tmdb.TMDB_MATCHER_VERSION, 10);
   assert.equal(mediaHelpers.ANIME_MATCHER_VERSION, 4);
 });
+
+test('Bloco A — Livros: aliases de status/Livrim, escapes em séries, ISBN-first/PT-BR estrito, lote cancelável, Dossiê sem Notas pessoais e importação unificada', async () => {
+  const fs = await import('node:fs');
+  const books = loadTsModule('src/lib/books.ts');
+  const enrich = loadTsModule('src/lib/bookEnrichment.ts');
+  const tmdb = loadTsModule('src/lib/tmdb.ts');
+  const mediaHelpers = loadTsModule('src/lib/mediaHelpers.ts');
+
+  // 1. Parser CSV com aliases ("Status Atlas", "Exclusive Shelf", "Shelves", "Bookshelves") e Livrim
+  const livrimCsv = [
+    'Title,Author,Series,Status Atlas,ISBN13,ISBN,Shelves',
+    '"Pride \\u0026 Prejudice","Jane Austen","Cl\\u00e1ssicos &amp; Romance","lido","","0141439513","favoritos"',
+    '"O Hobbit","J. R. R. Tolkien","Terra-M\\u00e9dia","lendo","9788595084742","","fantasia"',
+    '"Duna","Frank Herbert","Duna","planejado","","","sci-fi"',
+    '"Livro Abandonado","Autor X","","abandonado","","",""',
+    '"Multi Shelf GR","Autor Y","","","9780000000001","","favorites, read"',
+  ].join('\n');
+  const livrimParsed = books.parseCalibreOrGoodreadsCsv(livrimCsv, 1000);
+  assert.equal(livrimParsed.format, 'livrim');
+  assert.equal(livrimParsed.books.length, 5);
+  assert.equal(livrimParsed.books[0].title, 'Pride & Prejudice');
+  assert.equal(livrimParsed.books[0].series, 'Clássicos & Romance');
+  assert.equal(livrimParsed.books[0].status, 'COMPLETED');
+  assert.equal(livrimParsed.books[0].isbn, '0141439513', 'fallback para ISBN-10 quando ISBN13 está vazio');
+  assert.equal(livrimParsed.books[1].status, 'READING');
+  assert.equal(livrimParsed.books[1].series, 'Terra-Média');
+  assert.equal(livrimParsed.books[2].status, 'PLANNING');
+  assert.equal(livrimParsed.books[3].status, 'DROPPED');
+  assert.equal(livrimParsed.books[4].status, 'COMPLETED');
+
+  // Goodreads Exclusive Shelf + Bookshelves (to-read não pode cair em read)
+  const grCsv = [
+    'Title,Author,Exclusive Shelf,Bookshelves',
+    'Read Book,Author A,read,favorites',
+    'To Read Book,Author B,to-read,sci-fi',
+    'Currently Reading Book,Author C,currently-reading,fantasy',
+    'Dropped Book,Author D,abandoned,dnf',
+    'Fallback Shelf Book,Author E,,favorites; lido',
+  ].join('\n');
+  const grParsed = books.parseCalibreOrGoodreadsCsv(grCsv, 1000);
+  assert.equal(grParsed.format, 'goodreads');
+  assert.equal(grParsed.books[0].status, 'COMPLETED');
+  assert.equal(grParsed.books[1].status, 'PLANNING');
+  assert.equal(grParsed.books[2].status, 'READING');
+  assert.equal(grParsed.books[3].status, 'DROPPED');
+  assert.equal(grParsed.books[4].status, 'COMPLETED');
+
+  // JSON com aliases Status Atlas / Bookshelves / series e escapes
+  const jsonParsed = books.parseSkoobJson(
+    JSON.stringify([
+      { title: 'War \\u0026 Peace', author: 'leo tolstoy', series: 'R\\u00fassia &amp; Paz', 'Status Atlas': 'lido' },
+      { title: 'Quero Ler', author: 'Autor Z', Bookshelves: 'to-read, sci-fi' },
+    ]),
+    1000,
+  );
+  assert.equal(jsonParsed.books[0].status, 'COMPLETED');
+  assert.equal(jsonParsed.books[0].title, 'War & Peace');
+  assert.equal(jsonParsed.books[0].series, 'Rússia & Paz');
+  assert.equal(jsonParsed.books[1].status, 'PLANNING');
+
+  // 2. Filtro estrito PT-BR: nunca salva sinopse em inglês
+  assert.equal(
+    enrich.isPortugueseSynopsisAcceptable(
+      'In a distant future, the noble houses fight for control of the desert planet and its spice.',
+      'en',
+    ),
+    false,
+  );
+  assert.equal(
+    enrich.isPortugueseSynopsisAcceptable(
+      'The story of a young hobbit who lives a quiet life in the Shire until a wizard arrives.',
+      null,
+    ),
+    false,
+  );
+  assert.equal(
+    enrich.isPortugueseSynopsisAcceptable(
+      'Em um futuro distante, casas nobres disputam o controle de um planeta desértico e sua especiaria.',
+      'pt-BR',
+    ),
+    true,
+  );
+
+  // 3. Enriquecimento ISBN-first e sem sinopse em inglês mesmo quando só EN existe na API
+  const queriedUrls = [];
+  const mockFetch = async (url) => {
+    const s = String(url);
+    queriedUrls.push(s);
+    if (s.includes('googleapis.com/books/v1/volumes')) {
+      return {
+        ok: true,
+        json: async () => ({
+          items: [
+            {
+              id: 'gb-en',
+              volumeInfo: {
+                title: 'Dune',
+                authors: ['Frank Herbert'],
+                language: 'en',
+                description: 'The story of Paul Atreides and the desert planet Arrakis with the spice.',
+                imageLinks: { thumbnail: 'https://books.google.com/dune.jpg' },
+                pageCount: 688,
+                industryIdentifiers: [{ type: 'ISBN_13', identifier: '9780441172719' }],
+              },
+            },
+          ],
+        }),
+      };
+    }
+    if (s.includes('openlibrary.org/search.json')) {
+      return {
+        ok: true,
+        json: async () => ({
+          docs: [
+            {
+              key: '/works/OL893415W',
+              title: 'Dune',
+              author_name: ['Frank Herbert'],
+              language: ['eng'],
+            },
+          ],
+        }),
+      };
+    }
+    if (s.includes('openlibrary.org/works/OL893415W.json')) {
+      return {
+        ok: true,
+        json: async () => ({
+          description: 'Set on the desert planet Arrakis, Dune is the story of the boy Paul Atreides.',
+        }),
+      };
+    }
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+
+  const enOnlyResult = await enrich.enrichBookMetadata(
+    { title: 'Duna', author: 'Frank Herbert', isbn: '9780441172719' },
+    { force: true, fetchImpl: mockFetch, delayMs: 0 },
+  );
+  assert.ok(queriedUrls[0].includes('isbn%3A9780441172719') || queriedUrls[0].includes('isbn:9780441172719'));
+  assert.equal(enOnlyResult?.synopsis ?? undefined, undefined, 'nunca deve salvar sinopse em inglês');
+  assert.equal(enOnlyResult?.coverUrl, 'https://books.google.com/dune.jpg');
+
+  // 4. Lote com erro visível (HTTP 429) e cancelamento via AbortController
+  let seenError = '';
+  const controller = new AbortController();
+  await new Promise((resolve) => {
+    enrich.enqueueBookEnrichmentBatch(
+      [
+        { id: 'b1', title: 'Livro 1', author: 'Autor 1', status: 'PLANNING', source: 'manual', createdAt: 1, updatedAt: 1 },
+        { id: 'b2', title: 'Livro 2', author: 'Autor 2', status: 'PLANNING', source: 'manual', createdAt: 1, updatedAt: 1 },
+      ],
+      () => {},
+      {
+        delayMs: 0,
+        force: true,
+        signal: controller.signal,
+        fetchImpl: async () => ({ ok: false, status: 429, json: async () => ({}) }),
+        onErrorOnce: (msg) => {
+          seenError = msg;
+        },
+        onComplete: () => resolve(),
+      },
+    );
+  });
+  assert.match(seenError, /429/);
+
+  controller.abort();
+  const cancelResult = await new Promise((resolve) => {
+    enrich.enqueueBookEnrichmentBatch(
+      [{ id: 'b3', title: 'Livro 3', author: 'Autor 3', status: 'PLANNING', source: 'manual', createdAt: 1, updatedAt: 1 }],
+      () => {},
+      {
+        delayMs: 0,
+        force: true,
+        signal: controller.signal,
+        onComplete: (enriched, failed, details) => resolve({ enriched, failed, details }),
+      },
+    );
+  });
+  assert.equal(cancelResult.details?.cancelled, true);
+
+  // 5. Dossiê de Livro (eyebrow, edição manual completa, sem Notas pessoais redundantes, Críticas) + importação unificada
+  const dossierSrc = fs.readFileSync('src/components/BookDossierView.tsx', 'utf8');
+  assert.match(dossierSrc, /Dossiê de Livro/);
+  assert.doesNotMatch(dossierSrc, /Notas pessoais/);
+  assert.match(dossierSrc, /data-section="book-reviews-link"/);
+  assert.match(dossierSrc, /editTitle/);
+  assert.match(dossierSrc, /editIsbn/);
+  assert.match(dossierSrc, /editCoverUrl/);
+  assert.match(dossierSrc, /editAuthor/);
+  assert.match(dossierSrc, /editSynopsis/);
+  assert.match(dossierSrc, /editSeries/);
+
+  const booksViewSrc = fs.readFileSync('src/components/BooksView.tsx', 'utf8');
+  assert.match(booksViewSrc, /books-import-shortcut/);
+  assert.match(booksViewSrc, /books-enrichment-bar/);
+  assert.match(booksViewSrc, /Limpar cache e atualizar/);
+  assert.match(booksViewSrc, /Cancelar/);
+  assert.doesNotMatch(booksViewSrc, /data-section="books-importers"/);
+
+  const importViewSrc = fs.readFileSync('src/components/ImportView.tsx', 'utf8');
+  assert.match(importViewSrc, /data-section="import-books"/);
+  assert.match(importViewSrc, /Livrim/);
+
+  // 6. Travas intactas
+  const edgeSrc = fs.readFileSync('supabase/functions/atlas-sync/index.ts', 'utf8');
+  assert.doesNotMatch(edgeSrc, /count:\s*'exact'/);
+  assert.equal(tmdb.TMDB_MATCHER_VERSION, 10);
+  assert.equal(mediaHelpers.ANIME_MATCHER_VERSION, 4);
+});
+
