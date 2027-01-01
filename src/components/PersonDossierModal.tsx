@@ -64,6 +64,7 @@ interface PersonDossierModalProps {
     fromPerson?: PersonDossierTarget,
   ) => void;
   variant?: 'modal' | 'page';
+  backLabel?: string;
 }
 
 const CREDITS_PER_PAGE = 12;
@@ -116,6 +117,7 @@ export default function PersonDossierModal({
   onOpenTmdb,
   onOpenMediaById,
   variant = 'modal',
+  backLabel,
 }: PersonDossierModalProps) {
   const [scopeMode, setScopeMode] = useState<'collection' | 'catalog'>('catalog');
   const [tmdbData, setTmdbData] = useState<TmdbPersonDossier | null>(null);
@@ -243,12 +245,12 @@ export default function PersonDossierModal({
   const handleOpenWork = (work: PersonPortfolioWork) => {
     if (!person) return;
     if (work.tmdbId && work.tmdbMediaType && onOpenTmdb) {
-      onClose();
+      if (variant !== 'page') onClose();
       onOpenTmdb(work.tmdbId, work.tmdbMediaType, person);
       return;
     }
     if (work.anilistId && (work.kind === 'ANIME' || work.kind === 'MANGA') && onOpenMediaById) {
-      onClose();
+      if (variant !== 'page') onClose();
       onOpenMediaById(work.anilistId, work.kind, person);
     }
   };
@@ -270,7 +272,7 @@ export default function PersonDossierModal({
               className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#111927] px-3 py-1.5 text-xs font-semibold text-white transition hover:border-[#eab56b]/50"
             >
               <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
-              Voltar
+              {backLabel || 'Voltar'}
             </button>
             {externalUrl && (
               <a
@@ -296,8 +298,22 @@ export default function PersonDossierModal({
         )}
 
         <div className="p-6 md:p-8">
-          <div className="flex flex-col gap-5 sm:flex-row sm:items-start">
-            <div className="h-32 w-24 shrink-0 overflow-hidden rounded-lg border border-white/10 bg-[#090d14]">
+          <div
+            data-section="person-hero"
+            className={
+              variant === 'page'
+                ? 'grid grid-cols-1 gap-6 sm:grid-cols-[168px_minmax(0,1fr)] lg:grid-cols-[224px_minmax(0,1fr)] lg:gap-8'
+                : 'grid grid-cols-1 gap-5 sm:grid-cols-[144px_minmax(0,1fr)]'
+            }
+          >
+            <div
+              data-section="person-portrait"
+              className={
+                variant === 'page'
+                  ? 'mx-auto aspect-[2/3] w-44 shrink-0 overflow-hidden rounded-xl border border-white/10 bg-[#090d14] shadow-xl sm:mx-0 sm:w-full'
+                  : 'mx-auto aspect-[2/3] w-32 shrink-0 overflow-hidden rounded-xl border border-white/10 bg-[#090d14] shadow-lg sm:mx-0 sm:w-full'
+              }
+            >
               {photoUrl ? (
                 <img
                   src={photoUrl}
@@ -307,16 +323,22 @@ export default function PersonDossierModal({
                 />
               ) : (
                 <div className="flex h-full w-full items-center justify-center text-[#7c8da5]">
-                  <UserRound className="h-8 w-8" />
+                  <UserRound className={variant === 'page' ? 'h-12 w-12' : 'h-9 w-9'} />
                 </div>
               )}
             </div>
 
-            <div className="min-w-0 flex-1 pr-8">
+            <div className={`min-w-0 flex flex-col justify-start ${variant === 'modal' ? 'pr-8' : ''}`}>
               <div className="font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-[#8d9fb6]">
                 {resolvePersonEyebrowLabel(person, tmdbData, anilistData)}
               </div>
-              <h2 className="mt-1 font-display text-2xl font-bold leading-tight text-white">
+              <h2
+                className={
+                  variant === 'page'
+                    ? 'mt-1 font-display text-3xl font-bold leading-tight text-white lg:text-4xl'
+                    : 'mt-1 font-display text-2xl font-bold leading-tight text-white'
+                }
+              >
                 {displayName}
               </h2>
               {anilistData?.nativeName && (
@@ -338,7 +360,7 @@ export default function PersonDossierModal({
                     {badge}
                   </span>
                 ))}
-                {externalUrl && (
+                {variant !== 'page' && externalUrl && (
                   <a
                     href={externalUrl}
                     target="_blank"
@@ -350,27 +372,36 @@ export default function PersonDossierModal({
                   </a>
                 )}
               </div>
-            </div>
-          </div>
 
-          <div className="mt-5 border-t border-white/[0.08] pt-4">
-            <h3 className="font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-[#8d9fb6]">
-              Biografia
-            </h3>
-            {loading ? (
-              <div className="mt-2 flex items-center gap-2 text-xs text-[#8d9fb6]">
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                Carregando biografia e filmografia…
+              <div
+                data-section="person-biography"
+                className="mt-5 border-t border-white/[0.08] pt-4"
+              >
+                <h3 className="font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-[#8d9fb6]">
+                  Biografia
+                </h3>
+                {loading ? (
+                  <div className="mt-2 flex items-center gap-2 text-xs text-[#8d9fb6]">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    Carregando biografia e filmografia…
+                  </div>
+                ) : biography ? (
+                  <p
+                    className={
+                      variant === 'page'
+                        ? 'mt-2 max-h-80 overflow-y-auto whitespace-pre-line pr-1 text-sm leading-relaxed text-[#cbd5e1]'
+                        : 'mt-2 max-h-48 overflow-y-auto whitespace-pre-line pr-1 text-sm leading-relaxed text-[#cbd5e1]'
+                    }
+                  >
+                    {biography}
+                  </p>
+                ) : (
+                  <p className="mt-2 text-xs italic text-[#8d9fb6]">
+                    {error || 'Biografia não informada na fonte externa.'}
+                  </p>
+                )}
               </div>
-            ) : biography ? (
-              <p className="mt-2 max-h-40 overflow-y-auto whitespace-pre-line text-sm leading-relaxed text-[#cbd5e1]">
-                {biography}
-              </p>
-            ) : (
-              <p className="mt-2 text-xs italic text-[#8d9fb6]">
-                {error || 'Biografia não informada na fonte externa.'}
-              </p>
-            )}
+            </div>
           </div>
 
           <div className="mt-6 border-t border-white/[0.08] pt-4">

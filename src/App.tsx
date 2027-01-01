@@ -203,11 +203,15 @@ interface CloudActivitiesCache {
 }
 
 interface DossierHistoryEntry {
-  target: ModalTarget;
+  kind?: 'dossier' | 'studio' | 'person' | 'section';
+  target?: ModalTarget | null;
   scrollY: number;
   label: string;
   person?: PersonDossierTarget | null;
   studio?: StudioDossierTarget | null;
+  pageStudio?: StudioDossierTarget | null;
+  pagePerson?: PersonDossierTarget | null;
+  section?: MainSection | null;
 }
 
 function isViewStateSection(
@@ -3102,12 +3106,131 @@ export default function App() {
   const mainViewStateScope = user?.id ? `main:${user.id}` : undefined;
   const sharedViewStateScope = sharedSlug ? `shared:${sharedSlug}` : undefined;
 
+  function pushCurrentOriginToStack(
+    rememberedPerson?: PersonDossierTarget | null,
+    rememberedStudio?: StudioDossierTarget | null,
+  ) {
+    const currentScrollY = getCurrentWindowScrollY();
+    if (workspaceStudio) {
+      setDossierHistoryStack((prev) => [
+        ...prev,
+        {
+          kind: 'studio',
+          pageStudio: workspaceStudio,
+          scrollY: currentScrollY,
+          label: workspaceStudio.name,
+          section,
+        },
+      ]);
+      return true;
+    }
+    if (workspacePerson) {
+      setDossierHistoryStack((prev) => [
+        ...prev,
+        {
+          kind: 'person',
+          pagePerson: workspacePerson,
+          scrollY: currentScrollY,
+          label: workspacePerson.name,
+          section,
+        },
+      ]);
+      return true;
+    }
+    if (dossierTarget) {
+      const currentLabel = getDossierDisplayLabel(
+        dossierTarget,
+        animeMetadata,
+        animeCoverCache,
+        aliases,
+      );
+      setDossierHistoryStack((prev) => [
+        ...prev,
+        {
+          kind: 'dossier',
+          target: dossierTarget,
+          scrollY: currentScrollY,
+          label: currentLabel,
+          section,
+          ...(rememberedPerson ? { person: rememberedPerson } : {}),
+          ...(rememberedStudio ? { studio: rememberedStudio } : {}),
+        },
+      ]);
+      return true;
+    }
+    return false;
+  }
+
+  function openWorkspaceStudio(studio: StudioDossierTarget) {
+    const pushed = pushCurrentOriginToStack(
+      pendingPersonForNextBackRef.current,
+      pendingStudioForNextBackRef.current,
+    );
+    pendingPersonForNextBackRef.current = null;
+    pendingStudioForNextBackRef.current = null;
+    if (!pushed) {
+      const currentScrollY = getCurrentWindowScrollY();
+      if (isViewStateSection(section) && mainViewStateScope) {
+        saveWorkspaceViewState(mainViewStateScope, section, {
+          scrollY: currentScrollY,
+          originContext: section,
+        });
+      }
+      setDossierHistoryStack((prev) => [
+        ...prev,
+        {
+          kind: 'section',
+          section,
+          scrollY: currentScrollY,
+          label: SECTION_META[section]?.title || 'biblioteca',
+        },
+      ]);
+      dossierOriginSectionRef.current = isViewStateSection(section) ? section : null;
+    }
+    setDossierTarget(null);
+    setWorkspacePerson(null);
+    setGlobalTagFilter(null);
+    setWorkspaceStudio(studio);
+  }
+
+  function openWorkspacePerson(person: PersonDossierTarget) {
+    const pushed = pushCurrentOriginToStack(
+      pendingPersonForNextBackRef.current,
+      pendingStudioForNextBackRef.current,
+    );
+    pendingPersonForNextBackRef.current = null;
+    pendingStudioForNextBackRef.current = null;
+    if (!pushed) {
+      const currentScrollY = getCurrentWindowScrollY();
+      if (isViewStateSection(section) && mainViewStateScope) {
+        saveWorkspaceViewState(mainViewStateScope, section, {
+          scrollY: currentScrollY,
+          originContext: section,
+        });
+      }
+      setDossierHistoryStack((prev) => [
+        ...prev,
+        {
+          kind: 'section',
+          section,
+          scrollY: currentScrollY,
+          label: SECTION_META[section]?.title || 'biblioteca',
+        },
+      ]);
+      dossierOriginSectionRef.current = isViewStateSection(section) ? section : null;
+    }
+    setDossierTarget(null);
+    setWorkspaceStudio(null);
+    setGlobalTagFilter(null);
+    setWorkspacePerson(person);
+  }
+
   function navigateToDossier(nextTarget: ModalTarget) {
     const rememberedPerson = pendingPersonForNextBackRef.current;
     const rememberedStudio = pendingStudioForNextBackRef.current;
     pendingPersonForNextBackRef.current = null;
     pendingStudioForNextBackRef.current = null;
-    if (!dossierTarget) {
+    if (!dossierTarget && !workspaceStudio && !workspacePerson) {
       if (isViewStateSection(section) && mainViewStateScope) {
         const currentScrollY = getCurrentWindowScrollY();
         saveWorkspaceViewState(mainViewStateScope, section, {
@@ -3122,38 +3245,74 @@ export default function App() {
       setDossierInitialPerson(null);
       setDossierInitialStudio(null);
     } else {
-      const currentLabel = getDossierDisplayLabel(
-        dossierTarget,
-        animeMetadata,
-        animeCoverCache,
-        aliases,
-      );
-      const currentScrollY = getCurrentWindowScrollY();
-      setDossierHistoryStack((prev) => [
-        ...prev,
-        {
-          target: dossierTarget,
-          scrollY: currentScrollY,
-          label: currentLabel,
-          ...(rememberedPerson ? { person: rememberedPerson } : {}),
-          ...(rememberedStudio ? { studio: rememberedStudio } : {}),
-        },
-      ]);
+      pushCurrentOriginToStack(rememberedPerson, rememberedStudio);
       setDossierInitialScrollY(null);
       setDossierInitialPerson(null);
       setDossierInitialStudio(null);
     }
+    setWorkspaceStudio(null);
+    setWorkspacePerson(null);
     setDossierTarget(nextTarget);
+  }
+
+  function restoreHistoryEntry(previous: DossierHistoryEntry) {
+    setDossierInitialPerson(null);
+    setDossierInitialStudio(null);
+    setDossierInitialScrollY(null);
+    if (previous.kind === 'studio' && previous.pageStudio) {
+      setDossierTarget(null);
+      setWorkspacePerson(null);
+      setWorkspaceStudio(previous.pageStudio);
+      return;
+    }
+    if (previous.kind === 'person' && previous.pagePerson) {
+      setDossierTarget(null);
+      setWorkspaceStudio(null);
+      setWorkspacePerson(previous.pagePerson);
+      return;
+    }
+    if (previous.target) {
+      setWorkspaceStudio(null);
+      setWorkspacePerson(null);
+      setDossierInitialScrollY(previous.scrollY);
+      setDossierInitialPerson(previous.person ?? null);
+      setDossierInitialStudio(previous.studio ?? null);
+      setDossierTarget(previous.target);
+      return;
+    }
+    setWorkspaceStudio(null);
+    setWorkspacePerson(null);
+    setDossierTarget(null);
+    if (previous.section) {
+      setSection(previous.section);
+      if (isViewStateSection(previous.section) && mainViewStateScope) {
+        markPendingScrollRestore(mainViewStateScope, previous.section, previous.scrollY ?? 0);
+      }
+    }
+  }
+
+  function handleBackFromWorkspacePage() {
+    if (dossierHistoryStack.length > 0) {
+      const previous = dossierHistoryStack[dossierHistoryStack.length - 1];
+      setDossierHistoryStack((prev) => prev.slice(0, -1));
+      restoreHistoryEntry(previous);
+      return;
+    }
+    setWorkspaceStudio(null);
+    setWorkspacePerson(null);
+    const origin = dossierOriginSectionRef.current;
+    dossierOriginSectionRef.current = null;
+    if (origin && mainViewStateScope) {
+      const saved = readWorkspaceViewState(mainViewStateScope, origin);
+      markPendingScrollRestore(mainViewStateScope, origin, saved?.scrollY ?? 0);
+    }
   }
 
   function handleBackFromDossier() {
     if (dossierHistoryStack.length > 0) {
       const previous = dossierHistoryStack[dossierHistoryStack.length - 1];
       setDossierHistoryStack((prev) => prev.slice(0, -1));
-      setDossierInitialScrollY(previous.scrollY);
-      setDossierInitialPerson(previous.person ?? null);
-      setDossierInitialStudio(previous.studio ?? null);
-      setDossierTarget(previous.target);
+      restoreHistoryEntry(previous);
       return;
     }
     setDossierInitialScrollY(null);
@@ -3176,6 +3335,8 @@ export default function App() {
     setDossierInitialScrollY(null);
     setDossierInitialPerson(null);
     setDossierInitialStudio(null);
+    setWorkspaceStudio(null);
+    setWorkspacePerson(null);
   }
 
   function openComicDossier(comicId: string) {
@@ -3593,7 +3754,7 @@ export default function App() {
         const previous = sharedDossierHistoryStack[sharedDossierHistoryStack.length - 1];
         setSharedDossierHistoryStack((prev) => prev.slice(0, -1));
         setSharedDossierInitialScrollY(previous.scrollY);
-        setSharedDossierTarget(previous.target);
+        setSharedDossierTarget(previous.target ?? null);
         return;
       }
       setSharedDossierInitialScrollY(null);
@@ -4223,8 +4384,8 @@ export default function App() {
             onOpenAnimeSeries={(id) => openAnimeSeriesDossier(id)}
             onOpenTmdb={openTmdbDossier}
             onOpenComic={openComicDossier}
-            onOpenStudio={(studio) => setWorkspaceStudio(studio)}
-            onOpenPerson={(person) => setWorkspacePerson(person)}
+            onOpenStudio={openWorkspaceStudio}
+            onOpenPerson={openWorkspacePerson}
           />
         }
       />
@@ -4259,8 +4420,8 @@ export default function App() {
               onOpenAnimeSeries={(id) => openAnimeSeriesDossier(id)}
               onOpenTmdb={openTmdbDossier}
               onOpenComic={openComicDossier}
-              onOpenStudio={(studio) => setWorkspaceStudio(studio)}
-              onOpenPerson={(person) => setWorkspacePerson(person)}
+              onOpenStudio={openWorkspaceStudio}
+              onOpenPerson={openWorkspacePerson}
             />
           }
         />
@@ -4276,7 +4437,8 @@ export default function App() {
             <StudioDossierModal
               variant="page"
               studio={workspaceStudio}
-              onClose={() => setWorkspaceStudio(null)}
+              backLabel={mainBackLabel}
+              onClose={handleBackFromWorkspacePage}
               animeEntries={animeEntries}
               comicsEntries={comics}
               animeGroups={watchGroupClassification.animeOnlyGroups}
@@ -4287,39 +4449,40 @@ export default function App() {
               tmdbCoverCache={tmdbCoverCache}
               aliases={aliases}
               animeRatings={animeRatings}
-              onOpenAnimeAniList={(id) => {
-                setWorkspaceStudio(null);
-                openAnimeAniListDossier(id);
+              onOpenAnimeAniList={(id, _fromStudio, discoverMedia) => {
+                openAnimeAniListDossier(id, discoverMedia);
               }}
               onOpenAnimeSeries={(seriesId) => {
-                setWorkspaceStudio(null);
                 openAnimeSeriesDossier(seriesId);
               }}
               onOpenTmdb={(id, mt) => {
-                setWorkspaceStudio(null);
                 openTmdbDossier(id, mt);
               }}
               onOpenComic={(comicId) => {
+                pushCurrentOriginToStack();
                 setWorkspaceStudio(null);
-                openComicDossier(comicId);
+                setWorkspacePerson(null);
+                setDossierTarget(null);
+                setGlobalTagFilter(null);
+                setPendingComicId(comicId);
+                setSection('quadrinhos');
               }}
             />
           ) : workspacePerson ? (
             <PersonDossierModal
               variant="page"
               person={workspacePerson}
-              onClose={() => setWorkspacePerson(null)}
+              backLabel={mainBackLabel}
+              onClose={handleBackFromWorkspacePage}
               animeEntries={animeEntries}
               mangaEntries={mangaEntries}
               comicsEntries={comics}
               manualWatchEntries={manualWatchEntries}
               aliases={aliases}
               onOpenTmdb={(id, mt) => {
-                setWorkspacePerson(null);
                 openTmdbDossier(id, mt);
               }}
               onOpenMediaById={(id, type) => {
-                setWorkspacePerson(null);
                 if (type === 'ANIME') openAnimeAniListDossier(id);
                 else openMangaDossier(id);
               }}
@@ -4443,6 +4606,7 @@ export default function App() {
               animeCoverCache={animeCoverCache}
               tmdbCoverCache={tmdbCoverCache}
               onUpdateAnimeCoverCache={handleUpdateAnimeCoverCache}
+              onUpdateTmdbCoverCache={handleUpdateTmdbCoverCache}
               aliases={aliases}
               chapterRefs={chapterRefs}
               chapterSources={chapterSources}
@@ -4545,7 +4709,7 @@ export default function App() {
               }}
               onOpenAnimeSeries={openAnimeSeriesDossier}
               onOpenAnimeAniList={(id) => openAnimeAniListDossier(id)}
-              onOpenStudio={(studio) => setWorkspaceStudio(studio)}
+              onOpenStudio={openWorkspaceStudio}
               activities={activities}
               activityDateOverrides={activityDateOverrides}
               manualWatchEntries={manualWatchEntries}
@@ -4571,7 +4735,7 @@ export default function App() {
                 setBanners((prev) => ({ ...prev, series: updated }));
               }}
               onOpenGroup={openAnimeSeriesDossier}
-              onOpenStudio={(studio) => setWorkspaceStudio(studio)}
+              onOpenStudio={openWorkspaceStudio}
             />
           ) : section === 'filmes' ? (
             <SeriesMoviesWorkspace
@@ -4596,7 +4760,7 @@ export default function App() {
                 setBanners((prev) => ({ ...prev, filmes: updated }));
               }}
               onOpenGroup={openAnimeSeriesDossier}
-              onOpenStudio={(studio) => setWorkspaceStudio(studio)}
+              onOpenStudio={openWorkspaceStudio}
             />
           ) : section === 'quadrinhos' ? (
             <ComicsWorkspace
@@ -4611,7 +4775,7 @@ export default function App() {
               onOpenAnimeAniList={(id) => openAnimeAniListDossier(id)}
               onOpenManga={(id) => openMangaDossier(id)}
               onOpenTmdb={openTmdbDossier}
-              onOpenStudio={(studio) => setWorkspaceStudio(studio)}
+              onOpenStudio={openWorkspaceStudio}
               initialSelectedComicId={pendingComicId}
               onConsumeInitialComic={() => setPendingComicId(null)}
               currentUserId={user.id}
@@ -4672,7 +4836,7 @@ export default function App() {
               aliases={aliases}
               onOpenAnime={(id, discoverMedia) => openAnimeAniListDossier(id, discoverMedia)}
               onOpenStudio={(studioName) =>
-                setWorkspaceStudio({ name: studioName, source: 'anilist' })
+                openWorkspaceStudio({ name: studioName, source: 'anilist' })
               }
               onNotify={pushToast}
             />

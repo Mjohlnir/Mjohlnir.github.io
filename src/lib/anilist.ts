@@ -1663,6 +1663,8 @@ const STUDIO_CATALOG_QUERY = `
       media(page: $page, perPage: $perPage, sort: POPULARITY_DESC) {
         pageInfo {
           hasNextPage
+          currentPage
+          lastPage
           total
         }
         nodes {
@@ -1728,19 +1730,22 @@ export interface AniListStudioCatalogResult {
   favourites: number;
   siteUrl: string | null;
   hasNextPage: boolean;
+  currentPage: number;
+  lastPage: number | null;
   total: number;
+  isTotalEstimated?: boolean;
   items: AniListStudioCatalogItem[];
 }
 
 export async function fetchAniListStudioCatalog(
   studioName: string,
   page = 1,
-  perPage = 24,
+  perPage = 50,
 ): Promise<AniListStudioCatalogResult | null> {
   const cleanName = studioName.trim();
   if (!cleanName) return null;
   const safePage = Math.max(1, Math.trunc(page));
-  const safePerPage = Math.min(48, Math.max(1, Math.trunc(perPage)));
+  const safePerPage = Math.min(50, Math.max(1, Math.trunc(perPage)));
   const data = await anilistQuery<{
     Studio?: {
       id?: number;
@@ -1749,7 +1754,12 @@ export async function fetchAniListStudioCatalog(
       favourites?: number;
       siteUrl?: string | null;
       media?: {
-        pageInfo?: { hasNextPage?: boolean; total?: number | null } | null;
+        pageInfo?: {
+          hasNextPage?: boolean;
+          currentPage?: number | null;
+          lastPage?: number | null;
+          total?: number | null;
+        } | null;
         nodes?: Array<{
           id?: number;
           format?: string | null;
@@ -1767,7 +1777,7 @@ export async function fetchAniListStudioCatalog(
     STUDIO_CATALOG_QUERY,
     { search: cleanName, page: safePage, perPage: safePerPage },
     {
-      persistKey: `studio-catalog:v1:${cleanName.toLowerCase()}:p${safePage}`,
+      persistKey: `studio-catalog:v2:${cleanName.toLowerCase()}:p${safePage}:pp${safePerPage}`,
       ttlMs: ANILIST_STAFF_DOSSIER_TTL_MS,
     },
   );
@@ -1775,8 +1785,10 @@ export async function fetchAniListStudioCatalog(
   if (!studio?.id || !studio.name) return null;
   const nodes = studio.media?.nodes || [];
   const items: AniListStudioCatalogItem[] = [];
+  const seenIds = new Set<number>();
   for (const node of nodes) {
-    if (!node?.id) continue;
+    if (!node?.id || seenIds.has(node.id)) continue;
+    seenIds.add(node.id);
     const title =
       node.title?.english?.trim() ||
       node.title?.romaji?.trim() ||
@@ -1793,15 +1805,93 @@ export async function fetchAniListStudioCatalog(
       siteUrl: node.siteUrl ?? null,
     });
   }
+  const pageInfo = studio.media?.pageInfo;
+  const hasNextPage = Boolean(pageInfo?.hasNextPage);
+  const reportedTotal =
+    typeof pageInfo?.total === 'number' && pageInfo.total > 0 ? pageInfo.total : null;
+  const reportedLastPage =
+    typeof pageInfo?.lastPage === 'number' && pageInfo.lastPage > 0 ? pageInfo.lastPage : null;
+  const isTotalEstimated = reportedTotal === null || (hasNextPage && reportedTotal <= items.length);
+  const total = isTotalEstimated
+    ? Math.max(items.length, reportedTotal ?? 0, hasNextPage ? safePage * safePerPage + 1 : items.length)
+    : reportedTotal;
+
   return {
     id: studio.id,
     name: studio.name,
     isAnimationStudio: Boolean(studio.isAnimationStudio),
     favourites: typeof studio.favourites === 'number' ? studio.favourites : 0,
     siteUrl: studio.siteUrl ?? null,
-    hasNextPage: Boolean(studio.media?.pageInfo?.hasNextPage),
-    total: typeof studio.media?.pageInfo?.total === 'number' ? studio.media.pageInfo.total : items.length,
+    hasNextPage,
+    currentPage: typeof pageInfo?.currentPage === 'number' ? pageInfo.currentPage : safePage,
+    lastPage: reportedLastPage,
+    total,
+    isTotalEstimated,
     items,
+  };
+}
+
+export interface AniListStudioAggregatedCatalog extends AniListStudioCatalogResult {
+  loadedPages: number;
+  nextPageToFetch: number | null;
+}
+
+export async function fetchAllAniListStudioCatalog(
+  studioName: string,
+  options: {
+    startPage?: number;
+    maxPages?: number;
+    perPage?: number;
+    existing?: AniListStudioAggregatedCatalog | null;
+  } = {},
+): Promise<AniListStudioAggregatedCatalog | null> {
+  const startPage = Math.max(1, Math.trunc(options.startPage ?? 1));
+  const maxPages = Math.min(10, Math.max(1, Math.trunc(options.maxPages ?? 6)));
+  const perPage = Math.min(50, Math.max(1, Math.trunc(options.perPage ?? 50)));
+
+  const items: AniListStudioCatalogItem[] = [...(options.existing?.items || [])];
+  const seenIds = new Set<number>(items.map((item) => item.id));
+  let base: AniListStudioCatalogResult | null = options.existing ?? null;
+  let page = startPage;
+  let fetchedPages = 0;
+  let hasNextPage = false;
+
+  while (fetchedPages < maxPages) {
+    const res = await fetchAniListStudioCatalog(studioName, page, perPage);
+    if (!res) break;
+    base = res;
+    fetchedPages += 1;
+    let added = 0;
+    for (const item of res.items) {
+      if (seenIds.has(item.id)) continue;
+      seenIds.add(item.id);
+      items.push(item);
+      added += 1;
+    }
+    hasNextPage = res.hasNextPage;
+    if (!hasNextPage || (res.items.length === 0) || (added === 0 && !res.hasNextPage)) {
+      hasNextPage = false;
+      break;
+    }
+    page += 1;
+  }
+
+  if (!base) return null;
+  const authoritativeTotal =
+    !base.isTotalEstimated && base.total >= items.length
+      ? base.total
+      : hasNextPage
+        ? Math.max(items.length + 1, base.total)
+        : items.length;
+
+  return {
+    ...base,
+    items,
+    total: authoritativeTotal,
+    isTotalEstimated: hasNextPage && base.isTotalEstimated,
+    hasNextPage,
+    loadedPages: (options.existing?.loadedPages ?? 0) + fetchedPages,
+    nextPageToFetch: hasNextPage ? page : null,
   };
 }
 

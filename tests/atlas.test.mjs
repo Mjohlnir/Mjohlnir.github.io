@@ -12430,7 +12430,7 @@ test('Prompt 11 Etapa 2: viewState persiste filtros/scroll por escopo, pilha de 
   assert.match(appSrc, /sharedDossierHistoryStack/);
   assert.match(appSrc, /clearAllWorkspaceViewStates\(\)/);
   assert.match(appSrc, /clearWorkspaceViewStatesForScope\(/);
-  assert.match(appSrc, /if \(!dossierTarget\)/);
+  assert.match(appSrc, /if \(!dossierTarget\b/);
   assert.match(appSrc, /if \(!sharedDossierTarget\)/);
   assert.match(appSrc, /backLabel=\{mainBackLabel\}/);
   assert.match(appSrc, /backLabel=\{sharedBackLabel\}/);
@@ -14462,7 +14462,7 @@ test('Bloco 4: residuais fora da grade, Pessoas/Estúdios na busca, override man
   const appSrc = fs.readFileSync('src/App.tsx', 'utf8');
   assert.match(appSrc, /workspacePerson/);
   assert.match(appSrc, /<PersonDossierModal/);
-  assert.match(appSrc, /onOpenStudio=\{\(studio\) => setWorkspaceStudio\(studio\)\}/);
+  assert.match(appSrc, /onOpenStudio=\{openWorkspaceStudio\}/);
 
   const edgeSrc = fs.readFileSync('supabase/functions/atlas-sync/index.ts', 'utf8');
   assert.doesNotMatch(edgeSrc, /count:\s*'exact'/);
@@ -16537,4 +16537,151 @@ test('Bloco A — Livros: aliases de status/Livrim, escapes em séries, ISBN-fir
   assert.equal(tmdb.TMDB_MATCHER_VERSION, 10);
   assert.equal(mediaHelpers.ANIME_MATCHER_VERSION, 4);
 });
+
+test('Bloco B — Navegação e Catálogo: pilha unificada de retorno, ficha de pessoa ampla, paginação de estúdios e capas/episódios no Perfil', async () => {
+  const fs = await import('node:fs');
+  const React = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  // 1. Pilha unificada de retorno em dossiês (estúdio, pessoa, obra e seção)
+  const appSrc = fs.readFileSync('src/App.tsx', 'utf8');
+  assert.match(appSrc, /pageStudio\?: StudioDossierTarget \| null/);
+  assert.match(appSrc, /pagePerson\?: PersonDossierTarget \| null/);
+  assert.match(appSrc, /function openWorkspaceStudio\(/);
+  assert.match(appSrc, /function openWorkspacePerson\(/);
+  assert.match(appSrc, /function handleBackFromWorkspacePage\(/);
+  assert.match(appSrc, /function restoreHistoryEntry\(/);
+  assert.match(appSrc, /backLabel=\{mainBackLabel\}/);
+  assert.match(appSrc, /onUpdateTmdbCoverCache=\{handleUpdateTmdbCoverCache\}/);
+  assert.doesNotMatch(appSrc, /onOpenStudio=\{\(studio\) => setWorkspaceStudio\(studio\)\}/);
+  assert.doesNotMatch(appSrc, /onOpenPerson=\{\(person\) => setWorkspacePerson\(person\)\}/);
+
+  // 2. Ficha de pessoa: retrato ampliado e biografia lado a lado em telas largas + guarda no page mode
+  const personSrc = fs.readFileSync('src/components/PersonDossierModal.tsx', 'utf8');
+  assert.match(personSrc, /data-section="person-portrait"/);
+  assert.match(personSrc, /data-section="person-biography"/);
+  assert.match(personSrc, /lg:grid-cols-\[224px_minmax\(0,1fr\)\]/);
+  assert.match(personSrc, /if \(variant !== 'page'\) onClose\(\);/);
+  assert.match(personSrc, /backLabel\?: string/);
+
+  // 3. Paginação e agregação multi-página de estúdios (AniList + fontes locais)
+  const anilistSrc = fs.readFileSync('src/lib/anilist.ts', 'utf8');
+  assert.match(anilistSrc, /studio-catalog:v2:/);
+  assert.match(anilistSrc, /lastPage/);
+  assert.match(anilistSrc, /currentPage/);
+  assert.match(anilistSrc, /export async function fetchAllAniListStudioCatalog/);
+
+  const studioSrc = fs.readFileSync('src/components/StudioDossierModal.tsx', 'utf8');
+  assert.match(studioSrc, /fetchAllAniListStudioCatalog/);
+  assert.match(studioSrc, /Carregar mais do catálogo AniList/);
+  assert.match(studioSrc, /if \(variant !== 'page'\) onClose\(\);/);
+  assert.match(studioSrc, /outras fontes na coleção/);
+
+  // 4. Perfil: bloco de capas recentes acima da atividade (incluindo Livros) e total de episódios nas séries recentes
+  const profileSrc = fs.readFileSync('src/components/ProfileView.tsx', 'utf8');
+  const recentCoversIdx = profileSrc.indexOf('data-section="profile-recent-covers"');
+  const grid3ColIdx = profileSrc.indexOf('data-section="profile-3col-grid"');
+  assert.ok(recentCoversIdx > 0, 'profile-recent-covers deve existir no ProfileView');
+  assert.ok(grid3ColIdx > recentCoversIdx, 'profile-recent-covers deve aparecer acima da grade/atividade');
+  assert.match(profileSrc, /Mangás · Animes · Séries · Filmes · Livros/);
+  assert.match(profileSrc, /manualForGroup\?\.totalEpisodes/);
+  assert.match(profileSrc, /Ep\. \$\{latestRow\.episode\}\/\$\{seriesTotal\}/);
+  assert.match(profileSrc, /fetchTmdbDossierCloud/);
+
+  // 5. Render SSR do ProfileView verifica ordem real e total de episódios em séries recentes
+  const { ProfileView } = loadTsModule('src/components/ProfileView.tsx');
+  const profileHtml = renderToStaticMarkup(
+    React.createElement(ProfileView, {
+      username: 'tester',
+      mangaEntries: [
+        {
+          media_type: 'MANGA',
+          anilist_id: 1,
+          status: 'CURRENT',
+          progress: 5,
+          score: 0,
+          updatedAt: 2000,
+          media: {
+            id: 1,
+            type: 'MANGA',
+            title: { romaji: 'Monster', english: 'Monster' },
+            coverImage: { large: 'https://img.example/monster.jpg' },
+            chapters: 162,
+          },
+        },
+      ],
+      animeEntries: [],
+      animeGroups: [],
+      seriesGroups: [
+        {
+          id: 'series-bb',
+          title: 'Breaking Bad',
+          latestDate: '2026-10-10',
+          completeCount: 0,
+          years: new Set(['2008']),
+          rows: [
+            {
+              id: 'r1',
+              series_id: 'series-bb',
+              series: 'Breaking Bad',
+              title: 'Ozymandias',
+              date: '2026-10-10',
+              episode: 14,
+              completed: false,
+              media_kind: 'series',
+            },
+          ],
+        },
+      ],
+      movieGroups: [],
+      booksEntries: [
+        {
+          id: 'bk-1',
+          title: 'Duna',
+          author: 'Frank Herbert',
+          status: 'READING',
+          source: 'manual',
+          pages: 680,
+          pagesRead: 120,
+          coverUrl: 'https://img.example/dune.jpg',
+          createdAt: 1000,
+          updatedAt: 3000,
+        },
+      ],
+      watchEvents: [],
+      animeMetadata: {},
+      tmdbCoverCache: {
+        'series-bb': {
+          id: 1396,
+          mediaType: 'tv',
+          url: 'https://img.example/bb.jpg',
+          title: 'Breaking Bad',
+          numberOfEpisodes: 62,
+        },
+      },
+      aliases: {},
+      activities: [],
+      activityError: '',
+      activityLoading: false,
+      animeLastSync: null,
+      bannerPref: { preset: 'default' },
+      onSaveBanner: async () => {},
+      onUploadBanner: async () => {},
+      onRefreshActivity: () => {},
+      onOpenManga: () => {},
+      onOpenAnimeSeries: () => {},
+      onOpenAnimeAniList: () => {},
+    }),
+  );
+  const ssrCoversIdx = profileHtml.indexOf('data-section="profile-recent-covers"');
+  const ssrGridIdx = profileHtml.indexOf('data-section="profile-3col-grid"');
+  assert.ok(ssrCoversIdx > 0 && ssrGridIdx > ssrCoversIdx);
+  assert.match(profileHtml, /data-section="profile-recent-covers"[\s\S]*?Duna/);
+  assert.match(profileHtml, /data-section="profile-recent-covers"[\s\S]*?Monster/);
+  assert.match(profileHtml, /data-section="profile-recent-series"[\s\S]*?Ep\. 14\/62/);
+
+  // 6. Travas intactas
+  const edgeSrc = fs.readFileSync('supabase/functions/atlas-sync/index.ts', 'utf8');
+  assert.doesNotMatch(edgeSrc, /count:\s*'exact'/);
+});
+
 

@@ -10,8 +10,10 @@ import {
   X,
 } from 'lucide-react';
 import {
+  fetchAllAniListStudioCatalog,
   fetchAniListStudioCatalog,
-  type AniListStudioCatalogResult,
+  type AniListStudioAggregatedCatalog,
+  type AniListStudioCatalogItem,
 } from '@/src/lib/anilist';
 import {
   buildStudioPortfolioSummary,
@@ -20,6 +22,7 @@ import {
   type StudioPortfolioWork,
 } from '@/src/lib/mediaHelpers';
 import type {
+  AniListMedia,
   AnimeCoverCacheItem,
   AnimeSeriesGroup,
   AnimeSeriesMetadata,
@@ -44,14 +47,20 @@ interface StudioDossierModalProps {
   tmdbCoverCache?: Record<string, TmdbCoverCacheItem>;
   aliases?: Record<string, string>;
   animeRatings?: Record<string, Record<string, number>>;
-  onOpenAnimeAniList?: (anilistId: number, fromStudio?: StudioDossierTarget) => void;
+  onOpenAnimeAniList?: (
+    anilistId: number,
+    fromStudio?: StudioDossierTarget,
+    discoverMedia?: AniListMedia,
+  ) => void;
   onOpenAnimeSeries?: (seriesId: string, fromStudio?: StudioDossierTarget) => void;
   onOpenTmdb?: (tmdbId: number, mediaType: TmdbMediaType, fromStudio?: StudioDossierTarget) => void;
   onOpenComic?: (comicId: string, fromStudio?: StudioDossierTarget) => void;
   variant?: 'modal' | 'page';
+  backLabel?: string;
 }
 
 const ITEMS_PER_PAGE = 12;
+const CATALOG_ITEMS_PER_PAGE = 20;
 
 type KindFilter = 'ALL' | StudioPortfolioMediaKind;
 type ModalSortMode = 'completed' | 'recent' | 'personal' | 'year' | 'alpha';
@@ -103,10 +112,12 @@ export default function StudioDossierModal({
   onOpenTmdb,
   onOpenComic,
   variant = 'modal',
+  backLabel,
 }: StudioDossierModalProps) {
   const [scopeMode, setScopeMode] = useState<'collection' | 'catalog'>('collection');
-  const [catalogData, setCatalogData] = useState<AniListStudioCatalogResult | null>(null);
+  const [catalogData, setCatalogData] = useState<AniListStudioAggregatedCatalog | null>(null);
   const [catalogLoading, setCatalogLoading] = useState(false);
+  const [catalogLoadingMore, setCatalogLoadingMore] = useState(false);
   const [catalogPage, setCatalogPage] = useState(1);
   const [kindFilter, setKindFilter] = useState<KindFilter>('ALL');
   const [sortMode, setSortMode] = useState<ModalSortMode>('completed');
@@ -125,12 +136,24 @@ export default function StudioDossierModal({
   }, [studio?.name, studio?.kind]);
 
   useEffect(() => {
-    if (!studio || scopeMode !== 'catalog') return;
+    if (!studio || scopeMode !== 'catalog' || catalogData) return;
     let cancelled = false;
     setCatalogLoading(true);
-    fetchAniListStudioCatalog(studio.name, catalogPage, 24)
-      .then((res) => {
-        if (!cancelled) setCatalogData(res);
+    fetchAllAniListStudioCatalog(studio.name, { startPage: 1, maxPages: 6, perPage: 50 })
+      .then(async (res) => {
+        if (cancelled) return;
+        if (res) {
+          setCatalogData(res);
+          return;
+        }
+        const single = await fetchAniListStudioCatalog(studio.name, 1, 50);
+        if (!cancelled && single) {
+          setCatalogData({
+            ...single,
+            loadedPages: 1,
+            nextPageToFetch: single.hasNextPage ? 2 : null,
+          });
+        }
       })
       .catch(() => {
         if (!cancelled) setCatalogData(null);
@@ -141,7 +164,25 @@ export default function StudioDossierModal({
     return () => {
       cancelled = true;
     };
-  }, [studio, scopeMode, catalogPage]);
+  }, [studio, scopeMode, catalogData]);
+
+  const handleLoadMoreCatalog = () => {
+    if (!studio || !catalogData?.nextPageToFetch || catalogLoadingMore) return;
+    setCatalogLoadingMore(true);
+    fetchAllAniListStudioCatalog(studio.name, {
+      startPage: catalogData.nextPageToFetch,
+      maxPages: 6,
+      perPage: 50,
+      existing: catalogData,
+    })
+      .then((res) => {
+        if (res) setCatalogData(res);
+      })
+      .catch(() => {
+        // preserve already-loaded catalog items
+      })
+      .finally(() => setCatalogLoadingMore(false));
+  };
 
   useEffect(() => {
     if (!studio) return;
@@ -261,25 +302,37 @@ export default function StudioDossierModal({
     return false;
   };
 
+  const toDiscoverMedia = (item: AniListStudioCatalogItem): AniListMedia => ({
+    id: item.id,
+    type: 'ANIME',
+    format: item.format ?? undefined,
+    seasonYear: item.year ?? undefined,
+    averageScore: item.averageScore ?? undefined,
+    episodes: item.episodes ?? undefined,
+    siteUrl: item.siteUrl ?? undefined,
+    coverImage: item.coverUrl ? { large: item.coverUrl, medium: item.coverUrl } : undefined,
+    title: { english: item.title, romaji: item.title },
+  });
+
   const handleOpenWork = (work: StudioPortfolioWork) => {
     if (!studio) return;
     if (work.kind === 'COMIC' && work.comicId && onOpenComic) {
-      onClose();
+      if (variant !== 'page') onClose();
       onOpenComic(work.comicId, studio);
       return;
     }
     if (work.seriesId && onOpenAnimeSeries) {
-      onClose();
+      if (variant !== 'page') onClose();
       onOpenAnimeSeries(work.seriesId, studio);
       return;
     }
     if (work.anilistId && onOpenAnimeAniList) {
-      onClose();
+      if (variant !== 'page') onClose();
       onOpenAnimeAniList(work.anilistId, studio);
       return;
     }
     if (work.tmdbId && work.tmdbMediaType && onOpenTmdb) {
-      onClose();
+      if (variant !== 'page') onClose();
       onOpenTmdb(work.tmdbId, work.tmdbMediaType, studio);
     }
   };
@@ -301,7 +354,7 @@ export default function StudioDossierModal({
               className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#111927] px-3 py-1.5 text-xs font-semibold text-white transition hover:border-[#eab56b]/50"
             >
               <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
-              Voltar
+              {backLabel || 'Voltar'}
             </button>
             {catalogData?.siteUrl && (
               <a
@@ -382,7 +435,10 @@ export default function StudioDossierModal({
                     scopeMode === 'catalog' ? 'bg-[#eab56b] text-[#140e06]' : 'text-[#9eb0c7] hover:text-white'
                   }`}
                 >
-                  Catálogo completo{catalogData?.total ? ` (${catalogData.total})` : ''}
+                  Catálogo completo
+                  {catalogData
+                    ? ` (${catalogData.hasNextPage ? `${catalogData.items.length}+` : catalogData.items.length})`
+                    : ''}
                 </button>
               </div>
               {scopeMode === 'collection' && (
@@ -436,107 +492,165 @@ export default function StudioDossierModal({
 
           <div className="mt-5">
             {scopeMode === 'catalog' ? (
-              <div>
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <h3 className="font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-[#8d9fb6]">
-                    Catálogo completo (AniList)
-                  </h3>
-                  {(catalogPage > 1 || catalogData?.hasNextPage) && (
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        disabled={catalogPage <= 1 || catalogLoading}
-                        onClick={() => setCatalogPage((p) => Math.max(1, p - 1))}
-                        aria-label="Página anterior"
-                        className="flex h-7 w-7 items-center justify-center rounded-md border border-white/10 bg-[#111927] text-white transition hover:border-white/25 disabled:cursor-not-allowed disabled:opacity-35"
-                      >
-                        <ChevronLeft className="h-4 w-4" />
-                      </button>
-                      <span className="font-mono text-[10px] text-[#8d9fb6]">Pág. {catalogPage}</span>
-                      <button
-                        type="button"
-                        disabled={!catalogData?.hasNextPage || catalogLoading}
-                        onClick={() => setCatalogPage((p) => p + 1)}
-                        aria-label="Próxima página"
-                        className="flex h-7 w-7 items-center justify-center rounded-md border border-white/10 bg-[#111927] text-white transition hover:border-white/25 disabled:cursor-not-allowed disabled:opacity-35"
-                      >
-                        <ChevronRight className="h-4 w-4" />
-                      </button>
-                    </div>
-                  )}
-                </div>
-                {catalogLoading ? (
-                  <div className="mt-4 flex items-center gap-2 text-xs text-[#8d9fb6]">
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    Carregando catálogo completo via AniList…
-                  </div>
-                ) : !catalogData?.items.length ? (
-                  <p className="mt-4 rounded-lg border border-white/[0.08] bg-[#111927] p-4 text-xs text-[#8d9fb6]">
-                    Nenhum resultado encontrado para este estúdio no catálogo completo do AniList.
-                  </p>
-                ) : (
-                  <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
-                    {[...catalogData.items]
-                      .sort((a, b) => {
-                        const ea = animeEntries.find((e) => e.media.id === a.id);
-                        const eb = animeEntries.find((e) => e.media.id === b.id);
-                        const ca = ea?.status === 'COMPLETED' ? 2 : ea ? 1 : 0;
-                        const cb = eb?.status === 'COMPLETED' ? 2 : eb ? 1 : 0;
-                        return cb - ca;
-                      })
-                      .map((item) => {
-                        const libEntry = animeEntries.find((e) => e.media.id === item.id);
-                        const isCompleted = libEntry?.status === 'COMPLETED';
-                        const inCollection = Boolean(libEntry);
-                        return (
+              (() => {
+                const entryById = new Map(animeEntries.map((e) => [e.media.id, e]));
+                const rawItems = catalogData?.items || [];
+                const q = searchQuery.trim().toLowerCase();
+                const filteredCatalog = q
+                  ? rawItems.filter(
+                      (item) =>
+                        item.title.toLowerCase().includes(q) ||
+                        (item.year ? String(item.year).includes(q) : false),
+                    )
+                  : rawItems;
+                const sortedCatalog = [...filteredCatalog].sort((a, b) => {
+                  const ea = entryById.get(a.id);
+                  const eb = entryById.get(b.id);
+                  const ca = ea?.status === 'COMPLETED' ? 2 : ea ? 1 : 0;
+                  const cb = eb?.status === 'COMPLETED' ? 2 : eb ? 1 : 0;
+                  if (sortMode === 'alpha') return a.title.localeCompare(b.title, 'pt-BR');
+                  if (sortMode === 'year') {
+                    return (b.year || 0) - (a.year || 0) || a.title.localeCompare(b.title, 'pt-BR');
+                  }
+                  if (sortMode === 'personal') {
+                    return (b.averageScore || 0) - (a.averageScore || 0) || a.title.localeCompare(b.title, 'pt-BR');
+                  }
+                  return cb - ca || (b.averageScore || 0) - (a.averageScore || 0);
+                });
+                const catalogTotalPages = Math.max(
+                  1,
+                  Math.ceil(sortedCatalog.length / CATALOG_ITEMS_PER_PAGE),
+                );
+                const safeCatalogPage = Math.min(catalogPage, catalogTotalPages);
+                const pagedCatalog = sortedCatalog.slice(
+                  (safeCatalogPage - 1) * CATALOG_ITEMS_PER_PAGE,
+                  safeCatalogPage * CATALOG_ITEMS_PER_PAGE,
+                );
+                const extraCollectionCount = summary.works.filter(
+                  (w) => !w.anilistId || !rawItems.some((item) => item.id === w.anilistId),
+                ).length;
+
+                return (
+                  <div>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <h3 className="font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-[#8d9fb6]">
+                        Catálogo completo (AniList)
+                        {catalogData
+                          ? ` · ${filteredCatalog.length}${catalogData.hasNextPage ? '+' : ''} carregados${extraCollectionCount > 0 ? ` · +${extraCollectionCount} de outras fontes na coleção` : ''}`
+                          : ''}
+                      </h3>
+                      {(catalogTotalPages > 1 || catalogData?.hasNextPage) && (
+                        <div className="flex items-center gap-1.5">
                           <button
-                            key={item.id}
                             type="button"
-                            onClick={() => {
-                              if (onOpenAnimeAniList && studio) {
-                                onClose();
-                                onOpenAnimeAniList(item.id, studio);
-                              }
-                            }}
-                            className="group text-left transition hover:opacity-95"
+                            disabled={safeCatalogPage <= 1 || catalogLoading}
+                            onClick={() => setCatalogPage((p) => Math.max(1, p - 1))}
+                            aria-label="Página anterior"
+                            className="flex h-7 w-7 items-center justify-center rounded-md border border-white/10 bg-[#111927] text-white transition hover:border-white/25 disabled:cursor-not-allowed disabled:opacity-35"
                           >
-                            <div className="relative aspect-[2/3] w-full overflow-hidden rounded-lg border border-white/[0.08] bg-[#090d14]">
-                              {item.coverUrl ? (
-                                <img
-                                  src={item.coverUrl}
-                                  alt={item.title}
-                                  className="h-full w-full object-cover transition duration-300 group-hover:scale-105"
-                                  loading="lazy"
-                                />
-                              ) : (
-                                <div className="flex h-full items-center justify-center px-2 text-center font-mono text-[10px] text-[#7c8da5]">
-                                  Sem capa
-                                </div>
-                              )}
-                              {inCollection && (
-                                <span
-                                  className={`absolute left-1.5 top-1.5 rounded border px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase tracking-[0.04em] ${
-                                    isCompleted
-                                      ? 'border-emerald-500/50 bg-emerald-950/90 text-emerald-200'
-                                      : 'border-amber-500/45 bg-[#090d14]/85 text-amber-200'
-                                  }`}
-                                >
-                                  {isCompleted ? 'Concluído' : 'Na coleção'}
-                                </span>
-                              )}
-                            </div>
-                            <div className="mt-1.5 truncate text-xs font-semibold text-white">{item.title}</div>
-                            <div className="truncate font-mono text-[10px] text-[#8d9fb6]">
-                              {[item.format, item.year, item.averageScore ? `${item.averageScore}%` : null]
-                                .filter(Boolean)
-                                .join(' · ')}
-                            </div>
+                            <ChevronLeft className="h-4 w-4" />
                           </button>
-                        );
-                      })}
+                          <span className="font-mono text-[10px] text-[#8d9fb6]">
+                            {safeCatalogPage}/{catalogTotalPages}
+                            {catalogData?.hasNextPage ? '+' : ''}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={safeCatalogPage >= catalogTotalPages || catalogLoading}
+                            onClick={() => setCatalogPage((p) => Math.min(catalogTotalPages, p + 1))}
+                            aria-label="Próxima página"
+                            className="flex h-7 w-7 items-center justify-center rounded-md border border-white/10 bg-[#111927] text-white transition hover:border-white/25 disabled:cursor-not-allowed disabled:opacity-35"
+                          >
+                            <ChevronRight className="h-4 w-4" />
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                    {catalogLoading ? (
+                      <div className="mt-4 flex items-center gap-2 text-xs text-[#8d9fb6]">
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        Carregando catálogo completo via AniList…
+                      </div>
+                    ) : !pagedCatalog.length ? (
+                      <p className="mt-4 rounded-lg border border-white/[0.08] bg-[#111927] p-4 text-xs text-[#8d9fb6]">
+                        Nenhum resultado encontrado para este estúdio no catálogo completo do AniList.
+                      </p>
+                    ) : (
+                      <>
+                        <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
+                          {pagedCatalog.map((item) => {
+                            const libEntry = entryById.get(item.id);
+                            const isCompleted = libEntry?.status === 'COMPLETED';
+                            const inCollection = Boolean(libEntry);
+                            return (
+                              <button
+                                key={item.id}
+                                type="button"
+                                onClick={() => {
+                                  if (onOpenAnimeAniList && studio) {
+                                    if (variant !== 'page') onClose();
+                                    onOpenAnimeAniList(item.id, studio, toDiscoverMedia(item));
+                                  }
+                                }}
+                                className="group text-left transition hover:opacity-95"
+                              >
+                                <div className="relative aspect-[2/3] w-full overflow-hidden rounded-lg border border-white/[0.08] bg-[#090d14]">
+                                  {item.coverUrl ? (
+                                    <img
+                                      src={item.coverUrl}
+                                      alt={item.title}
+                                      className="h-full w-full object-cover transition duration-300 group-hover:scale-105"
+                                      loading="lazy"
+                                    />
+                                  ) : (
+                                    <div className="flex h-full items-center justify-center px-2 text-center font-mono text-[10px] text-[#7c8da5]">
+                                      Sem capa
+                                    </div>
+                                  )}
+                                  {inCollection && (
+                                    <span
+                                      className={`absolute left-1.5 top-1.5 rounded border px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase tracking-[0.04em] ${
+                                        isCompleted
+                                          ? 'border-emerald-500/50 bg-emerald-950/90 text-emerald-200'
+                                          : 'border-amber-500/45 bg-[#090d14]/85 text-amber-200'
+                                      }`}
+                                    >
+                                      {isCompleted ? 'Concluído' : 'Na coleção'}
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="mt-1.5 truncate text-xs font-semibold text-white">
+                                  {item.title}
+                                </div>
+                                <div className="truncate font-mono text-[10px] text-[#8d9fb6]">
+                                  {[item.format, item.year, item.averageScore ? `${item.averageScore}%` : null]
+                                    .filter(Boolean)
+                                    .join(' · ')}
+                                </div>
+                              </button>
+                            );
+                          })}
+                        </div>
+                        {catalogData?.hasNextPage && (
+                          <div className="mt-4 flex justify-center">
+                            <button
+                              type="button"
+                              disabled={catalogLoadingMore}
+                              onClick={handleLoadMoreCatalog}
+                              className="inline-flex items-center gap-2 rounded-lg border border-white/15 bg-[#111927] px-4 py-2 text-xs font-semibold text-white transition hover:border-[#eab56b]/55 disabled:opacity-60"
+                            >
+                              {catalogLoadingMore && (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                              )}
+                              Carregar mais do catálogo AniList
+                            </button>
+                          </div>
+                        )}
+                      </>
+                    )}
                   </div>
-                )}
-              </div>
+                );
+              })()
             ) : (
               <>
             <div className="flex flex-wrap items-center justify-between gap-2">

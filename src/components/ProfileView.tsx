@@ -124,7 +124,7 @@ import {
   detectUnlockedBadgeUpgrades,
   type AtlasBadge,
 } from '@/src/lib/progression';
-import { resolvePreferredTmdbTitle } from '@/src/lib/tmdb';
+import { fetchTmdbDossierCloud, resolvePreferredTmdbTitle } from '@/src/lib/tmdb';
 import type {
   ActivityItem,
   AniListMedia,
@@ -193,6 +193,7 @@ interface ProfileViewProps {
   tmdbCoverCache?: Record<string, TmdbCoverCacheItem>;
   manualWatchEntries?: ManualWatchEntriesMap;
   onUpdateAnimeCoverCache?: (patch: Record<string, AnimeCoverCacheItem>) => void;
+  onUpdateTmdbCoverCache?: (patch: Record<string, TmdbCoverCacheItem>) => void;
   aliases: Record<string, string>;
   mangaRatings?: Record<string, Record<string, number>>;
   animeRatings?: Record<string, Record<string, number>>;
@@ -240,6 +241,7 @@ export function ProfileView({
   tmdbCoverCache = {},
   manualWatchEntries = {},
   onUpdateAnimeCoverCache,
+  onUpdateTmdbCoverCache,
   aliases,
   mangaRatings = {},
   animeRatings = {},
@@ -271,6 +273,7 @@ export function ProfileView({
   );
   const coverCache = syncedCoverCache ?? (readOnly ? {} : localCoverCache);
   const recentBatchLookupSigRef = useRef('');
+  const recentSeriesEpisodesSigRef = useRef('');
 
   const [localBooksStore, setLocalBooksStore] = useState<BookEntry[]>(() =>
     readOnly || booksEntriesProp !== undefined ? [] : readBooksStore(currentUserId).books,
@@ -1590,6 +1593,203 @@ export function ProfileView({
       .slice(0, 12);
   }, [effectiveBooksEntries]);
 
+  useEffect(() => {
+    if (readOnly || !recentSeries.length || !onUpdateTmdbCoverCache) return;
+    const missing: Array<{ groupId: string; tmdbId: number; cachedTmdb?: TmdbCoverCacheItem }> = [];
+    for (const { group } of recentSeries) {
+      const cachedTmdb = tmdbCoverCache[group.id];
+      const seriesMeta = animeMetadata[group.id];
+      if (typeof cachedTmdb?.numberOfEpisodes === 'number' && cachedTmdb.numberOfEpisodes > 0) {
+        continue;
+      }
+      if (typeof seriesMeta?.episodes === 'number' && seriesMeta.episodes > 0) continue;
+      if (typeof seriesMeta?.seriesEpisodes === 'number' && seriesMeta.seriesEpisodes > 0) {
+        continue;
+      }
+      const tmdbId = Number(seriesMeta?.tmdbId || cachedTmdb?.id || 0) || 0;
+      if (!tmdbId) continue;
+      missing.push({ groupId: group.id, tmdbId, cachedTmdb });
+    }
+
+    if (!missing.length) return;
+    const sig = missing.map((m) => `${m.groupId}:${m.tmdbId}`).join('|');
+    if (recentSeriesEpisodesSigRef.current === sig) return;
+    recentSeriesEpisodesSigRef.current = sig;
+
+    let cancelled = false;
+    Promise.all(
+      missing.slice(0, 6).map(async (item) => {
+        try {
+          const res = await fetchTmdbDossierCloud(item.tmdbId, 'tv');
+          const total = res.dossier?.numberOfEpisodes;
+          if (typeof total === 'number' && total > 0) {
+            return {
+              groupId: item.groupId,
+              patch: {
+                ...(item.cachedTmdb || {
+                  id: item.tmdbId,
+                  mediaType: 'tv' as const,
+                  url: res.dossier?.posterUrl || null,
+                  title: res.dossier?.title || '',
+                }),
+                numberOfEpisodes: total,
+              } satisfies TmdbCoverCacheItem,
+            };
+          }
+        } catch {
+          // ignore network errors silently
+        }
+        return null;
+      }),
+    ).then((results) => {
+      if (cancelled) return;
+      const patch: Record<string, TmdbCoverCacheItem> = {};
+      for (const r of results) {
+        if (r) patch[r.groupId] = r.patch;
+      }
+      if (Object.keys(patch).length > 0) {
+        onUpdateTmdbCoverCache(patch);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [readOnly, recentSeries, tmdbCoverCache, animeMetadata, onUpdateTmdbCoverCache]);
+
+  const recentFeaturedCovers = useMemo(() => {
+    type FeaturedCoverItem = {
+      key: string;
+      kindLabel: string;
+      accentClass: string;
+      title: string;
+      coverUrl: string;
+      mediaKind: 'manga' | 'anime';
+      sortTs: number;
+      onOpen: () => void;
+    };
+    const items: FeaturedCoverItem[] = [];
+    const recentMangaSorted = mangaEntries
+      .slice()
+      .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+      .slice(0, 3);
+    for (const e of recentMangaSorted) {
+      const mTitle = resolveMediaTitle(e.media, aliases);
+      items.push({
+        key: `manga:${e.anilist_id}`,
+        kindLabel: 'Mangá',
+        accentClass: 'text-[#eab56b] border-[#eab56b]/35 bg-[#120e07]/90',
+        title: mTitle,
+        coverUrl: resolveCoverUrl(e.media) || '',
+        mediaKind: 'manga',
+        sortTs: (e.updatedAt || 0) * 1000,
+        onOpen: () => onOpenManga(e.anilist_id),
+      });
+    }
+    for (const { row, group, workId } of recentAnimes.slice(0, 3)) {
+      const matched = recentAnimeMatches.get(workId) ?? null;
+      const cached = coverCache[workId];
+      const aTitle = resolveWatchGroupTitle(
+        group || { id: workId, title: row.series || '' },
+        animeMetadata[workId],
+        matched?.media,
+        cached,
+        aliases,
+      );
+      const art =
+        resolveCoverUrl(matched?.media) ||
+        (cached?.url && isSafeHttpUrl(cached.url) ? cached.url : '') ||
+        (isSafeHttpUrl(row.thumbnail) ? row.thumbnail! : '') ||
+        getGroupLatestThumbnail(group?.rows || [row]);
+      items.push({
+        key: `anime:${workId}`,
+        kindLabel: 'Anime',
+        accentClass: 'text-[#43c9bf] border-[#43c9bf]/35 bg-[#071413]/90',
+        title: aTitle,
+        coverUrl: art,
+        mediaKind: 'anime',
+        sortTs: Date.parse(String(row.date || '')) || 0,
+        onOpen: () => onOpenAnimeSeries(workId),
+      });
+    }
+    for (const { group, latestRow, latestDate } of recentSeries.slice(0, 2)) {
+      const cachedTmdb = tmdbCoverCache[group.id];
+      const sTitle = resolveWatchGroupTitle(
+        group,
+        animeMetadata[group.id],
+        null,
+        coverCache[group.id],
+        aliases,
+      );
+      const cachedArt = cachedTmdb?.url || coverCache[group.id]?.url;
+      const art =
+        (cachedArt && isSafeHttpUrl(cachedArt) ? cachedArt : '') ||
+        (latestRow?.thumbnail && isSafeHttpUrl(latestRow.thumbnail) ? latestRow.thumbnail : '') ||
+        getGroupLatestThumbnail(group.rows);
+      items.push({
+        key: `series:${group.id}`,
+        kindLabel: 'Série',
+        accentClass: 'text-violet-300 border-violet-400/35 bg-[#120d1d]/90',
+        title: sTitle,
+        coverUrl: art,
+        mediaKind: 'anime',
+        sortTs: Date.parse(latestDate || '') || 0,
+        onOpen: () => openWatchGroupOrTmdb(group, 'tv'),
+      });
+    }
+    for (const { group, latestRow, latestDate } of recentMovies.slice(0, 2)) {
+      const mvTitle = resolveWatchGroupTitle(
+        group,
+        animeMetadata[group.id],
+        null,
+        coverCache[group.id],
+        aliases,
+      );
+      const cachedArt = tmdbCoverCache[group.id]?.url || coverCache[group.id]?.url;
+      const art =
+        (cachedArt && isSafeHttpUrl(cachedArt) ? cachedArt : '') ||
+        (latestRow?.thumbnail && isSafeHttpUrl(latestRow.thumbnail) ? latestRow.thumbnail : '') ||
+        getGroupLatestThumbnail(group.rows);
+      items.push({
+        key: `movie:${group.id}`,
+        kindLabel: 'Filme',
+        accentClass: 'text-sky-300 border-sky-400/35 bg-[#07121c]/90',
+        title: mvTitle,
+        coverUrl: art,
+        mediaKind: 'anime',
+        sortTs: Date.parse(latestDate || '') || 0,
+        onOpen: () => openWatchGroupOrTmdb(group, 'movie'),
+      });
+    }
+    for (const book of recentBooks.slice(0, 3)) {
+      items.push({
+        key: `book:${book.id}`,
+        kindLabel: 'Livro',
+        accentClass: 'text-amber-300 border-amber-400/35 bg-[#1a1308]/90',
+        title: book.title,
+        coverUrl: book.coverUrl && isSafeHttpUrl(book.coverUrl) ? book.coverUrl : '',
+        mediaKind: 'manga',
+        sortTs: book.updatedAt || 0,
+        onOpen: () => onOpenBook?.(book.id),
+      });
+    }
+    return items.sort((a, b) => b.sortTs - a.sortTs).slice(0, 10);
+  }, [
+    mangaEntries,
+    recentAnimes,
+    recentAnimeMatches,
+    recentSeries,
+    recentMovies,
+    recentBooks,
+    aliases,
+    coverCache,
+    animeMetadata,
+    tmdbCoverCache,
+    onOpenManga,
+    onOpenAnimeSeries,
+    onOpenBook,
+  ]);
+
   function openWatchGroupOrTmdb(group: AnimeSeriesGroup, fallbackType: TmdbMediaType) {
     const saved = animeMetadata[group.id];
     const cachedTmdb = tmdbCoverCache[group.id];
@@ -2346,7 +2546,16 @@ export function ProfileView({
                         const n = Number(r.series_total_episodes);
                         return Number.isFinite(n) && n > max ? Math.trunc(n) : max;
                       }, 0);
+                      const tmdbIdForGroup = Number(seriesMeta?.tmdbId || cachedTmdb?.id || 0) || 0;
+                      const manualForGroup =
+                        manualWatchEntries[`group:${group.id}`] ||
+                        (tmdbIdForGroup > 0
+                          ? manualWatchEntries[`tmdb:tv:${tmdbIdForGroup}`]
+                          : undefined);
                       const seriesTotal =
+                        (typeof manualForGroup?.totalEpisodes === 'number' && manualForGroup.totalEpisodes > 0
+                          ? manualForGroup.totalEpisodes
+                          : undefined) ??
                         (typeof cachedTmdb?.numberOfEpisodes === 'number' && cachedTmdb.numberOfEpisodes > 0
                           ? cachedTmdb.numberOfEpisodes
                           : undefined) ??
@@ -2384,8 +2593,12 @@ export function ProfileView({
                               <p className="mt-0.5 truncate text-xs text-[#8d9fb6]">
                                 {latestDate ? formatIsoDate(latestDate) : 'Sem data'} ·{' '}
                                 {latestRow?.episode != null
-                                  ? `Ep. ${latestRow.episode}`
-                                  : 'Episódio não informado'}{' '}
+                                  ? seriesTotal
+                                    ? `Ep. ${latestRow.episode}/${seriesTotal}`
+                                    : `Ep. ${latestRow.episode}`
+                                  : seriesTotal
+                                    ? `${seriesTotal} ep.`
+                                    : 'Episódio não informado'}{' '}
                                 · {latestRow?.completed ? 'Concluída' : 'Parcial'}
                               </p>
                             </div>
@@ -2904,6 +3117,50 @@ export function ProfileView({
               <div data-column="full" className="space-y-4">
                 {fullZone.map((item, idx) => renderSectionCard(item, fullZone, idx))}
               </div>
+            )}
+
+            {/* Featured Recent Covers strip above Activity (all 5 media including Books) */}
+            {recentFeaturedCovers.length > 0 && (
+              <section
+                data-section="profile-recent-covers"
+                className="rounded-2xl border border-white/[0.07] bg-[#111824] p-4 sm:p-5"
+              >
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                  <h2 className="font-display text-sm font-semibold text-white">
+                    Capas recentes em destaque
+                  </h2>
+                  <span className="font-mono text-[10px] uppercase tracking-[0.1em] text-[#7c8da5]">
+                    Mangás · Animes · Séries · Filmes · Livros
+                  </span>
+                </div>
+                <div className="grid grid-cols-3 gap-2.5 sm:grid-cols-5 lg:grid-cols-10">
+                  {recentFeaturedCovers.map((card) => (
+                    <button
+                      key={card.key}
+                      type="button"
+                      onClick={card.onOpen}
+                      className="group text-left transition hover:-translate-y-0.5"
+                    >
+                      <div className="relative aspect-[2/3] w-full overflow-hidden rounded-lg border border-white/10 bg-[#090d14]">
+                        <MediaImage
+                          src={card.coverUrl}
+                          alt={card.title}
+                          title={card.title}
+                          kind={card.mediaKind}
+                        />
+                        <span
+                          className={`absolute left-1 top-1 rounded border px-1 py-0.5 font-mono text-[8px] font-semibold uppercase tracking-[0.04em] ${card.accentClass}`}
+                        >
+                          {card.kindLabel}
+                        </span>
+                      </div>
+                      <p className="mt-1 truncate text-[11px] font-medium text-[#d7e0ec] group-hover:text-white">
+                        {card.title}
+                      </p>
+                    </button>
+                  ))}
+                </div>
+              </section>
             )}
 
             {/* Restored 3-column grid: Left (stats), Center (recent feeds), Right (compact heatmap + insights) */}
