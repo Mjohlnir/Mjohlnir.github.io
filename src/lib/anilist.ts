@@ -2080,3 +2080,61 @@ export async function fetchBatchMainCharacters(
   return out;
 }
 
+export async function fetchSeasonalUpcomingAnime(
+  season: 'WINTER' | 'SPRING' | 'SUMMER' | 'FALL',
+  year: number,
+  options: {
+    page?: number;
+    perPage?: number;
+    onlyFuture?: boolean;
+    skipCache?: boolean;
+  } = {},
+): Promise<{ items: AniListMedia[]; hasNextPage: boolean }> {
+  const page = Math.max(1, Math.trunc(options.page || 1));
+  const perPage = Math.min(50, Math.max(6, Math.trunc(options.perPage || 24)));
+  const statusClause = options.onlyFuture ? ', status: NOT_YET_RELEASED' : '';
+  const query = `query($season: MediaSeason, $year: Int, $page: Int, $perPage: Int) {
+    Page(page: $page, perPage: $perPage) {
+      pageInfo { hasNextPage }
+      media(type: ANIME, season: $season, seasonYear: $year${statusClause}, sort: [POPULARITY_DESC], isAdult: false) {
+        id
+        type
+        title { english romaji native }
+        synonyms
+        coverImage { extraLarge large medium }
+        bannerImage
+        description(asHtml: false)
+        format
+        status
+        episodes
+        seasonYear
+        startDate { year month day }
+        nextAiringEpisode { episode airingAt }
+        genres
+        averageScore
+        popularity
+        siteUrl
+        studios(isMain: true) { nodes { name isAnimationStudio } }
+      }
+    }
+  }`;
+
+  const data = await anilistQuery<{
+    Page?: {
+      pageInfo?: { hasNextPage?: boolean } | null;
+      media?: AniListMedia[] | null;
+    } | null;
+  }>(
+    query,
+    { season, year, page, perPage },
+    {
+      persistKey: `seasonal-upcoming:v1:${season}:${year}:${options.onlyFuture ? 'future' : 'all'}:${page}`,
+      ttlMs: 30 * 60 * 1000,
+      skipCache: options.skipCache,
+    },
+  );
+  return {
+    items: (data?.Page?.media || []).filter((m): m is AniListMedia => Boolean(m?.id)),
+    hasNextPage: Boolean(data?.Page?.pageInfo?.hasNextPage),
+  };
+}

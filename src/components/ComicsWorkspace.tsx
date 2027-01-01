@@ -20,6 +20,7 @@ import type {
   AnimeSeriesGroup,
   AtlasReview,
   AtlasUserRole,
+  BannerPreference,
   ComicEntry,
   ComicPublicationStatus,
   ComicStatus,
@@ -57,6 +58,7 @@ import {
   searchComicsCatalogCloud,
 } from '@/src/lib/cloud';
 import { isSafeHttpUrl } from '@/src/lib/mediaHelpers';
+import { BannerHeader, type BannerOption } from '@/src/components/BannerHeader';
 import { ProgressBar } from '@/src/components/ProgressBar';
 import { ComicDossier } from '@/src/components/ComicDossier';
 
@@ -123,6 +125,9 @@ interface ComicsWorkspaceProps {
   onSaveComics?: (next: ComicEntry[]) => Promise<void> | void;
   onNotify?: (text: string, tone?: 'info' | 'error' | 'success') => void;
   viewStateScope?: string;
+  bannerPref?: BannerPreference;
+  onSaveBanner?: (pref: BannerPreference) => Promise<void>;
+  onUploadBanner?: (file: File) => Promise<void>;
 }
 
 function getComicProgressPercent(comic: ComicEntry): number | null {
@@ -158,6 +163,9 @@ export const ComicsWorkspace: React.FC<ComicsWorkspaceProps> = ({
   readOnly = false,
   currentUserId,
   currentUserRole,
+  bannerPref = { mode: 'automatic' },
+  onSaveBanner,
+  onUploadBanner,
   preloadedReviews,
   allAnimeEntries = [],
   allMangaEntries = [],
@@ -675,6 +683,21 @@ export const ComicsWorkspace: React.FC<ComicsWorkspaceProps> = ({
     }
   };
 
+  const bannerOptions: BannerOption[] = useMemo(
+    () =>
+      comics
+        .filter((c) => c.coverUrl && isSafeHttpUrl(c.coverUrl))
+        .map((c) => ({
+          id: c.id,
+          title: c.title,
+          image: c.coverUrl || '',
+          score: typeof c.rating === 'number' ? c.rating : 0,
+        }))
+        .sort((a, b) => b.score - a.score)
+        .slice(0, 30),
+    [comics],
+  );
+
   // ==================== COMIC DOSSIER VIEW ====================
   if (selectedComic) {
     return (
@@ -709,6 +732,19 @@ export const ComicsWorkspace: React.FC<ComicsWorkspaceProps> = ({
 
   return (
     <div className="space-y-6">
+      <BannerHeader
+        scope="quadrinhos"
+        discreet
+        compactEditButton
+        readOnly={readOnly || !onSaveBanner}
+        eyebrow="COLEÇÃO · QUADRINHOS"
+        title="Quadrinhos"
+        preference={bannerPref}
+        options={bannerOptions}
+        onSavePreference={onSaveBanner || (async () => {})}
+        onUploadFile={onUploadBanner || (async () => {})}
+      />
+
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <div className="inline-flex items-center gap-2 text-xs font-semibold uppercase tracking-[0.18em] text-amber-300/90">

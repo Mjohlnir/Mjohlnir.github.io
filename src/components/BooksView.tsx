@@ -5,6 +5,8 @@ import {
   Clock,
   FileUp,
   Highlighter,
+  LayoutGrid,
+  List,
   Loader2,
   Pause,
   Play,
@@ -12,20 +14,27 @@ import {
   Search,
   Sparkles,
   Square,
+  Star,
   Trash2,
 } from 'lucide-react';
+import { BannerHeader, type BannerOption } from '@/src/components/BannerHeader';
 import BookDossierView from '@/src/components/BookDossierView';
 import { MediaImage } from '@/src/components/MediaImage';
 import {
   applyEnrichedMetadataToBook,
   enqueueBookEnrichmentBatch,
   enrichBookMetadata,
+  hydrateBookEnrichmentCache,
 } from '@/src/lib/bookEnrichment';
 import type { BookLocalCollectionContext } from '@/src/lib/bookRelations';
 import {
+  BOOK_STATUS_BADGE_CLASSES,
+  BOOK_STATUS_LABELS,
   BOOKS_UPDATED_EVENT,
   buildSessionFromTimer,
+  dedupeBooks,
   getBookTimerElapsedMs,
+  hydrateBooksStore,
   makeBookId,
   mergeImportedBooks,
   mergeImportedHighlights,
@@ -34,10 +43,12 @@ import {
   parseKindleClippings,
   parseSkoobJson,
   pauseBookTimer,
+  readBookPrefs,
   readBooksStore,
   readBookTimer,
   resumeBookTimer,
   startBookTimer,
+  writeBookPrefs,
   writeBooksStore,
   writeBookTimer,
   type BookEntry,
@@ -45,15 +56,19 @@ import {
   type BooksStore,
   type BookStatus,
   type BookTimerState,
+  type BookViewMode,
 } from '@/src/lib/books';
 import { isSafeHttpUrl } from '@/src/lib/mediaHelpers';
-import type { AniListMedia, TmdbMediaType } from '@/src/types/atlas';
+import type { AniListMedia, BannerPreference, TmdbMediaType } from '@/src/types/atlas';
 
 interface BooksViewProps {
   userId?: string | null;
   initialBookId?: string | null;
   onConsumeInitialBookId?: () => void;
   collectionContext?: BookLocalCollectionContext;
+  bannerPref?: BannerPreference;
+  onSaveBanner?: (pref: BannerPreference) => Promise<void>;
+  onUploadBanner?: (file: File) => Promise<void>;
   onOpenManga?: (id: number, discoverMedia?: AniListMedia) => void;
   onOpenAnimeAniList?: (id: number, discoverMedia?: AniListMedia) => void;
   onOpenAnimeSeries?: (seriesId: string) => void;
@@ -62,12 +77,6 @@ interface BooksViewProps {
   onNotify?: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }
 
-const STATUS_LABELS: Record<BookStatus, string> = {
-  READING: 'Lendo',
-  COMPLETED: 'Concluído',
-  PLANNING: 'Quero ler',
-};
-
 const SOURCE_LABELS: Record<BookEntry['source'], string> = {
   manual: 'Manual',
   skoob: 'Skoob',
@@ -75,6 +84,8 @@ const SOURCE_LABELS: Record<BookEntry['source'], string> = {
   calibre: 'Calibre',
   kindle: 'Kindle',
 };
+
+const ALL_STATUSES: BookStatus[] = ['READING', 'COMPLETED', 'PLANNING', 'DROPPED'];
 
 function formatDurationClock(ms: number): string {
   const totalSec = Math.max(0, Math.floor(ms / 1000));
@@ -90,6 +101,9 @@ export default function BooksView({
   initialBookId = null,
   onConsumeInitialBookId,
   collectionContext,
+  bannerPref = { mode: 'automatic' },
+  onSaveBanner,
+  onUploadBanner,
   onOpenManga,
   onOpenAnimeAniList,
   onOpenAnimeSeries,
@@ -99,8 +113,11 @@ export default function BooksView({
 }: BooksViewProps) {
   const [store, setStore] = useState<BooksStore>(() => readBooksStore(userId));
   const [timer, setTimer] = useState<BookTimerState | null>(() => readBookTimer(userId));
+  const [viewMode, setViewMode] = useState<BookViewMode>(() => readBookPrefs(userId).viewMode);
   const storeRef = useRef<BooksStore>(store);
   const timerRef = useRef<BookTimerState | null>(timer);
+  const storageErrorShownRef = useRef(false);
+  const mutationVersionRef = useRef(0);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [selectedTimerBookId, setSelectedTimerBookId] = useState('');
   const [timerPagesRead, setTimerPagesRead] = useState('');
@@ -135,33 +152,46 @@ export default function BooksView({
   const skoobJsonInputRef = useRef<HTMLInputElement | null>(null);
   const kindleInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Keep refs synchronized and reload only when userId actually switches
-  const prevUserIdRef = useRef(userId);
+  // Hydrate full library + enrichment cache from IndexedDB on mount / user switch
   useEffect(() => {
-    if (prevUserIdRef.current === userId) return;
-    prevUserIdRef.current = userId;
-    const loadedStore = readBooksStore(userId);
+    let active = true;
+    const versionAtStart = mutationVersionRef.current;
     const loadedTimer = readBookTimer(userId);
-    storeRef.current = loadedStore;
     timerRef.current = loadedTimer;
-    setStore(loadedStore);
     setTimer(loadedTimer);
+    setViewMode(readBookPrefs(userId).viewMode);
     setNowMs(Date.now());
+    storageErrorShownRef.current = false;
+
+    void hydrateBookEnrichmentCache();
+    void hydrateBooksStore(userId).then((hydrated) => {
+      if (!active) return;
+      // Do not clobber mutations the user performed while IndexedDB was opening
+      if (mutationVersionRef.current !== versionAtStart) return;
+      storeRef.current = hydrated;
+      setStore(hydrated);
+    });
+    return () => {
+      active = false;
+    };
   }, [userId]);
 
-  // Listen to cross-tab storage updates
+  // Listen to cross-tab storage updates (timer / prefs / IDB pointer)
   useEffect(() => {
-    const syncFromStorage = () => {
-      const loadedStore = readBooksStore(userId);
+    const syncTimerAndPrefs = () => {
       const loadedTimer = readBookTimer(userId);
-      storeRef.current = loadedStore;
       timerRef.current = loadedTimer;
-      setStore(loadedStore);
       setTimer(loadedTimer);
       setNowMs(Date.now());
     };
     const onStorage = (e: StorageEvent) => {
-      if (!e.key || e.key.startsWith('atlas-books-')) syncFromStorage();
+      if (!e.key || e.key.startsWith('atlas-books-timer-')) syncTimerAndPrefs();
+      if (!e.key || e.key.startsWith('atlas-books-meta-')) {
+        void hydrateBooksStore(userId).then((hydrated) => {
+          storeRef.current = hydrated;
+          setStore(hydrated);
+        });
+      }
     };
     const onVisibility = () => {
       if (document.visibilityState === 'visible') setNowMs(Date.now());
@@ -189,19 +219,31 @@ export default function BooksView({
     return () => window.clearInterval(id);
   }, [timer?.running, timer?.startedAt]);
 
-  // Synchronous persist helpers (outside React setState updaters for StrictMode safety)
+  const notifyStorageErrorOnce = useCallback(
+    (msg: string) => {
+      if (storageErrorShownRef.current) return;
+      storageErrorShownRef.current = true;
+      onNotify?.(msg, 'error');
+    },
+    [onNotify],
+  );
+
+  // Synchronous memory + IndexedDB persist helpers (outside React setState updaters)
   const commitStore = useCallback(
     (updater: (prev: BooksStore) => BooksStore): BooksStore => {
+      mutationVersionRef.current += 1;
       const next = updater(storeRef.current);
       storeRef.current = next;
       const saved = writeBooksStore(next, userId);
       setStore(next);
-      if (!saved) {
-        onNotify?.('Armazenamento local cheio: não foi possível salvar os livros.', 'error');
+      if (saved) {
+        storageErrorShownRef.current = false;
+      } else {
+        notifyStorageErrorOnce('Não foi possível salvar os livros localmente. Tente liberar espaço no navegador.');
       }
       return next;
     },
-    [userId, onNotify],
+    [userId, notifyStorageErrorOnce],
   );
 
   const commitTimer = useCallback(
@@ -210,15 +252,21 @@ export default function BooksView({
       const saved = writeBookTimer(next, userId);
       setTimer(next);
       if (!saved) {
-        onNotify?.('Não foi possível persistir o estado do timer localmente.', 'error');
+        notifyStorageErrorOnce('Não foi possível persistir o estado do timer localmente.');
       }
     },
-    [userId, onNotify],
+    [userId, notifyStorageErrorOnce],
   );
+
+  const handleChangeViewMode = (mode: BookViewMode) => {
+    setViewMode(mode);
+    writeBookPrefs({ viewMode: mode }, userId);
+  };
 
   const runBatchEnrichment = useCallback(
     (books: BookEntry[]) => {
-      const pending = books.filter(
+      const deduped = dedupeBooks(books);
+      const pending = deduped.filter(
         (b) =>
           !b.coverUrl ||
           !b.synopsis ||
@@ -228,6 +276,7 @@ export default function BooksView({
           b.author === 'Autor desconhecido',
       );
       if (!pending.length) return;
+      storageErrorShownRef.current = false;
       const total = Math.min(pending.length, 30);
       setEnrichProgress({ done: 0, total });
       enqueueBookEnrichmentBatch(
@@ -244,6 +293,7 @@ export default function BooksView({
           delayMs: 260,
           maxItems: 30,
           onProgress: (done, t) => setEnrichProgress({ done, total: t }),
+          onErrorOnce: (msg) => onNotify?.(msg, 'error'),
           onComplete: (enrichedCount) => {
             setEnrichProgress(null);
             if (enrichedCount > 0) {
@@ -385,7 +435,6 @@ export default function BooksView({
       updatedAt: now,
     };
 
-    // Persist immediately so book survives instant navigation/F5
     commitStore((prev) => {
       const merged = mergeImportedBooks(prev.books, [baseEntry]);
       return { ...prev, books: merged.books };
@@ -399,7 +448,6 @@ export default function BooksView({
     setShowAddBook(false);
     onNotify?.(`Livro adicionado: ${baseEntry.title}. Buscando dados...`, 'success');
 
-    // Enrich asynchronously via Google Books + Open Library
     setAddingEnrich(true);
     try {
       const meta = await enrichBookMetadata(baseEntry, { delayMs: 120 });
@@ -457,6 +505,7 @@ export default function BooksView({
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
+    storageErrorShownRef.current = false;
     try {
       const text = await file.text();
       const parsed = parseCalibreOrGoodreadsCsv(text);
@@ -464,16 +513,17 @@ export default function BooksView({
         setImportStatus('Nenhum livro encontrado no CSV. Verifique as colunas (Title/Author ou Título/Autor).');
         return;
       }
-      const merged = mergeImportedBooks(storeRef.current.books, parsed.books);
+      const dedupedIncoming = dedupeBooks(parsed.books);
+      const merged = mergeImportedBooks(storeRef.current.books, dedupedIncoming);
       commitStore((prev) => ({
         ...prev,
-        books: mergeImportedBooks(prev.books, parsed.books).books,
+        books: mergeImportedBooks(prev.books, dedupedIncoming).books,
       }));
       setImportStatus(
         `CSV (${parsed.format}) importado: ${merged.added} novos, ${merged.updated} atualizados.`,
       );
-      onNotify?.(`${parsed.books.length} livro(s) lidos do CSV (${parsed.format}).`, 'success');
-      runBatchEnrichment(parsed.books);
+      onNotify?.(`${dedupedIncoming.length} livro(s) lidos do CSV (${parsed.format}).`, 'success');
+      runBatchEnrichment(dedupedIncoming);
     } catch {
       setImportStatus('Falha ao ler o arquivo CSV.');
     }
@@ -483,6 +533,7 @@ export default function BooksView({
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
+    storageErrorShownRef.current = false;
     try {
       const text = await file.text();
       const parsed = parseSkoobJson(text);
@@ -490,16 +541,17 @@ export default function BooksView({
         setImportStatus('Nenhum livro válido encontrado no JSON do Skoob (title/author/rating/status).');
         return;
       }
-      const merged = mergeImportedBooks(storeRef.current.books, parsed.books);
+      const dedupedIncoming = dedupeBooks(parsed.books);
+      const merged = mergeImportedBooks(storeRef.current.books, dedupedIncoming);
       commitStore((prev) => ({
         ...prev,
-        books: mergeImportedBooks(prev.books, parsed.books).books,
+        books: mergeImportedBooks(prev.books, dedupedIncoming).books,
       }));
       setImportStatus(
         `Skoob JSON importado: ${merged.added} novos, ${merged.updated} atualizados.`,
       );
-      onNotify?.(`${parsed.books.length} livro(s) lidos do Skoob JSON.`, 'success');
-      runBatchEnrichment(parsed.books);
+      onNotify?.(`${dedupedIncoming.length} livro(s) lidos do Skoob JSON.`, 'success');
+      runBatchEnrichment(dedupedIncoming);
     } catch {
       setImportStatus('Falha ao ler o arquivo JSON do Skoob.');
     }
@@ -509,6 +561,7 @@ export default function BooksView({
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
+    storageErrorShownRef.current = false;
     try {
       const text = await file.text();
       const parsed = parseKindleClippings(text);
@@ -516,18 +569,19 @@ export default function BooksView({
         setImportStatus('Nenhum destaque válido encontrado no arquivo My Clippings.txt.');
         return;
       }
-      const mergedBooks = mergeImportedBooks(storeRef.current.books, parsed.books);
+      const dedupedIncoming = dedupeBooks(parsed.books);
+      const mergedBooks = mergeImportedBooks(storeRef.current.books, dedupedIncoming);
       const mergedHighlights = mergeImportedHighlights(storeRef.current.highlights, parsed.highlights);
       commitStore((prev) => ({
         ...prev,
-        books: mergeImportedBooks(prev.books, parsed.books).books,
+        books: mergeImportedBooks(prev.books, dedupedIncoming).books,
         highlights: mergeImportedHighlights(prev.highlights, parsed.highlights).highlights,
       }));
       setImportStatus(
         `Kindle importado: ${mergedBooks.added} livros novos e ${mergedHighlights.added} destaques adicionados.`,
       );
       onNotify?.(`${parsed.highlights.length} destaque(s) Kindle processados.`, 'success');
-      runBatchEnrichment(parsed.books);
+      runBatchEnrichment(dedupedIncoming);
     } catch {
       setImportStatus('Falha ao ler o arquivo My Clippings.txt.');
     }
@@ -562,6 +616,21 @@ export default function BooksView({
     }));
   };
 
+  const bannerOptions: BannerOption[] = useMemo(
+    () =>
+      store.books
+        .filter((b) => b.coverUrl && isSafeHttpUrl(b.coverUrl))
+        .map((b) => ({
+          id: b.id,
+          title: b.title,
+          image: b.coverUrl || '',
+          score: typeof b.rating === 'number' ? b.rating : 0,
+        }))
+        .sort((a, b) => b.score - a.score)
+        .slice(0, 30),
+    [store.books],
+  );
+
   // Dedicated Book Dossier page
   if (selectedBook) {
     return (
@@ -591,6 +660,19 @@ export default function BooksView({
 
   return (
     <div className="space-y-6" data-section="books-workspace" data-persistence-event={BOOKS_UPDATED_EVENT}>
+      <BannerHeader
+        scope="livros"
+        discreet
+        compactEditButton
+        readOnly={!onSaveBanner}
+        eyebrow="ESTANTE PESSOAL"
+        title="Livros"
+        preference={bannerPref}
+        options={bannerOptions}
+        onSavePreference={onSaveBanner || (async () => {})}
+        onUploadFile={onUploadBanner || (async () => {})}
+      />
+
       {/* KPI Strip */}
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
         <div className="rounded-xl border border-white/[0.08] bg-[#111824] p-4">
@@ -874,13 +956,13 @@ export default function BooksView({
         </section>
       </div>
 
-      {/* Books Library */}
-      <section className="rounded-2xl border border-white/[0.08] bg-[#111824] p-5">
+      {/* Books Library (Grade / Lista parity) */}
+      <section className="rounded-2xl border border-white/[0.08] bg-[#111824] p-5" data-section="books-library">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2">
             <h2 className="text-sm font-semibold text-white">Biblioteca ({filteredBooks.length})</h2>
             <div className="flex flex-wrap gap-1">
-              {(['ALL', 'READING', 'COMPLETED', 'PLANNING'] as const).map((st) => (
+              {(['ALL', ...ALL_STATUSES] as const).map((st) => (
                 <button
                   key={st}
                   type="button"
@@ -891,11 +973,12 @@ export default function BooksView({
                       : 'border-white/10 bg-[#0b1019] text-[#8d9fb6] hover:text-white'
                   }`}
                 >
-                  {st === 'ALL' ? 'Todos' : STATUS_LABELS[st]}
+                  {st === 'ALL' ? 'Todos' : BOOK_STATUS_LABELS[st]}
                 </button>
               ))}
             </div>
           </div>
+
           <div className="flex flex-wrap items-center gap-2">
             <div className="relative">
               <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#8d9fb6]" />
@@ -907,6 +990,41 @@ export default function BooksView({
                 className="w-52 rounded-lg border border-white/12 bg-[#0b1019] py-1.5 pl-8 pr-2.5 text-xs text-white outline-none placeholder:text-[#6f8096] focus:border-white/30"
               />
             </div>
+
+            {/* Grade / Lista Toggle */}
+            <div
+              role="group"
+              aria-label="Modo de visualização"
+              className="flex rounded-lg border border-white/12 bg-[#0b1019] p-0.5"
+            >
+              <button
+                type="button"
+                aria-pressed={viewMode === 'grid'}
+                onClick={() => handleChangeViewMode('grid')}
+                className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition ${
+                  viewMode === 'grid'
+                    ? 'bg-[#eab56b] text-[#0b1019]'
+                    : 'text-[#8d9fb6] hover:text-white'
+                }`}
+              >
+                <LayoutGrid className="h-3.5 w-3.5" aria-hidden="true" />
+                Grade
+              </button>
+              <button
+                type="button"
+                aria-pressed={viewMode === 'list'}
+                onClick={() => handleChangeViewMode('list')}
+                className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition ${
+                  viewMode === 'list'
+                    ? 'bg-[#eab56b] text-[#0b1019]'
+                    : 'text-[#8d9fb6] hover:text-white'
+                }`}
+              >
+                <List className="h-3.5 w-3.5" aria-hidden="true" />
+                Lista
+              </button>
+            </div>
+
             <button
               type="button"
               onClick={() => setShowAddBook((v) => !v)}
@@ -956,9 +1074,11 @@ export default function BooksView({
                 onChange={(e) => setNewStatus(e.target.value as BookStatus)}
                 className="flex-1 rounded-lg border border-white/12 bg-[#111824] px-2 py-1.5 text-xs text-white outline-none"
               >
-                <option value="READING">Lendo</option>
-                <option value="COMPLETED">Concluído</option>
-                <option value="PLANNING">Quero ler</option>
+                {ALL_STATUSES.map((st) => (
+                  <option key={st} value={st}>
+                    {BOOK_STATUS_LABELS[st]}
+                  </option>
+                ))}
               </select>
               <button
                 type="submit"
@@ -975,8 +1095,127 @@ export default function BooksView({
           <p className="mt-4 rounded-xl border border-dashed border-white/10 bg-[#0b1019] px-4 py-8 text-center text-xs text-[#8d9fb6]">
             Nenhum resultado encontrado.
           </p>
+        ) : viewMode === 'grid' ? (
+          <div
+            data-view-mode="grid"
+            className="mt-4 grid grid-cols-2 gap-3.5 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6"
+          >
+            {filteredBooks.map((book) => {
+              const safeCover = book.coverUrl && isSafeHttpUrl(book.coverUrl) ? book.coverUrl : '';
+              const progressPct =
+                book.pages && book.pages > 0
+                  ? Math.min(100, Math.round(((book.pagesRead || 0) / book.pages) * 100))
+                  : book.status === 'COMPLETED'
+                    ? 100
+                    : 0;
+              return (
+                <article
+                  key={book.id}
+                  data-book-card={book.id}
+                  className="group flex flex-col overflow-hidden rounded-xl border border-white/[0.08] bg-[#0b1019] transition hover:border-[#eab56b]/55"
+                >
+                  <div className="relative aspect-[2/3] w-full overflow-hidden bg-[#090d14]">
+                    <button
+                      type="button"
+                      onClick={() => setSelectedBookId(book.id)}
+                      aria-label={`Abrir dossiê de ${book.title}`}
+                      className="h-full w-full text-left"
+                    >
+                      <MediaImage
+                        src={safeCover}
+                        alt={book.title}
+                        title={book.title}
+                        kind="manga"
+                        className="h-full w-full object-cover transition duration-300 group-hover:scale-[1.03]"
+                      />
+                    </button>
+
+                    {/* Status Badge */}
+                    <span
+                      className={`pointer-events-none absolute left-2 top-2 rounded-md border px-1.5 py-0.5 text-[10px] font-semibold backdrop-blur ${BOOK_STATUS_BADGE_CLASSES[book.status]}`}
+                    >
+                      {BOOK_STATUS_LABELS[book.status]}
+                    </span>
+
+                    {/* Rating Badge */}
+                    {book.rating && book.rating > 0 && (
+                      <span className="pointer-events-none absolute right-2 top-2 inline-flex items-center gap-0.5 rounded-md border border-[#eab56b]/45 bg-[#0b1019]/85 px-1.5 py-0.5 text-[10px] font-bold tabular-nums text-[#eab56b] backdrop-blur">
+                        <Star className="h-2.5 w-2.5 fill-current" aria-hidden="true" />
+                        {book.rating.toFixed(1)}
+                      </span>
+                    )}
+
+                    {/* Quick Dossier overlay on hover */}
+                    <div className="pointer-events-none absolute inset-x-0 bottom-0 flex items-end justify-between bg-gradient-to-t from-[#090d14]/95 via-[#090d14]/55 to-transparent p-2 opacity-0 transition group-hover:opacity-100">
+                      <button
+                        type="button"
+                        onClick={() => setSelectedBookId(book.id)}
+                        className="pointer-events-auto rounded-lg bg-[#eab56b] px-2.5 py-1 text-[10px] font-bold text-[#0b1019] shadow hover:bg-[#f2c583]"
+                      >
+                        Dossiê
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={`Remover ${book.title}`}
+                        onClick={() => handleDeleteBook(book.id)}
+                        className="pointer-events-auto rounded-lg border border-white/15 bg-[#0b1019]/85 p-1 text-[#cbd5e1] hover:border-rose-400/50 hover:text-rose-300"
+                      >
+                        <Trash2 className="h-3 w-3" aria-hidden="true" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Card Footer */}
+                  <div className="flex flex-1 flex-col gap-1.5 p-2.5">
+                    <button
+                      type="button"
+                      onClick={() => setSelectedBookId(book.id)}
+                      className="text-left"
+                    >
+                      <h3 className="line-clamp-2 text-xs font-semibold leading-snug text-white group-hover:text-[#eab56b]">
+                        {book.title}
+                      </h3>
+                      <p className="mt-0.5 truncate text-[11px] text-[#8d9fb6]">
+                        {book.author}
+                        {book.year ? ` · ${book.year}` : ''}
+                      </p>
+                    </button>
+
+                    <div className="mt-auto space-y-1.5 pt-1">
+                      {(book.pages || book.status === 'COMPLETED') && (
+                        <div className="h-1 w-full overflow-hidden rounded-full bg-white/[0.08]">
+                          <div
+                            className={`h-full rounded-full ${
+                              book.status === 'COMPLETED'
+                                ? 'bg-emerald-400'
+                                : book.status === 'DROPPED'
+                                  ? 'bg-rose-400'
+                                  : 'bg-[#43c9bf]'
+                            }`}
+                            style={{ width: `${progressPct}%` }}
+                          />
+                        </div>
+                      )}
+                      <select
+                        aria-label={`Status de ${book.title}`}
+                        value={book.status}
+                        onChange={(e) => handleStatusChange(book.id, e.target.value as BookStatus)}
+                        className="w-full rounded-md border border-white/10 bg-[#111824] px-1.5 py-1 text-[10px] font-medium text-[#cbd5e1] outline-none hover:border-white/25"
+                      >
+                        {ALL_STATUSES.map((st) => (
+                          <option key={st} value={st}>
+                            {BOOK_STATUS_LABELS[st]}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+                </article>
+              );
+            })}
+          </div>
         ) : (
-          <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-2">
+          <div data-view-mode="list" className="mt-4 space-y-2.5">
             {filteredBooks.map((book) => {
               const bookHighlights = store.highlights.filter(
                 (h) => normBookKey(h.bookTitle) === normBookKey(book.title),
@@ -987,13 +1226,13 @@ export default function BooksView({
                 <div
                   key={book.id}
                   data-book-card={book.id}
-                  className="rounded-xl border border-white/[0.08] bg-[#0b1019] p-3.5 transition hover:border-white/20"
+                  className="rounded-xl border border-white/[0.08] bg-[#0b1019] p-3 transition hover:border-white/20"
                 >
                   <div className="flex items-start gap-3">
                     <button
                       type="button"
                       onClick={() => setSelectedBookId(book.id)}
-                      className="aspect-[2/3] w-14 shrink-0 overflow-hidden rounded-lg border border-white/10 bg-[#090d14]"
+                      className="aspect-[2/3] w-12 shrink-0 overflow-hidden rounded-lg border border-white/10 bg-[#090d14]"
                       aria-label={`Abrir dossiê de ${book.title}`}
                     >
                       <MediaImage
@@ -1004,7 +1243,7 @@ export default function BooksView({
                       />
                     </button>
                     <div className="min-w-0 flex-1">
-                      <div className="flex items-start justify-between gap-2">
+                      <div className="flex flex-wrap items-start justify-between gap-2">
                         <button
                           type="button"
                           onClick={() => setSelectedBookId(book.id)}
@@ -1027,9 +1266,11 @@ export default function BooksView({
                             onChange={(e) => handleStatusChange(book.id, e.target.value as BookStatus)}
                             className="rounded-md border border-white/12 bg-[#111824] px-2 py-1 text-[11px] text-white outline-none"
                           >
-                            <option value="READING">Lendo</option>
-                            <option value="COMPLETED">Concluído</option>
-                            <option value="PLANNING">Quero ler</option>
+                            {ALL_STATUSES.map((st) => (
+                              <option key={st} value={st}>
+                                {BOOK_STATUS_LABELS[st]}
+                              </option>
+                            ))}
                           </select>
                           <button
                             type="button"
@@ -1043,6 +1284,11 @@ export default function BooksView({
                       </div>
 
                       <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                        <span
+                          className={`rounded border px-1.5 py-0.5 text-[10px] font-medium ${BOOK_STATUS_BADGE_CLASSES[book.status]}`}
+                        >
+                          {BOOK_STATUS_LABELS[book.status]}
+                        </span>
                         <span className="rounded border border-white/10 bg-white/[0.04] px-1.5 py-0.5 text-[10px] text-[#9eb0c7]">
                           {SOURCE_LABELS[book.source]}
                         </span>
@@ -1070,7 +1316,7 @@ export default function BooksView({
                     </div>
                   </div>
                   {bookHighlights.length > 0 && (
-                    <div className="mt-2.5">
+                    <div className="mt-2">
                       <button
                         type="button"
                         onClick={() => setExpandedBookId(isExpanded ? null : book.id)}

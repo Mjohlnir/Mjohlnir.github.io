@@ -7,6 +7,7 @@ export type MainSection =
   | 'filmes'
   | 'quadrinhos'
   | 'livros'
+  | 'lancamentos'
   | 'criticas'
   | 'ranking'
   | 'estatisticas'
@@ -481,7 +482,14 @@ export interface BannerPreference {
   url?: string;
 }
 
-export type BannerScope = 'profile' | 'mangas' | 'animes' | 'series' | 'filmes';
+export type BannerScope =
+  | 'profile'
+  | 'mangas'
+  | 'animes'
+  | 'series'
+  | 'filmes'
+  | 'quadrinhos'
+  | 'livros';
 
 export interface ActivityItem {
   id: number;

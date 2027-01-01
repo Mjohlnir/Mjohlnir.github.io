@@ -140,7 +140,32 @@ const CURATED_PROTAGONIST_HINTS: Record<string, CuratedProtagonistHint> = {
   },
   naruto: {
     workLabel: 'Naruto',
-    protagonists: ['Naruto Uzumaki', 'Sasuke Uchiha', 'Kakashi Hatake', 'Itachi Uchiha'],
+    protagonists: [
+      'Naruto Uzumaki',
+      'Sasuke Uchiha',
+      'Sakura Haruno',
+      'Shikamaru Nara',
+      'Kakashi Hatake',
+      'Itachi Uchiha',
+      'Gaara',
+      'Jiraiya',
+      'Minato Namikaze',
+      'Hinata Hyuga',
+    ],
+  },
+  'naruto shippuden': {
+    workLabel: 'Naruto Shippuden',
+    protagonists: [
+      'Naruto Uzumaki',
+      'Sasuke Uchiha',
+      'Sakura Haruno',
+      'Shikamaru Nara',
+      'Kakashi Hatake',
+      'Itachi Uchiha',
+      'Madara Uchiha',
+      'Pain',
+      'Gaara',
+    ],
   },
   bleach: {
     workLabel: 'Bleach',
@@ -231,12 +256,164 @@ const CURATED_PROTAGONIST_HINTS: Record<string, CuratedProtagonistHint> = {
     protagonists: ['Saitama', 'Genos'],
   },
   '007': {
-    workLabel: '007',
-    protagonists: ['James Bond'],
+    workLabel: '007 · James Bond',
+    protagonists: ['James Bond', '007', 'Sean Connery', 'Daniel Craig'],
   },
   'james bond': {
     workLabel: 'James Bond',
-    protagonists: ['James Bond'],
+    protagonists: ['James Bond', '007', 'Vesper Lynd', 'M'],
+  },
+  'casino royale': {
+    workLabel: '007: Casino Royale',
+    protagonists: ['James Bond', 'Vesper Lynd', 'Le Chiffre'],
+  },
+  skyfall: {
+    workLabel: '007: Skyfall',
+    protagonists: ['James Bond', 'Raoul Silva', 'M'],
+  },
+  goldeneye: {
+    workLabel: '007: GoldenEye',
+    protagonists: ['James Bond', 'Alec Trevelyan'],
+  },
+  spectre: {
+    workLabel: '007: Spectre',
+    protagonists: ['James Bond', 'Blofeld'],
+  },
+  'no time to die': {
+    workLabel: '007: Sem Tempo para Morrer',
+    protagonists: ['James Bond', 'Madeleine Swann'],
+  },
+  'lord of the rings': {
+    workLabel: 'O Senhor dos Anéis',
+    protagonists: ['Frodo Baggins', 'Aragorn', 'Gandalf', 'Legolas', 'Gimli', 'Samwise Gamgee', 'Gollum', 'Boromir'],
+  },
+  'the lord of the rings': {
+    workLabel: 'O Senhor dos Anéis',
+    protagonists: ['Frodo Baggins', 'Aragorn', 'Gandalf', 'Legolas', 'Gimli', 'Samwise Gamgee', 'Gollum', 'Boromir'],
+  },
+  'o senhor dos aneis': {
+    workLabel: 'O Senhor dos Anéis',
+    protagonists: ['Frodo Baggins', 'Aragorn', 'Gandalf', 'Legolas', 'Gimli', 'Samwise Gamgee', 'Gollum', 'Boromir'],
+  },
+  'senhor dos aneis': {
+    workLabel: 'O Senhor dos Anéis',
+    protagonists: ['Frodo Baggins', 'Aragorn', 'Gandalf', 'Legolas', 'Gimli', 'Samwise Gamgee', 'Gollum', 'Boromir'],
+  },
+  'breaking bad': {
+    workLabel: 'Breaking Bad',
+    protagonists: ['Walter White', 'Jesse Pinkman', 'Saul Goodman', 'Gus Fring', 'Mike Ehrmantraut'],
+  },
+  'better call saul': {
+    workLabel: 'Better Call Saul',
+    protagonists: ['Jimmy McGill', 'Saul Goodman', 'Kim Wexler', 'Mike Ehrmantraut'],
+  },
+  'the wire': {
+    workLabel: 'The Wire',
+    protagonists: ['Jimmy McNulty', 'Omar Little', 'Stringer Bell', 'Bunk Moreland', 'Lester Freamon'],
+  },
+  'the sopranos': {
+    workLabel: 'The Sopranos',
+    protagonists: ['Tony Soprano', 'James Gandolfini', 'Christopher Moltisanti', 'Paulie Walnuts', 'Silvio Dante'],
+  },
+  sopranos: {
+    workLabel: 'The Sopranos',
+    protagonists: ['Tony Soprano', 'James Gandolfini', 'Christopher Moltisanti'],
+  },
+  'game of thrones': {
+    workLabel: 'Game of Thrones',
+    protagonists: ['Jon Snow', 'Daenerys Targaryen', 'Tyrion Lannister', 'Arya Stark', 'Ned Stark'],
+  },
+  'star wars': {
+    workLabel: 'Star Wars',
+    protagonists: ['Luke Skywalker', 'Darth Vader', 'Han Solo', 'Princess Leia', 'Obi-Wan Kenobi', 'Yoda'],
+  },
+  'blade runner': {
+    workLabel: 'Blade Runner',
+    protagonists: ['Rick Deckard', 'Officer K', 'Roy Batty', 'Ryan Gosling', 'Harrison Ford'],
+  },
+  drive: {
+    workLabel: 'Drive',
+    protagonists: ['Driver', 'Ryan Gosling', 'Irene'],
+  },
+  'the matrix': {
+    workLabel: 'Matrix',
+    protagonists: ['Neo', 'Trinity', 'Morpheus', 'Agent Smith'],
+  },
+  matrix: {
+    workLabel: 'Matrix',
+    protagonists: ['Neo', 'Trinity', 'Morpheus', 'Agent Smith'],
+  },
+  'the godfather': {
+    workLabel: 'O Poderoso Chefão',
+    protagonists: ['Vito Corleone', 'Michael Corleone'],
+  },
+  'o poderoso chefao': {
+    workLabel: 'O Poderoso Chefão',
+    protagonists: ['Vito Corleone', 'Michael Corleone'],
+  },
+  'the dark knight': {
+    workLabel: 'Batman: O Cavaleiro das Trevas',
+    protagonists: ['Batman', 'Bruce Wayne', 'Joker', 'Harvey Dent'],
+  },
+  batman: {
+    workLabel: 'Batman',
+    protagonists: ['Batman', 'Bruce Wayne', 'Joker'],
+  },
+  'indiana jones': {
+    workLabel: 'Indiana Jones',
+    protagonists: ['Indiana Jones', 'Harrison Ford'],
+  },
+  'harry potter': {
+    workLabel: 'Harry Potter',
+    protagonists: ['Harry Potter', 'Hermione Granger', 'Ron Weasley', 'Albus Dumbledore', 'Severus Snape'],
+  },
+  'pulp fiction': {
+    workLabel: 'Pulp Fiction',
+    protagonists: ['Vincent Vega', 'Jules Winnfield', 'Mia Wallace'],
+  },
+  'fight club': {
+    workLabel: 'Clube da Luta',
+    protagonists: ['Tyler Durden', 'Narrator'],
+  },
+  'taxi driver': {
+    workLabel: 'Taxi Driver',
+    protagonists: ['Travis Bickle'],
+  },
+  'peaky blinders': {
+    workLabel: 'Peaky Blinders',
+    protagonists: ['Thomas Shelby', 'Arthur Shelby'],
+  },
+  sherlock: {
+    workLabel: 'Sherlock',
+    protagonists: ['Sherlock Holmes', 'John Watson'],
+  },
+  succession: {
+    workLabel: 'Succession',
+    protagonists: ['Logan Roy', 'Kendall Roy', 'Roman Roy', 'Shiv Roy'],
+  },
+  'the last of us': {
+    workLabel: 'The Last of Us',
+    protagonists: ['Joel Miller', 'Ellie'],
+  },
+  'stranger things': {
+    workLabel: 'Stranger Things',
+    protagonists: ['Eleven', 'Jim Hopper', 'Dustin Henderson'],
+  },
+  dune: {
+    workLabel: 'Duna',
+    protagonists: ['Paul Atreides', 'Chani', 'Duncan Idaho'],
+  },
+  interstellar: {
+    workLabel: 'Interestelar',
+    protagonists: ['Cooper', 'Murph', 'Brand'],
+  },
+  chernobyl: {
+    workLabel: 'Chernobyl',
+    protagonists: ['Valery Legasov', 'Boris Shcherbina', 'Ulana Khomyuk'],
+  },
+  'twin peaks': {
+    workLabel: 'Twin Peaks',
+    protagonists: ['Dale Cooper', 'Laura Palmer'],
   },
 };
 
@@ -285,11 +462,19 @@ function findCuratedHint(rawTitle: string): CuratedProtagonistHint | null {
   if (!norm) return null;
   if (CURATED_PROTAGONIST_HINTS[norm]) return CURATED_PROTAGONIST_HINTS[norm];
   for (const [key, hint] of Object.entries(CURATED_PROTAGONIST_HINTS)) {
-    if (norm === key || norm.startsWith(`${key} `) || norm.includes(`${key} `)) {
+    if (norm === key || norm.startsWith(`${key} `) || norm.includes(`${key} `) || norm.includes(key)) {
       return hint;
     }
   }
   return null;
+}
+
+export function getCuratedAvatarProtagonistNames(): string[] {
+  const set = new Set<string>();
+  for (const hint of Object.values(CURATED_PROTAGONIST_HINTS)) {
+    for (const p of hint.protagonists) set.add(p);
+  }
+  return [...set];
 }
 
 export function shouldSkipCoverInProtagonistPicker(rawTitle?: string | null): boolean {

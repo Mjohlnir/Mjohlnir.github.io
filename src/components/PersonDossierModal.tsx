@@ -257,17 +257,17 @@ export default function PersonDossierModal({
       <div
         className={
           variant === 'page'
-            ? 'relative w-full rounded-2xl border border-ink/15 bg-paper shadow-lg'
-            : 'relative max-h-[88vh] w-full max-w-3xl overflow-y-auto rounded-xl border border-ink/15 bg-paper shadow-2xl'
+            ? 'relative w-full rounded-2xl border border-white/[0.08] bg-[#0d1420] shadow-lg'
+            : 'relative max-h-[88vh] w-full max-w-3xl overflow-y-auto rounded-2xl border border-white/[0.1] bg-[#0d1420] shadow-2xl'
         }
         onClick={(e) => e.stopPropagation()}
       >
         {variant === 'page' ? (
-          <div className="flex items-center justify-between border-b border-ink/10 px-6 py-3 md:px-8">
+          <div className="flex items-center justify-between border-b border-white/[0.08] px-6 py-3 md:px-8">
             <button
               type="button"
               onClick={onClose}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-ink/15 bg-surface px-3 py-1.5 text-xs font-semibold text-ink transition hover:border-ink/35"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#111927] px-3 py-1.5 text-xs font-semibold text-white transition hover:border-[#eab56b]/50"
             >
               <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
               Voltar
@@ -277,7 +277,7 @@ export default function PersonDossierModal({
                 href={externalUrl}
                 target="_blank"
                 rel="noreferrer"
-                className="inline-flex items-center gap-1 text-xs font-medium text-muted hover:text-ink"
+                className="inline-flex items-center gap-1 text-xs font-medium text-[#9eb0c7] hover:text-white"
               >
                 Perfil externo
                 <ExternalLink className="h-3 w-3" aria-hidden="true" />
@@ -289,7 +289,7 @@ export default function PersonDossierModal({
             type="button"
             onClick={onClose}
             aria-label="Fechar ficha"
-            className="absolute right-4 top-4 z-10 flex h-8 w-8 items-center justify-center rounded-md border border-ink/15 bg-surface text-muted transition hover:border-ink/40 hover:text-ink"
+            className="absolute right-4 top-4 z-10 flex h-8 w-8 items-center justify-center rounded-lg border border-white/10 bg-[#111927] text-[#9eb0c7] transition hover:border-white/25 hover:text-white"
           >
             <X className="h-4 w-4" />
           </button>
@@ -297,43 +297,43 @@ export default function PersonDossierModal({
 
         <div className="p-6 md:p-8">
           <div className="flex flex-col gap-5 sm:flex-row sm:items-start">
-            <div className="h-32 w-24 shrink-0 overflow-hidden rounded-lg border border-ink/12 bg-surface">
+            <div className="h-32 w-24 shrink-0 overflow-hidden rounded-lg border border-white/10 bg-[#090d14]">
               {photoUrl ? (
                 <img
                   src={photoUrl}
                   alt={displayName}
-                  className="h-full w-full object-cover"
+                  className="h-full w-full object-cover object-top"
                   loading="lazy"
                 />
               ) : (
-                <div className="flex h-full w-full items-center justify-center text-muted">
+                <div className="flex h-full w-full items-center justify-center text-[#7c8da5]">
                   <UserRound className="h-8 w-8" />
                 </div>
               )}
             </div>
 
             <div className="min-w-0 flex-1 pr-8">
-              <div className="font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-muted">
+              <div className="font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-[#8d9fb6]">
                 {resolvePersonEyebrowLabel(person, tmdbData, anilistData)}
               </div>
-              <h2 className="mt-1 font-display text-2xl font-bold leading-tight text-ink">
+              <h2 className="mt-1 font-display text-2xl font-bold leading-tight text-white">
                 {displayName}
               </h2>
               {anilistData?.nativeName && (
-                <p className="mt-0.5 text-xs text-muted">{anilistData.nativeName}</p>
+                <p className="mt-0.5 text-xs text-[#8d9fb6]">{anilistData.nativeName}</p>
               )}
               {subtitleParts.length > 0 && (
-                <p className="mt-1.5 text-xs text-ink/70">{subtitleParts.join(' · ')}</p>
+                <p className="mt-1.5 text-xs text-[#cbd5e1]">{subtitleParts.join(' · ')}</p>
               )}
 
               <div className="mt-3 flex flex-wrap items-center gap-2">
-                <span className="border border-ink/15 bg-surface px-2 py-0.5 font-mono text-[10px] uppercase tracking-[0.06em] text-ink">
+                <span className="rounded-md border border-white/10 bg-[#111927] px-2.5 py-0.5 font-mono text-[10px] uppercase tracking-[0.06em] text-[#cbd5e1]">
                   {portfolio.completedCount} concluídos · {portfolio.catalogCount} no catálogo / {portfolio.totalCount} créditos
                 </span>
                 {portfolio.badges.map((badge) => (
                   <span
                     key={badge}
-                    className="border border-amber-500/35 bg-amber-500/10 px-2 py-0.5 font-mono text-[10px] uppercase tracking-[0.06em] text-amber-800 dark:text-amber-300"
+                    className="rounded-md border border-amber-500/35 bg-amber-500/10 px-2.5 py-0.5 font-mono text-[10px] uppercase tracking-[0.06em] text-amber-300"
                   >
                     {badge}
                   </span>
@@ -343,7 +343,7 @@ export default function PersonDossierModal({
                     href={externalUrl}
                     target="_blank"
                     rel="noreferrer"
-                    className="inline-flex items-center gap-1 border border-ink/15 px-2 py-0.5 font-mono text-[10px] uppercase tracking-[0.06em] text-muted transition hover:border-ink/40 hover:text-ink"
+                    className="inline-flex items-center gap-1 rounded-md border border-white/10 px-2.5 py-0.5 font-mono text-[10px] uppercase tracking-[0.06em] text-[#9eb0c7] transition hover:border-white/25 hover:text-white"
                   >
                     Perfil externo
                     <ExternalLink className="h-3 w-3" />
@@ -353,29 +353,29 @@ export default function PersonDossierModal({
             </div>
           </div>
 
-          <div className="mt-5 border-t border-ink/10 pt-4">
-            <h3 className="font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-muted">
+          <div className="mt-5 border-t border-white/[0.08] pt-4">
+            <h3 className="font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-[#8d9fb6]">
               Biografia
             </h3>
             {loading ? (
-              <div className="mt-2 flex items-center gap-2 text-xs text-muted">
+              <div className="mt-2 flex items-center gap-2 text-xs text-[#8d9fb6]">
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
                 Carregando biografia e filmografia…
               </div>
             ) : biography ? (
-              <p className="mt-2 max-h-40 overflow-y-auto whitespace-pre-line text-sm leading-relaxed text-ink/80">
+              <p className="mt-2 max-h-40 overflow-y-auto whitespace-pre-line text-sm leading-relaxed text-[#cbd5e1]">
                 {biography}
               </p>
             ) : (
-              <p className="mt-2 text-xs italic text-muted">
+              <p className="mt-2 text-xs italic text-[#8d9fb6]">
                 {error || 'Biografia não informada na fonte externa.'}
               </p>
             )}
           </div>
 
-          <div className="mt-6 border-t border-ink/10 pt-4">
+          <div className="mt-6 border-t border-white/[0.08] pt-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="inline-flex rounded-lg border border-ink/15 bg-surface p-0.5" role="tablist" aria-label="Escopo da pessoa">
+              <div className="inline-flex rounded-lg border border-white/10 bg-[#111927] p-0.5" role="tablist" aria-label="Escopo da pessoa">
                 <button
                   type="button"
                   role="tab"
@@ -385,7 +385,7 @@ export default function PersonDossierModal({
                     setPage(0);
                   }}
                   className={`rounded-md px-2.5 py-1 text-xs font-semibold transition ${
-                    scopeMode === 'collection' ? 'bg-ink text-paper' : 'text-muted hover:text-ink'
+                    scopeMode === 'collection' ? 'bg-[#eab56b] text-[#140e06]' : 'text-[#9eb0c7] hover:text-white'
                   }`}
                 >
                   Na minha coleção ({portfolio.catalogCount})
@@ -399,7 +399,7 @@ export default function PersonDossierModal({
                     setPage(0);
                   }}
                   className={`rounded-md px-2.5 py-1 text-xs font-semibold transition ${
-                    scopeMode === 'catalog' ? 'bg-ink text-paper' : 'text-muted hover:text-ink'
+                    scopeMode === 'catalog' ? 'bg-[#eab56b] text-[#140e06]' : 'text-[#9eb0c7] hover:text-white'
                   }`}
                 >
                   Catálogo completo ({portfolio.works.length})
@@ -412,11 +412,11 @@ export default function PersonDossierModal({
                     disabled={safePage === 0}
                     onClick={() => setPage((p) => Math.max(0, p - 1))}
                     aria-label="Página anterior"
-                    className="flex h-7 w-7 items-center justify-center border border-ink/15 text-ink transition hover:border-ink/40 disabled:cursor-not-allowed disabled:opacity-35"
+                    className="flex h-7 w-7 items-center justify-center rounded-md border border-white/10 bg-[#111927] text-white transition hover:border-white/25 disabled:cursor-not-allowed disabled:opacity-35"
                   >
                     <ChevronLeft className="h-4 w-4" />
                   </button>
-                  <span className="font-mono text-[10px] text-muted">
+                  <span className="font-mono text-[10px] text-[#8d9fb6]">
                     {safePage + 1}/{totalPages}
                   </span>
                   <button
@@ -424,7 +424,7 @@ export default function PersonDossierModal({
                     disabled={safePage >= totalPages - 1}
                     onClick={() => setPage((p) => Math.min(totalPages - 1, p + 1))}
                     aria-label="Próxima página"
-                    className="flex h-7 w-7 items-center justify-center border border-ink/15 text-ink transition hover:border-ink/40 disabled:cursor-not-allowed disabled:opacity-35"
+                    className="flex h-7 w-7 items-center justify-center rounded-md border border-white/10 bg-[#111927] text-white transition hover:border-white/25 disabled:cursor-not-allowed disabled:opacity-35"
                   >
                     <ChevronRight className="h-4 w-4" />
                   </button>
@@ -433,7 +433,7 @@ export default function PersonDossierModal({
             </div>
 
             {visibleWorks.length === 0 ? (
-              <p className="mt-3 text-xs text-muted">
+              <p className="mt-3 text-xs text-[#8d9fb6]">
                 {loading
                   ? 'Consultando créditos…'
                   : 'Nenhum resultado encontrado para esta pessoa ainda.'}
@@ -458,7 +458,7 @@ export default function PersonDossierModal({
 
                   const cardBody = (
                     <>
-                      <div className="relative aspect-[2/3] w-full overflow-hidden rounded-md border border-ink/10 bg-surface">
+                      <div className="relative aspect-[2/3] w-full overflow-hidden rounded-lg border border-white/[0.08] bg-[#090d14]">
                         {work.coverUrl ? (
                           <img
                             src={work.coverUrl}
@@ -467,26 +467,26 @@ export default function PersonDossierModal({
                             loading="lazy"
                           />
                         ) : (
-                          <div className="flex h-full items-center justify-center px-2 text-center font-mono text-[10px] text-muted">
+                          <div className="flex h-full items-center justify-center px-2 text-center font-mono text-[10px] text-[#7c8da5]">
                             Sem capa
                           </div>
                         )}
                         {work.inCatalog && (
                           <span
-                            className={`absolute left-1.5 top-1.5 border px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase tracking-[0.04em] ${
+                            className={`absolute left-1.5 top-1.5 rounded border px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase tracking-[0.04em] ${
                               work.completed
-                                ? 'border-emerald-500/50 bg-emerald-950/85 text-emerald-200'
-                                : 'border-amber-500/45 bg-ink/85 text-amber-200'
+                                ? 'border-emerald-500/50 bg-emerald-950/90 text-emerald-200'
+                                : 'border-amber-500/45 bg-[#090d14]/85 text-amber-200'
                             }`}
                           >
                             {work.completed ? 'Concluído' : 'No catálogo'}
                           </span>
                         )}
                       </div>
-                      <div className="mt-1.5 truncate text-xs font-semibold text-ink">
+                      <div className="mt-1.5 truncate text-xs font-semibold text-white">
                         {work.title}
                       </div>
-                      <div className="truncate font-mono text-[10px] text-muted">
+                      <div className="truncate font-mono text-[10px] text-[#8d9fb6]">
                         {[kindLabel, work.year, work.role].filter(Boolean).join(' · ')}
                       </div>
                     </>

@@ -1,6 +1,31 @@
-export type BookStatus = 'READING' | 'COMPLETED' | 'PLANNING';
+import {
+  buildBookStoragePointer,
+  getMemoryBooksStore,
+  hasIndexedDB,
+  idbReadBooksStore,
+  idbWriteBooksStore,
+  setMemoryBooksStore,
+  writeBookStoragePointer,
+} from './booksIdb';
+
+export type BookStatus = 'READING' | 'COMPLETED' | 'PLANNING' | 'DROPPED';
 export type BookSource = 'manual' | 'goodreads' | 'calibre' | 'kindle' | 'skoob';
 export type BookEnrichmentSource = 'google-books' | 'open-library';
+export type BookViewMode = 'grid' | 'list';
+
+export const BOOK_STATUS_LABELS: Record<BookStatus, string> = {
+  READING: 'Lendo',
+  COMPLETED: 'Concluído',
+  PLANNING: 'Planejado',
+  DROPPED: 'Abandonado',
+};
+
+export const BOOK_STATUS_BADGE_CLASSES: Record<BookStatus, string> = {
+  READING: 'border-sky-400/40 bg-sky-500/20 text-sky-100',
+  COMPLETED: 'border-emerald-400/40 bg-emerald-500/20 text-emerald-100',
+  PLANNING: 'border-amber-400/40 bg-amber-500/20 text-amber-100',
+  DROPPED: 'border-rose-400/40 bg-rose-500/20 text-rose-100',
+};
 
 export interface BookEntry {
   id: string;
@@ -66,6 +91,10 @@ export interface BooksStore {
   highlights: BookHighlight[];
 }
 
+export interface BookUiPrefs {
+  viewMode: BookViewMode;
+}
+
 export const BOOKS_UPDATED_EVENT = 'atlas-books-updated';
 
 export function getBooksStorageKey(userId?: string | null): string {
@@ -74,6 +103,10 @@ export function getBooksStorageKey(userId?: string | null): string {
 
 export function getBookTimerStorageKey(userId?: string | null): string {
   return `atlas-books-timer-v1:${userId || 'local'}`;
+}
+
+export function getBookPrefsStorageKey(userId?: string | null): string {
+  return `atlas-books-prefs-v1:${userId || 'local'}`;
 }
 
 function emptyStore(): BooksStore {
@@ -93,17 +126,200 @@ function emitBooksUpdated(userId?: string | null): void {
   }
 }
 
+/**
+ * Decodes escaped sequences commonly found in Skoob/Goodreads/Calibre exports:
+ * unicode escapes (\u0026 -> &, \u00e9 -> é), JSON slash/newline escapes, and HTML entities.
+ */
+export function decodeEscapedText(value: unknown): string {
+  if (value === null || value === undefined) return '';
+  let text = String(value);
+  if (!text) return '';
+
+  // Decode \uXXXX escapes (handles single- and double-escaped sequences like \\u0026)
+  if (text.includes('\\u') || text.includes('\\/') || text.includes('\\"') || text.includes("\\'")) {
+    text = text
+      .replace(/\\\\u([0-9a-fA-F]{4})/g, (_, hex: string) => String.fromCharCode(parseInt(hex, 16)))
+      .replace(/\\u([0-9a-fA-F]{4})/g, (_, hex: string) => String.fromCharCode(parseInt(hex, 16)))
+      .replace(/\\\//g, '/')
+      .replace(/\\"/g, '"')
+      .replace(/\\'/g, "'")
+      .replace(/\\r\\n|\\n/g, '\n')
+      .replace(/\\t/g, ' ');
+  }
+
+  // Decode HTML entities (handles double-encoded &amp;amp; as well)
+  if (text.includes('&')) {
+    for (let pass = 0; pass < 2; pass++) {
+      const prev = text;
+      text = text
+        .replace(/&nbsp;/gi, ' ')
+        .replace(/&amp;/gi, '&')
+        .replace(/&quot;/gi, '"')
+        .replace(/&apos;|&#0*39;|&#x0*27;/gi, "'")
+        .replace(/&lt;/gi, '<')
+        .replace(/&gt;/gi, '>')
+        .replace(/&#(\d+);/g, (_, num: string) => {
+          const code = Number(num);
+          return Number.isFinite(code) && code > 0 && code < 0x110000 ? String.fromCodePoint(code) : _;
+        })
+        .replace(/&#x([0-9a-fA-F]+);/g, (_, hex: string) => {
+          const code = parseInt(hex, 16);
+          return Number.isFinite(code) && code > 0 && code < 0x110000 ? String.fromCodePoint(code) : _;
+        });
+      if (text === prev) break;
+    }
+  }
+
+  return text;
+}
+
+const AUTHOR_LOWER_PARTICLES = new Set([
+  'de',
+  'da',
+  'do',
+  'das',
+  'dos',
+  'e',
+  'of',
+  'the',
+  'van',
+  'von',
+  'di',
+  'del',
+  'la',
+  'le',
+]);
+
+function normalizeSingleAuthorToken(token: string, isFirstWord: boolean): string {
+  const clean = token.trim();
+  if (!clean) return '';
+  const wrapped = clean.match(/^([([{"“']+)(.+?)([)\]}"”']+)$/);
+  if (wrapped) {
+    return `${wrapped[1]}${normalizeSingleAuthorToken(wrapped[2], true)}${wrapped[3]}`;
+  }
+  const leading = clean.match(/^([([{"“']+)(.+)$/);
+  if (leading) {
+    return `${leading[1]}${normalizeSingleAuthorToken(leading[2], true)}`;
+  }
+  const trailing = clean.match(/^(.+?)([)\]}"”']+)$/);
+  if (trailing) {
+    return `${normalizeSingleAuthorToken(trailing[1], isFirstWord)}${trailing[2]}`;
+  }
+  // Preserve dotted initials / acronyms like "J.", "R.R.", "H.P."
+  if (/^(?:[A-Za-zÀ-Ý]\.)+$/.test(clean)) {
+    return clean.toUpperCase();
+  }
+  // Preserve short uppercase acronyms (e.g. "II", "III", "JR", "SR" -> normalize Jr./Sr.)
+  const lower = clean.toLowerCase();
+  if (!isFirstWord && AUTHOR_LOWER_PARTICLES.has(lower)) {
+    return lower;
+  }
+  // Handle hyphenated and apostrophe names: "jean-paul", "o'brien"
+  return clean
+    .split('-')
+    .map((hyphenPart) =>
+      hyphenPart
+        .split(/(['’])/)
+        .map((seg, i) => {
+          if (seg === "'" || seg === '’') return seg;
+          if (!seg) return '';
+          // Keep initials with period uppercase
+          if (/^[A-Za-zÀ-Ý]\.$/.test(seg)) return seg.toUpperCase();
+          if (i === 0 && seg.length === 1 && hyphenPart.includes("'")) return seg.toUpperCase();
+          const lowSeg = seg.toLowerCase();
+          return lowSeg.charAt(0).toUpperCase() + lowSeg.slice(1);
+        })
+        .join(''),
+    )
+    .join('-');
+}
+
+/**
+ * Normalizes author names canonically (e.g., "Stephen king" -> "Stephen King"),
+ * preserving coauthors, lowercase Portuguese/European particles, and initials/acronyms.
+ */
+export function normalizeAuthorName(raw: unknown): string {
+  const cleaned = cleanTextField(raw);
+  if (!cleaned) return '';
+  if (/^autor desconhecido$/i.test(cleaned)) return 'Autor desconhecido';
+
+  // Split coauthors separated by comma, semicolon, or " & " / " e " (when not initials)
+  const parts = cleaned
+    .split(/\s*(?:;|,|&)\s*/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+
+  const normalizedParts = parts.map((author) => {
+    const words = author.split(/\s+/).filter(Boolean);
+    return words.map((w, idx) => normalizeSingleAuthorToken(w, idx === 0)).join(' ');
+  });
+
+  return normalizedParts.join(', ');
+}
+
+const MAX_REASONABLE_BOOK_PAGES = 2500;
+
+/**
+ * Sanitizes book page counts and rejects ~10x outliers (e.g., 3200 instead of 320,
+ * or values concatenated across editions). Never sums multiple editions.
+ */
+export function sanitizeBookPages(
+  rawPages: unknown,
+  referencePages?: number | null,
+): number | null {
+  const num =
+    typeof rawPages === 'number'
+      ? rawPages
+      : Number(String(rawPages ?? '').replace(/[^\d]/g, ''));
+  if (!Number.isFinite(num) || num <= 0) return null;
+  let pages = Math.trunc(num);
+
+  // Guard against extreme concatenated/corrupted values (e.g., "320320" or "4000")
+  if (pages > MAX_REASONABLE_BOOK_PAGES) {
+    // Check if dividing by 10 brings it into a realistic range when we have a reference
+    if (referencePages && referencePages >= 30 && referencePages <= MAX_REASONABLE_BOOK_PAGES) {
+      const ratio = pages / referencePages;
+      if (ratio >= 8 && ratio <= 12) {
+        return Math.trunc(referencePages);
+      }
+      return Math.trunc(referencePages);
+    }
+    return null;
+  }
+
+  // If we already have a sensible reference edition count, reject ~10x outliers
+  if (
+    referencePages &&
+    Number.isFinite(referencePages) &&
+    referencePages >= 30 &&
+    referencePages <= MAX_REASONABLE_BOOK_PAGES
+  ) {
+    const ref = Math.trunc(referencePages);
+    const ratio = pages / ref;
+    if (ratio >= 7.5 || ratio <= 1 / 7.5) {
+      return ref;
+    }
+  }
+
+  return pages;
+}
+
+function cleanTextField(value: unknown): string {
+  return decodeEscapedText(value).replace(/\s+/g, ' ').trim();
+}
+
 function sanitizeBookEntry(raw: unknown): BookEntry | null {
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as Record<string, unknown>;
-  const title = typeof obj.title === 'string' ? obj.title.trim() : '';
+  const title = cleanTextField(obj.title);
   if (!title) return null;
-  const author = typeof obj.author === 'string' && obj.author.trim()
-    ? obj.author.trim()
-    : 'Autor desconhecido';
+  const author = normalizeAuthorName(obj.author) || 'Autor desconhecido';
   const id = typeof obj.id === 'string' && obj.id.trim() ? obj.id.trim() : makeBookId(title, author);
   const status: BookStatus =
-    obj.status === 'READING' || obj.status === 'COMPLETED' || obj.status === 'PLANNING'
+    obj.status === 'READING' ||
+    obj.status === 'COMPLETED' ||
+    obj.status === 'PLANNING' ||
+    obj.status === 'DROPPED'
       ? obj.status
       : 'PLANNING';
   const source: BookSource =
@@ -117,12 +333,12 @@ function sanitizeBookEntry(raw: unknown): BookEntry | null {
   const now = Date.now();
   const createdAt = typeof obj.createdAt === 'number' && Number.isFinite(obj.createdAt) ? obj.createdAt : now;
   const updatedAt = typeof obj.updatedAt === 'number' && Number.isFinite(obj.updatedAt) ? obj.updatedAt : createdAt;
-  const pages = typeof obj.pages === 'number' && Number.isFinite(obj.pages) && obj.pages > 0
-    ? Math.trunc(obj.pages)
-    : null;
-  const pagesRead = typeof obj.pagesRead === 'number' && Number.isFinite(obj.pagesRead) && obj.pagesRead >= 0
-    ? Math.trunc(obj.pagesRead)
-    : 0;
+  const pages = sanitizeBookPages(obj.pages);
+  const rawPagesRead =
+    typeof obj.pagesRead === 'number' && Number.isFinite(obj.pagesRead) && obj.pagesRead >= 0
+      ? Math.trunc(obj.pagesRead)
+      : 0;
+  const pagesRead = pages !== null ? Math.min(rawPagesRead, pages) : rawPagesRead;
   const rating = typeof obj.rating === 'number' && Number.isFinite(obj.rating) && obj.rating > 0
     ? Math.min(10, Math.max(0, Number(obj.rating.toFixed(1))))
     : null;
@@ -135,26 +351,26 @@ function sanitizeBookEntry(raw: unknown): BookEntry | null {
       )
     : undefined;
   const tags = Array.isArray(obj.tags)
-    ? obj.tags.filter((t): t is string => typeof t === 'string' && t.trim().length > 0).map((t) => t.trim())
+    ? obj.tags
+        .map((t) => cleanTextField(t))
+        .filter(Boolean)
     : undefined;
+  const illustrator = normalizeAuthorName(obj.illustrator);
+  const publisher = cleanTextField(obj.publisher);
+  const synopsis = typeof obj.synopsis === 'string' ? decodeEscapedText(obj.synopsis).trim() : '';
+  const notes = typeof obj.notes === 'string' ? decodeEscapedText(obj.notes) : null;
 
   return {
     id,
     title,
     author,
-    ...(typeof obj.illustrator === 'string' && obj.illustrator.trim()
-      ? { illustrator: obj.illustrator.trim() }
-      : {}),
+    ...(illustrator ? { illustrator } : {}),
     ...(typeof obj.coverUrl === 'string' && obj.coverUrl.trim()
       ? { coverUrl: obj.coverUrl.trim() }
       : {}),
-    ...(typeof obj.synopsis === 'string' && obj.synopsis.trim()
-      ? { synopsis: obj.synopsis.trim() }
-      : {}),
+    ...(synopsis ? { synopsis } : {}),
     ...(year ? { year } : {}),
-    ...(typeof obj.publisher === 'string' && obj.publisher.trim()
-      ? { publisher: obj.publisher.trim() }
-      : {}),
+    ...(publisher ? { publisher } : {}),
     ...(typeof obj.language === 'string' && obj.language.trim()
       ? { language: obj.language.trim() }
       : {}),
@@ -165,7 +381,7 @@ function sanitizeBookEntry(raw: unknown): BookEntry | null {
     isbn: typeof obj.isbn === 'string' && obj.isbn.trim() ? obj.isbn.trim() : null,
     dateRead: typeof obj.dateRead === 'string' && obj.dateRead.trim() ? obj.dateRead.trim() : null,
     ...(tags?.length ? { tags } : {}),
-    notes: typeof obj.notes === 'string' ? obj.notes : null,
+    notes,
     ...(typeof obj.googleBooksId === 'string' && obj.googleBooksId.trim()
       ? { googleBooksId: obj.googleBooksId.trim() }
       : {}),
@@ -182,6 +398,39 @@ function sanitizeBookEntry(raw: unknown): BookEntry | null {
   };
 }
 
+function sanitizeStore(raw: unknown): BooksStore {
+  if (!raw || typeof raw !== 'object') return emptyStore();
+  const obj = raw as Record<string, unknown>;
+  const books = Array.isArray(obj.books)
+    ? (obj.books as unknown[]).map(sanitizeBookEntry).filter((b): b is BookEntry => Boolean(b))
+    : [];
+  const sessions = Array.isArray(obj.sessions)
+    ? obj.sessions.filter(
+        (s: unknown): s is BookReadingSession =>
+          Boolean(
+            s &&
+              typeof s === 'object' &&
+              typeof (s as BookReadingSession).id === 'string' &&
+              typeof (s as BookReadingSession).bookId === 'string',
+          ),
+      )
+    : [];
+  const highlights = Array.isArray(obj.highlights)
+    ? obj.highlights
+        .filter(
+          (h: unknown): h is BookHighlight =>
+            Boolean(h && typeof h === 'object' && typeof (h as BookHighlight).bookTitle === 'string'),
+        )
+        .map((h) => ({
+          ...h,
+          bookTitle: cleanTextField(h.bookTitle),
+          author: cleanTextField(h.author) || 'Autor desconhecido',
+          text: decodeEscapedText(h.text).trim(),
+        }))
+    : [];
+  return { books: dedupeBooks(books), sessions, highlights };
+}
+
 function getStorage(): Storage | null {
   try {
     if (typeof localStorage !== 'undefined') return localStorage;
@@ -192,44 +441,146 @@ function getStorage(): Storage | null {
   return null;
 }
 
-export function readBooksStore(userId?: string | null): BooksStore {
+function readLegacyLocalBooksStore(userId?: string | null): BooksStore | null {
   const storage = getStorage();
-  if (!storage) return emptyStore();
+  if (!storage) return null;
   try {
     const rawText = storage.getItem(getBooksStorageKey(userId));
-    if (!rawText) return emptyStore();
-    const raw = JSON.parse(rawText);
-    if (!raw || typeof raw !== 'object') return emptyStore();
-    const books = Array.isArray(raw.books)
-      ? (raw.books as unknown[]).map(sanitizeBookEntry).filter((b): b is BookEntry => Boolean(b))
-      : [];
-    const sessions = Array.isArray(raw.sessions)
-      ? raw.sessions.filter(
-          (s: unknown): s is BookReadingSession =>
-            Boolean(s && typeof s === 'object' && typeof (s as BookReadingSession).id === 'string' && typeof (s as BookReadingSession).bookId === 'string'),
-        )
-      : [];
-    const highlights = Array.isArray(raw.highlights)
-      ? raw.highlights.filter(
-          (h: unknown): h is BookHighlight =>
-            Boolean(h && typeof h === 'object' && typeof (h as BookHighlight).bookTitle === 'string'),
-        )
-      : [];
-    return { books, sessions, highlights };
+    if (!rawText) return null;
+    return sanitizeStore(JSON.parse(rawText));
   } catch {
-    return emptyStore();
+    return null;
   }
 }
 
+export function readBooksStore(userId?: string | null): BooksStore {
+  const mem = getMemoryBooksStore(userId);
+  if (mem) return mem;
+  const legacy = readLegacyLocalBooksStore(userId);
+  if (legacy) {
+    setMemoryBooksStore(userId, legacy);
+    return legacy;
+  }
+  return emptyStore();
+}
+
+/**
+ * Hydrates the full Books store from IndexedDB and transparently migrates any legacy
+ * localStorage payload (clearing the bulky legacy key after IDB persistence succeeds).
+ */
+export async function hydrateBooksStore(userId?: string | null): Promise<BooksStore> {
+  const fromIdb = await idbReadBooksStore(userId);
+  if (fromIdb) {
+    const sanitized = sanitizeStore(fromIdb);
+    setMemoryBooksStore(userId, sanitized);
+    writeBookStoragePointer(userId, buildBookStoragePointer(sanitized, 'idb'));
+    // Free bulky legacy key once IDB holds the canonical copy
+    if (hasIndexedDB()) {
+      try {
+        const storage = getStorage();
+        if (storage?.getItem(getBooksStorageKey(userId))) {
+          storage.removeItem(getBooksStorageKey(userId));
+        }
+      } catch {
+        // ignore
+      }
+    }
+    return sanitized;
+  }
+
+  const legacy = readLegacyLocalBooksStore(userId);
+  if (legacy && (legacy.books.length || legacy.sessions.length || legacy.highlights.length)) {
+    setMemoryBooksStore(userId, legacy);
+    if (hasIndexedDB()) {
+      const ok = await idbWriteBooksStore(userId, legacy);
+      if (ok) {
+        try {
+          getStorage()?.removeItem(getBooksStorageKey(userId));
+        } catch {
+          // ignore
+        }
+      }
+    }
+    return legacy;
+  }
+
+  return getMemoryBooksStore(userId) || emptyStore();
+}
+
+/**
+ * Writes the Books store to IndexedDB when available (keeping only a tiny pointer in localStorage).
+ * Falls back to localStorage when IndexedDB is unavailable (e.g., Node test runner).
+ */
 export function writeBooksStore(store: BooksStore, userId?: string | null): boolean {
+  setMemoryBooksStore(userId, store);
+
+  if (hasIndexedDB()) {
+    writeBookStoragePointer(userId, buildBookStoragePointer(store, 'idb'));
+    void idbWriteBooksStore(userId, store).then((ok) => {
+      if (ok) {
+        try {
+          getStorage()?.removeItem(getBooksStorageKey(userId));
+        } catch {
+          // ignore
+        }
+      }
+    });
+    emitBooksUpdated(userId);
+    return true;
+  }
+
   const storage = getStorage();
   if (!storage) return false;
   try {
     storage.setItem(getBooksStorageKey(userId), JSON.stringify(store));
+    writeBookStoragePointer(userId, buildBookStoragePointer(store, 'local'));
     emitBooksUpdated(userId);
     return true;
   } catch {
     return false;
+  }
+}
+
+export async function persistBooksStoreAsync(
+  store: BooksStore,
+  userId?: string | null,
+): Promise<boolean> {
+  setMemoryBooksStore(userId, store);
+  if (hasIndexedDB()) {
+    const ok = await idbWriteBooksStore(userId, store);
+    if (ok) {
+      try {
+        getStorage()?.removeItem(getBooksStorageKey(userId));
+      } catch {
+        // ignore
+      }
+      emitBooksUpdated(userId);
+      return true;
+    }
+  }
+  return writeBooksStore(store, userId);
+}
+
+export function readBookPrefs(userId?: string | null): BookUiPrefs {
+  const storage = getStorage();
+  if (!storage) return { viewMode: 'grid' };
+  try {
+    const raw = JSON.parse(storage.getItem(getBookPrefsStorageKey(userId)) || '{}');
+    return {
+      viewMode: raw?.viewMode === 'list' ? 'list' : 'grid',
+    };
+  } catch {
+    return { viewMode: 'grid' };
+  }
+}
+
+export function writeBookPrefs(prefs: BookUiPrefs, userId?: string | null): void {
+  const storage = getStorage();
+  if (!storage) return;
+  try {
+    storage.setItem(getBookPrefsStorageKey(userId), JSON.stringify(prefs));
+  } catch {
+    // ignore
   }
 }
 
@@ -334,7 +685,7 @@ export function buildSessionFromTimer(
 }
 
 export function normBookKey(s: string): string {
-  return s
+  return decodeEscapedText(s)
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase()
@@ -347,13 +698,14 @@ export function makeBookId(title: string, author = ''): string {
 }
 
 export function normalizeBookStatus(rawStatus: unknown, fallbackDateRead?: string | null): BookStatus {
-  const shelfRaw = String(rawStatus || '')
+  const shelfRaw = decodeEscapedText(rawStatus)
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase()
     .trim();
+  if (/abandon|dropped|desist|largu|parado/.test(shelfRaw)) return 'DROPPED';
   if (/currently[- _]?reading|\blendo\b|\breading\b|em andamento/.test(shelfRaw)) return 'READING';
-  if (/to[- _]?read|quero ler|planning|want|vou ler|desejado|favorit/.test(shelfRaw) && !/\blido\b/.test(shelfRaw)) {
+  if (/to[- _]?read|quero ler|planejad|planning|want|vou ler|desejado|favorit/.test(shelfRaw) && !/\blido\b/.test(shelfRaw)) {
     return 'PLANNING';
   }
   if (/\bread\b|\blido\b|conclu|finished|completed|finaliz/.test(shelfRaw)) return 'COMPLETED';
@@ -379,6 +731,83 @@ export function parseBookIsbn(rawIsbn: unknown): string | null {
     .trim();
   if (clean.length === 10 || clean.length === 13) return clean;
   return null;
+}
+
+function mergeTwoBooks(prev: BookEntry, item: BookEntry): BookEntry {
+  const mergedSources = Array.from(
+    new Set([...(prev.enrichedSources || []), ...(item.enrichedSources || [])]),
+  );
+  const safePrevPages = sanitizeBookPages(prev.pages);
+  const safeItemPages = sanitizeBookPages(item.pages, safePrevPages);
+  // Pick a single valid edition page count (never sum pages across editions)
+  const mergedPages = safePrevPages ?? safeItemPages ?? null;
+  const safePagesRead = Math.max(prev.pagesRead || 0, item.pagesRead || 0);
+  const mergedPagesRead =
+    mergedPages !== null ? Math.min(safePagesRead, mergedPages) : safePagesRead;
+  const normPrevAuthor = normalizeAuthorName(prev.author) || 'Autor desconhecido';
+  const normItemAuthor = normalizeAuthorName(item.author);
+
+  return {
+    ...prev,
+    title: cleanTextField(prev.title || item.title),
+    author:
+      normPrevAuthor === 'Autor desconhecido' && normItemAuthor && normItemAuthor !== 'Autor desconhecido'
+        ? normItemAuthor
+        : normPrevAuthor,
+    illustrator: normalizeAuthorName(prev.illustrator || item.illustrator) || undefined,
+    coverUrl: prev.coverUrl || item.coverUrl || undefined,
+    synopsis: prev.synopsis || item.synopsis || undefined,
+    year: prev.year ?? item.year ?? undefined,
+    publisher: cleanTextField(prev.publisher || item.publisher) || undefined,
+    language: prev.language || item.language || undefined,
+    pages: mergedPages,
+    pagesRead: mergedPagesRead,
+    rating: prev.rating ?? item.rating,
+    isbn: item.isbn ?? prev.isbn,
+    dateRead: item.dateRead ?? prev.dateRead,
+    // Always preserve user's manual notes when already present
+    notes: prev.notes?.trim() ? prev.notes : item.notes ?? prev.notes,
+    tags: item.tags?.length
+      ? Array.from(new Set([...(prev.tags || []), ...item.tags])).slice(0, 12)
+      : prev.tags,
+    googleBooksId: prev.googleBooksId || item.googleBooksId || undefined,
+    openLibraryKey: prev.openLibraryKey || item.openLibraryKey || undefined,
+    enrichedAt: item.enrichedAt ?? prev.enrichedAt,
+    ...(mergedSources.length ? { enrichedSources: mergedSources } : {}),
+    updatedAt: Math.max(prev.updatedAt, item.updatedAt),
+  };
+}
+
+/**
+ * Deduplicates books by normalized ISBN (when valid) or canonical ID (title + author)
+ * BEFORE persisting or firing enrichment API calls.
+ */
+export function dedupeBooks(books: BookEntry[]): BookEntry[] {
+  const result: BookEntry[] = [];
+  const byId = new Map<string, number>();
+  const byIsbn = new Map<string, number>();
+
+  for (const item of books) {
+    const normIsbn = parseBookIsbn(item.isbn);
+    const hitIdx =
+      (normIsbn && byIsbn.has(normIsbn) ? byIsbn.get(normIsbn) : undefined) ??
+      (byId.has(item.id) ? byId.get(item.id) : undefined);
+
+    if (hitIdx !== undefined) {
+      const merged = mergeTwoBooks(result[hitIdx], item);
+      result[hitIdx] = merged;
+      byId.set(merged.id, hitIdx);
+      const mergedIsbn = parseBookIsbn(merged.isbn);
+      if (mergedIsbn) byIsbn.set(mergedIsbn, hitIdx);
+    } else {
+      const idx = result.length;
+      result.push(item);
+      byId.set(item.id, idx);
+      if (normIsbn) byIsbn.set(normIsbn, idx);
+    }
+  }
+
+  return result;
 }
 
 function detectCsvDelimiter(text: string): ',' | ';' {
@@ -452,11 +881,10 @@ export function parseCalibreOrGoodreadsCsv(
   if (rows.length < 2) return { format: 'generic', books: [] };
 
   const headers = rows[0].map((h) =>
-    h
+    cleanTextField(h)
       .normalize('NFD')
       .replace(/[\u0300-\u036f]/g, '')
-      .toLowerCase()
-      .trim(),
+      .toLowerCase(),
   );
   const idx = (...candidates: string[]) => {
     for (const c of candidates) {
@@ -506,11 +934,11 @@ export function parseCalibreOrGoodreadsCsv(
   const books: BookEntry[] = [];
   for (let i = 1; i < rows.length; i++) {
     const r = rows[i];
-    const title = (r[titleCol] || '').trim();
+    const title = cleanTextField(r[titleCol]);
     if (!title) continue;
-    const author = authorCol >= 0 ? (r[authorCol] || '').replace(/\s*&\s*/g, ', ').trim() : '';
-    const illustrator = illustratorCol >= 0 ? (r[illustratorCol] || '').trim() || null : null;
-    const pagesRaw = pagesCol >= 0 ? Number(String(r[pagesCol] || '').replace(/[^\d]/g, '')) : 0;
+    const author = authorCol >= 0 ? normalizeAuthorName(r[authorCol]) : '';
+    const illustrator = illustratorCol >= 0 ? normalizeAuthorName(r[illustratorCol]) || null : null;
+    const pagesSanitized = pagesCol >= 0 ? sanitizeBookPages(r[pagesCol]) : null;
     const pagesReadRaw = pagesReadCol >= 0 ? Number(String(r[pagesReadCol] || '').replace(/[^\d]/g, '')) : 0;
     const dateRead =
       dateReadCol >= 0 && r[dateReadCol]
@@ -519,20 +947,25 @@ export function parseCalibreOrGoodreadsCsv(
     const status = normalizeBookStatus(shelfCol >= 0 ? r[shelfCol] : '', dateRead);
     const isbn = isbnCol >= 0 ? parseBookIsbn(r[isbnCol]) : null;
     const year = yearCol >= 0 ? parseBookYear(r[yearCol]) : null;
-    const coverUrl = coverCol >= 0 && /^https?:\/\//i.test(r[coverCol] || '')
-      ? (r[coverCol] || '').replace(/^http:\/\//i, 'https://').trim()
+    const coverRaw = coverCol >= 0 ? decodeEscapedText(r[coverCol]).trim() : '';
+    const coverUrl = /^https?:\/\//i.test(coverRaw)
+      ? coverRaw.replace(/^http:\/\//i, 'https://')
       : null;
-    const synopsis = synopsisCol >= 0 && r[synopsisCol] ? r[synopsisCol].trim().slice(0, 2000) : null;
-    const publisher = publisherCol >= 0 && r[publisherCol] ? r[publisherCol].trim() : null;
+    const synopsis = synopsisCol >= 0 && r[synopsisCol]
+      ? decodeEscapedText(r[synopsisCol]).trim().slice(0, 2000)
+      : null;
+    const publisher = publisherCol >= 0 && r[publisherCol] ? cleanTextField(r[publisherCol]) : null;
     const tags =
       tagsCol >= 0 && r[tagsCol]
-        ? r[tagsCol]
+        ? decodeEscapedText(r[tagsCol])
             .split(/[,;]/)
-            .map((t) => t.trim())
+            .map((t) => cleanTextField(t))
             .filter(Boolean)
             .slice(0, 8)
         : undefined;
-    const notes = notesCol >= 0 && r[notesCol] ? r[notesCol].trim().slice(0, 1000) : null;
+    const notes = notesCol >= 0 && r[notesCol]
+      ? decodeEscapedText(r[notesCol]).trim().slice(0, 1000)
+      : null;
     const normalizedRating = ratingCol >= 0 ? normalizeBookRating(r[ratingCol]) : null;
 
     books.push({
@@ -544,12 +977,14 @@ export function parseCalibreOrGoodreadsCsv(
       ...(synopsis ? { synopsis } : {}),
       ...(year ? { year } : {}),
       ...(publisher ? { publisher } : {}),
-      pages: pagesRaw > 0 ? pagesRaw : null,
+      pages: pagesSanitized,
       pagesRead:
-        status === 'COMPLETED' && pagesRaw > 0
-          ? pagesRaw
+        status === 'COMPLETED' && pagesSanitized
+          ? pagesSanitized
           : pagesReadRaw > 0
-            ? pagesReadRaw
+            ? pagesSanitized
+              ? Math.min(pagesReadRaw, pagesSanitized)
+              : pagesReadRaw
             : 0,
       status,
       rating: normalizedRating,
@@ -562,7 +997,7 @@ export function parseCalibreOrGoodreadsCsv(
       updatedAt: now,
     });
   }
-  return { format, books };
+  return { format, books: dedupeBooks(books) };
 }
 
 export function parseSkoobJson(
@@ -595,9 +1030,12 @@ export function parseSkoobJson(
   const pickString = (obj: Record<string, unknown>, keys: string[]): string => {
     for (const k of keys) {
       const val = obj[k];
-      if (typeof val === 'string' && val.trim()) return val.trim();
+      if (typeof val === 'string' && val.trim()) return decodeEscapedText(val).trim();
       if (Array.isArray(val) && val.length > 0) {
-        const joined = val.map((x) => (typeof x === 'string' ? x.trim() : '')).filter(Boolean).join(', ');
+        const joined = val
+          .map((x) => (typeof x === 'string' ? cleanTextField(x) : ''))
+          .filter(Boolean)
+          .join(', ');
         if (joined) return joined;
       }
     }
@@ -608,18 +1046,20 @@ export function parseSkoobJson(
   for (const item of list) {
     if (!item || typeof item !== 'object') continue;
     const obj = item as Record<string, unknown>;
-    const title = pickString(obj, ['title', 'titulo', 'título', 'nome', 'livro', 'name']);
+    const title = cleanTextField(pickString(obj, ['title', 'titulo', 'título', 'nome', 'livro', 'name']));
     if (!title) continue;
-    const author = pickString(obj, ['author', 'authors', 'autor', 'autores', 'escritor']) || 'Autor desconhecido';
-    const illustrator = pickString(obj, ['illustrator', 'ilustrador', 'artist', 'artista']) || null;
+    const author =
+      normalizeAuthorName(pickString(obj, ['author', 'authors', 'autor', 'autores', 'escritor'])) ||
+      'Autor desconhecido';
+    const illustrator =
+      normalizeAuthorName(pickString(obj, ['illustrator', 'ilustrador', 'artist', 'artista'])) || null;
     const coverRaw = pickString(obj, ['coverUrl', 'cover_url', 'cover', 'capa', 'capa_grande', 'capa_media', 'image']);
     const coverUrl = /^https?:\/\//i.test(coverRaw) ? coverRaw.replace(/^http:\/\//i, 'https://') : null;
     const synopsis = pickString(obj, ['synopsis', 'sinopse', 'description', 'descricao', 'descrição']) || null;
-    const publisher = pickString(obj, ['publisher', 'editora']) || null;
+    const publisher = cleanTextField(pickString(obj, ['publisher', 'editora'])) || null;
     const isbn = parseBookIsbn(obj.isbn13 ?? obj.isbn_13 ?? obj.isbn ?? obj.isbn10);
     const year = parseBookYear(obj.year ?? obj.ano ?? obj.pubdate ?? obj.publishedDate);
-    const pagesRaw = Number(String(obj.pages ?? obj.paginas ?? obj['páginas'] ?? obj.num_pages ?? '').replace(/[^\d]/g, ''));
-    const pages = pagesRaw > 0 && Number.isFinite(pagesRaw) ? pagesRaw : null;
+    const pages = sanitizeBookPages(obj.pages ?? obj.paginas ?? obj['páginas'] ?? obj.num_pages);
     const dateReadRaw = pickString(obj, ['dateRead', 'date_read', 'data_leitura', 'dataLeitura', 'finishedAt']);
     const dateRead = dateReadRaw ? dateReadRaw.replace(/\//g, '-').slice(0, 10) : null;
     const statusRaw = obj.status ?? obj.estante ?? obj.shelf ?? obj.lido ?? obj.exclusive_shelf;
@@ -628,9 +1068,9 @@ export function parseSkoobJson(
     const notes = pickString(obj, ['notes', 'notas', 'resenha', 'review', 'my_review']) || null;
     const tagsRaw = obj.tags ?? obj.genres ?? obj.generos ?? obj['gêneros'];
     const tags = Array.isArray(tagsRaw)
-      ? tagsRaw.map((t) => String(t || '').trim()).filter(Boolean).slice(0, 8)
+      ? tagsRaw.map((t) => cleanTextField(t)).filter(Boolean).slice(0, 8)
       : typeof tagsRaw === 'string' && tagsRaw.trim()
-        ? tagsRaw.split(/[,;]/).map((t) => t.trim()).filter(Boolean).slice(0, 8)
+        ? decodeEscapedText(tagsRaw).split(/[,;]/).map((t) => cleanTextField(t)).filter(Boolean).slice(0, 8)
         : undefined;
 
     books.push({
@@ -656,7 +1096,7 @@ export function parseSkoobJson(
     });
   }
 
-  return { format: 'skoob', books };
+  return { format: 'skoob', books: dedupeBooks(books) };
 }
 
 export function parseKindleClippings(
@@ -680,12 +1120,12 @@ export function parseKindleClippings(
       .filter((l) => l.length > 0);
     if (lines.length < 2) continue;
 
-    const header = lines[0];
+    const header = cleanTextField(lines[0]);
     const metaLine = lines[1];
-    const body = lines.slice(2).join(' ').trim();
+    const body = decodeEscapedText(lines.slice(2).join(' ')).trim();
     const authorMatch = header.match(/^(.*?)\s*\(([^()]+)\)\s*$/);
-    const title = (authorMatch ? authorMatch[1] : header).trim();
-    const author = (authorMatch ? authorMatch[2] : 'Autor desconhecido').trim();
+    const title = cleanTextField(authorMatch ? authorMatch[1] : header);
+    const author = normalizeAuthorName(authorMatch ? authorMatch[2] : 'Autor desconhecido') || 'Autor desconhecido';
     if (!title) continue;
 
     const type: BookHighlight['type'] = /note|nota/i.test(metaLine)
@@ -727,7 +1167,7 @@ export function parseKindleClippings(
     });
   }
 
-  return { highlights, books: [...booksMap.values()] };
+  return { highlights, books: dedupeBooks([...booksMap.values()]) };
 }
 
 export function mergeImportedBooks(existing: BookEntry[], incoming: BookEntry[]): {
@@ -735,47 +1175,39 @@ export function mergeImportedBooks(existing: BookEntry[], incoming: BookEntry[])
   added: number;
   updated: number;
 } {
-  const byId = new Map(existing.map((b) => [b.id, b]));
+  const result = dedupeBooks(existing);
+  const byId = new Map<string, number>();
+  const byIsbn = new Map<string, number>();
+  result.forEach((b, i) => {
+    byId.set(b.id, i);
+    const isbn = parseBookIsbn(b.isbn);
+    if (isbn) byIsbn.set(isbn, i);
+  });
+
   let added = 0;
   let updated = 0;
-  for (const item of incoming) {
-    const prev = byId.get(item.id);
-    if (!prev) {
-      byId.set(item.id, item);
+  for (const item of dedupeBooks(incoming)) {
+    const isbn = parseBookIsbn(item.isbn);
+    const prevIdx =
+      (isbn && byIsbn.has(isbn) ? byIsbn.get(isbn) : undefined) ??
+      (byId.has(item.id) ? byId.get(item.id) : undefined);
+
+    if (prevIdx === undefined) {
+      const idx = result.length;
+      result.push(item);
+      byId.set(item.id, idx);
+      if (isbn) byIsbn.set(isbn, idx);
       added++;
     } else {
-      const mergedSources = Array.from(
-        new Set([...(prev.enrichedSources || []), ...(item.enrichedSources || [])]),
-      );
-      byId.set(item.id, {
-        ...prev,
-        author:
-          prev.author === 'Autor desconhecido' && item.author && item.author !== 'Autor desconhecido'
-            ? item.author
-            : prev.author,
-        illustrator: prev.illustrator || item.illustrator || undefined,
-        coverUrl: prev.coverUrl || item.coverUrl || undefined,
-        synopsis: prev.synopsis || item.synopsis || undefined,
-        year: prev.year ?? item.year ?? undefined,
-        publisher: prev.publisher || item.publisher || undefined,
-        language: prev.language || item.language || undefined,
-        pages: item.pages ?? prev.pages,
-        pagesRead: Math.max(prev.pagesRead || 0, item.pagesRead || 0),
-        rating: prev.rating ?? item.rating,
-        isbn: item.isbn ?? prev.isbn,
-        dateRead: item.dateRead ?? prev.dateRead,
-        notes: prev.notes?.trim() ? prev.notes : item.notes ?? prev.notes,
-        tags: item.tags?.length ? Array.from(new Set([...(prev.tags || []), ...item.tags])).slice(0, 12) : prev.tags,
-        googleBooksId: prev.googleBooksId || item.googleBooksId || undefined,
-        openLibraryKey: prev.openLibraryKey || item.openLibraryKey || undefined,
-        enrichedAt: item.enrichedAt ?? prev.enrichedAt,
-        ...(mergedSources.length ? { enrichedSources: mergedSources } : {}),
-        updatedAt: Math.max(prev.updatedAt, item.updatedAt),
-      });
+      const merged = mergeTwoBooks(result[prevIdx], item);
+      result[prevIdx] = merged;
+      byId.set(merged.id, prevIdx);
+      const mergedIsbn = parseBookIsbn(merged.isbn);
+      if (mergedIsbn) byIsbn.set(mergedIsbn, prevIdx);
       updated++;
     }
   }
-  return { books: [...byId.values()], added, updated };
+  return { books: result, added, updated };
 }
 
 export function mergeImportedHighlights(
@@ -798,7 +1230,7 @@ export function mergeImportedHighlights(
 }
 
 export function extractBookFranchiseRoot(title: string): string {
-  return title
+  return decodeEscapedText(title)
     .replace(/\s*\([^)]*\)\s*/g, ' ')
     .split(/\s*[:—–-]\s*/)[0]
     .replace(/\b(?:vol(?:ume)?|livro|book|parte|part|tomo)\s*\d+\b/gi, '')

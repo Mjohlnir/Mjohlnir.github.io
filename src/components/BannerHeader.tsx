@@ -20,6 +20,7 @@ interface BannerHeaderProps {
   fallbackImage?: string;
   tall?: boolean;
   fullBleed?: boolean;
+  discreet?: boolean;
   compactEditButton?: boolean;
   avatar?: ReactNode;
   titleBadge?: ReactNode;
@@ -39,6 +40,7 @@ export function BannerHeader({
   fallbackImage,
   tall = false,
   fullBleed = false,
+  discreet = false,
   compactEditButton = false,
   avatar,
   titleBadge,
@@ -82,12 +84,22 @@ export function BannerHeader({
         fullBleed
           ? 'w-full rounded-none border-0'
           : 'rounded-2xl border border-white/[0.08]'
-      } ${tall ? (fullBleed ? 'min-h-[210px] sm:min-h-[250px]' : 'min-h-[240px] sm:min-h-[300px]') : ''}`}
+      } ${
+        tall
+          ? fullBleed
+            ? 'min-h-[210px] sm:min-h-[250px]'
+            : 'min-h-[240px] sm:min-h-[300px]'
+          : discreet
+            ? 'min-h-[112px] sm:min-h-[132px]'
+            : ''
+      }`}
     >
       {safeBg && (
         <div
           aria-hidden="true"
-          className="absolute inset-0 bg-cover transition-[background-position] duration-150"
+          className={`absolute inset-0 bg-cover transition-[background-position] duration-150 ${
+            discreet ? 'opacity-55' : ''
+          }`}
           style={{
             backgroundImage: `url(${JSON.stringify(safeBg)})`,
             backgroundPosition: `center ${verticalPos}%`,
@@ -99,9 +111,11 @@ export function BannerHeader({
         className={`absolute inset-0 ${
           fullBleed
             ? 'bg-[linear-gradient(to_bottom,rgba(9,13,20,0)_0%,rgba(9,13,20,0)_54%,rgba(9,13,20,0.42)_72%,rgba(9,13,20,0.88)_90%,#090d14_100%)]'
-            : tall
-              ? 'bg-[linear-gradient(to_bottom,rgba(9,13,20,0)_0%,rgba(9,13,20,0)_45%,rgba(9,13,20,0.55)_72%,#090d14_100%)]'
-              : 'bg-gradient-to-t from-[#090d14] via-[#090d14]/80 to-[#090d14]/45'
+            : discreet
+              ? 'bg-[linear-gradient(to_right,rgba(9,13,20,0.9)_0%,rgba(9,13,20,0.62)_52%,rgba(9,13,20,0.42)_100%),linear-gradient(to_bottom,rgba(9,13,20,0.1)_0%,rgba(9,13,20,0.55)_75%,#090d14_100%)]'
+              : tall
+                ? 'bg-[linear-gradient(to_bottom,rgba(9,13,20,0)_0%,rgba(9,13,20,0)_45%,rgba(9,13,20,0.55)_72%,#090d14_100%)]'
+                : 'bg-gradient-to-t from-[#090d14] via-[#090d14]/80 to-[#090d14]/45'
         }`}
       />
       {fullBleed && (
@@ -117,7 +131,9 @@ export function BannerHeader({
           onClick={() => setEditing((v) => !v)}
           aria-label={editing ? 'Fechar edição de capa' : 'Personalizar imagem de capa'}
           title={editing ? 'Fechar' : 'Editar capa'}
-          className="absolute right-4 top-4 z-20 flex h-8 w-8 items-center justify-center rounded-full border border-white/15 bg-[#090d14]/75 text-[#cbd5e1] backdrop-blur transition hover:border-[#eab56b]/60 hover:text-white sm:right-6 sm:top-5"
+          className={`absolute z-20 flex h-8 w-8 items-center justify-center rounded-full border border-white/15 bg-[#090d14]/75 text-[#cbd5e1] backdrop-blur transition hover:border-[#eab56b]/60 hover:text-white ${
+            discreet ? 'right-3 top-3' : 'right-4 top-4 sm:right-6 sm:top-5'
+          }`}
         >
           {editing ? (
             <X className="h-3.5 w-3.5" aria-hidden="true" />
@@ -131,9 +147,11 @@ export function BannerHeader({
         className={`relative z-10 flex flex-col justify-end ${
           fullBleed
             ? 'mx-auto min-h-[210px] w-full max-w-[1440px] gap-4 px-4 pb-6 pt-10 sm:min-h-[250px] sm:px-6 lg:px-8'
-            : tall
-              ? 'min-h-[240px] gap-6 px-5 pb-6 pt-12 sm:min-h-[300px] sm:px-8 sm:pb-8'
-              : 'gap-6 p-6 sm:p-8'
+            : discreet
+              ? 'min-h-[112px] gap-3 px-5 py-4 sm:min-h-[132px] sm:px-6'
+              : tall
+                ? 'min-h-[240px] gap-6 px-5 pb-6 pt-12 sm:min-h-[300px] sm:px-8 sm:pb-8'
+                : 'gap-6 p-6 sm:p-8'
         }`}
       >
         <div className="flex flex-wrap items-end justify-between gap-4">

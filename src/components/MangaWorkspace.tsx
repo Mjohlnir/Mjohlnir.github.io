@@ -464,6 +464,18 @@ export const MangaWorkspace = memo(function MangaWorkspace({
 
   return (
     <div className="space-y-6">
+      <BannerHeader
+        scope="mangas"
+        discreet
+        compactEditButton
+        eyebrow="COLEÇÃO EDITORIAL"
+        title="Mangás"
+        preference={bannerPref}
+        options={bannerOptions}
+        onSavePreference={onSaveBanner}
+        onUploadFile={onUploadBanner}
+      />
+
       {/* Standardized KPI Summary Strip */}
       <section
         data-section="mangas-summary"
@@ -1020,16 +1032,6 @@ export const MangaWorkspace = memo(function MangaWorkspace({
         </div>
       )}
 
-      {/* Footer category banner for Mangas (per DECISOES_INTERFACE.md) */}
-      <BannerHeader
-        scope="mangas"
-        eyebrow="COLEÇÃO EDITORIAL"
-        title="Mangás"
-        preference={bannerPref}
-        options={bannerOptions}
-        onSavePreference={onSaveBanner}
-        onUploadFile={onUploadBanner}
-      />
     </div>
   );
 });

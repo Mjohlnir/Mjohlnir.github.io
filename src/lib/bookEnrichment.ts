@@ -1,10 +1,21 @@
 import {
+  decodeEscapedText,
+  normalizeAuthorName,
   normBookKey,
   parseBookIsbn,
   parseBookYear,
+  sanitizeBookPages,
   type BookEnrichmentSource,
   type BookEntry,
 } from './books';
+import {
+  getMemoryEnrichmentEntry,
+  hasIndexedDB,
+  idbHydrateAllEnrichment,
+  idbReadEnrichmentEntry,
+  idbWriteEnrichmentEntry,
+  setMemoryEnrichmentEntry,
+} from './booksIdb';
 
 export interface BookEnrichedMetadata {
   title?: string;
@@ -32,10 +43,10 @@ interface CacheRecord {
 export const BOOK_ENRICHMENT_CACHE_KEY = 'atlas-book-enrichment-cache-v1';
 const CACHE_HIT_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 const CACHE_MISS_TTL_MS = 24 * 60 * 60 * 1000;
-const MAX_CACHE_ENTRIES = 250;
 
 const inFlightRequests = new Map<string, Promise<BookEnrichedMetadata | null>>();
 let enrichmentQueueTail: Promise<void> = Promise.resolve();
+let legacyMigrated = false;
 
 export function getGoogleBooksApiKey(): string {
   try {
@@ -71,55 +82,68 @@ export function buildBookEnrichmentCacheKey(input: {
   return `ta:${t}|${a}`;
 }
 
-export function readBookEnrichmentCache(): Record<string, CacheRecord> {
-  const storage = getStorage();
-  if (!storage) return {};
-  try {
-    const raw = JSON.parse(storage.getItem(BOOK_ENRICHMENT_CACHE_KEY) || '{}');
-    return raw && typeof raw === 'object' ? (raw as Record<string, CacheRecord>) : {};
-  } catch {
-    return {};
-  }
-}
-
-export function writeBookEnrichmentCache(cache: Record<string, CacheRecord>): void {
+/**
+ * Migrates any legacy localStorage enrichment cache into IndexedDB and deletes the
+ * bulky localStorage entry so user quota stays free.
+ */
+export async function hydrateBookEnrichmentCache(): Promise<void> {
+  if (!hasIndexedDB()) return;
+  await idbHydrateAllEnrichment();
+  if (legacyMigrated) return;
+  legacyMigrated = true;
   const storage = getStorage();
   if (!storage) return;
   try {
-    const entries = Object.entries(cache);
-    const trimmed =
-      entries.length > MAX_CACHE_ENTRIES
-        ? Object.fromEntries(
-            entries
-              .sort((a, b) => (b[1]?.expiresAt || 0) - (a[1]?.expiresAt || 0))
-              .slice(0, MAX_CACHE_ENTRIES),
-          )
-        : cache;
-    storage.setItem(BOOK_ENRICHMENT_CACHE_KEY, JSON.stringify(trimmed));
+    const rawText = storage.getItem(BOOK_ENRICHMENT_CACHE_KEY);
+    if (!rawText) return;
+    const raw = JSON.parse(rawText) as Record<string, CacheRecord>;
+    if (raw && typeof raw === 'object') {
+      const now = Date.now();
+      for (const [key, rec] of Object.entries(raw)) {
+        if (rec && typeof rec === 'object' && rec.expiresAt > now) {
+          await idbWriteEnrichmentEntry({ key, data: rec.data ?? null, expiresAt: rec.expiresAt });
+        }
+      }
+    }
+    storage.removeItem(BOOK_ENRICHMENT_CACHE_KEY);
   } catch {
-    // ignore storage quota errors
+    try {
+      storage.removeItem(BOOK_ENRICHMENT_CACHE_KEY);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export function readBookEnrichmentCache(): Record<string, CacheRecord> {
+  return {};
+}
+
+export function writeBookEnrichmentCache(cache: Record<string, CacheRecord>): void {
+  for (const [key, rec] of Object.entries(cache)) {
+    if (!rec) continue;
+    setMemoryEnrichmentEntry({ key, data: rec.data ?? null, expiresAt: rec.expiresAt });
+    if (hasIndexedDB()) {
+      void idbWriteEnrichmentEntry({ key, data: rec.data ?? null, expiresAt: rec.expiresAt });
+    }
   }
 }
 
 function stripHtmlTags(raw?: string | null): string {
   if (!raw) return '';
-  return raw
-    .replace(/<br\s*\/?>/gi, '\n')
-    .replace(/<\/p>/gi, '\n')
-    .replace(/<[^>]+>/g, '')
-    .replace(/&nbsp;/g, ' ')
-    .replace(/&amp;/g, '&')
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
+  return decodeEscapedText(
+    raw
+      .replace(/<br\s*\/?>/gi, '\n')
+      .replace(/<\/p>/gi, '\n')
+      .replace(/<[^>]+>/g, ''),
+  )
     .replace(/\n{3,}/g, '\n\n')
     .trim();
 }
 
 function normalizeCoverUrl(url?: string | null): string | null {
   if (!url) return null;
-  const clean = url
+  const clean = decodeEscapedText(url)
     .replace(/^http:\/\//i, 'https://')
     .replace(/&edge=curl/gi, '')
     .trim();
@@ -162,14 +186,21 @@ function scoreTitleMatch(queryTitle: string, candidateTitle: string, queryAuthor
   return score;
 }
 
+function isPortugueseLanguage(lang?: string | null): boolean {
+  const clean = String(lang || '').trim().toLowerCase();
+  return clean === 'pt' || clean.startsWith('pt-') || clean === 'por' || clean === 'portuguese';
+}
+
 export async function fetchGoogleBooksMetadata(
   input: { title: string; author?: string | null; isbn?: string | null },
   fetchImpl: typeof fetch = fetch,
 ): Promise<BookEnrichedMetadata | null> {
   const isbn = parseBookIsbn(input.isbn);
-  const cleanTitle = input.title.trim();
+  const cleanTitle = decodeEscapedText(input.title).trim();
   const cleanAuthor =
-    input.author && input.author !== 'Autor desconhecido' ? input.author.trim() : '';
+    input.author && input.author !== 'Autor desconhecido'
+      ? normalizeAuthorName(input.author)
+      : '';
 
   const q = isbn
     ? `isbn:${isbn}`
@@ -178,61 +209,51 @@ export async function fetchGoogleBooksMetadata(
       : `intitle:${cleanTitle}`;
   if (!q) return null;
 
-  const params = new URLSearchParams({
-    q,
-    maxResults: '5',
-    printType: 'books',
-  });
   const apiKey = getGoogleBooksApiKey();
-  if (apiKey) params.set('key', apiKey);
 
-  try {
-    const res = await fetchImpl(`https://www.googleapis.com/books/v1/volumes?${params.toString()}`);
-    if (!res.ok) return null;
-    const json = (await res.json()) as {
-      items?: Array<{
-        id?: string;
-        volumeInfo?: {
-          title?: string;
-          subtitle?: string;
-          authors?: string[];
-          publisher?: string;
-          publishedDate?: string;
-          description?: string;
-          pageCount?: number;
-          categories?: string[];
-          language?: string;
-          imageLinks?: {
-            extraLarge?: string;
-            large?: string;
-            medium?: string;
-            thumbnail?: string;
-            smallThumbnail?: string;
-          };
-          industryIdentifiers?: Array<{ type?: string; identifier?: string }>;
-        };
-      }>;
+  type GbItem = {
+    id?: string;
+    volumeInfo?: {
+      title?: string;
+      subtitle?: string;
+      authors?: string[];
+      publisher?: string;
+      publishedDate?: string;
+      description?: string;
+      pageCount?: number;
+      categories?: string[];
+      language?: string;
+      imageLinks?: {
+        extraLarge?: string;
+        large?: string;
+        medium?: string;
+        thumbnail?: string;
+        smallThumbnail?: string;
+      };
+      industryIdentifiers?: Array<{ type?: string; identifier?: string }>;
     };
-    const items = Array.isArray(json?.items) ? json.items : [];
-    if (!items.length) return null;
+  };
 
-    const ranked = items
-      .map((item) => {
-        const vi = item.volumeInfo || {};
-        const fullTitle = vi.title || '';
-        const authors = Array.isArray(vi.authors) ? vi.authors : [];
-        let s = isbn ? 120 : scoreTitleMatch(cleanTitle, fullTitle, cleanAuthor, authors);
-        if (vi.imageLinks?.thumbnail || vi.imageLinks?.large || vi.imageLinks?.medium) s += 12;
-        if (vi.description) s += 8;
-        if (vi.pageCount && vi.pageCount > 0) s += 4;
-        return { item, score: s };
-      })
-      .sort((a, b) => b.score - a.score);
+  const queryOnce = async (preferPt: boolean): Promise<GbItem[]> => {
+    const params = new URLSearchParams({
+      q,
+      maxResults: '8',
+      printType: 'books',
+    });
+    if (preferPt && !isbn) params.set('langRestrict', 'pt');
+    if (apiKey) params.set('key', apiKey);
+    try {
+      const res = await fetchImpl(`https://www.googleapis.com/books/v1/volumes?${params.toString()}`);
+      if (!res.ok) return [];
+      const json = (await res.json()) as { items?: GbItem[] };
+      return Array.isArray(json?.items) ? json.items : [];
+    } catch {
+      return [];
+    }
+  };
 
-    const best = ranked[0]?.item;
-    if (!best?.volumeInfo || (!isbn && ranked[0].score < 25)) return null;
-
-    const vi = best.volumeInfo;
+  const mapItem = (best: GbItem): BookEnrichedMetadata => {
+    const vi = best.volumeInfo || {};
     const ids = Array.isArray(vi.industryIdentifiers) ? vi.industryIdentifiers : [];
     const isbn13 = ids.find((i) => i.type === 'ISBN_13')?.identifier;
     const isbn10 = ids.find((i) => i.type === 'ISBN_10')?.identifier;
@@ -241,27 +262,72 @@ export async function fetchGoogleBooksMetadata(
     const coverUrl = normalizeCoverUrl(
       imgLinks.large || imgLinks.medium || imgLinks.thumbnail || imgLinks.smallThumbnail || imgLinks.extraLarge,
     );
-    const authors = Array.isArray(vi.authors) ? vi.authors.filter(Boolean) : [];
+    const authors = Array.isArray(vi.authors)
+      ? vi.authors.map((a) => normalizeAuthorName(a)).filter(Boolean)
+      : [];
     const illustrator = extractIllustratorHint(synopsis);
+    const pages = sanitizeBookPages(vi.pageCount);
 
     return {
-      ...(vi.title ? { title: vi.title.trim() } : {}),
+      ...(vi.title ? { title: decodeEscapedText(vi.title).trim() } : {}),
       ...(authors.length ? { author: authors.join(', ') } : {}),
-      ...(illustrator ? { illustrator } : {}),
+      ...(illustrator ? { illustrator: normalizeAuthorName(illustrator) } : {}),
       ...(coverUrl ? { coverUrl } : {}),
       ...(synopsis ? { synopsis: synopsis.slice(0, 2000) } : {}),
       ...(parseBookIsbn(isbn13 || isbn10) ? { isbn: parseBookIsbn(isbn13 || isbn10) } : {}),
       ...(parseBookYear(vi.publishedDate) ? { year: parseBookYear(vi.publishedDate) } : {}),
-      ...(vi.pageCount && vi.pageCount > 0 ? { pages: Math.trunc(vi.pageCount) } : {}),
-      ...(vi.publisher ? { publisher: vi.publisher.trim() } : {}),
+      ...(pages ? { pages } : {}),
+      ...(vi.publisher ? { publisher: decodeEscapedText(vi.publisher).trim() } : {}),
       ...(vi.language ? { language: vi.language.trim().toLowerCase() } : {}),
       ...(Array.isArray(vi.categories) && vi.categories.length
-        ? { tags: vi.categories.map((c) => c.trim()).filter(Boolean).slice(0, 6) }
+        ? { tags: vi.categories.map((c) => decodeEscapedText(c).trim()).filter(Boolean).slice(0, 6) }
         : {}),
       ...(best.id ? { googleBooksId: best.id } : {}),
       sources: ['google-books'],
       fetchedAt: Date.now(),
     };
+  };
+
+  const rankItems = (items: GbItem[]) =>
+    items
+      .map((item) => {
+        const vi = item.volumeInfo || {};
+        const fullTitle = vi.title || '';
+        const authors = Array.isArray(vi.authors) ? vi.authors : [];
+        let s = isbn ? 120 : scoreTitleMatch(cleanTitle, fullTitle, cleanAuthor, authors);
+        if (isPortugueseLanguage(vi.language)) s += 45;
+        if (vi.imageLinks?.thumbnail || vi.imageLinks?.large || vi.imageLinks?.medium) s += 16;
+        if (vi.description) s += 8;
+        if (sanitizeBookPages(vi.pageCount)) s += 4;
+        return { item, score: s };
+      })
+      .sort((a, b) => b.score - a.score);
+
+  try {
+    // 1) Prefer Portuguese / PT-BR editions first when searching by title/author
+    const ptItems = await queryOnce(true);
+    const rankedPt = rankItems(ptItems);
+    const bestPt =
+      rankedPt[0]?.item && (isbn || rankedPt[0].score >= 25) ? mapItem(rankedPt[0].item) : null;
+
+    if (bestPt?.coverUrl && bestPt.synopsis && bestPt.pages) {
+      return bestPt;
+    }
+
+    // 2) Fallback to unrestricted search if PT-BR returned no result or lacked cover/metadata
+    if (isbn) {
+      return bestPt;
+    }
+    const allItems = await queryOnce(false);
+    const rankedAll = rankItems(allItems);
+    const bestAll =
+      rankedAll[0]?.item && rankedAll[0].score >= 25 ? mapItem(rankedAll[0].item) : null;
+
+    if (bestPt && bestAll) {
+      // Keep PT-BR metadata/cover first, complement missing fields from global result
+      return mergeEnrichmentMetadata(bestPt, bestAll);
+    }
+    return bestPt || bestAll;
   } catch {
     return null;
   }
@@ -273,9 +339,11 @@ export async function fetchOpenLibraryMetadata(
   options: { fetchWorkDescription?: boolean } = {},
 ): Promise<BookEnrichedMetadata | null> {
   const isbn = parseBookIsbn(input.isbn);
-  const cleanTitle = input.title.trim();
+  const cleanTitle = decodeEscapedText(input.title).trim();
   const cleanAuthor =
-    input.author && input.author !== 'Autor desconhecido' ? input.author.trim() : '';
+    input.author && input.author !== 'Autor desconhecido'
+      ? decodeEscapedText(input.author).trim()
+      : '';
 
   const params = new URLSearchParams({ limit: '5' });
   if (isbn) {
@@ -310,8 +378,10 @@ export async function fetchOpenLibraryMetadata(
       .map((doc) => {
         const authors = Array.isArray(doc.author_name) ? doc.author_name : [];
         let s = isbn ? 120 : scoreTitleMatch(cleanTitle, doc.title || '', cleanAuthor, authors);
-        if (doc.cover_i) s += 12;
-        if (doc.number_of_pages_median) s += 4;
+        const langs = Array.isArray(doc.language) ? doc.language : [];
+        if (langs.some((l) => isPortugueseLanguage(l))) s += 40;
+        if (doc.cover_i) s += 16;
+        if (sanitizeBookPages(doc.number_of_pages_median)) s += 4;
         if (doc.first_publish_year) s += 4;
         return { doc, score: s };
       })
@@ -352,28 +422,27 @@ export async function fetchOpenLibraryMetadata(
     const contributorList = Array.isArray(best.contributor) ? best.contributor : [];
     const illustratorFromContrib = contributorList.find((c) => /illus|artist|desenh/i.test(c)) || null;
     const illustrator = illustratorFromContrib || extractIllustratorHint(synopsis);
+    const olPages = sanitizeBookPages(best.number_of_pages_median);
+    const langs = Array.isArray(best.language) ? best.language.map((l) => l.trim().toLowerCase()) : [];
+    const preferredLang = langs.find((l) => isPortugueseLanguage(l)) || langs[0];
 
     return {
-      ...(best.title ? { title: best.title.trim() } : {}),
+      ...(best.title ? { title: decodeEscapedText(best.title).trim() } : {}),
       ...(Array.isArray(best.author_name) && best.author_name.length
-        ? { author: best.author_name.slice(0, 4).join(', ') }
+        ? { author: best.author_name.slice(0, 4).map((a) => normalizeAuthorName(a)).join(', ') }
         : {}),
-      ...(illustrator ? { illustrator } : {}),
+      ...(illustrator ? { illustrator: normalizeAuthorName(illustrator) } : {}),
       ...(coverUrl ? { coverUrl } : {}),
       ...(synopsis ? { synopsis } : {}),
       ...(foundIsbn ? { isbn: foundIsbn } : {}),
       ...(best.first_publish_year ? { year: Math.trunc(best.first_publish_year) } : {}),
-      ...(best.number_of_pages_median && best.number_of_pages_median > 0
-        ? { pages: Math.trunc(best.number_of_pages_median) }
-        : {}),
+      ...(olPages ? { pages: olPages } : {}),
       ...(Array.isArray(best.publisher) && best.publisher[0]
-        ? { publisher: best.publisher[0].trim() }
+        ? { publisher: decodeEscapedText(best.publisher[0]).trim() }
         : {}),
-      ...(Array.isArray(best.language) && best.language[0]
-        ? { language: best.language[0].trim().toLowerCase() }
-        : {}),
+      ...(preferredLang ? { language: preferredLang } : {}),
       ...(Array.isArray(best.subject) && best.subject.length
-        ? { tags: best.subject.map((s) => s.trim()).filter(Boolean).slice(0, 6) }
+        ? { tags: best.subject.map((s) => decodeEscapedText(s).trim()).filter(Boolean).slice(0, 6) }
         : {}),
       ...(best.key ? { openLibraryKey: best.key } : {}),
       sources: ['open-library'],
@@ -394,17 +463,30 @@ export function mergeEnrichmentMetadata(
 
   const sources = Array.from(new Set([...primary.sources, ...fallback.sources]));
   const mergedTags = Array.from(new Set([...(primary.tags || []), ...(fallback.tags || [])])).slice(0, 8);
+  const primaryIsPt = isPortugueseLanguage(primary.language);
+  const fallbackIsPt = isPortugueseLanguage(fallback.language);
+  const preferredCover =
+    fallbackIsPt && !primaryIsPt && fallback.coverUrl
+      ? fallback.coverUrl
+      : primary.coverUrl || fallback.coverUrl || null;
+  const preferredSynopsis =
+    fallbackIsPt && !primaryIsPt && fallback.synopsis
+      ? fallback.synopsis
+      : primary.synopsis || fallback.synopsis || null;
+  const primaryPages = sanitizeBookPages(primary.pages);
+  const fallbackPages = sanitizeBookPages(fallback.pages, primaryPages);
+
   return {
     title: primary.title || fallback.title,
-    author: primary.author || fallback.author,
-    illustrator: primary.illustrator || fallback.illustrator || null,
-    coverUrl: primary.coverUrl || fallback.coverUrl || null,
-    synopsis: primary.synopsis || fallback.synopsis || null,
+    author: normalizeAuthorName(primary.author || fallback.author) || undefined,
+    illustrator: normalizeAuthorName(primary.illustrator || fallback.illustrator) || null,
+    coverUrl: preferredCover,
+    synopsis: preferredSynopsis,
     isbn: primary.isbn || fallback.isbn || null,
     year: primary.year ?? fallback.year ?? null,
-    pages: primary.pages ?? fallback.pages ?? null,
+    pages: primaryPages ?? fallbackPages ?? null,
     publisher: primary.publisher || fallback.publisher || null,
-    language: primary.language || fallback.language || null,
+    language: (fallbackIsPt && !primaryIsPt ? fallback.language : primary.language) || fallback.language || null,
     ...(mergedTags.length ? { tags: mergedTags } : {}),
     googleBooksId: primary.googleBooksId || fallback.googleBooksId || null,
     openLibraryKey: primary.openLibraryKey || fallback.openLibraryKey || null,
@@ -421,19 +503,33 @@ export function applyEnrichedMetadataToBook(
   if (!meta) return book;
   const mergedSources = Array.from(new Set([...(book.enrichedSources || []), ...meta.sources]));
   const mergedTags = Array.from(new Set([...(book.tags || []), ...(meta.tags || [])])).slice(0, 10);
-  const authorIsUnknown = !book.author || book.author === 'Autor desconhecido';
+  const currentAuthor = normalizeAuthorName(book.author);
+  const authorIsUnknown = !currentAuthor || currentAuthor === 'Autor desconhecido';
+  const safeCurrentPages = sanitizeBookPages(book.pages);
+  const safeMetaPages = sanitizeBookPages(meta.pages, safeCurrentPages);
+  const mergedPages = safeCurrentPages ?? safeMetaPages ?? null;
+  const metaIsPt = isPortugueseLanguage(meta.language);
+  const bookIsPt = isPortugueseLanguage(book.language);
+  const coverUrl =
+    !book.coverUrl || (metaIsPt && !bookIsPt && meta.coverUrl)
+      ? meta.coverUrl || book.coverUrl
+      : book.coverUrl;
+
   return {
     ...book,
-    author: authorIsUnknown && meta.author ? meta.author : book.author,
-    illustrator: book.illustrator || meta.illustrator || undefined,
-    coverUrl: book.coverUrl || meta.coverUrl || undefined,
+    title: decodeEscapedText(book.title).trim() || book.title,
+    author: authorIsUnknown && meta.author ? normalizeAuthorName(meta.author) : currentAuthor || book.author,
+    illustrator: normalizeAuthorName(book.illustrator || meta.illustrator) || undefined,
+    coverUrl: coverUrl || undefined,
     synopsis: book.synopsis || meta.synopsis || undefined,
     isbn: book.isbn || meta.isbn || null,
     year: book.year ?? meta.year ?? undefined,
-    pages: book.pages ?? meta.pages ?? null,
+    pages: mergedPages,
     publisher: book.publisher || meta.publisher || undefined,
     language: book.language || meta.language || undefined,
     ...(mergedTags.length ? { tags: mergedTags } : {}),
+    // Never overwrite user's manual notes during enrichment
+    notes: book.notes,
     googleBooksId: book.googleBooksId || meta.googleBooksId || undefined,
     openLibraryKey: book.openLibraryKey || meta.openLibraryKey || undefined,
     enrichedAt: now,
@@ -459,9 +555,10 @@ export async function enrichBookMetadata(
   const cacheKey = buildBookEnrichmentCacheKey(book);
   const now = Date.now();
 
-  if (!options.force) {
-    const cache = readBookEnrichmentCache();
-    const cached = cache[cacheKey];
+  if (!options.force && !options.fetchImpl) {
+    const cached = hasIndexedDB()
+      ? await idbReadEnrichmentEntry<BookEnrichedMetadata>(cacheKey)
+      : getMemoryEnrichmentEntry<BookEnrichedMetadata>(cacheKey);
     if (cached && cached.expiresAt > now) {
       return cached.data;
     }
@@ -494,12 +591,15 @@ export async function enrichBookMetadata(
 
       const merged = mergeEnrichmentMetadata(google, openLib);
       if (!options.fetchImpl) {
-        const cache = readBookEnrichmentCache();
-        cache[cacheKey] = {
+        const entry = {
+          key: cacheKey,
           data: merged,
           expiresAt: Date.now() + (merged ? CACHE_HIT_TTL_MS : CACHE_MISS_TTL_MS),
         };
-        writeBookEnrichmentCache(cache);
+        setMemoryEnrichmentEntry(entry);
+        if (hasIndexedDB()) {
+          await idbWriteEnrichmentEntry(entry);
+        }
       }
       return merged;
     } finally {
@@ -518,45 +618,65 @@ export function enqueueBookEnrichmentBatch(
     delayMs?: number;
     maxItems?: number;
     onProgress?: (done: number, total: number) => void;
-    onComplete?: (enrichedCount: number) => void;
+    onComplete?: (enrichedCount: number, failedCount: number) => void;
+    onErrorOnce?: (message: string) => void;
   } = {},
 ): void {
   const delayMs = options.delayMs ?? 260;
-  const targets = books
-    .filter(
-      (b) =>
-        !b.coverUrl ||
-        !b.synopsis ||
-        !b.isbn ||
-        !b.year ||
-        !b.pages ||
-        b.author === 'Autor desconhecido',
-    )
-    .slice(0, options.maxItems ?? 30);
+  const now = Date.now();
+  // Deduplicate by enrichment cache key (ISBN or title+author) and skip recently enriched items to avoid loops
+  const seenKeys = new Set<string>();
+  const targets: BookEntry[] = [];
+  for (const b of books) {
+    if (b.enrichedAt && now - b.enrichedAt < CACHE_HIT_TTL_MS && b.coverUrl) continue;
+    const needsEnrich =
+      !b.coverUrl ||
+      !b.synopsis ||
+      !b.isbn ||
+      !b.year ||
+      !b.pages ||
+      b.author === 'Autor desconhecido';
+    if (!needsEnrich) continue;
+    const key = buildBookEnrichmentCacheKey(b);
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    targets.push(b);
+    if (targets.length >= (options.maxItems ?? 30)) break;
+  }
 
   if (!targets.length) {
-    options.onComplete?.(0);
+    options.onComplete?.(0, 0);
     return;
   }
 
   enrichmentQueueTail = enrichmentQueueTail
     .then(async () => {
       let enrichedCount = 0;
+      let failedCount = 0;
+      let errorNotified = false;
       for (let i = 0; i < targets.length; i++) {
         const book = targets[i];
-        const meta = await enrichBookMetadata(book, { delayMs: 120 });
-        if (meta) {
-          onBookEnriched(book.id, meta);
-          enrichedCount++;
+        try {
+          const meta = await enrichBookMetadata(book, { delayMs: 120 });
+          if (meta) {
+            onBookEnriched(book.id, meta);
+            enrichedCount++;
+          }
+        } catch {
+          failedCount++;
+          if (!errorNotified) {
+            errorNotified = true;
+            options.onErrorOnce?.('Alguns livros não puderam ser enriquecidos agora. Os dados locais foram preservados.');
+          }
         }
         options.onProgress?.(i + 1, targets.length);
         if (i < targets.length - 1 && delayMs > 0) {
           await delay(delayMs);
         }
       }
-      options.onComplete?.(enrichedCount);
+      options.onComplete?.(enrichedCount, failedCount);
     })
     .catch(() => {
-      options.onComplete?.(0);
+      options.onComplete?.(0, 1);
     });
 }

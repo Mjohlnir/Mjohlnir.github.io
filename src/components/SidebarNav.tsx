@@ -4,6 +4,7 @@ import {
   Award,
   BookMarked,
   BookOpen,
+  CalendarClock,
   CalendarRange,
   Clapperboard,
   Compass,
@@ -26,12 +27,19 @@ import {
   X,
 } from 'lucide-react';
 import type { AtlasUserRole, MainSection } from '@/src/types/atlas';
+import {
+  readStoredSidebarLayout,
+  resolveSidebarItemLabel,
+  SIDEBAR_LAYOUT_UPDATED_EVENT,
+  type SidebarItemPref,
+} from '@/src/lib/sidebarLayout';
 
 interface SidebarNavProps {
   section: MainSection;
   onSelectSection: (section: MainSection) => void;
   collapsed: boolean;
   onToggleCollapse: () => void;
+  userId?: string;
   userEmail: string;
   username: string;
   userRole?: AtlasUserRole;
@@ -75,6 +83,7 @@ export function SidebarNav({
   onSelectSection,
   collapsed,
   onToggleCollapse,
+  userId,
   userEmail,
   username,
   userRole = 'member',
@@ -92,6 +101,17 @@ export function SidebarNav({
   mobileSearchSlot,
 }: SidebarNavProps) {
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [sidebarPrefs, setSidebarPrefs] = useState<SidebarItemPref[]>(() =>
+    readOnly ? [] : readStoredSidebarLayout(userId),
+  );
+
+  useEffect(() => {
+    if (readOnly) return;
+    setSidebarPrefs(readStoredSidebarLayout(userId));
+    const onUpdate = () => setSidebarPrefs(readStoredSidebarLayout(userId));
+    window.addEventListener(SIDEBAR_LAYOUT_UPDATED_EVENT, onUpdate);
+    return () => window.removeEventListener(SIDEBAR_LAYOUT_UPDATED_EVENT, onUpdate);
+  }, [readOnly, userId]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -170,6 +190,7 @@ export function SidebarNav({
         { id: 'ranking', label: 'Avaliações e Ranking', icon: Award },
         { id: 'estatisticas', label: 'Atividades e Stats', icon: Activity },
         { id: 'retrospectiva', label: 'Retrospectiva', icon: CalendarRange },
+        { id: 'lancamentos', label: 'Lançamentos', icon: CalendarClock },
         ...(!readOnly ? [{ id: 'descobrir' as const, label: 'Descobrir obras', icon: Compass }] : []),
       ],
     },
@@ -202,12 +223,41 @@ export function SidebarNav({
   ];
 
   const allowedSet = allowedSections ? new Set<MainSection>(allowedSections) : null;
-  const groups = rawGroups
+  const baseGroups = rawGroups
     .map((group) => ({
       ...group,
       items: allowedSet ? group.items.filter((item) => allowedSet.has(item.id)) : group.items,
     }))
     .filter((group) => group.items.length > 0);
+
+  // Apply per-user modular layout (order, visibility, custom labels) only for the signed-in owner
+  const groups = (() => {
+    if (readOnly || sidebarPrefs.length === 0) return baseGroups;
+    const prefById = new Map<MainSection, SidebarItemPref>(sidebarPrefs.map((p) => [p.id, p]));
+    const orderById = new Map<MainSection, number>(sidebarPrefs.map((p, idx) => [p.id, idx]));
+    const itemMap = new Map<MainSection, NavGroup['items'][number]>();
+    for (const g of baseGroups) {
+      for (const item of g.items) {
+        const pref = prefById.get(item.id);
+        if (pref && !pref.visible && item.id !== 'perfil') continue;
+        itemMap.set(item.id, {
+          ...item,
+          label: pref ? resolveSidebarItemLabel(pref) : item.label,
+        });
+      }
+    }
+
+    const mappedGroups = baseGroups
+      .map((g) => ({
+        ...g,
+        items: g.items
+          .map((item) => itemMap.get(item.id))
+          .filter((x): x is NavGroup['items'][number] => Boolean(x))
+          .sort((a, b) => (orderById.get(a.id) ?? 999) - (orderById.get(b.id) ?? 999)),
+      }))
+      .filter((g) => g.items.length > 0);
+    return mappedGroups;
+  })();
 
   const handleSelect = (id: MainSection) => {
     onSelectSection(id);

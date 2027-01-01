@@ -1290,6 +1290,18 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
 
   return (
     <div className="space-y-6">
+      <BannerHeader
+        scope="animes"
+        discreet
+        compactEditButton
+        eyebrow="ATLAS · ANIMES"
+        title="Animes"
+        preference={bannerPref}
+        options={bannerOptions}
+        onSavePreference={onSaveBanner}
+        onUploadFile={onUploadBanner}
+      />
+
       {/* Sub-tabs + KPI summary strip */}
       <div className="flex flex-wrap items-center justify-between gap-4 border-b border-white/[0.07] pb-4">
         <div className="flex flex-wrap items-center gap-1 rounded-xl border border-white/[0.08] bg-[#111824] p-1">
@@ -1785,15 +1797,23 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
             m.studios?.nodes?.[0]?.name ||
             '';
 
-          const pubText = m.status === 'FINISHED' ? 'Finalizado' : publicationLabel(m.status);
+          const pubText =
+            m.status === 'FINISHED'
+              ? 'Finalizado'
+              : m.status === 'NOT_YET_RELEASED'
+                ? 'Não lançado'
+                : publicationLabel(m.status);
           const isHiatus = m.status === 'HIATUS';
+          const isUnreleased = m.status === 'NOT_YET_RELEASED';
           const pubToneClass = isHiatus
             ? 'text-sky-300'
-            : m.status === 'FINISHED'
-              ? 'text-emerald-300/90'
-              : m.status === 'CANCELLED'
-                ? 'text-rose-300/90'
-                : 'text-[#8d9fb6]';
+            : isUnreleased
+              ? 'text-amber-300/90'
+              : m.status === 'FINISHED'
+                ? 'text-emerald-300/90'
+                : m.status === 'CANCELLED'
+                  ? 'text-rose-300/90'
+                  : 'text-[#8d9fb6]';
 
           const extLinks = m.externalLinks?.length
             ? m.externalLinks
@@ -1908,7 +1928,7 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
                       >
                         {ANIME_STATUS_LABELS[effectiveStatus] || effectiveStatus}
                       </span>
-                      {!(effectiveStatus === 'COMPLETED' && m.status === 'FINISHED') && (
+                      {!(effectiveStatus === 'COMPLETED' && (m.status === 'FINISHED' || m.status === 'NOT_YET_RELEASED')) && (
                         <span
                           title="Situação de lançamento da obra"
                           className={`inline-flex shrink-0 items-center gap-1 text-[10px] font-medium opacity-85 ${pubToneClass}`}
@@ -2429,16 +2449,6 @@ export const AnimeWorkspace = memo(function AnimeWorkspace({
         );
       })()}
 
-      {/* Footer category banner for Animes */}
-      <BannerHeader
-        scope="animes"
-        eyebrow="ATLAS · ANIMES"
-        title="Animes"
-        preference={bannerPref}
-        options={bannerOptions}
-        onSavePreference={onSaveBanner}
-        onUploadFile={onUploadBanner}
-      />
     </div>
   );
 });

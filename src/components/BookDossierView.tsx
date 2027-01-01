@@ -32,6 +32,7 @@ import {
   type BookLocalCollectionContext,
 } from '@/src/lib/bookRelations';
 import {
+  BOOK_STATUS_LABELS,
   getBookTimerElapsedMs,
   normBookKey,
   type BookEntry,
@@ -43,11 +44,7 @@ import {
 import { isSafeHttpUrl } from '@/src/lib/mediaHelpers';
 import type { AniListMedia, TmdbMediaType } from '@/src/types/atlas';
 
-const STATUS_LABELS: Record<BookStatus, string> = {
-  READING: 'Lendo',
-  COMPLETED: 'Concluído',
-  PLANNING: 'Quero ler',
-};
+const STATUS_LABELS: Record<BookStatus, string> = BOOK_STATUS_LABELS;
 
 const SOURCE_LABELS: Record<BookEntry['source'], string> = {
   manual: 'Manual',

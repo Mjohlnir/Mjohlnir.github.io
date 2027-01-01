@@ -5,8 +5,9 @@ import { AdminUsersView } from '@/src/components/AdminUsersView';
 import { AnimeWorkspace } from '@/src/components/AnimeWorkspace';
 import { AuthGate, PENDING_INVITE_STORAGE_KEY } from '@/src/components/AuthGate';
 import BooksView from '@/src/components/BooksView';
-import { BOOKS_UPDATED_EVENT, readBooksStore, type BookEntry } from '@/src/lib/books';
+import { BOOKS_UPDATED_EVENT, hydrateBooksStore, readBooksStore, type BookEntry } from '@/src/lib/books';
 import { ComicsWorkspace } from '@/src/components/ComicsWorkspace';
+import UpcomingReleasesView from '@/src/components/UpcomingReleasesView';
 import { DataAuditView } from '@/src/components/DataAuditView';
 import { DiscoverView } from '@/src/components/DiscoverView';
 import { GlobalSearchBar } from '@/src/components/GlobalSearchBar';
@@ -271,7 +272,11 @@ const SECTION_META: Record<MainSection, { title: string; subtitle: string }> = {
   },
   livros: {
     title: 'Livros',
-    subtitle: 'Biblioteca local com timer de leitura, sessões manuais e importador CSV/Kindle',
+    subtitle: 'Estante em grade/lista com capas, timer, notas e importação local',
+  },
+  lancamentos: {
+    title: 'Próximos Lançamentos',
+    subtitle: 'Temporadas, contagem regressiva e fila de estreias',
   },
   criticas: {
     title: 'Críticas',
@@ -596,6 +601,8 @@ export default function App() {
     animes: { mode: 'automatic' },
     series: { mode: 'automatic' },
     filmes: { mode: 'automatic' },
+    quadrinhos: { mode: 'automatic' },
+    livros: { mode: 'automatic' },
   });
 
   // Feed & Active views
@@ -625,11 +632,18 @@ export default function App() {
       setOwnerBooks([]);
       return;
     }
-    const syncBooks = () => setOwnerBooks(readBooksStore(activeUid).books);
+    let active = true;
+    const syncBooks = () => {
+      setOwnerBooks(readBooksStore(activeUid).books);
+      void hydrateBooksStore(activeUid).then((hydrated) => {
+        if (active) setOwnerBooks(hydrated.books);
+      });
+    };
     syncBooks();
     window.addEventListener(BOOKS_UPDATED_EVENT, syncBooks);
     window.addEventListener('storage', syncBooks);
     return () => {
+      active = false;
       window.removeEventListener(BOOKS_UPDATED_EVENT, syncBooks);
       window.removeEventListener('storage', syncBooks);
     };
@@ -1194,6 +1208,8 @@ export default function App() {
           animes: (lightPrefs.animes_banner as BannerPreference) || { mode: 'automatic' },
           series: (lightPrefs.series_banner as BannerPreference) || { mode: 'automatic' },
           filmes: (lightPrefs.filmes_banner as BannerPreference) || { mode: 'automatic' },
+          quadrinhos: (lightPrefs.quadrinhos_banner as BannerPreference) || { mode: 'automatic' },
+          livros: (lightPrefs.livros_banner as BannerPreference) || { mode: 'automatic' },
         };
 
         // Hydrate activities immediately from localStorage cache so Profile/Stats render right away
@@ -4161,6 +4177,7 @@ export default function App() {
         }}
         collapsed={sidebarCollapsed}
         onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
+        userId={user.id}
         userEmail={user.email || 'Conta autenticada'}
         username={username}
         userRole={userRole}
@@ -4603,6 +4620,15 @@ export default function App() {
                 setComics(next);
                 await saveComicsLibrary(user.id, next);
               }}
+              bannerPref={banners.quadrinhos}
+              onSaveBanner={async (pref) => {
+                const updated = await saveBanner(user.id, 'quadrinhos', pref);
+                setBanners((prev) => ({ ...prev, quadrinhos: updated }));
+              }}
+              onUploadBanner={async (file) => {
+                const updated = await uploadBannerFile(user.id, 'quadrinhos', file);
+                setBanners((prev) => ({ ...prev, quadrinhos: updated }));
+              }}
               onNotify={pushToast}
             />
           ) : section === 'livros' ? (
@@ -4610,6 +4636,15 @@ export default function App() {
               userId={user.id}
               initialBookId={pendingBookId}
               onConsumeInitialBookId={() => setPendingBookId(null)}
+              bannerPref={banners.livros}
+              onSaveBanner={async (pref) => {
+                const updated = await saveBanner(user.id, 'livros', pref);
+                setBanners((prev) => ({ ...prev, livros: updated }));
+              }}
+              onUploadBanner={async (file) => {
+                const updated = await uploadBannerFile(user.id, 'livros', file);
+                setBanners((prev) => ({ ...prev, livros: updated }));
+              }}
               collectionContext={{
                 mangaEntries,
                 animeEntries,
@@ -4626,6 +4661,17 @@ export default function App() {
               onOpenAnimeSeries={openAnimeSeriesDossier}
               onOpenTmdb={(id, mt) => openTmdbDossier(id, mt)}
               onOpenComic={(id) => openComicDossier(id)}
+              onNotify={pushToast}
+            />
+          ) : section === 'lancamentos' ? (
+            <UpcomingReleasesView
+              userId={user.id}
+              animeEntries={animeEntries}
+              aliases={aliases}
+              onOpenAnime={(id, discoverMedia) => openAnimeAniListDossier(id, discoverMedia)}
+              onOpenStudio={(studioName) =>
+                setWorkspaceStudio({ name: studioName, source: 'anilist' })
+              }
               onNotify={pushToast}
             />
           ) : section === 'criticas' ? (

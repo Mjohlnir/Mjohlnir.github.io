@@ -1148,6 +1148,18 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
 
   return (
     <div className="space-y-6">
+      <BannerHeader
+        scope={isSeries ? 'series' : 'filmes'}
+        discreet
+        compactEditButton
+        eyebrow="STREAMING NO ATLAS"
+        title={isSeries ? 'Séries' : 'Filmes'}
+        preference={bannerPref}
+        options={bannerOptions}
+        onSavePreference={onSaveBanner}
+        onUploadFile={onUploadBanner}
+      />
+
       {/* Standardized Per-Tab KPI Summary Strip */}
       <section
         data-section={isSeries ? 'series-summary' : 'filmes-summary'}
@@ -1971,16 +1983,6 @@ export const SeriesMoviesWorkspace = memo(function SeriesMoviesWorkspace({
         );
       })()}
 
-      {/* Customizable Footer Banner */}
-      <BannerHeader
-        scope={isSeries ? 'series' : 'filmes'}
-        eyebrow="STREAMING NO ATLAS"
-        title={isSeries ? 'Séries' : 'Filmes'}
-        preference={bannerPref}
-        options={bannerOptions}
-        onSavePreference={onSaveBanner}
-        onUploadFile={onUploadBanner}
-      />
     </div>
   );
 });

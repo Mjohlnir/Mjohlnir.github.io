@@ -14,6 +14,7 @@ import {
   Film,
   GripVertical,
   Layers,
+  LayoutList,
   Pencil,
   Plus,
   RefreshCw,
@@ -49,7 +50,9 @@ import {
   type CachedCharacterPortrait,
 } from '@/src/lib/avatarCatalog';
 import {
+  BOOK_STATUS_LABELS,
   BOOKS_UPDATED_EVENT,
+  hydrateBooksStore,
   readBooksStore,
   type BookEntry,
 } from '@/src/lib/books';
@@ -67,6 +70,18 @@ import {
   type ProfileSectionConfig,
   type ProfileSectionId,
 } from '@/src/lib/profileLayout';
+import {
+  DEFAULT_SIDEBAR_ITEM_LABELS,
+  hideSidebarItem,
+  moveSidebarItem,
+  readStoredSidebarLayout,
+  reorderSidebarItem,
+  resolveSidebarItemLabel,
+  showSidebarItem,
+  updateSidebarItemLabel,
+  writeStoredSidebarLayout,
+  type SidebarItemPref,
+} from '@/src/lib/sidebarLayout';
 import {
   ANIME_MATCHER_VERSION,
   ANIME_STATUS_LABELS,
@@ -122,6 +137,7 @@ import type {
   ChapterReference,
   ComicEntry,
   LibraryEntry,
+  MainSection,
   ManualWatchEntriesMap,
   TmdbCoverCacheItem,
   TmdbMediaType,
@@ -261,11 +277,18 @@ export function ProfileView({
   );
   useEffect(() => {
     if (readOnly || booksEntriesProp !== undefined) return;
-    const syncBooks = () => setLocalBooksStore(readBooksStore(currentUserId).books);
+    let active = true;
+    const syncBooks = () => {
+      setLocalBooksStore(readBooksStore(currentUserId).books);
+      void hydrateBooksStore(currentUserId).then((hydrated) => {
+        if (active) setLocalBooksStore(hydrated.books);
+      });
+    };
     syncBooks();
     window.addEventListener(BOOKS_UPDATED_EVENT, syncBooks);
     window.addEventListener('storage', syncBooks);
     return () => {
+      active = false;
       window.removeEventListener(BOOKS_UPDATED_EVENT, syncBooks);
       window.removeEventListener('storage', syncBooks);
     };
@@ -295,13 +318,25 @@ export function ProfileView({
   const [sectionTitleDraft, setSectionTitleDraft] = useState('');
   const [sectionLimitDraft, setSectionLimitDraft] = useState('');
   const lastLayoutEditTokenRef = useRef(0);
+  const profileLayoutRef = useRef(profileLayout);
+  profileLayoutRef.current = profileLayout;
+
+  // Modular sidebar menu editor state (only persisted for current userId)
+  const [sidebarMenuModalOpen, setSidebarMenuModalOpen] = useState(false);
+  const [sidebarDraft, setSidebarDraft] = useState<SidebarItemPref[]>(() =>
+    readOnly ? [] : readStoredSidebarLayout(currentUserId),
+  );
+  const [draggingMenuId, setDraggingMenuId] = useState<MainSection | null>(null);
+  const [editingMenuLabelId, setEditingMenuLabelId] = useState<MainSection | null>(null);
+  const [menuLabelDraft, setMenuLabelDraft] = useState('');
 
   useEffect(() => {
     if (readOnly || layoutEditToken <= 0 || layoutEditToken === lastLayoutEditTokenRef.current) return;
     lastLayoutEditTokenRef.current = layoutEditToken;
-    setLayoutSnapshot(profileLayout.map((item) => ({ ...item })));
+    setLayoutSnapshot(profileLayoutRef.current.map((item) => ({ ...item })));
+    setSidebarDraft(readStoredSidebarLayout(currentUserId));
     setEditingLayout(true);
-  }, [readOnly, layoutEditToken, profileLayout]);
+  }, [readOnly, layoutEditToken, currentUserId]);
 
   const [avatarUrl, setAvatarUrl] = useState<string>(() => {
     if (readOnly || typeof window === 'undefined') return '';
@@ -1652,39 +1687,27 @@ export function ProfileView({
         eyebrow={userRole === 'admin' ? 'PERFIL · ADMIN' : 'PERFIL'}
         title={username || 'Minha Biblioteca'}
         titleBadge={
-          <span className="inline-flex flex-wrap items-center gap-1.5">
-            {equippedBadge ? (
-              <EquippedTitlePill
-                badgeId={equippedBadge.id}
-                title={equippedBadge.equipTitle}
-                tier={equippedBadge.tier}
-                tierLabel={equippedBadge.tierLabel}
-                onClick={() => setTitlesModalOpen(true)}
-              />
-            ) : (
-              <button
-                type="button"
-                data-testid="profile-equipped-title"
-                onClick={() => setTitlesModalOpen(true)}
-                aria-label={`${progression.rankTitle} — abrir títulos e insígnias`}
-                title="Abrir títulos e insígnias"
-                className="inline-flex items-center gap-1.5 rounded-full border border-[#eab56b]/40 bg-[#0d1420]/75 px-3 py-1 text-xs font-semibold text-[#f4cb8d] backdrop-blur transition hover:border-[#eab56b] hover:bg-[#191611]"
-              >
-                <Trophy className="h-3.5 w-3.5 shrink-0 text-[#eab56b]" aria-hidden="true" />
-                <span>{progression.rankTitle}</span>
-              </button>
-            )}
+          equippedBadge ? (
+            <EquippedTitlePill
+              badgeId={equippedBadge.id}
+              title={equippedBadge.equipTitle}
+              tier={equippedBadge.tier}
+              tierLabel={equippedBadge.tierLabel}
+              onClick={() => setTitlesModalOpen(true)}
+            />
+          ) : (
             <button
               type="button"
-              data-testid="profile-badges-trigger"
+              data-testid="profile-equipped-title"
               onClick={() => setTitlesModalOpen(true)}
-              aria-label="Abrir painel de insígnias e títulos"
-              title={`Insígnias (${progression.unlockedBadgesCount}/${progression.badges.length})`}
-              className="inline-flex h-7 w-7 items-center justify-center rounded-full border border-white/20 bg-[#0d1420]/80 text-[#e8e2f7] backdrop-blur transition hover:border-[#eab56b]/70 hover:text-[#eab56b]"
+              aria-label={`${progression.rankTitle} — abrir títulos e insígnias`}
+              title="Abrir títulos e insígnias"
+              className="inline-flex items-center gap-1.5 rounded-full border border-[#eab56b]/40 bg-[#0d1420]/75 px-3 py-1 text-xs font-semibold text-[#f4cb8d] backdrop-blur transition hover:border-[#eab56b] hover:bg-[#191611]"
             >
-              <Award className="h-3.5 w-3.5" aria-hidden="true" />
+              <Trophy className="h-3.5 w-3.5 shrink-0 text-[#eab56b]" aria-hidden="true" />
+              <span>{progression.rankTitle}</span>
             </button>
-          </span>
+          )
         }
         preference={bannerPref}
         options={bannerOptions}
@@ -2319,6 +2342,10 @@ export function ProfileView({
                         (cachedArt && isSafeHttpUrl(cachedArt) ? cachedArt : '') ||
                         (latestRow?.thumbnail && isSafeHttpUrl(latestRow.thumbnail) ? latestRow.thumbnail : '') ||
                         getGroupLatestThumbnail(group.rows);
+                      const rowTotalMax = group.rows.reduce((max, r) => {
+                        const n = Number(r.series_total_episodes);
+                        return Number.isFinite(n) && n > max ? Math.trunc(n) : max;
+                      }, 0);
                       const seriesTotal =
                         (typeof cachedTmdb?.numberOfEpisodes === 'number' && cachedTmdb.numberOfEpisodes > 0
                           ? cachedTmdb.numberOfEpisodes
@@ -2328,7 +2355,8 @@ export function ProfileView({
                           : undefined) ??
                         (typeof seriesMeta?.seriesEpisodes === 'number' && seriesMeta.seriesEpisodes > 0
                           ? seriesMeta.seriesEpisodes
-                          : undefined);
+                          : undefined) ??
+                        (rowTotalMax > 0 ? rowTotalMax : undefined);
                       const seriesProgressModel = computeAnimeWatchProgress(
                         group.rows,
                         seriesTotal
@@ -2460,12 +2488,7 @@ export function ProfileView({
                   <div className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                     {items.map((book) => {
                       const cardArt = book.coverUrl && isSafeHttpUrl(book.coverUrl) ? book.coverUrl : '';
-                      const statusLabel =
-                        book.status === 'COMPLETED'
-                          ? 'Concluído'
-                          : book.status === 'READING'
-                            ? 'Lendo'
-                            : 'Quero ler';
+                      const statusLabel = BOOK_STATUS_LABELS[book.status];
                       return (
                         <button
                           key={book.id}
@@ -2927,6 +2950,19 @@ export function ProfileView({
         >
           <button
             type="button"
+            data-testid="profile-menu-editor-trigger"
+            onClick={() => {
+              setSidebarDraft(readStoredSidebarLayout(currentUserId));
+              setEditingMenuLabelId(null);
+              setSidebarMenuModalOpen(true);
+            }}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-white/15 bg-white/[0.04] px-3.5 py-2 text-xs font-semibold text-[#cbd5e1] transition hover:border-[#eab56b]/50 hover:text-white"
+          >
+            <LayoutList className="h-3.5 w-3.5 text-[#43c9bf]" aria-hidden="true" />
+            Menu lateral
+          </button>
+          <button
+            type="button"
             onClick={() => setTitlesModalOpen(true)}
             className="inline-flex items-center gap-1.5 rounded-xl border border-white/15 bg-white/[0.04] px-3.5 py-2 text-xs font-semibold text-[#e8e2f7] transition hover:border-[#eab56b]/50 hover:text-[#f4cb8d]"
           >
@@ -2950,6 +2986,177 @@ export function ProfileView({
             <Check className="h-3.5 w-3.5" aria-hidden="true" />
             Concluído
           </button>
+        </div>
+      )}
+
+      {/* Modular Sidebar Menu Editor Modal (only visible inside Editar perfil, scoped per user) */}
+      {!readOnly && editingLayout && sidebarMenuModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Personalizar menu lateral"
+          data-modal="edit-sidebar-menu"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+          onClick={() => setSidebarMenuModalOpen(false)}
+        >
+          <div
+            className="w-full max-w-lg rounded-2xl border border-white/15 bg-[#0f1623] p-5 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2 border-b border-white/[0.08] pb-3">
+              <div>
+                <h3 className="font-display text-base font-bold text-white">Menu lateral</h3>
+                <p className="text-[11px] text-[#8d9fb6]">
+                  Reordene, renomeie ou oculte abas apenas para sua conta.
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="Fechar editor de menu"
+                onClick={() => setSidebarMenuModalOpen(false)}
+                className="rounded-lg p-1 text-[#8d9fb6] hover:bg-white/10 hover:text-white"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
+
+            <div className="mt-4 max-h-80 space-y-1.5 overflow-y-auto pr-1">
+              {sidebarDraft.filter((item) => item.visible).map((item, idx, visibleList) => {
+                const isEditing = editingMenuLabelId === item.id;
+                return (
+                  <div
+                    key={item.id}
+                    draggable
+                    onDragStart={(e) => {
+                      setDraggingMenuId(item.id);
+                      e.dataTransfer.effectAllowed = 'move';
+                      e.dataTransfer.setData('text/plain', item.id);
+                    }}
+                    onDragOver={(e) => e.preventDefault()}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      const src = (e.dataTransfer.getData('text/plain') || draggingMenuId) as MainSection | null;
+                      if (src && src !== item.id) {
+                        setSidebarDraft((prev) => reorderSidebarItem(prev, src, item.id));
+                      }
+                      setDraggingMenuId(null);
+                    }}
+                    onDragEnd={() => setDraggingMenuId(null)}
+                    className={`flex items-center gap-2 rounded-xl border border-white/10 bg-[#0b1019] px-3 py-2 ${
+                      draggingMenuId === item.id ? 'opacity-50' : ''
+                    }`}
+                  >
+                    <GripVertical className="h-3.5 w-3.5 shrink-0 cursor-grab text-[#6d8099]" aria-hidden="true" />
+                    {isEditing ? (
+                      <input
+                        type="text"
+                        value={menuLabelDraft}
+                        autoFocus
+                        onChange={(e) => setMenuLabelDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            setSidebarDraft((prev) => updateSidebarItemLabel(prev, item.id, menuLabelDraft));
+                            setEditingMenuLabelId(null);
+                          } else if (e.key === 'Escape') {
+                            setEditingMenuLabelId(null);
+                          }
+                        }}
+                        className="min-w-0 flex-1 rounded-md border border-[#eab56b]/50 bg-[#090d14] px-2 py-1 text-xs text-white focus:outline-none"
+                      />
+                    ) : (
+                      <span className="min-w-0 flex-1 truncate text-xs font-medium text-white">
+                        {resolveSidebarItemLabel(item)}
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      disabled={idx === 0}
+                      aria-label={`Subir aba ${resolveSidebarItemLabel(item)}`}
+                      onClick={() => setSidebarDraft((prev) => moveSidebarItem(prev, item.id, 'up'))}
+                      className="rounded p-1 text-[#9eb0c7] hover:bg-white/10 hover:text-white disabled:opacity-25"
+                    >
+                      <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={idx === visibleList.length - 1}
+                      aria-label={`Descer aba ${resolveSidebarItemLabel(item)}`}
+                      onClick={() => setSidebarDraft((prev) => moveSidebarItem(prev, item.id, 'down'))}
+                      className="rounded p-1 text-[#9eb0c7] hover:bg-white/10 hover:text-white disabled:opacity-25"
+                    >
+                      <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`Renomear aba ${resolveSidebarItemLabel(item)}`}
+                      onClick={() => {
+                        if (isEditing) {
+                          setSidebarDraft((prev) => updateSidebarItemLabel(prev, item.id, menuLabelDraft));
+                          setEditingMenuLabelId(null);
+                        } else {
+                          setMenuLabelDraft(item.customLabel || DEFAULT_SIDEBAR_ITEM_LABELS[item.id]);
+                          setEditingMenuLabelId(item.id);
+                        }
+                      }}
+                      className="rounded p-1 text-[#f4cb8d] hover:bg-[#eab56b]/15"
+                    >
+                      {isEditing ? <Check className="h-3.5 w-3.5" /> : <Pencil className="h-3.5 w-3.5" />}
+                    </button>
+                    {item.id !== 'perfil' && (
+                      <button
+                        type="button"
+                        aria-label={`Ocultar aba ${resolveSidebarItemLabel(item)}`}
+                        onClick={() => setSidebarDraft((prev) => hideSidebarItem(prev, item.id))}
+                        className="rounded p-1 text-rose-300 hover:bg-rose-500/15"
+                      >
+                        <X className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+
+              {sidebarDraft.some((item) => !item.visible) && (
+                <div className="mt-3 border-t border-white/[0.08] pt-3">
+                  <p className="mb-2 text-[11px] font-semibold text-[#8d9fb6]">Abas ocultas</p>
+                  <div className="flex flex-wrap gap-1.5">
+                    {sidebarDraft.filter((item) => !item.visible).map((item) => (
+                      <button
+                        key={`hidden-${item.id}`}
+                        type="button"
+                        onClick={() => setSidebarDraft((prev) => showSidebarItem(prev, item.id))}
+                        className="inline-flex items-center gap-1 rounded-lg border border-dashed border-white/20 bg-[#0b1019] px-2.5 py-1 text-xs text-[#cbd5e1] transition hover:border-[#eab56b]/60 hover:text-[#f4cb8d]"
+                      >
+                        <Plus className="h-3 w-3" aria-hidden="true" />
+                        {resolveSidebarItemLabel(item)}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="mt-4 flex justify-end gap-2 border-t border-white/[0.08] pt-3">
+              <button
+                type="button"
+                onClick={() => setSidebarMenuModalOpen(false)}
+                className="rounded-xl border border-white/15 px-3.5 py-2 text-xs font-semibold text-[#cbd5e1] hover:bg-white/[0.06]"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                data-testid="sidebar-menu-save-button"
+                onClick={() => {
+                  writeStoredSidebarLayout(currentUserId, sidebarDraft);
+                  setSidebarMenuModalOpen(false);
+                }}
+                className="rounded-xl bg-[#eab56b] px-4 py-2 text-xs font-bold text-[#140e06]"
+              >
+                Salvar menu
+              </button>
+            </div>
+          </div>
         </div>
       )}
 

@@ -26,7 +26,12 @@ import {
   tokenizeSearchWords,
 } from '@/src/lib/progress';
 import { searchAniListStaff } from '@/src/lib/anilist';
-import { readCachedTmdbPeopleIndex, resolvePreferredTmdbTitle } from '@/src/lib/tmdb';
+import {
+  fetchTmdbDossierCloud,
+  readCachedTmdbPeopleIndex,
+  resolvePreferredTmdbTitle,
+  searchTmdbCloud,
+} from '@/src/lib/tmdb';
 import type { PersonDossierTarget } from '@/src/components/PersonDossierModal';
 import type {
   AnimeCoverCacheItem,
@@ -108,6 +113,79 @@ const CATEGORY_ORDER: GlobalSearchCategory[] = [
   'person',
 ];
 
+interface SignatureTmdbPerson {
+  name: string;
+  query: string;
+  mediaType: TmdbMediaType;
+  role: string;
+  knownId?: number;
+}
+
+const SIGNATURE_TMDB_PEOPLE: SignatureTmdbPerson[] = [
+  { name: 'Ryan Gosling', query: 'Drive', mediaType: 'movie', role: 'Atuação' },
+  { name: 'James Gandolfini', query: 'The Sopranos', mediaType: 'tv', role: 'Atuação' },
+  { name: 'Harrison Ford', query: 'Blade Runner', mediaType: 'movie', role: 'Atuação', knownId: 3 },
+];
+
+const signaturePersonResolutionCache = new Map<
+  string,
+  { id: number; name: string; role: string; photoUrl: string | null }
+>();
+
+async function resolveSignatureTmdbPerson(
+  entry: SignatureTmdbPerson,
+): Promise<{ id: number; name: string; role: string; photoUrl: string | null } | null> {
+  const normTarget = normalizeSearchText(entry.name);
+  const cached = signaturePersonResolutionCache.get(normTarget);
+  if (cached) return cached;
+
+  if (entry.knownId && entry.knownId > 0) {
+    const resolved = { id: entry.knownId, name: entry.name, role: entry.role, photoUrl: null };
+    signaturePersonResolutionCache.set(normTarget, resolved);
+    return resolved;
+  }
+
+  try {
+    const searchRes = await searchTmdbCloud(entry.query, entry.mediaType);
+    const work = searchRes.results?.[0];
+    if (!work?.id) return null;
+    const dossierRes = await fetchTmdbDossierCloud(work.id, entry.mediaType);
+    const dossier = dossierRes.dossier;
+    if (!dossier) return null;
+
+    const castMatch = (dossier.cast || []).find(
+      (c) => normalizeSearchText(c.name) === normTarget,
+    );
+    if (castMatch?.id) {
+      const resolved = {
+        id: castMatch.id,
+        name: castMatch.name || entry.name,
+        role: entry.role,
+        photoUrl: castMatch.profileUrl || null,
+      };
+      signaturePersonResolutionCache.set(normTarget, resolved);
+      return resolved;
+    }
+
+    const crewMatch = (dossier.crew || []).find(
+      (c) => normalizeSearchText(c.name) === normTarget,
+    );
+    if (crewMatch?.id) {
+      const resolved = {
+        id: crewMatch.id,
+        name: crewMatch.name || entry.name,
+        role: crewMatch.job || entry.role,
+        photoUrl: crewMatch.profileUrl || null,
+      };
+      signaturePersonResolutionCache.set(normTarget, resolved);
+      return resolved;
+    }
+  } catch {
+    // ignore network failure
+  }
+  return null;
+}
+
 export function GlobalSearchBar({
   mangaEntries,
   animeEntries,
@@ -134,6 +212,7 @@ export function GlobalSearchBar({
   const [hasActivated, setHasActivated] = useState(false);
   const [activeIndex, setActiveIndex] = useState(0);
   const [remotePeople, setRemotePeople] = useState<Array<{ id: number; name: string; role: string; photoUrl: string | null }>>([]);
+  const [remoteTmdbPeople, setRemoteTmdbPeople] = useState<Array<{ id: number; name: string; role: string; photoUrl: string | null }>>([]);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
@@ -693,7 +772,11 @@ export function GlobalSearchBar({
 
     // 9) Pessoas já cacheadas no TMDB (atores e diretores, ex.: James Gandolfini, Ryan Gosling)
     const tmdbPeople = readCachedTmdbPeopleIndex();
+    const seenTmdbIds = new Set<number>();
+    const seenTmdbNames = new Set<string>();
     for (const p of tmdbPeople) {
+      seenTmdbIds.add(p.id);
+      seenTmdbNames.add(normalizeSearchText(p.name));
       items.push({
         id: `person:tmdb:${p.id}`,
         category: 'person',
@@ -709,6 +792,66 @@ export function GlobalSearchBar({
             role: p.role,
             photoUrl: p.photoUrl,
           }),
+      });
+    }
+
+    // 9b) Pessoas TMDB resolvidas sob demanda via obra assinatura
+    for (const rp of remoteTmdbPeople) {
+      const normName = normalizeSearchText(rp.name);
+      if (seenTmdbIds.has(rp.id) || seenTmdbNames.has(normName)) continue;
+      seenTmdbIds.add(rp.id);
+      seenTmdbNames.add(normName);
+      items.push({
+        id: `person:tmdb:${rp.id}`,
+        category: 'person',
+        title: rp.name,
+        subtitle: `${rp.role} · Catálogo TMDB`,
+        coverUrl: rp.photoUrl || '',
+        searchText: normalizeSearchText(`${rp.name} ${rp.role} ator atriz diretor elenco pessoa`),
+        onSelect: () =>
+          onOpenPersonRef.current?.({
+            kind: 'tmdb',
+            id: rp.id,
+            name: rp.name,
+            role: rp.role,
+            photoUrl: rp.photoUrl,
+          }),
+      });
+    }
+
+    // 9c) Índice mínimo de atores icônicos (resolução real do ID TMDB ao selecionar)
+    for (const sig of SIGNATURE_TMDB_PEOPLE) {
+      const normName = normalizeSearchText(sig.name);
+      if (seenTmdbNames.has(normName) || (sig.knownId && seenTmdbIds.has(sig.knownId))) continue;
+      seenTmdbNames.add(normName);
+      items.push({
+        id: `person:tmdb:sig:${normName}`,
+        category: 'person',
+        title: sig.name,
+        subtitle: `${sig.role} · Catálogo TMDB (${sig.query})`,
+        coverUrl: '',
+        searchText: normalizeSearchText(`${sig.name} ${sig.role} ${sig.query} ator atriz diretor elenco pessoa`),
+        onSelect: () => {
+          if (sig.knownId && sig.knownId > 0) {
+            onOpenPersonRef.current?.({
+              kind: 'tmdb',
+              id: sig.knownId,
+              name: sig.name,
+              role: sig.role,
+            });
+            return;
+          }
+          void resolveSignatureTmdbPerson(sig).then((resolved) => {
+            if (!resolved) return;
+            onOpenPersonRef.current?.({
+              kind: 'tmdb',
+              id: resolved.id,
+              name: resolved.name,
+              role: resolved.role,
+              photoUrl: resolved.photoUrl,
+            });
+          });
+        },
       });
     }
 
@@ -738,6 +881,7 @@ export function GlobalSearchBar({
   }, [
     hasActivated,
     remotePeople,
+    remoteTmdbPeople,
     mangaEntries,
     animeEntries,
     comicsEntries,
@@ -751,14 +895,19 @@ export function GlobalSearchBar({
     manualWatchEntries,
   ]);
 
-  // Debounced staff lookup via AniList API when typing a person name (>= 3 chars)
+  // Debounced staff lookup via AniList API + signature TMDB actor resolution when typing a person name (>= 3 chars)
   useEffect(() => {
     const clean = query.trim();
     if (!hasActivated || clean.length < 3) {
       setRemotePeople([]);
+      setRemoteTmdbPeople([]);
       return;
     }
     let cancelled = false;
+    const normQuery = normalizeSearchText(clean);
+    const matchingSignatures = SIGNATURE_TMDB_PEOPLE.filter((sig) =>
+      normalizeSearchText(sig.name).includes(normQuery),
+    );
     const timer = window.setTimeout(() => {
       searchAniListStaff(clean, 6)
         .then((res) => {
@@ -767,6 +916,32 @@ export function GlobalSearchBar({
         .catch(() => {
           if (!cancelled) setRemotePeople([]);
         });
+
+      if (matchingSignatures.length > 0) {
+        const cachedNames = new Set(
+          readCachedTmdbPeopleIndex().map((p) => normalizeSearchText(p.name)),
+        );
+        const toResolve = matchingSignatures.filter(
+          (sig) => !cachedNames.has(normalizeSearchText(sig.name)),
+        );
+        if (toResolve.length > 0) {
+          Promise.all(toResolve.map((sig) => resolveSignatureTmdbPerson(sig)))
+            .then((resolvedList) => {
+              if (cancelled) return;
+              setRemoteTmdbPeople(
+                resolvedList.filter(
+                  (r): r is { id: number; name: string; role: string; photoUrl: string | null } =>
+                    Boolean(r),
+                ),
+              );
+            })
+            .catch(() => {
+              if (!cancelled) setRemoteTmdbPeople([]);
+            });
+        }
+      } else {
+        setRemoteTmdbPeople([]);
+      }
     }, 320);
     return () => {
       cancelled = true;

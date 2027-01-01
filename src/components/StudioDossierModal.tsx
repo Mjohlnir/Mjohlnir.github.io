@@ -54,7 +54,7 @@ interface StudioDossierModalProps {
 const ITEMS_PER_PAGE = 12;
 
 type KindFilter = 'ALL' | StudioPortfolioMediaKind;
-type ModalSortMode = 'recent' | 'personal' | 'year' | 'alpha';
+type ModalSortMode = 'completed' | 'recent' | 'personal' | 'year' | 'alpha';
 
 const KIND_LABELS: Record<StudioPortfolioMediaKind, string> = {
   ANIME: 'Anime',
@@ -109,7 +109,7 @@ export default function StudioDossierModal({
   const [catalogLoading, setCatalogLoading] = useState(false);
   const [catalogPage, setCatalogPage] = useState(1);
   const [kindFilter, setKindFilter] = useState<KindFilter>('ALL');
-  const [sortMode, setSortMode] = useState<ModalSortMode>('recent');
+  const [sortMode, setSortMode] = useState<ModalSortMode>('completed');
   const [searchQuery, setSearchQuery] = useState('');
   const [page, setPage] = useState(0);
 
@@ -119,7 +119,7 @@ export default function StudioDossierModal({
     setCatalogData(null);
     setCatalogPage(1);
     setKindFilter('ALL');
-    setSortMode('recent');
+    setSortMode('completed');
     setSearchQuery('');
     setPage(0);
   }, [studio?.name, studio?.kind]);
@@ -214,9 +214,19 @@ export default function StudioDossierModal({
         const sb = b.personalScore ?? b.publicScore ?? -1;
         return sb - sa || a.title.localeCompare(b.title, 'pt-BR');
       }
+      if (sortMode === 'recent') {
+        return (
+          b.latestActivityTs - a.latestActivityTs ||
+          Number(b.completed) - Number(a.completed) ||
+          (b.year || 0) - (a.year || 0) ||
+          a.title.localeCompare(b.title, 'pt-BR')
+        );
+      }
+      // Default: 'completed' — CONCLUÍDO first, then in progress, then year/activity
       return (
-        b.latestActivityTs - a.latestActivityTs ||
         Number(b.completed) - Number(a.completed) ||
+        Number(b.inProgress) - Number(a.inProgress) ||
+        b.latestActivityTs - a.latestActivityTs ||
         (b.year || 0) - (a.year || 0) ||
         a.title.localeCompare(b.title, 'pt-BR')
       );
@@ -278,17 +288,17 @@ export default function StudioDossierModal({
       <div
         className={
           variant === 'page'
-            ? 'relative w-full rounded-2xl border border-ink/15 bg-paper shadow-lg'
-            : 'relative max-h-[88vh] w-full max-w-4xl overflow-y-auto rounded-xl border border-ink/15 bg-paper shadow-2xl'
+            ? 'relative w-full rounded-2xl border border-white/[0.08] bg-[#0d1420] shadow-lg'
+            : 'relative max-h-[88vh] w-full max-w-4xl overflow-y-auto rounded-2xl border border-white/[0.1] bg-[#0d1420] shadow-2xl'
         }
         onClick={(e) => e.stopPropagation()}
       >
         {variant === 'page' ? (
-          <div className="flex items-center justify-between border-b border-ink/10 px-6 py-3 md:px-8">
+          <div className="flex items-center justify-between border-b border-white/[0.08] px-6 py-3 md:px-8">
             <button
               type="button"
               onClick={onClose}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-ink/15 bg-surface px-3 py-1.5 text-xs font-semibold text-ink transition hover:border-ink/35"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#111927] px-3 py-1.5 text-xs font-semibold text-white transition hover:border-[#eab56b]/50"
             >
               <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
               Voltar
@@ -298,7 +308,7 @@ export default function StudioDossierModal({
                 href={catalogData.siteUrl}
                 target="_blank"
                 rel="noreferrer"
-                className="inline-flex items-center gap-1 text-xs font-medium text-muted hover:text-ink"
+                className="inline-flex items-center gap-1 text-xs font-medium text-[#9eb0c7] hover:text-white"
               >
                 AniList
                 <ExternalLink className="h-3 w-3" aria-hidden="true" />
@@ -310,7 +320,7 @@ export default function StudioDossierModal({
             type="button"
             onClick={onClose}
             aria-label="Fechar janela de estúdio"
-            className="absolute right-4 top-4 z-10 flex h-8 w-8 items-center justify-center rounded-md border border-ink/15 bg-surface text-muted transition hover:border-ink/40 hover:text-ink"
+            className="absolute right-4 top-4 z-10 flex h-8 w-8 items-center justify-center rounded-lg border border-white/10 bg-[#111927] text-[#9eb0c7] transition hover:border-white/25 hover:text-white"
           >
             <X className="h-4 w-4" />
           </button>
@@ -318,47 +328,47 @@ export default function StudioDossierModal({
 
         <div className="p-6 md:p-8">
           <div className="flex flex-col gap-4 sm:flex-row sm:items-start">
-            <div className="flex h-16 w-16 shrink-0 items-center justify-center rounded-xl border border-ink/15 bg-surface text-ink">
+            <div className="flex h-16 w-16 shrink-0 items-center justify-center rounded-xl border border-white/10 bg-[#111927] text-[#eab56b]">
               <Building2 className="h-7 w-7" aria-hidden="true" />
             </div>
 
             <div className="min-w-0 flex-1 pr-8">
-              <div className="font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-muted">
+              <div className="font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-[#8d9fb6]">
                 {resolveEyebrowLabel(studio, summary.byKind)}
               </div>
-              <h2 className="mt-1 font-display text-2xl font-bold leading-tight text-ink">
+              <h2 className="mt-1 font-display text-2xl font-bold leading-tight text-white">
                 {studio.name}
               </h2>
 
               <div className="mt-3 flex flex-wrap items-center gap-2">
-                <span className="border border-ink/15 bg-surface px-2 py-0.5 font-mono text-[10px] uppercase tracking-[0.06em] text-ink">
+                <span className="rounded-md border border-white/10 bg-[#111927] px-2.5 py-0.5 font-mono text-[10px] uppercase tracking-[0.06em] text-[#cbd5e1]">
                   {summary.completedCount} concluídos · {summary.inProgressCount} em andamento · {summary.totalCount} no catálogo
                 </span>
                 {summary.avgPersonalScore !== null && (
-                  <span className="border border-amber-500/35 bg-amber-500/10 px-2 py-0.5 font-mono text-[10px] uppercase tracking-[0.06em] text-amber-800 dark:text-amber-300">
+                  <span className="rounded-md border border-amber-500/35 bg-amber-500/10 px-2.5 py-0.5 font-mono text-[10px] uppercase tracking-[0.06em] text-amber-300">
                     Média pessoal {summary.avgPersonalScore.toFixed(1)}
                   </span>
                 )}
               </div>
 
               {summary.relatedNames.length > 0 && (
-                <p className="mt-2 text-xs text-muted">
+                <p className="mt-2 text-xs text-[#8d9fb6]">
                   Também agrupado: {summary.relatedNames.join(' · ')}
                 </p>
               )}
             </div>
           </div>
 
-          <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-ink/10 pt-4">
+          <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-white/[0.08] pt-4">
             <div className="flex flex-wrap items-center gap-2">
-              <div className="inline-flex rounded-lg border border-ink/15 bg-surface p-0.5" role="tablist" aria-label="Escopo do estúdio">
+              <div className="inline-flex rounded-lg border border-white/10 bg-[#111927] p-0.5" role="tablist" aria-label="Escopo do estúdio">
                 <button
                   type="button"
                   role="tab"
                   aria-selected={scopeMode === 'collection'}
                   onClick={() => setScopeMode('collection')}
                   className={`rounded-md px-2.5 py-1 text-xs font-semibold transition ${
-                    scopeMode === 'collection' ? 'bg-ink text-paper' : 'text-muted hover:text-ink'
+                    scopeMode === 'collection' ? 'bg-[#eab56b] text-[#140e06]' : 'text-[#9eb0c7] hover:text-white'
                   }`}
                 >
                   Na minha coleção ({summary.totalCount})
@@ -369,7 +379,7 @@ export default function StudioDossierModal({
                   aria-selected={scopeMode === 'catalog'}
                   onClick={() => setScopeMode('catalog')}
                   className={`rounded-md px-2.5 py-1 text-xs font-semibold transition ${
-                    scopeMode === 'catalog' ? 'bg-ink text-paper' : 'text-muted hover:text-ink'
+                    scopeMode === 'catalog' ? 'bg-[#eab56b] text-[#140e06]' : 'text-[#9eb0c7] hover:text-white'
                   }`}
                 >
                   Catálogo completo{catalogData?.total ? ` (${catalogData.total})` : ''}
@@ -384,8 +394,8 @@ export default function StudioDossierModal({
                       onClick={() => setKindFilter(tab.key)}
                       className={`rounded-md border px-2.5 py-1 text-xs font-medium transition ${
                         kindFilter === tab.key
-                          ? 'border-ink bg-ink text-paper'
-                          : 'border-ink/15 bg-surface text-muted hover:border-ink/35 hover:text-ink'
+                          ? 'border-[#eab56b] bg-[#eab56b]/15 text-[#f4cb8d]'
+                          : 'border-white/10 bg-[#111927] text-[#9eb0c7] hover:border-white/25 hover:text-white'
                       }`}
                     >
                       {tab.label}
@@ -398,14 +408,14 @@ export default function StudioDossierModal({
             <div className="flex flex-wrap items-center gap-2">
               {summary.works.length > 8 && (
                 <div className="relative">
-                  <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
+                  <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#7c8da5]" />
                   <input
                     type="text"
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
                     placeholder="Filtrar obras..."
                     aria-label="Filtrar obras deste estúdio"
-                    className="w-40 rounded-md border border-ink/15 bg-surface py-1 pl-8 pr-2.5 text-xs text-ink outline-none placeholder:text-muted focus:border-ink/40"
+                    className="w-40 rounded-md border border-white/10 bg-[#111927] py-1 pl-8 pr-2.5 text-xs text-white outline-none placeholder:text-[#6d8099] focus:border-[#eab56b]/60"
                   />
                 </div>
               )}
@@ -413,8 +423,9 @@ export default function StudioDossierModal({
                 aria-label="Ordenar obras do estúdio"
                 value={sortMode}
                 onChange={(e) => setSortMode(e.target.value as ModalSortMode)}
-                className="rounded-md border border-ink/15 bg-surface px-2.5 py-1 text-xs text-ink"
+                className="rounded-md border border-white/10 bg-[#111927] px-2.5 py-1 text-xs text-white focus:border-[#eab56b]/60 focus:outline-none"
               >
+                <option value="completed">Concluídos primeiro</option>
                 <option value="recent">Mais recentes</option>
                 <option value="personal">Melhor nota</option>
                 <option value="year">Ano de lançamento</option>
@@ -427,7 +438,7 @@ export default function StudioDossierModal({
             {scopeMode === 'catalog' ? (
               <div>
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <h3 className="font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-muted">
+                  <h3 className="font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-[#8d9fb6]">
                     Catálogo completo (AniList)
                   </h3>
                   {(catalogPage > 1 || catalogData?.hasNextPage) && (
@@ -437,17 +448,17 @@ export default function StudioDossierModal({
                         disabled={catalogPage <= 1 || catalogLoading}
                         onClick={() => setCatalogPage((p) => Math.max(1, p - 1))}
                         aria-label="Página anterior"
-                        className="flex h-7 w-7 items-center justify-center border border-ink/15 text-ink transition hover:border-ink/40 disabled:cursor-not-allowed disabled:opacity-35"
+                        className="flex h-7 w-7 items-center justify-center rounded-md border border-white/10 bg-[#111927] text-white transition hover:border-white/25 disabled:cursor-not-allowed disabled:opacity-35"
                       >
                         <ChevronLeft className="h-4 w-4" />
                       </button>
-                      <span className="font-mono text-[10px] text-muted">Pág. {catalogPage}</span>
+                      <span className="font-mono text-[10px] text-[#8d9fb6]">Pág. {catalogPage}</span>
                       <button
                         type="button"
                         disabled={!catalogData?.hasNextPage || catalogLoading}
                         onClick={() => setCatalogPage((p) => p + 1)}
                         aria-label="Próxima página"
-                        className="flex h-7 w-7 items-center justify-center border border-ink/15 text-ink transition hover:border-ink/40 disabled:cursor-not-allowed disabled:opacity-35"
+                        className="flex h-7 w-7 items-center justify-center rounded-md border border-white/10 bg-[#111927] text-white transition hover:border-white/25 disabled:cursor-not-allowed disabled:opacity-35"
                       >
                         <ChevronRight className="h-4 w-4" />
                       </button>
@@ -455,65 +466,81 @@ export default function StudioDossierModal({
                   )}
                 </div>
                 {catalogLoading ? (
-                  <div className="mt-4 flex items-center gap-2 text-xs text-muted">
+                  <div className="mt-4 flex items-center gap-2 text-xs text-[#8d9fb6]">
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
                     Carregando catálogo completo via AniList…
                   </div>
                 ) : !catalogData?.items.length ? (
-                  <p className="mt-4 rounded-lg border border-ink/10 bg-surface/60 p-4 text-xs text-muted">
+                  <p className="mt-4 rounded-lg border border-white/[0.08] bg-[#111927] p-4 text-xs text-[#8d9fb6]">
                     Nenhum resultado encontrado para este estúdio no catálogo completo do AniList.
                   </p>
                 ) : (
                   <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
-                    {catalogData.items.map((item) => {
-                      const inCollection = animeEntries.some((e) => e.media.id === item.id);
-                      return (
-                        <button
-                          key={item.id}
-                          type="button"
-                          onClick={() => {
-                            if (onOpenAnimeAniList && studio) {
-                              onClose();
-                              onOpenAnimeAniList(item.id, studio);
-                            }
-                          }}
-                          className="group text-left transition hover:opacity-95"
-                        >
-                          <div className="relative aspect-[2/3] w-full overflow-hidden rounded-md border border-ink/10 bg-surface">
-                            {item.coverUrl ? (
-                              <img
-                                src={item.coverUrl}
-                                alt={item.title}
-                                className="h-full w-full object-cover transition duration-300 group-hover:scale-105"
-                                loading="lazy"
-                              />
-                            ) : (
-                              <div className="flex h-full items-center justify-center px-2 text-center font-mono text-[10px] text-muted">
-                                Sem capa
-                              </div>
-                            )}
-                            {inCollection && (
-                              <span className="absolute left-1.5 top-1.5 border border-emerald-500/50 bg-emerald-950/85 px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase tracking-[0.04em] text-emerald-200">
-                                Na coleção
-                              </span>
-                            )}
-                          </div>
-                          <div className="mt-1.5 truncate text-xs font-semibold text-ink">{item.title}</div>
-                          <div className="truncate font-mono text-[10px] text-muted">
-                            {[item.format, item.year, item.averageScore ? `${item.averageScore}%` : null]
-                              .filter(Boolean)
-                              .join(' · ')}
-                          </div>
-                        </button>
-                      );
-                    })}
+                    {[...catalogData.items]
+                      .sort((a, b) => {
+                        const ea = animeEntries.find((e) => e.media.id === a.id);
+                        const eb = animeEntries.find((e) => e.media.id === b.id);
+                        const ca = ea?.status === 'COMPLETED' ? 2 : ea ? 1 : 0;
+                        const cb = eb?.status === 'COMPLETED' ? 2 : eb ? 1 : 0;
+                        return cb - ca;
+                      })
+                      .map((item) => {
+                        const libEntry = animeEntries.find((e) => e.media.id === item.id);
+                        const isCompleted = libEntry?.status === 'COMPLETED';
+                        const inCollection = Boolean(libEntry);
+                        return (
+                          <button
+                            key={item.id}
+                            type="button"
+                            onClick={() => {
+                              if (onOpenAnimeAniList && studio) {
+                                onClose();
+                                onOpenAnimeAniList(item.id, studio);
+                              }
+                            }}
+                            className="group text-left transition hover:opacity-95"
+                          >
+                            <div className="relative aspect-[2/3] w-full overflow-hidden rounded-lg border border-white/[0.08] bg-[#090d14]">
+                              {item.coverUrl ? (
+                                <img
+                                  src={item.coverUrl}
+                                  alt={item.title}
+                                  className="h-full w-full object-cover transition duration-300 group-hover:scale-105"
+                                  loading="lazy"
+                                />
+                              ) : (
+                                <div className="flex h-full items-center justify-center px-2 text-center font-mono text-[10px] text-[#7c8da5]">
+                                  Sem capa
+                                </div>
+                              )}
+                              {inCollection && (
+                                <span
+                                  className={`absolute left-1.5 top-1.5 rounded border px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase tracking-[0.04em] ${
+                                    isCompleted
+                                      ? 'border-emerald-500/50 bg-emerald-950/90 text-emerald-200'
+                                      : 'border-amber-500/45 bg-[#090d14]/85 text-amber-200'
+                                  }`}
+                                >
+                                  {isCompleted ? 'Concluído' : 'Na coleção'}
+                                </span>
+                              )}
+                            </div>
+                            <div className="mt-1.5 truncate text-xs font-semibold text-white">{item.title}</div>
+                            <div className="truncate font-mono text-[10px] text-[#8d9fb6]">
+                              {[item.format, item.year, item.averageScore ? `${item.averageScore}%` : null]
+                                .filter(Boolean)
+                                .join(' · ')}
+                            </div>
+                          </button>
+                        );
+                      })}
                   </div>
                 )}
               </div>
             ) : (
               <>
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <h3 className="font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-muted">
+              <h3 className="font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-[#8d9fb6]">
                 Obras no seu catálogo ({filteredWorks.length})
               </h3>
               {totalPages > 1 && (
@@ -523,11 +550,11 @@ export default function StudioDossierModal({
                     disabled={safePage === 0}
                     onClick={() => setPage((p) => Math.max(0, p - 1))}
                     aria-label="Página anterior"
-                    className="flex h-7 w-7 items-center justify-center border border-ink/15 text-ink transition hover:border-ink/40 disabled:cursor-not-allowed disabled:opacity-35"
+                    className="flex h-7 w-7 items-center justify-center rounded-md border border-white/10 bg-[#111927] text-white transition hover:border-white/25 disabled:cursor-not-allowed disabled:opacity-35"
                   >
                     <ChevronLeft className="h-4 w-4" />
                   </button>
-                  <span className="font-mono text-[10px] text-muted">
+                  <span className="font-mono text-[10px] text-[#8d9fb6]">
                     {safePage + 1}/{totalPages}
                   </span>
                   <button
@@ -535,7 +562,7 @@ export default function StudioDossierModal({
                     disabled={safePage >= totalPages - 1}
                     onClick={() => setPage((p) => Math.min(totalPages - 1, p + 1))}
                     aria-label="Próxima página"
-                    className="flex h-7 w-7 items-center justify-center border border-ink/15 text-ink transition hover:border-ink/40 disabled:cursor-not-allowed disabled:opacity-35"
+                    className="flex h-7 w-7 items-center justify-center rounded-md border border-white/10 bg-[#111927] text-white transition hover:border-white/25 disabled:cursor-not-allowed disabled:opacity-35"
                   >
                     <ChevronRight className="h-4 w-4" />
                   </button>
@@ -544,7 +571,7 @@ export default function StudioDossierModal({
             </div>
 
             {visibleWorks.length === 0 ? (
-              <p className="mt-4 rounded-lg border border-ink/10 bg-surface/60 p-4 text-xs text-muted">
+              <p className="mt-4 rounded-lg border border-white/[0.08] bg-[#111927] p-4 text-xs text-[#8d9fb6]">
                 Nenhum resultado encontrado para este estúdio no seu catálogo local com os filtros atuais.
               </p>
             ) : (
@@ -559,7 +586,7 @@ export default function StudioDossierModal({
                         : null;
                   const cardBody = (
                     <>
-                      <div className="relative aspect-[2/3] w-full overflow-hidden rounded-md border border-ink/10 bg-surface">
+                      <div className="relative aspect-[2/3] w-full overflow-hidden rounded-lg border border-white/[0.08] bg-[#090d14]">
                         {work.coverUrl ? (
                           <img
                             src={work.coverUrl}
@@ -568,26 +595,26 @@ export default function StudioDossierModal({
                             loading="lazy"
                           />
                         ) : (
-                          <div className="flex h-full items-center justify-center px-2 text-center font-mono text-[10px] text-muted">
+                          <div className="flex h-full items-center justify-center px-2 text-center font-mono text-[10px] text-[#7c8da5]">
                             Sem capa
                           </div>
                         )}
                         <span
-                          className={`absolute left-1.5 top-1.5 border px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase tracking-[0.04em] ${
+                          className={`absolute left-1.5 top-1.5 rounded border px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase tracking-[0.04em] ${
                             work.completed
-                              ? 'border-emerald-500/50 bg-emerald-950/85 text-emerald-200'
+                              ? 'border-emerald-500/50 bg-emerald-950/90 text-emerald-200'
                               : work.inProgress
-                                ? 'border-amber-500/45 bg-ink/85 text-amber-200'
-                                : 'border-ink/20 bg-paper/90 text-ink'
+                                ? 'border-amber-500/45 bg-[#090d14]/85 text-amber-200'
+                                : 'border-white/15 bg-[#090d14]/85 text-[#cbd5e1]'
                           }`}
                         >
                           {work.completed ? 'Concluído' : work.inProgress ? 'Em andamento' : 'No catálogo'}
                         </span>
                       </div>
-                      <div className="mt-1.5 truncate text-xs font-semibold text-ink">
+                      <div className="mt-1.5 truncate text-xs font-semibold text-white">
                         {work.title}
                       </div>
-                      <div className="truncate font-mono text-[10px] text-muted">
+                      <div className="truncate font-mono text-[10px] text-[#8d9fb6]">
                         {[KIND_LABELS[work.kind], work.year, work.roleLabel, scoreBadge]
                           .filter(Boolean)
                           .join(' · ')}

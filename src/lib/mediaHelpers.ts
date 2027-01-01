@@ -1361,8 +1361,10 @@ function isJapaneseMedia(media: Partial<AniListMedia>): boolean {
   return /[\u3040-\u30FF]/.test(nativeTitle);
 }
 
-export function normalizeKnownTitleVariant(raw: string): string {
-  return String(raw || '').replace(/\bGin\s+Tama\b/gi, 'Gintama');
+export function normalizeKnownTitleVariant(raw?: string | null): string {
+  return String(raw || '')
+    .replace(/\bGin\s+Tama\b/gi, 'Gintama')
+    .replace(/\bNanatsu\s+no\s+Maken\s+ga\s+Shihai\s+Suru\b/gi, 'Reign of the Seven Spellblades');
 }
 
 export function resolveMediaTitle(

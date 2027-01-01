@@ -14754,7 +14754,7 @@ test('Bloco 1D-B: motor de XP/nível e insígnias escalonadas (Bronze/Prata/Ouro
   assert.match(html, /data-section="profile-xp"/);
   assert.doesNotMatch(html, /data-section="profile-badges"/);
   assert.match(html, /data-testid="profile-equipped-title"/);
-  assert.match(html, /data-testid="profile-badges-trigger"/);
+  assert.doesNotMatch(html, /data-testid="profile-badges-trigger"/);
   assert.match(html, /data-section="profile-recent-series"/);
   assert.match(html, /data-section="profile-recent-movies"/);
   assert.doesNotMatch(html, /Reproduções recentes de animes · streamings/);
@@ -15238,7 +15238,7 @@ test('Prompt 3: Crítico estrito, Maratonista separado, tetos de Platina, acabam
   );
   assert.doesNotMatch(html, /data-section="profile-badges"/);
   assert.match(html, /data-testid="profile-equipped-title"/);
-  assert.match(html, /data-testid="profile-badges-trigger"/);
+  assert.doesNotMatch(html, /data-testid="profile-badges-trigger"/);
 
   const profileSrc = fs.readFileSync('src/components/ProfileView.tsx', 'utf8');
   assert.match(profileSrc, /data-modal="titles-and-badges"/);
@@ -15962,6 +15962,242 @@ test('136. Onda 1: persistência real de Livros/timer, enriquecimento Google Boo
   const edgeSrc = fs.readFileSync('supabase/functions/atlas-sync/index.ts', 'utf8');
   assert.doesNotMatch(edgeSrc, /count:\s*'exact'/);
   assert.doesNotMatch(appSrc, /count:\s*'exact'/);
+  assert.equal(tmdb.TMDB_MATCHER_VERSION, 10);
+  assert.equal(mediaHelpers.ANIME_MATCHER_VERSION, 4);
+});
+
+test('137. Onda 2: IndexedDB em Livros/cache, decodificação de escapes, deduplicação, status Abandonado, grade vertical/lista e Próximos Lançamentos sazonais', async () => {
+  const fs = require('node:fs');
+  const books = loadTsModule('src/lib/books.ts');
+  const idb = loadTsModule('src/lib/booksIdb.ts');
+  const upcoming = loadTsModule('src/lib/upcoming.ts');
+  const tmdb = loadTsModule('src/lib/tmdb.ts');
+  const mediaHelpers = loadTsModule('src/lib/mediaHelpers.ts');
+
+  // 1. Decodificação de caracteres escapados (\u0026 -> &, entidades HTML) e deduplicação antes do enriquecimento
+  assert.equal(books.decodeEscapedText('Pride \\u0026 Prejudice'), 'Pride & Prejudice');
+  assert.equal(books.decodeEscapedText('Caf\\u00e9 &amp; Livros &quot;Top&quot;'), 'Café & Livros "Top"');
+
+  const skoobEscaped = JSON.stringify({
+    livros: [
+      {
+        title: 'Pride \\u0026 Prejudice',
+        author: 'Jane Austen',
+        status: 'abandonado',
+        rating: 3,
+        isbn: '9780141439518',
+      },
+      {
+        title: 'Pride & Prejudice',
+        author: 'Jane Austen',
+        status: 'lido',
+        pages: 432,
+        isbn: '9780141439518',
+      },
+      {
+        title: 'Duna',
+        author: 'Frank Herbert',
+        status: 'planejado',
+        rating: 0,
+      },
+    ],
+  });
+  const parsed = books.parseSkoobJson(skoobEscaped, 100);
+  assert.equal(parsed.books.length, 2, 'deve deduplicar por ISBN/título antes de enriquecer');
+  const pride = parsed.books.find((b) => b.isbn === '9780141439518');
+  assert.equal(pride?.title, 'Pride & Prejudice');
+  assert.equal(pride?.status, 'DROPPED');
+  assert.equal(pride?.pages, 432);
+  const duna = parsed.books.find((b) => b.title === 'Duna');
+  assert.equal(duna?.status, 'PLANNING');
+  assert.equal(books.BOOK_STATUS_LABELS.DROPPED, 'Abandonado');
+  assert.equal(books.BOOK_STATUS_LABELS.PLANNING, 'Planejado');
+
+  // 2. IndexedDB helper + migração/ponteiro leve em localStorage
+  const idbSrc = fs.readFileSync('src/lib/booksIdb.ts', 'utf8');
+  assert.match(idbSrc, /atlas-books-db/);
+  assert.match(idbSrc, /enrichment_cache/);
+  assert.match(idbSrc, /atlas-books-meta-v1:/);
+  assert.equal(typeof idb.idbReadBooksStore, 'function');
+  assert.equal(typeof idb.idbWriteBooksStore, 'function');
+  assert.equal(typeof idb.idbReadEnrichmentEntry, 'function');
+  assert.equal(typeof idb.idbWriteEnrichmentEntry, 'function');
+
+  const enrichSrc = fs.readFileSync('src/lib/bookEnrichment.ts', 'utf8');
+  assert.match(enrichSrc, /idbWriteEnrichmentEntry/);
+  assert.match(enrichSrc, /hydrateBookEnrichmentCache/);
+  assert.match(enrichSrc, /onErrorOnce/);
+
+  // 3. Paridade visual Grade/Lista em BooksView + sem spam de toast
+  const booksViewSrc = fs.readFileSync('src/components/BooksView.tsx', 'utf8');
+  assert.match(booksViewSrc, /hydrateBooksStore/);
+  assert.match(booksViewSrc, /storageErrorShownRef/);
+  assert.match(booksViewSrc, /data-view-mode="grid"/);
+  assert.match(booksViewSrc, /data-view-mode="list"/);
+  assert.match(booksViewSrc, /aspect-\[2\/3\]/);
+  assert.match(booksViewSrc, /Grade/);
+  assert.match(booksViewSrc, /Lista/);
+  assert.doesNotMatch(booksViewSrc, /Armazenamento local cheio/);
+
+  // 4. Próximos Lançamentos sazonais: helpers de temporada e countdown até ep. 1
+  assert.deepEqual(upcoming.getCurrentAnimeSeason(new Date('2026-04-15T12:00:00Z')), { season: 'SPRING', year: 2026 });
+  assert.deepEqual(upcoming.getNextAnimeSeason('FALL', 2026), { season: 'WINTER', year: 2027 });
+  const now = Date.UTC(2026, 3, 1, 12, 0, 0);
+  const premiereMs = upcoming.getPremiereTimestampMs({
+    nextAiringEpisode: { episode: 1, airingAt: Math.floor((now + 3 * 86_400_000 + 4 * 3_600_000) / 1000) },
+  });
+  const cd = upcoming.formatCountdownToPremiere(premiereMs, now, 'NOT_YET_RELEASED');
+  assert.equal(cd.tone, 'soon');
+  assert.match(cd.label, /3d 04h/);
+
+  const anilistSrc = fs.readFileSync('src/lib/anilist.ts', 'utf8');
+  assert.match(anilistSrc, /fetchSeasonalUpcomingAnime/);
+
+  const upcomingSrc = fs.readFileSync('src/components/UpcomingReleasesView.tsx', 'utf8');
+  assert.match(upcomingSrc, /data-section="upcoming-releases"/);
+  assert.match(upcomingSrc, /Próxima temporada/);
+  assert.match(upcomingSrc, /Adicionar à fila/);
+
+  const appSrc = fs.readFileSync('src/App.tsx', 'utf8');
+  assert.match(appSrc, /section === 'lancamentos'/);
+  assert.match(appSrc, /UpcomingReleasesView/);
+  assert.match(fs.readFileSync('src/components/SidebarNav.tsx', 'utf8'), /id: 'lancamentos'/);
+  assert.match(fs.readFileSync('src/types/atlas.ts', 'utf8'), /\| 'lancamentos'/);
+
+  // 5. Travas intactas
+  const edgeSrc = fs.readFileSync('supabase/functions/atlas-sync/index.ts', 'utf8');
+  assert.doesNotMatch(edgeSrc, /count:\s*'exact'/);
+  assert.doesNotMatch(appSrc, /count:\s*'exact'/);
+  assert.equal(tmdb.TMDB_MATCHER_VERSION, 10);
+  assert.equal(mediaHelpers.ANIME_MATCHER_VERSION, 4);
+});
+
+test('Onda 3: sanitização de livros/PT-BR, menu lateral modular, banners discretos, avatares e paridade Estúdios/Atores', async () => {
+  const fs = await import('node:fs');
+  const books = loadTsModule('src/lib/books.ts');
+  const bookEnrich = loadTsModule('src/lib/bookEnrichment.ts');
+  const sidebarLayout = loadTsModule('src/lib/sidebarLayout.ts');
+  const avatarCatalog = loadTsModule('src/lib/avatarCatalog.ts');
+  const mediaHelpers = loadTsModule('src/lib/mediaHelpers.ts');
+  const tmdb = loadTsModule('src/lib/tmdb.ts');
+
+  // 1. Sanitização de Livros: decodeEscapedText, normalizeAuthorName, sanitizeBookPages
+  assert.equal(books.decodeEscapedText('War \\u0026 Peace &amp; Love'), 'War & Peace & Love');
+  assert.equal(books.normalizeAuthorName('stephen king'), 'Stephen King');
+  assert.equal(books.normalizeAuthorName('j. r. r. tolkien'), 'J. R. R. Tolkien');
+  assert.equal(books.normalizeAuthorName('george r.r. martin & elio m. garcia jr.'), 'George R.R. Martin, Elio M. Garcia Jr.');
+  assert.equal(books.normalizeAuthorName('machado de assis'), 'Machado de Assis');
+  assert.equal(books.sanitizeBookPages(320), 320);
+  assert.equal(books.sanitizeBookPages(9999), null);
+  assert.equal(books.sanitizeBookPages(3200, 320), 320);
+  assert.equal(books.sanitizeBookPages(310, 320), 310);
+
+  // Notas manuais preservadas ao aplicar metadados enriquecidos
+  const manualBook = {
+    id: 'bk:1',
+    title: 'O Iluminado \\u0026 Outros',
+    author: 'stephen king',
+    status: 'READING',
+    pages: 4640,
+    notes: 'Minha nota manual intocável',
+    updatedAt: Date.now(),
+    addedAt: Date.now(),
+  };
+  const enrichedBook = bookEnrich.applyEnrichedMetadataToBook(manualBook, {
+    title: 'O Iluminado',
+    author: 'Stephen King',
+    pages: 464,
+    coverUrl: 'https://books.google.com/books/content?id=pt-cover',
+    language: 'pt-BR',
+    synopsis: 'Sinopse em português',
+    sources: ['google_books'],
+  });
+  assert.equal(enrichedBook.notes, 'Minha nota manual intocável');
+  assert.equal(enrichedBook.author, 'Stephen King');
+  assert.equal(enrichedBook.pages, 464);
+
+  const enrichSrc = fs.readFileSync('src/lib/bookEnrichment.ts', 'utf8');
+  assert.match(enrichSrc, /langRestrict['"]?,\s*['"]pt['"]/);
+  assert.match(enrichSrc, /isPortugueseLanguage/);
+
+  // 2. Menu lateral modular isolado por usuário
+  let layout = sidebarLayout.buildDefaultSidebarLayout();
+  assert.ok(layout.length >= 6);
+  const firstId = layout[0].id;
+  layout = sidebarLayout.moveSidebarItem(layout, firstId, 1);
+  assert.equal(layout[1].id, firstId);
+  layout = sidebarLayout.updateSidebarItemLabel(layout, 'livros', 'Estante');
+  assert.equal(sidebarLayout.resolveSidebarItemLabel(layout.find((i) => i.id === 'livros')), 'Estante');
+  layout = sidebarLayout.hideSidebarItem(layout, 'perfil');
+  assert.equal(layout.find((i) => i.id === 'perfil')?.visible, true, 'perfil nunca deve ficar oculto');
+  layout = sidebarLayout.hideSidebarItem(layout, 'livros');
+  assert.equal(layout.find((i) => i.id === 'livros')?.visible, false);
+  layout = sidebarLayout.showSidebarItem(layout, 'livros');
+  assert.equal(layout.find((i) => i.id === 'livros')?.visible, true);
+  assert.notEqual(
+    sidebarLayout.getSidebarLayoutStorageKey('user-a'),
+    sidebarLayout.getSidebarLayoutStorageKey('user-b'),
+  );
+
+  // 3. Perfil: sem medalha duplicada, menu lateral modular em Editar perfil, recent-series com series_total_episodes
+  const profileSrc = fs.readFileSync('src/components/ProfileView.tsx', 'utf8');
+  assert.doesNotMatch(profileSrc, /data-testid="profile-badges-trigger"/);
+  assert.match(profileSrc, /data-testid="profile-menu-editor-trigger"/);
+  assert.match(profileSrc, /data-modal="edit-sidebar-menu"/);
+  assert.match(profileSrc, /series_total_episodes/);
+
+  // 4. Banner discreto nas 6 abas
+  const bannerSrc = fs.readFileSync('src/components/BannerHeader.tsx', 'utf8');
+  assert.match(bannerSrc, /discreet\?: boolean/);
+  for (const file of [
+    'src/components/MangaWorkspace.tsx',
+    'src/components/AnimeWorkspace.tsx',
+    'src/components/SeriesMoviesWorkspace.tsx',
+    'src/components/ComicsWorkspace.tsx',
+    'src/components/BooksView.tsx',
+  ]) {
+    assert.match(fs.readFileSync(file, 'utf8'), /discreet/, `${file} deve usar BannerHeader discreto`);
+  }
+
+  // 5. Rótulos de lançamento em Animes + título unificado de Nanatsu no Maken ga Shihai Suru
+  const animeWsSrc = fs.readFileSync('src/components/AnimeWorkspace.tsx', 'utf8');
+  assert.match(animeWsSrc, /Não lançado/);
+  assert.match(animeWsSrc, /Finalizado/);
+  assert.equal(
+    mediaHelpers.normalizeKnownTitleVariant('Nanatsu no Maken ga Shihai Suru'),
+    'Reign of the Seven Spellblades',
+  );
+
+  // 6. Catálogo de avatares ampliado (Naruto, James Bond, Senhor dos Anéis)
+  const avatarNames = avatarCatalog.getCuratedAvatarProtagonistNames();
+  for (const name of ['Naruto Uzumaki', 'Sasuke Uchiha', 'Sakura Haruno', 'Shikamaru Nara', 'James Bond', 'Frodo Baggins']) {
+    assert.ok(
+      avatarNames.some((n) => n.toLowerCase().includes(name.toLowerCase())),
+      `Avatar curado ausente: ${name}`,
+    );
+  }
+
+  // 7. Estúdios e Atores sem molduras/bordas brancas residuais + ordenação Concluídos primeiro
+  const studioSrc = fs.readFileSync('src/components/StudioDossierModal.tsx', 'utf8');
+  const personSrc = fs.readFileSync('src/components/PersonDossierModal.tsx', 'utf8');
+  for (const [label, src] of [
+    ['StudioDossierModal', studioSrc],
+    ['PersonDossierModal', personSrc],
+  ]) {
+    assert.doesNotMatch(src, /\b(bg-paper|bg-surface|border-ink\/|text-ink\b|text-muted\b)/, `${label} não deve ter tokens claros indefinidos`);
+  }
+  assert.match(studioSrc, /useState<[^>]+>\('completed'\)/);
+  assert.match(studioSrc, /Concluídos primeiro/);
+
+  // 8. GlobalSearchBar inclui resolução para Ryan Gosling, James Gandolfini e Harrison Ford
+  const searchSrc = fs.readFileSync('src/components/GlobalSearchBar.tsx', 'utf8');
+  assert.match(searchSrc, /Ryan Gosling/);
+  assert.match(searchSrc, /James Gandolfini/);
+  assert.match(searchSrc, /Harrison Ford/);
+
+  // 9. Travas intactas
+  const edgeSrc = fs.readFileSync('supabase/functions/atlas-sync/index.ts', 'utf8');
+  assert.doesNotMatch(edgeSrc, /count:\s*'exact'/);
   assert.equal(tmdb.TMDB_MATCHER_VERSION, 10);
   assert.equal(mediaHelpers.ANIME_MATCHER_VERSION, 4);
 });
